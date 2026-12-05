@@ -1,0 +1,1311 @@
+"""Unified model & artifact catalog across Qwen4, Qwen3.8, Gemma 4, Inkling 2 Mini, and local GGUFs."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from .engines import basalt as basalt_engine
+from .engines import q27 as q27_engine
+from .engines import qwen4 as qwen4_engine
+from .gguf_meta import KNOWN_GEOMETRIES, LocalLibrary, ModelGeometry
+
+# ---- Family metadata ----
+FAMILIES: dict[str, dict] = {
+    "qwen4": {
+        "id": "qwen4",
+        "label": "Qwen4 35B A3B",
+        "short": "Qwen4",
+        "engine_label": "Basalt 0.6.2 / llama.cpp b12977",
+        "tagline": "1M context hybrid MoE (35B / 3B active) with native NVFP4 Basalt or llama.cpp CPU+GPU offload.",
+        "tone": "accent",
+    },
+    "qwen38": {
+        "id": "qwen38",
+        "label": "Qwen3.8 27B",
+        "short": "Qwen3.8",
+        "engine_label": f"q27 {q27_engine.Q27_VERSION}",
+        "tagline": "500+ tok/s native Blackwell NVFP4 + DSpine / DFlash2, host-streamed vision, up to 8 slots.",
+        "tone": "good",
+    },
+    "gemma4": {
+        "id": "gemma4",
+        "label": "Gemma 4",
+        "short": "Gemma 4",
+        "engine_label": "llama.cpp b12910 (CUDA / Vulkan / ROCm)",
+        "tagline": "31B dense, 26B-A4B MoE, 12B & E4B — official, Artemis v1.2, Sprinkle Vanilla & Heretic + MTP.",
+        "tone": "sub",
+    },
+    "inkling": {
+        "id": "inkling",
+        "label": "Inkling 2 Mini",
+        "short": "Inkling 2",
+        "engine_label": "llama.cpp b12910 (CUDA / Vulkan / ROCm)",
+        "tagline": "26.4B Looped MoE (5.4B eff.) with DFlash2 / DSpark up to 1M ctx — Standard, Cyber & Unbound.",
+        "tone": "warn",
+    },
+    "local": {
+        "id": "local",
+        "label": "Local GGUFs",
+        "short": "Local",
+        "engine_label": "llama.cpp b12910 (CUDA / Vulkan / ROCm)",
+        "tagline": "Any GGUF file on disk with automatic header inspection, drafter & vision pairing.",
+        "tone": "accent",
+    },
+}
+FAMILY_ORDER: tuple[str, ...] = ("qwen4", "qwen38", "gemma4", "inkling", "local")
+
+CATEGORY_LABELS: dict[str, str] = {
+    "standard": "Standard",
+    "official": "Official",
+    "finetune": "Fine-tune",
+    "cybersecurity": "Cybersecurity",
+    "uncensored": "Uncensored",
+    "local": "Local GGUF",
+}
+
+# ---- Verified Hugging Face repositories & pinned revisions ----
+# Gemma 4
+UNSLOTH_31B_REPO = "unsloth/gemma-4-31B-it-GGUF"
+UNSLOTH_31B_REV = "c1ac76e99d5513b141e8adde7288b85c3f9c32ec"
+GOOGLE_31B_QAT_REPO = "google/gemma-4-31B-it-qat-q4_0-gguf"
+GOOGLE_31B_QAT_REV = "59dde24573e7e61570dba08b18a2e1fe246955ed"
+UNSLOTH_31B_QAT_REPO = "unsloth/gemma-4-31B-it-qat-GGUF"
+UNSLOTH_31B_QAT_REV = "43cc1aeb31adf47ec06a854507ce552cd9862e6f"
+UNSLOTH_26B_QAT_REPO = "unsloth/gemma-4-26B-A4B-it-qat-GGUF"
+UNSLOTH_26B_QAT_REV = "7b92b5b28818151e8669af2e45e88d6086f490dd"
+UNSLOTH_12B_QAT_REPO = "unsloth/gemma-4-12B-it-qat-GGUF"
+UNSLOTH_12B_QAT_REV = "980b060c40a8539ac159e0501a3e0f66a6365af3"
+UNSLOTH_E4B_QAT_REPO = "unsloth/gemma-4-E4B-it-qat-GGUF"
+UNSLOTH_E4B_QAT_REV = "8c5a9e4fd5482e2be20fe0bf013b4c262a8f4265"
+GGML_31B_REPO = "ggml-org/gemma-4-31B-it-GGUF"
+GGML_31B_REV = "f39d380138390ea246513ff0f087352f3cfc3a1b"
+UNSLOTH_26B_REPO = "unsloth/gemma-4-26B-A4B-it-GGUF"
+UNSLOTH_26B_REV = "c099eb48e663fd284577b04978a94ffccb261841"
+UNSLOTH_12B_REPO = "unsloth/gemma-4-12B-it-GGUF"
+UNSLOTH_12B_REV = "fc034cfff751157913579611efad8462ac1be606"
+UNSLOTH_E4B_REPO = "unsloth/gemma-4-E4B-it-GGUF"
+UNSLOTH_E4B_REV = "bfc15c382204943c3a8fff0c750b94ae2364d7a3"
+ARTEMIS_REPO = "bartowski/TheDrummer_Artemis-31B-v1.2-GGUF"
+ARTEMIS_REV = "72c9a54c1b6080093616d4d510a46b20c76b8a24"
+ARTEMIS_MTP_REPO = "TheDrummer/Artemis-31B-v1.2-MTP"
+ARTEMIS_MTP_REV = "66a75947cce6848045d7b15597057185cd649f2e"
+SPRINKLE_REPO = "mradermacher/Sprinkle-Vanilla-Gemma-4-31B-GGUF"
+SPRINKLE_REV = "2aaf9a9d475ddd5e541235b8b4bdcd527f50c7ee"
+HERETIC_31B_REPO = "llmfan46/gemma-4-31B-it-uncensored-heretic-GGUF"
+HERETIC_31B_REV = "c9533c240de74bac2004700c2cade04a858549d8"
+HERETIC_26B_REPO = "llmfan46/gemma-4-26B-A4B-it-uncensored-heretic-GGUF"
+HERETIC_26B_REV = "6deba0b524e5629767f04d15faa2f4fcfa05b8b9"
+
+# Inkling 2 Mini
+INK_GGML_REPO = "ggml-org/Inkling-2-Mini-GGUF"
+INK_GGML_REV = "0bdc580634ceac4c4d921f452777bf44228de9af"
+INK_UNSLOTH_REPO = "unsloth/Inkling-2-Mini-GGUF"
+INK_UNSLOTH_REV = "8078d149286eec7193795413b9e0643da6d11fa1"
+INK_DFLASH2_REPO = "maternion/Inkling-2-Mini-DFlash2-GGUF"
+INK_DFLASH2_REV = "99bde2f1a9da85b636037de946040c4c98623f08"
+INK_CYBER_REPO = "sergiogmn/Inkling-2-Mini-Cyber-GGUF"
+INK_CYBER_REV = "927509d8d084d9fd5db8fea347e66c67635c8ce5"
+INK_CYBER_SAIKO_REPO = "Saiko016/Inkling-2-Mini-Cyber-GGUF"
+INK_CYBER_SAIKO_REV = "58d09292184760210236ac121fa324e0f698f1b7"
+INK_UNBOUND_REPO = "nokeepai/Inkling-2-Mini-Unbound-GGUF"
+INK_UNBOUND_REV = "6b0dba38f61bee699689542ec2a9a82750f04341"
+INK_UNCENSORED_REPO = "AtomicChat/Inkling-2-Mini-Uncensored-GGUF"
+INK_UNCENSORED_REV = "08c8d66f208fc48bb0d801cd5374e38fc691cfd3"
+
+# ---- Byte-exact GGUF Artifact Catalog (Gemma 4 + Inkling 2 Mini) ----
+GEMMA_ARTIFACTS: dict[str, dict] = {
+    "target_31b_q4_k_xl": {
+        "repo": UNSLOTH_31B_REPO, "rev": UNSLOTH_31B_REV,
+        "remote": "gemma-4-31B-it-UD-Q4_K_XL.gguf", "local": "gemma-4-31B-it-UD-Q4_K_XL.gguf",
+        "bytes": 18_822_970_304,
+        "sha256": "9e92cb6236044c6a9870af406029c74a76e0571c157a6f95df724dcc8c7a1575",
+        "role": "target", "geom": "31b", "family": "gemma4",
+    },
+    "target_31b_q5_k_xl": {
+        "repo": UNSLOTH_31B_REPO, "rev": UNSLOTH_31B_REV,
+        "remote": "gemma-4-31B-it-UD-Q5_K_XL.gguf", "local": "gemma-4-31B-it-UD-Q5_K_XL.gguf",
+        "bytes": 21_890_429_888,
+        "sha256": "abd37a1692ed4a6e7387a886cce871a8d4205359ce098de43f144146cf6455a3",
+        "role": "target", "geom": "31b", "family": "gemma4",
+    },
+    "target_31b_q6_k": {
+        "repo": UNSLOTH_31B_REPO, "rev": UNSLOTH_31B_REV,
+        "remote": "gemma-4-31B-it-Q6_K.gguf", "local": "gemma-4-31B-it-Q6_K.gguf",
+        "bytes": 25_201_486_784,
+        "sha256": "4660692bca96f1d9d19c550641088789c8c0c25bb07965a1e2798e3cb16885fb",
+        "role": "target", "geom": "31b", "family": "gemma4",
+    },
+    "target_31b_qat_q4_0": {
+        "repo": GOOGLE_31B_QAT_REPO, "rev": GOOGLE_31B_QAT_REV,
+        "remote": "gemma-4-31B_q4_0-it.gguf", "local": "gemma-4-31B_q4_0-it.gguf",
+        "bytes": 17_651_001_568,
+        "sha256": "179cfb99212709597eae5929112cfca677e1bbf566178b479ae1da0c4772874b",
+        "role": "target", "geom": "31b", "family": "gemma4",
+    },
+    "target_26b_q6_k_xl": {
+        "repo": UNSLOTH_26B_REPO, "rev": UNSLOTH_26B_REV,
+        "remote": "gemma-4-26B-A4B-it-UD-Q6_K_XL.gguf", "local": "gemma-4-26B-A4B-it-UD-Q6_K_XL.gguf",
+        "bytes": 23_295_391_456,
+        "sha256": "b01ee10a1423c17f9c4384f1fc569726b8782c5403557ff138ceb9468ca49d6b",
+        "role": "target", "geom": "26b-a4b", "family": "gemma4",
+    },
+    "target_26b_q4_k_xl": {
+        "repo": UNSLOTH_26B_REPO, "rev": UNSLOTH_26B_REV,
+        "remote": "gemma-4-26B-A4B-it-UD-Q4_K_XL.gguf", "local": "gemma-4-26B-A4B-it-UD-Q4_K_XL.gguf",
+        "bytes": 17_010_980_576,
+        "sha256": "ef728c8e0c337fd1067b947af006e38a9ef2419e56feced4fd29b4bf0636e30c",
+        "role": "target", "geom": "26b-a4b", "family": "gemma4",
+    },
+    "target_26b_iq3_xxs": {
+        "repo": UNSLOTH_26B_REPO, "rev": UNSLOTH_26B_REV,
+        "remote": "gemma-4-26B-A4B-it-UD-IQ3_XXS.gguf", "local": "gemma-4-26B-A4B-it-UD-IQ3_XXS.gguf",
+        "bytes": 11_416_548_832,
+        "sha256": "3b7aec683e176e1d957d007e0fb590611d82aec4db358d99b7f9714b6bc7bfc2",
+        "role": "target", "geom": "26b-a4b", "family": "gemma4",
+    },
+    "target_12b_q8_0": {
+        "repo": UNSLOTH_12B_REPO, "rev": UNSLOTH_12B_REV,
+        "remote": "gemma-4-12b-it-Q8_0.gguf", "local": "gemma-4-12b-it-Q8_0.gguf",
+        "bytes": 12_669_647_680,
+        "sha256": "f20e7ff1be28c283eeeb18fc895733791c56a5851d5cd3fe9691b7f7d12afa72",
+        "role": "target", "geom": "12b", "family": "gemma4",
+    },
+    "target_12b_q4_k_xl": {
+        "repo": UNSLOTH_12B_REPO, "rev": UNSLOTH_12B_REV,
+        "remote": "gemma-4-12b-it-UD-Q4_K_XL.gguf", "local": "gemma-4-12b-it-UD-Q4_K_XL.gguf",
+        "bytes": 7_366_423_360,
+        "sha256": "90fd944d227e9d9b68e7e2c7d5b57b79d4c66ed521b0919fbbd932cf834f6f8e",
+        "role": "target", "geom": "12b", "family": "gemma4",
+    },
+    "target_e4b_q8_0": {
+        "repo": UNSLOTH_E4B_REPO, "rev": UNSLOTH_E4B_REV,
+        "remote": "gemma-4-E4B-it-Q8_0.gguf", "local": "gemma-4-E4B-it-Q8_0.gguf",
+        "bytes": 8_192_953_472,
+        "sha256": "f8854aa4480df62585a279e7ca0a881554fc18a41c59c4f62642d16a2ae47012",
+        "role": "target", "geom": "e4b", "family": "gemma4",
+    },
+    "target_artemis_v12_q5_k_s": {
+        "repo": ARTEMIS_REPO, "rev": ARTEMIS_REV,
+        "remote": "TheDrummer_Artemis-31B-v1.2-Q5_K_S.gguf", "local": "TheDrummer_Artemis-31B-v1.2-Q5_K_S.gguf",
+        "bytes": 21_988_401_600,
+        "sha256": "48abd2b301b8d6d7feac7d47ba8afeb0a859132bcea6f7a5734ef860dea59ce2",
+        "role": "target", "geom": "31b", "family": "gemma4",
+    },
+    "target_artemis_v12_q4_k_m": {
+        "repo": ARTEMIS_REPO, "rev": ARTEMIS_REV,
+        "remote": "TheDrummer_Artemis-31B-v1.2-Q4_K_M.gguf", "local": "TheDrummer_Artemis-31B-v1.2-Q4_K_M.gguf",
+        "bytes": 19_517_721_024,
+        "sha256": "fb47af4c9b7262e99378b9e1808bdcc15dd124790019b9bd36c0ce1774d36a1f",
+        "role": "target", "geom": "31b", "family": "gemma4",
+    },
+    "target_sprinkle_q6_k": {
+        "repo": SPRINKLE_REPO, "rev": SPRINKLE_REV,
+        "remote": "Sprinkle-Vanilla-Gemma-4-31B.Q6_K.gguf", "local": "Sprinkle-Vanilla-Gemma-4-31B.Q6_K.gguf",
+        "bytes": 25_201_484_672,
+        "sha256": "217cda0a664add6d23fc8677f8bbc5e9769cab51645ef9a1ab99b2137d962fd2",
+        "role": "target", "geom": "31b", "family": "gemma4",
+    },
+    "target_sprinkle_iq4_xs": {
+        "repo": SPRINKLE_REPO, "rev": SPRINKLE_REV,
+        "remote": "Sprinkle-Vanilla-Gemma-4-31B.IQ4_XS.gguf", "local": "Sprinkle-Vanilla-Gemma-4-31B.IQ4_XS.gguf",
+        "bytes": 16_862_233_472,
+        "sha256": "5e2249c8a8d3cfa16080a8b620c1280d753db991bd71a44fd38478974dbd1b5e",
+        "role": "target", "geom": "31b", "family": "gemma4",
+    },
+    "target_heretic_31b_q5_k_m": {
+        "repo": HERETIC_31B_REPO, "rev": HERETIC_31B_REV,
+        "remote": "gemma-4-31B-it-uncensored-heretic-Q5_K_M.gguf", "local": "gemma-4-31B-it-uncensored-heretic-Q5_K_M.gguf",
+        "bytes": 21_845_570_688,
+        "sha256": "c46aa8fe6a55e0d86fd50b1ec13d8412bcd8990468505f0c3e1b4c2c188430f8",
+        "role": "target", "geom": "31b", "family": "gemma4",
+    },
+    "target_heretic_31b_q4_k_m": {
+        "repo": HERETIC_31B_REPO, "rev": HERETIC_31B_REV,
+        "remote": "gemma-4-31B-it-uncensored-heretic-Q4_K_M.gguf", "local": "gemma-4-31B-it-uncensored-heretic-Q4_K_M.gguf",
+        "bytes": 18_687_063_168,
+        "sha256": "7c65a35e7c4e53cba6c5e02cc9eeb850eb4251f4d9ad120c2caa6de23c5a6395",
+        "role": "target", "geom": "31b", "family": "gemma4",
+    },
+    "target_heretic_26b_q6_k": {
+        "repo": HERETIC_26B_REPO, "rev": HERETIC_26B_REV,
+        "remote": "gemma-4-26B-A4B-it-uncensored-heretic-Q6_K.gguf", "local": "gemma-4-26B-A4B-it-uncensored-heretic-Q6_K.gguf",
+        "bytes": 22_638_398_464,
+        "sha256": "7e1a5c13e6c9cfe6498bc989b25b7302209084f7637809eec17f1366a0f8e3a5",
+        "role": "target", "geom": "26b-a4b", "family": "gemma4",
+    },
+    # Gemma 4 Drafters
+    "mtp_artemis_v12_q8": {
+        "repo": ARTEMIS_MTP_REPO, "rev": ARTEMIS_MTP_REV,
+        "remote": "mtp-Artemis-31B-v1.2-Q8_0.gguf", "local": "mtp-Artemis-31B-v1.2-Q8_0.gguf",
+        "bytes": 514_686_880,
+        "sha256": "c4dfda5f28b1214fe8ab7d177ce7ce9097ad7df836e551f730cb8c06f03f335a",
+        "role": "drafter", "width": 5376, "spec_type": "draft-mtp", "family": "gemma4",
+    },
+    "mtp_31b_q8": {
+        "repo": UNSLOTH_31B_REPO, "rev": UNSLOTH_31B_REV,
+        "remote": "MTP/mtp-gemma-4-31B-it-Q8_0.gguf", "local": "mtp-gemma-4-31B-it-Q8_0.gguf",
+        "bytes": 514_687_104,
+        "sha256": "5ae8b0117bed601e8924c6305bd5b0585de361d51f0e77091bcb4252cf1f27de",
+        "role": "drafter", "width": 5376, "spec_type": "draft-mtp", "family": "gemma4",
+    },
+    "dflash_31b_q8": {
+        "repo": GGML_31B_REPO, "rev": GGML_31B_REV,
+        "remote": "dflash-gemma-4-31B-it-Q8_0.gguf", "local": "dflash-gemma-4-31B-it-Q8_0.gguf",
+        "bytes": 1_647_944_864,
+        "sha256": "c0786f1df56ddcdfa3be1b5b9ef85fe2a84e4728f0fc764c82e84fd73f9dd777",
+        "role": "drafter", "width": 5376, "spec_type": "draft-dflash", "family": "gemma4",
+    },
+    "mtp_26b_q8": {
+        "repo": UNSLOTH_26B_REPO, "rev": UNSLOTH_26B_REV,
+        "remote": "MTP/mtp-gemma-4-26B-A4B-it-Q8_0.gguf", "local": "mtp-gemma-4-26B-A4B-it-Q8_0.gguf",
+        "bytes": 461_766_816,
+        "sha256": "6326fb9f5e487aa8dcdd313a091e3c67724cb2a666ec3b7d2895b5b26d93ed1b",
+        "role": "drafter", "width": 2816, "spec_type": "draft-mtp", "family": "gemma4",
+    },
+    "mtp_12b_q8": {
+        "repo": UNSLOTH_12B_REPO, "rev": UNSLOTH_12B_REV,
+        "remote": "MTP/mtp-gemma-4-12b-it-Q8_0.gguf", "local": "mtp-gemma-4-12b-it-Q8_0.gguf",
+        "bytes": 465_109_248,
+        "sha256": "145db9094bc0f85f1701e255a2ed216dcc9800fc8bc8631ad00905b456bd451b",
+        "role": "drafter", "width": 3840, "spec_type": "draft-mtp", "family": "gemma4",
+    },
+    "mtp_e4b_q8": {
+        "repo": UNSLOTH_E4B_REPO, "rev": UNSLOTH_E4B_REV,
+        "remote": "MTP/mtp-gemma-4-E4B-it-Q8_0.gguf", "local": "mtp-gemma-4-E4B-it-Q8_0.gguf",
+        "bytes": 98_653_248,
+        "sha256": "b6a723115efa510d3b3215db1e26790dae84cd08c2134a764f3d194f1f0c3376",
+        "role": "drafter", "width": 2560, "spec_type": "draft-mtp", "family": "gemma4",
+    },
+    "mtp_31b_qat_q8": {
+        "repo": UNSLOTH_31B_QAT_REPO, "rev": UNSLOTH_31B_QAT_REV,
+        "remote": "MTP/mtp-gemma-4-31B-it-Q8_0.gguf", "local": "mtp-gemma-4-31B-it-qat-Q8_0.gguf",
+        "bytes": 514_705_920,
+        "sha256": "e6e88dea4fcf79a0a71cd7732e61632355126dbbda9b72a08d6301fa06fbaf22",
+        "role": "drafter", "width": 5376, "spec_type": "draft-mtp", "qat": True, "family": "gemma4",
+    },
+    "mtp_26b_qat_q8": {
+        "repo": UNSLOTH_26B_QAT_REPO, "rev": UNSLOTH_26B_QAT_REV,
+        "remote": "MTP/mtp-gemma-4-26B-A4B-it-Q8_0.gguf", "local": "mtp-gemma-4-26B-A4B-it-qat-Q8_0.gguf",
+        "bytes": 461_785_600,
+        "sha256": "75f58e20c32281d1adc086c0569d53f147e8d81a7b8493cf4a73a028415f67af",
+        "role": "drafter", "width": 2816, "spec_type": "draft-mtp", "qat": True, "family": "gemma4",
+    },
+    "mtp_12b_qat_q8": {
+        "repo": UNSLOTH_12B_QAT_REPO, "rev": UNSLOTH_12B_QAT_REV,
+        "remote": "MTP/mtp-gemma-4-12B-it-Q8_0.gguf", "local": "mtp-gemma-4-12B-it-qat-Q8_0.gguf",
+        "bytes": 465_127_936,
+        "sha256": "f58dff98ecf17079c364b1205954ba85763a00ad076c5595040db0a828eaec1b",
+        "role": "drafter", "width": 3840, "spec_type": "draft-mtp", "qat": True, "family": "gemma4",
+    },
+    "mtp_e4b_qat_q8": {
+        "repo": UNSLOTH_E4B_QAT_REPO, "rev": UNSLOTH_E4B_QAT_REV,
+        "remote": "MTP/mtp-gemma-4-E4B-it-Q8_0.gguf", "local": "mtp-gemma-4-E4B-it-qat-Q8_0.gguf",
+        "bytes": 98_671_936,
+        "sha256": "c566f6885963c83a0d868f9656287ed5d4f12a2b8f0c86a20524f89a96169ed2",
+        "role": "drafter", "width": 2560, "spec_type": "draft-mtp", "qat": True, "family": "gemma4",
+    },
+    # Gemma 4 Vision Projectors
+    "mmproj_artemis_v12_f16": {
+        "repo": ARTEMIS_REPO, "rev": ARTEMIS_REV,
+        "remote": "mmproj-TheDrummer_Artemis-31B-v1.2-f16.gguf", "local": "mmproj-TheDrummer_Artemis-31B-v1.2-f16.gguf",
+        "bytes": 1_198_956_832,
+        "sha256": "83e25a30c1d377fcb40cedd0c3dc0a3a6dba48ca3d09b2136ea2d86727b14792",
+        "role": "mmproj", "family": "gemma4",
+    },
+    "mmproj_sprinkle_f16": {
+        "repo": SPRINKLE_REPO, "rev": SPRINKLE_REV,
+        "remote": "Sprinkle-Vanilla-Gemma-4-31B.mmproj-f16.gguf", "local": "Sprinkle-Vanilla-Gemma-4-31B.mmproj-f16.gguf",
+        "bytes": 1_198_956_832,
+        "sha256": "8c735df43d3eeae987054d3fd6f005a1c7b4f4302b655a72a9030844b9deafde",
+        "role": "mmproj", "family": "gemma4",
+    },
+    "mmproj_31b_bf16": {
+        "repo": UNSLOTH_31B_REPO, "rev": UNSLOTH_31B_REV,
+        "remote": "mmproj-BF16.gguf", "local": "mmproj-gemma-4-31B-it-BF16.gguf",
+        "bytes": 1_200_726_496,
+        "sha256": "7a4601b12ec680f706a7e0c7e1f78f579b1db64d485a9e352ee87d4b9daa45e4",
+        "role": "mmproj", "family": "gemma4",
+    },
+    "mmproj_26b_bf16": {
+        "repo": UNSLOTH_26B_REPO, "rev": UNSLOTH_26B_REV,
+        "remote": "mmproj-BF16.gguf", "local": "mmproj-gemma-4-26B-A4B-it-BF16.gguf",
+        "bytes": 1_194_828_256,
+        "sha256": "41926ed5f1403cf5add23b0684992805ea6f97253096132e769e65646b8cef9d",
+        "role": "mmproj", "family": "gemma4",
+    },
+    "mmproj_12b_bf16": {
+        "repo": UNSLOTH_12B_REPO, "rev": UNSLOTH_12B_REV,
+        "remote": "mmproj-BF16.gguf", "local": "mmproj-gemma-4-12b-it-BF16.gguf",
+        "bytes": 175_115_840,
+        "sha256": "2e269f906eb15169ee9ce880ea649bd6d42d4964c21f8ede10d0d0efc738bcbb",
+        "role": "mmproj", "family": "gemma4",
+    },
+    "mmproj_e4b_bf16": {
+        "repo": UNSLOTH_E4B_REPO, "rev": UNSLOTH_E4B_REV,
+        "remote": "mmproj-BF16.gguf", "local": "mmproj-gemma-4-E4B-it-BF16.gguf",
+        "bytes": 991_552_320,
+        "sha256": "ee01cba03fd9c71ea2ea722225d24a84f72e7197714367e550ef705ef8851bc6",
+        "role": "mmproj", "family": "gemma4",
+    },
+}
+
+INKLING_ARTIFACTS: dict[str, dict] = {
+    "ink_target_nvfp4": {
+        "repo": INK_GGML_REPO, "rev": INK_GGML_REV,
+        "remote": "Inkling-2-Mini-NVFP4.gguf", "local": "Inkling-2-Mini-NVFP4.gguf",
+        "bytes": 17_627_963_488, "role": "target", "family": "inkling",
+    },
+    "ink_target_iq4_nl": {
+        "repo": INK_GGML_REPO, "rev": INK_GGML_REV,
+        "remote": "Inkling-2-Mini-IQ4_NL.gguf", "local": "Inkling-2-Mini-IQ4_NL.gguf",
+        "bytes": 17_627_940_768, "role": "target", "family": "inkling",
+    },
+    "ink_target_q8_k_xl": {
+        "repo": INK_UNSLOTH_REPO, "rev": INK_UNSLOTH_REV,
+        "remote": "Mainline_Support/Inkling-2-Mini-UD-Q8_K_XL.gguf_file", "local": "Inkling-2-Mini-UD-Q8_K_XL.gguf",
+        "bytes": 22_867_452_896, "role": "target", "family": "inkling",
+    },
+    "ink_target_q4_k_xl": {
+        "repo": INK_UNSLOTH_REPO, "rev": INK_UNSLOTH_REV,
+        "remote": "Mainline_Support/Inkling-2-Mini-UD-Q4_K_XL.gguf_file", "local": "Inkling-2-Mini-UD-Q4_K_XL.gguf",
+        "bytes": 17_629_760_736, "role": "target", "family": "inkling",
+    },
+    "ink_target_iq4_xs": {
+        "repo": INK_UNSLOTH_REPO, "rev": INK_UNSLOTH_REV,
+        "remote": "Mainline_Support/Inkling-2-Mini-UD-IQ4_XS.gguf_file", "local": "Inkling-2-Mini-UD-IQ4_XS.gguf",
+        "bytes": 15_733_756_512, "role": "target", "family": "inkling",
+    },
+    "ink_target_q3_k_xl": {
+        "repo": INK_UNSLOTH_REPO, "rev": INK_UNSLOTH_REV,
+        "remote": "Mainline_Support/Inkling-2-Mini-UD-Q3_K_XL.gguf_file", "local": "Inkling-2-Mini-UD-Q3_K_XL.gguf",
+        "bytes": 13_631_779_296, "role": "target", "family": "inkling",
+    },
+    "ink_target_iq3_xxs": {
+        "repo": INK_UNSLOTH_REPO, "rev": INK_UNSLOTH_REV,
+        "remote": "Mainline_Support/Inkling-2-Mini-UD-IQ3_XXS.gguf_file", "local": "Inkling-2-Mini-UD-IQ3_XXS.gguf",
+        "bytes": 11_663_310_784, "role": "target", "family": "inkling",
+    },
+    "ink_target_q2_k_xl": {
+        "repo": INK_UNSLOTH_REPO, "rev": INK_UNSLOTH_REV,
+        "remote": "Mainline_Support/Inkling-2-Mini-UD-Q2_K_XL.gguf_file", "local": "Inkling-2-Mini-UD-Q2_K_XL.gguf",
+        "bytes": 9_138_716_608, "role": "target", "family": "inkling",
+    },
+    "ink_target_iq2_xxs": {
+        "repo": INK_UNSLOTH_REPO, "rev": INK_UNSLOTH_REV,
+        "remote": "Mainline_Support/Inkling-2-Mini-UD-IQ2_XXS.gguf_file", "local": "Inkling-2-Mini-UD-IQ2_XXS.gguf",
+        "bytes": 8_486_237_632, "role": "target", "family": "inkling",
+    },
+    "ink_target_cyber_iq4_nl": {
+        "repo": INK_CYBER_REPO, "rev": INK_CYBER_REV,
+        "remote": "Inkling-2-Mini-Cyber-IQ4_NL.gguf", "local": "Inkling-2-Mini-Cyber-IQ4_NL.gguf",
+        "bytes": 17_627_940_768, "role": "target", "family": "inkling",
+    },
+    "ink_target_cyber_iq3_xxs": {
+        "repo": INK_CYBER_SAIKO_REPO, "rev": INK_CYBER_SAIKO_REV,
+        "remote": "inkling-cyber-UD-IQ3_XXS.gguf", "local": "inkling-cyber-UD-IQ3_XXS.gguf",
+        "bytes": 11_608_157_728, "role": "target", "family": "inkling",
+    },
+    "ink_target_cyber_q2_k_xl": {
+        "repo": INK_CYBER_SAIKO_REPO, "rev": INK_CYBER_SAIKO_REV,
+        "remote": "inkling-cyber-UD-Q2_K_XL.gguf", "local": "inkling-cyber-UD-Q2_K_XL.gguf",
+        "bytes": 9_068_744_224, "role": "target", "family": "inkling",
+    },
+    "ink_target_unbound_q4_k_m": {
+        "repo": INK_UNBOUND_REPO, "rev": INK_UNBOUND_REV,
+        "remote": "Inkling-2-Mini-Unbound-v3.1-Q4_K_M.gguf", "local": "Inkling-2-Mini-Unbound-v3.1-Q4_K_M.gguf",
+        "bytes": 17_782_517_280, "role": "target", "family": "inkling",
+    },
+    "ink_target_unbound_q6_k": {
+        "repo": INK_UNBOUND_REPO, "rev": INK_UNBOUND_REV,
+        "remote": "Inkling-2-Mini-Unbound-v3.1-Q6_K.gguf", "local": "Inkling-2-Mini-Unbound-v3.1-Q6_K.gguf",
+        "bytes": 23_640_831_648, "role": "target", "family": "inkling",
+    },
+    "ink_target_unbound_iq3_m": {
+        "repo": INK_UNBOUND_REPO, "rev": INK_UNBOUND_REV,
+        "remote": "Inkling-2-Mini-Unbound-v3.1-IQ3_M.gguf", "local": "Inkling-2-Mini-Unbound-v3.1-IQ3_M.gguf",
+        "bytes": 13_258_938_528, "role": "target", "family": "inkling",
+    },
+    "ink_target_uncensored_q4_k": {
+        "repo": INK_UNCENSORED_REPO, "rev": INK_UNCENSORED_REV,
+        "remote": "Inkling-2-Mini-Uncensored-AD-Q4_K.gguf", "local": "Inkling-2-Mini-Uncensored-AD-Q4_K.gguf",
+        "bytes": 16_525_559_776, "role": "target", "family": "inkling",
+    },
+    "ink_target_uncensored_iq3_xxs": {
+        "repo": INK_UNCENSORED_REPO, "rev": INK_UNCENSORED_REV,
+        "remote": "Inkling-2-Mini-Uncensored-AD-IQ3_XXS.gguf", "local": "Inkling-2-Mini-Uncensored-AD-IQ3_XXS.gguf",
+        "bytes": 12_659_263_456, "role": "target", "family": "inkling",
+    },
+    "ink_target_uncensored_iq2_m": {
+        "repo": INK_UNCENSORED_REPO, "rev": INK_UNCENSORED_REV,
+        "remote": "Inkling-2-Mini-Uncensored-AD-IQ2_M.gguf", "local": "Inkling-2-Mini-Uncensored-AD-IQ2_M.gguf",
+        "bytes": 8_665_091_680, "role": "target", "family": "inkling",
+    },
+    # Inkling Drafters & Vision
+    "ink_dflash2_bf16": {
+        "repo": INK_DFLASH2_REPO, "rev": INK_DFLASH2_REV,
+        "remote": "Inkling-2-Mini-DFlash2-Draft-BF16.gguf", "local": "Inkling-2-Mini-DFlash2-Draft-BF16.gguf",
+        "bytes": 1_001_164_896, "role": "drafter", "spec_type": "draft-dflash2", "family": "inkling",
+    },
+    "ink_dflash2_q8": {
+        "repo": INK_DFLASH2_REPO, "rev": INK_DFLASH2_REV,
+        "remote": "Inkling-2-Mini-DFlash2-Draft-Q8_0.gguf", "local": "Inkling-2-Mini-DFlash2-Draft-Q8_0.gguf",
+        "bytes": 537_695_136, "role": "drafter", "spec_type": "draft-dflash2", "family": "inkling",
+    },
+    "ink_dflash2_q4": {
+        "repo": INK_DFLASH2_REPO, "rev": INK_DFLASH2_REV,
+        "remote": "Inkling-2-Mini-DFlash2-Draft-Q4_K_M.gguf", "local": "Inkling-2-Mini-DFlash2-Draft-Q4_K_M.gguf",
+        "bytes": 299_939_232, "role": "drafter", "spec_type": "draft-dflash2", "family": "inkling",
+    },
+    "ink_dspark_q8": {
+        "repo": INK_UNSLOTH_REPO, "rev": INK_UNSLOTH_REV,
+        "remote": "Mainline_Support/dspark-Inkling-2-Mini-Q8_0.gguf_file", "local": "dspark-Inkling-2-Mini-Q8_0.gguf",
+        "bytes": 503_889_952, "role": "drafter", "spec_type": "draft-dspark", "family": "inkling",
+    },
+    "ink_mmproj_f16": {
+        "repo": INK_UNSLOTH_REPO, "rev": INK_UNSLOTH_REV,
+        "remote": "mmproj-F16.gguf", "local": "mmproj-F16.gguf",
+        "bytes": 639_348_160, "role": "mmproj", "family": "inkling",
+    },
+}
+
+ALL_ARTIFACTS: dict[str, dict] = {**GEMMA_ARTIFACTS, **INKLING_ARTIFACTS}
+
+
+def artifact_filenames(art: dict) -> tuple[str, ...]:
+    remote = Path(art["remote"]).name
+    return (art["local"],) if remote == art["local"] else (art["local"], remote)
+
+
+def _qwen4_models() -> dict[str, dict]:
+    out: dict[str, dict] = {
+        "qwen4-basalt": {
+            "family": "qwen4",
+            "engine": "basalt",
+            "category": "standard",
+            "tone": "accent",
+            "short": "Qwen4 Basalt NVFP4",
+            "title": "Qwen4 35B A3B · Basalt NVFP4",
+            "quant_badge": "BASALT NVFP4",
+            "badge": "RTX 5090 Flagship · 1M",
+            "label": "[32 GB Blackwell] Qwen4 35B A3B Basalt NVFP4 (1M ctx, 4 slots)",
+            "tier": "32gb",
+            "min_vram_gib": 28,
+            "blackwell_required": True,
+            "recommended_ram_gib": 48,
+            "api_model_id": "qwen4-35b-a3b-basalt",
+            "context": 1_048_576,
+            "max_slots": 4,
+            "bytes": basalt_engine.PACK_SIZE,
+            "vram_gib": 26.5,
+            "variant": "Qwen4 35B A3B Basalt NVFP4",
+            "quality_label": "Official NVFP4 pack · Basalt 0.6.2 + Looped-Qwen4 ready",
+            "tagline": (
+                "Flagship Qwen4 35B A3B on native Basalt 0.6.2 NVFP4: full 1M context, 4 parallel slots, "
+                "dynamic GPU expert cache, and optional Looped-Qwen4 T=2/T=3/LoopCD reasoning."
+            ),
+            "why_choose": (
+                "Streams routed experts directly from host RAM (>= 48 GB) or NVMe SSD while keeping attention, "
+                "elastic NVFP4 KV cache, and hot experts pinned in RTX 5090 VRAM for full 1M context without paging."
+            ),
+            "best_for": "RTX 5090 (32 GB Blackwell) flagship agentic coding, 1M-context repo analysis, and deep reasoning.",
+            "tradeoff": "Requires an RTX 50-series Blackwell GPU (32 GB) and a 45.4 GB pack (48+ GB RAM recommended for max speed).",
+        },
+    }
+    q4_meta = {
+        "qwen4-nvfp4": (
+            "NVFP4 GGUF", "Qwen4 35B A3B · NVFP4 GGUF", "QWEN4 NVFP4", "1M · llama.cpp",
+            "Qwen4 35B A3B in NVFP4 GGUF + separate PLE on llama.cpp b12977-nvfp4kv (1M context, auto CPU/GPU MoE).",
+            "Splits routed MoE experts dynamically between GPU VRAM and host RAM to preserve full 1M NVFP4 KV context.",
+            "RTX 5090 / 24-32 GB NVIDIA GPUs wanting llama.cpp's 4 tuning profiles (coding, coding-ram, coding-agents, throughput).",
+            "Needs ~43.5 GB disk (NVFP4 + PLE) and >= 28 GB free VRAM in coding mode (~16-24 GB with CPU expert offload).",
+        ),
+        "qwen4-q4": (
+            "Qwen4 Q4_K_M", "Qwen4 35B A3B · Q4_K_M GGUF", "QWEN4 Q4", "1M · Universal",
+            "Official ggml-org Qwen4 35B A3B Q4_K_M + MTP drafter on llama.cpp b12977-nvfp4kv.",
+            "Dynamic --n-cpu-moe placement adjusts expert layers automatically as free VRAM shifts, supporting 1M context.",
+            "High-accuracy 1M-context Qwen4 coding via llama.cpp on 24–32 GB NVIDIA GPUs with 48+ GB RAM.",
+            "38.2 GB download; CPU-offloaded expert layers depend on host DDR5 memory bandwidth.",
+        ),
+        "qwen4-q6": (
+            "Qwen4 Q6_K", "Qwen4 35B A3B · Q6_K GGUF", "QWEN4 Q6", "High Precision",
+            "High-precision 6-bit Qwen4 35B A3B + Q8_0 MTP drafter on llama.cpp b12977-nvfp4kv.",
+            "Near-lossless 6-bit weights for maximum Qwen4 reasoning fidelity with 1M NVFP4 KV cache.",
+            "Deep architecture refactors on 32 GB NVIDIA GPUs with 64+ GB host RAM.",
+            "53.9 GB download and more CPU-offloaded expert layers than Q4_K_M.",
+        ),
+        "qwen4-q8": (
+            "Qwen4 Q8_0", "Qwen4 35B A3B · Q8_0 GGUF", "QWEN4 Q8", "Reference 8-Bit",
+            "Reference 8-bit Qwen4 35B A3B + Q8_0 MTP drafter on llama.cpp b12977-nvfp4kv.",
+            "Full 8-bit weight fidelity across all 35B parameters with 1M context via hybrid GPU+RAM MoE placement.",
+            "Workstations with 32 GB NVIDIA GPU and 96+ GB host RAM demanding maximum weight fidelity.",
+            "62.3 GB download and 31/40 expert layers offloaded to CPU in 1M coding mode.",
+        ),
+    }
+    for key, prof in qwen4_engine.GGUF_PROFILES.items():
+        short, title, qbadge, badge, tagline, why, best_for, tradeoff = q4_meta[key]
+        out[key] = {
+            "family": "qwen4",
+            "engine": "llama_qwen4",
+            "category": "standard",
+            "tone": "good" if key == "qwen4-nvfp4" else "accent",
+            "short": short,
+            "title": title,
+            "quant_badge": qbadge,
+            "badge": badge,
+            "label": f"[24-32 GB] {title} (1M ctx)",
+            "tier": "32gb",
+            "min_vram_gib": 16,
+            "cuda_required": True,
+            "blackwell_required": key == "qwen4-nvfp4",
+            "recommended_ram_gib": 64 if key in ("qwen4-q6", "qwen4-q8") else 48,
+            "api_model_id": prof["model_id"],
+            "context": qwen4_engine.NATIVE_CONTEXT,
+            "max_slots": 4,
+            "bytes": prof["bytes"],
+            "vram_gib": prof["vram_gib"],
+            "variant": prof["label"],
+            "quality_label": f"{prof['quant']} · {qwen4_engine.ENGINE}",
+            "tagline": tagline,
+            "why_choose": why,
+            "best_for": best_for,
+            "tradeoff": tradeoff,
+        }
+    return out
+
+
+def _qwen38_models() -> dict[str, dict]:
+    out: dict[str, dict] = {}
+    for key, wp in q27_engine.WEIGHT_PROFILES.items():
+        out[key] = {
+            "family": "qwen38",
+            "engine": "q27",
+            "category": wp.get("category", "standard"),
+            "tone": wp.get("tone", "good"),
+            "short": wp["short"],
+            "title": wp["label"],
+            "quant_badge": wp["quant"],
+            "badge": wp.get("badge", "q27 NVFP4"),
+            "label": f"[32 GB Blackwell] {wp['label']} (262K, 500+ tok/s)",
+            "tier": "32gb",
+            "min_vram_gib": 26,
+            "blackwell_required": True,
+            "api_model_id": q27_engine.MODEL_ID,
+            "context": q27_engine.NATIVE_CONTEXT,
+            "max_slots": 8,
+            "bytes": wp["bytes"],
+            "vram_gib": wp["vram_gib"],
+            "reserve_gib": wp["reserve_gib"],
+            "variant": wp["label"],
+            "quality_label": f"{wp['quant']} · {q27_engine.ENGINE_LABEL}",
+            "tagline": wp["tagline"],
+            "why_choose": wp["why_choose"],
+            "best_for": wp["best_for"],
+            "tradeoff": wp["tradeoff"],
+        }
+    return out
+
+
+def _gemma4_models() -> dict[str, dict]:
+    raw: dict[str, dict] = {
+        "gemma4-31b-q4xl-32g": {
+            "category": "official", "tone": "accent", "short": "Gemma 4 31B Q4_K_XL",
+            "title": "Gemma 4 31B · UD-Q4_K_XL", "quant_badge": "31B Q4_K_XL", "badge": "32 GB Best Gemma",
+            "label": "[32 GB] Gemma 4 31B UD-Q4_K_XL + MTP Q8", "tier": "32gb", "min_vram_gib": 24, "geom": "31b",
+            "target": "target_31b_q4_k_xl", "drafter": "mtp_31b_q8", "mmproj": "mmproj_31b_bf16",
+            "drafter_label": "Gemma 4 31B MTP head (Q8_0)", "spec_type": "ngram-mod,draft-mtp",
+            "context": 262144, "kv_k": "q8_0", "kv_v": "nvfp4", "batch_size": 2048, "ubatch_size": 512,
+            "default_profile": "gemma4-coding", "variant": "Gemma 4 31B UD-Q4_K_XL",
+            "quality_label": "Dynamic Q4_K_XL, quantized by unsloth",
+            "tagline": "Google's flagship Gemma 4 31B dense model in unsloth Dynamic Q4_K_XL with MTP drafter.",
+            "why_choose": "Selective per-tensor quantization (17.5 GiB) leaves generous room for long context, vision, or multiple slots on 32 GB GPUs.",
+            "best_for": "Coding, tool calling, and general reasoning on 32 GB GPUs (especially non-Blackwell 32 GB).",
+            "tradeoff": "UD-Q5_K_XL keeps more weight precision at the cost of less KV headroom.",
+        },
+        "gemma4-31b-q5xl-32g": {
+            "category": "official", "tone": "good", "short": "Gemma 4 31B Q5_K_XL",
+            "title": "Gemma 4 31B · UD-Q5_K_XL", "quant_badge": "31B Q5_K_XL", "badge": "High Precision",
+            "label": "[32 GB] Gemma 4 31B UD-Q5_K_XL + MTP Q8", "tier": "32gb", "min_vram_gib": 28, "geom": "31b",
+            "target": "target_31b_q5_k_xl", "drafter": "mtp_31b_q8", "mmproj": "mmproj_31b_bf16",
+            "drafter_label": "Gemma 4 31B MTP head (Q8_0)", "spec_type": "ngram-mod,draft-mtp",
+            "context": 262144, "kv_k": "q8_0", "kv_v": "nvfp4", "batch_size": 2048, "ubatch_size": 512,
+            "default_profile": "gemma4-coding", "variant": "Gemma 4 31B UD-Q5_K_XL",
+            "quality_label": "Dynamic Q5_K_XL, quantized by unsloth",
+            "tagline": "5-bit Dynamic Gemma 4 31B with official MTP drafter for extra precision on 32 GB cards.",
+            "why_choose": "20.4 GiB of weights (+2.9 GiB vs UD-Q4_K_XL) for sharper recall when maximum weight fidelity matters.",
+            "best_for": "Precision-sensitive coding and analysis on 32 GB cards.",
+            "tradeoff": "Leaves less VRAM headroom for very long contexts than UD-Q4_K_XL.",
+        },
+        "gemma4-31b-qat-24g": {
+            "category": "official", "tone": "accent", "short": "Gemma 4 31B QAT",
+            "title": "Gemma 4 31B · Google QAT Q4_0", "quant_badge": "31B QAT Q4", "badge": "24 GB Dense",
+            "label": "[24-32 GB] Gemma 4 31B Google QAT Q4_0 + QAT MTP", "tier": "24gb", "min_vram_gib": 22, "geom": "31b",
+            "target": "target_31b_qat_q4_0", "drafter": "mtp_31b_qat_q8", "mmproj": "mmproj_31b_bf16",
+            "drafter_label": "Gemma 4 31B QAT MTP head (Q8_0)", "spec_type": "ngram-mod,draft-mtp",
+            "context": 262144, "kv_k": "q8_0", "kv_v": "nvfp4", "batch_size": 2048, "ubatch_size": 512,
+            "default_profile": "gemma4-coding", "variant": "Gemma 4 31B QAT Q4_0",
+            "quality_label": "Q4_0 quantization-aware trained by Google",
+            "tagline": "Google's quantization-aware-trained Q4_0 31B dense build with matching QAT MTP drafter.",
+            "why_choose": "Smallest 31B build (16.4 GiB), paired with the dedicated QAT MTP head so speculative acceptance stays high.",
+            "best_for": "24 GB GPUs wanting the full dense 31B model, or 32 GB cards needing maximum context headroom.",
+            "tradeoff": "Dense 31B uses ~4x more KV per token than 26B-A4B MoE on 24 GB cards.",
+        },
+        "gemma4-26b-a4b-q6k-32g": {
+            "category": "official", "tone": "good", "short": "Gemma 4 26B-A4B Q6",
+            "title": "Gemma 4 26B-A4B · UD-Q6_K_XL", "quant_badge": "26B MoE Q6", "badge": "Fast 32 GB MoE",
+            "label": "[32 GB] Gemma 4 26B-A4B (MoE) UD-Q6_K_XL + MTP Q8", "tier": "32gb", "min_vram_gib": 26, "geom": "26b-a4b",
+            "target": "target_26b_q6_k_xl", "drafter": "mtp_26b_q8", "mmproj": "mmproj_26b_bf16",
+            "drafter_label": "Gemma 4 26B-A4B MTP head (Q8_0)", "spec_type": "ngram-mod,draft-mtp",
+            "context": 262144, "kv_k": "f16", "kv_v": "f16", "batch_size": 4096, "ubatch_size": 1024,
+            "default_profile": "gemma4-coding", "variant": "Gemma 4 26B-A4B UD-Q6_K_XL",
+            "quality_label": "Dynamic Q6_K_XL, quantized by unsloth",
+            "tagline": "Fast Gemma 4 26B-A4B MoE (4B active) in 6-bit with exact F16 KV and official MTP drafter.",
+            "why_choose": "Only 5 global KV layers x 2 heads -> 4x smaller KV cache than 31B, letting full 256K run in exact F16 KV.",
+            "best_for": "Fast multi-slot agent loops and very long contexts on 32 GB GPUs.",
+            "tradeoff": "MoE architecture differs from dense 31B; compare quality on your exact workload.",
+        },
+        "gemma4-26b-a4b-q4xl-24g": {
+            "category": "official", "tone": "good", "short": "Gemma 4 26B-A4B Q4",
+            "title": "Gemma 4 26B-A4B · UD-Q4_K_XL", "quant_badge": "26B MoE Q4", "badge": "24 GB Ideal Default",
+            "label": "[24 GB] Gemma 4 26B-A4B (MoE) UD-Q4_K_XL + MTP Q8", "tier": "24gb", "min_vram_gib": 20, "geom": "26b-a4b",
+            "target": "target_26b_q4_k_xl", "drafter": "mtp_26b_q8", "mmproj": "mmproj_26b_bf16",
+            "drafter_label": "Gemma 4 26B-A4B MTP head (Q8_0)", "spec_type": "ngram-mod,draft-mtp",
+            "context": 262144, "kv_k": "f16", "kv_v": "f16", "batch_size": 2048, "ubatch_size": 512,
+            "default_profile": "gemma4-coding", "variant": "Gemma 4 26B-A4B UD-Q4_K_XL",
+            "quality_label": "Dynamic Q4_K_XL, quantized by unsloth",
+            "tagline": "Ideal 24 GB model: Gemma 4 26B-A4B MoE (4B active) in Dynamic 4-bit + MTP Q8 with full 256K context.",
+            "why_choose": "Fits comfortably in 24 GB (RTX 4090 / 3090 / RX 7900 XTX) with tiny KV footprint, fast MoE decode, and high MTP acceptance.",
+            "best_for": "Primary daily coding, chat, and long-context agents on 24 GB GPUs.",
+            "tradeoff": "4-bit weights are slightly less precise than UD-Q6_K_XL.",
+        },
+        "gemma4-26b-a4b-iq3-16g": {
+            "category": "official", "tone": "good", "short": "Gemma 4 26B-A4B IQ3",
+            "title": "Gemma 4 26B-A4B · UD-IQ3_XXS", "quant_badge": "26B MoE IQ3", "badge": "16 GB MoE",
+            "label": "[16 GB] Gemma 4 26B-A4B (MoE) UD-IQ3_XXS + MTP Q8", "tier": "16gb", "min_vram_gib": 14, "geom": "26b-a4b",
+            "target": "target_26b_iq3_xxs", "drafter": "mtp_26b_q8", "mmproj": "mmproj_26b_bf16",
+            "drafter_label": "Gemma 4 26B-A4B MTP head (Q8_0)", "spec_type": "ngram-mod,draft-mtp",
+            "context": 131072, "kv_k": "f16", "kv_v": "f16", "batch_size": 2048, "ubatch_size": 512,
+            "default_profile": "gemma4-coding", "variant": "Gemma 4 26B-A4B UD-IQ3_XXS",
+            "quality_label": "Dynamic IQ3_XXS, quantized by unsloth",
+            "tagline": "Compact 3-bit Gemma 4 26B-A4B MoE + MTP Q8 sized for 16 GB GPUs with long context.",
+            "why_choose": "Brings the 26B MoE + tiny KV cache down to 10.6 GiB weights for 16 GB cards.",
+            "best_for": "16 GB GPUs wanting the 26B Gemma 4 MoE with 128K context.",
+            "tradeoff": "3-bit weights trade precision compared to 12B Q8_0.",
+        },
+        "gemma4-12b-q8-16g": {
+            "category": "official", "tone": "accent", "short": "Gemma 4 12B Q8_0",
+            "title": "Gemma 4 12B · Q8_0", "quant_badge": "12B Q8_0", "badge": "16 GB Precision",
+            "label": "[16 GB] Gemma 4 12B Q8_0 + MTP Q8", "tier": "16gb", "min_vram_gib": 14, "geom": "12b",
+            "target": "target_12b_q8_0", "drafter": "mtp_12b_q8", "mmproj": "mmproj_12b_bf16",
+            "drafter_label": "Gemma 4 12B MTP head (Q8_0)", "spec_type": "ngram-mod,draft-mtp",
+            "context": 131072, "kv_k": "f16", "kv_v": "f16", "batch_size": 2048, "ubatch_size": 512,
+            "default_profile": "gemma4-balanced", "variant": "Gemma 4 12B Q8_0",
+            "quality_label": "Q8_0, quantized by unsloth",
+            "tagline": "Near-lossless 8-bit Gemma 4 12B + MTP Q8 with tiny KV footprint for 16 GB cards.",
+            "why_choose": "Single global KV head gives tiny KV cost per token, fitting full 8-bit weights + 128K F16 KV cleanly in 16 GB.",
+            "best_for": "High-precision general chat & writing on 16 GB GPUs.",
+            "tradeoff": "Smaller model capacity than 26B-A4B or 31B.",
+        },
+        "gemma4-12b-q4xl-12g": {
+            "category": "official", "tone": "accent", "short": "Gemma 4 12B Q4_K_XL",
+            "title": "Gemma 4 12B · UD-Q4_K_XL", "quant_badge": "12B Q4_K_XL", "badge": "12 GB Ideal Default",
+            "label": "[12 GB] Gemma 4 12B UD-Q4_K_XL + MTP Q8", "tier": "12gb", "min_vram_gib": 10, "geom": "12b",
+            "target": "target_12b_q4_k_xl", "drafter": "mtp_12b_q8", "mmproj": "mmproj_12b_bf16",
+            "drafter_label": "Gemma 4 12B MTP head (Q8_0)", "spec_type": "ngram-mod,draft-mtp",
+            "context": 131072, "kv_k": "f16", "kv_v": "f16", "batch_size": 2048, "ubatch_size": 512,
+            "default_profile": "gemma4-balanced", "variant": "Gemma 4 12B UD-Q4_K_XL",
+            "quality_label": "Dynamic Q4_K_XL, quantized by unsloth",
+            "tagline": "Ideal 12 GB model: 6.9 GiB weights + MTP Q8 with 128K+ F16 context on RTX 3080 Ti / 4070 / RX 6700 XT.",
+            "why_choose": "Leaves generous VRAM headroom on 12 GB GPUs (and secondary GPUs) while keeping MTP speculative speed.",
+            "best_for": "12 GB GPUs (RTX 3080 Ti, RTX 4070, RX 6700 XT) or a secondary GPU.",
+            "tradeoff": "4-bit weights and 12B parameter budget.",
+        },
+        "gemma4-e4b-q8-12g": {
+            "category": "official", "tone": "good", "short": "Gemma 4 E4B Q8_0",
+            "title": "Gemma 4 E4B · Q8_0", "quant_badge": "E4B Q8_0", "badge": "8-10 GB Ideal Default",
+            "label": "[8-12 GB] Gemma 4 E4B Q8_0 + MTP Q8", "tier": "8gb", "min_vram_gib": 7, "geom": "e4b",
+            "target": "target_e4b_q8_0", "drafter": "mtp_e4b_q8", "mmproj": "mmproj_e4b_bf16",
+            "drafter_label": "Gemma 4 E4B MTP head (Q8_0)", "spec_type": "ngram-mod,draft-mtp",
+            "context": 131072, "kv_k": "f16", "kv_v": "f16", "batch_size": 2048, "ubatch_size": 512,
+            "default_profile": "gemma4-fast", "variant": "Gemma 4 E4B Q8_0",
+            "quality_label": "Q8_0, quantized by unsloth",
+            "tagline": "Ideal 8–10 GB model: Gemma 4 E4B in 8-bit (~4.8 GiB VRAM because 2.8 GiB PLE stays in host RAM).",
+            "why_choose": "Per-layer embeddings stay in system RAM, fitting 8-bit weights + MTP head + 131K context even on 8 GB GPUs.",
+            "best_for": "8–10 GB GPUs, fast chat, and ultra-low-VRAM co-running.",
+            "tradeoff": "Smallest Gemma 4 model; caps at 131K context.",
+        },
+        "artemis-v1.2-q5ks-32g": {
+            "category": "finetune", "tone": "accent", "short": "Artemis v1.2 Q5_K_S",
+            "title": "Artemis 31B v1.2 · Q5_K_S", "quant_badge": "ARTEMIS Q5", "badge": "Creative Fine-tune",
+            "label": "[32 GB] Artemis 31B v1.2 Q5_K_S + Artemis MTP", "tier": "32gb", "min_vram_gib": 26, "geom": "31b",
+            "target": "target_artemis_v12_q5_k_s", "drafter": "mtp_artemis_v12_q8", "mmproj": "mmproj_artemis_v12_f16",
+            "drafter_label": "Artemis v1.2 MTP head (Q8_0)", "spec_type": "ngram-mod,draft-mtp",
+            "context": 262144, "kv_k": "q8_0", "kv_v": "nvfp4", "batch_size": 2048, "ubatch_size": 512,
+            "default_profile": "gemma4-creative", "variant": "Artemis 31B v1.2 Q5_K_S",
+            "quality_label": "Q5_K_S with imatrix, quantized by bartowski",
+            "tagline": "TheDrummer's Artemis v1.2 creative writing fine-tune of Gemma 4 31B with its dedicated MTP drafter.",
+            "why_choose": "bartowski imatrix Q5_K_S paired with TheDrummer's custom-trained Artemis v1.2 MTP head.",
+            "best_for": "Creative writing, role-play, and long prose sessions on 32 GB GPUs.",
+            "tradeoff": "20.5 GiB weights; use Q4_K_M on 24 GB GPUs.",
+        },
+        "artemis-v1.2-q4km-24g": {
+            "category": "finetune", "tone": "accent", "short": "Artemis v1.2 Q4_K_M",
+            "title": "Artemis 31B v1.2 · Q4_K_M", "quant_badge": "ARTEMIS Q4", "badge": "24 GB Creative",
+            "label": "[24-32 GB] Artemis 31B v1.2 Q4_K_M + Artemis MTP", "tier": "24gb", "min_vram_gib": 22, "geom": "31b",
+            "target": "target_artemis_v12_q4_k_m", "drafter": "mtp_artemis_v12_q8", "mmproj": "mmproj_artemis_v12_f16",
+            "drafter_label": "Artemis v1.2 MTP head (Q8_0)", "spec_type": "ngram-mod,draft-mtp",
+            "context": 262144, "kv_k": "q8_0", "kv_v": "nvfp4", "batch_size": 2048, "ubatch_size": 512,
+            "default_profile": "gemma4-creative", "variant": "Artemis 31B v1.2 Q4_K_M",
+            "quality_label": "Q4_K_M with imatrix, quantized by bartowski",
+            "tagline": "Artemis v1.2 in Q4_K_M with its MTP drafter, sized for 24 GB cards or ultra-long 32 GB sessions.",
+            "why_choose": "2.3 GiB smaller than Q5_K_S while keeping the dedicated Artemis v1.2 MTP drafter.",
+            "best_for": "Creative writing on 24 GB GPUs or 32 GB cards needing maximum context.",
+            "tradeoff": "4-bit weights vs Q5_K_S.",
+        },
+        "sprinkle-vanilla-q6k-32g": {
+            "category": "finetune", "tone": "good", "short": "Sprinkle Vanilla Q6_K",
+            "title": "Sprinkle Vanilla 31B · Q6_K", "quant_badge": "SPRINKLE Q6", "badge": "Prose 6-Bit",
+            "label": "[32 GB] Sprinkle Vanilla 31B Q6_K + MTP Q8", "tier": "32gb", "min_vram_gib": 28, "geom": "31b",
+            "target": "target_sprinkle_q6_k", "drafter": "mtp_31b_q8", "mmproj": "mmproj_sprinkle_f16",
+            "drafter_label": "Gemma 4 31B MTP head (Q8_0)", "spec_type": "ngram-mod,draft-mtp",
+            "context": 163840, "kv_k": "q8_0", "kv_v": "nvfp4", "batch_size": 2048, "ubatch_size": 512,
+            "default_profile": "gemma4-creative", "variant": "Sprinkle Vanilla 31B Q6_K",
+            "quality_label": "Q6_K, quantized by mradermacher",
+            "tagline": "Sprinkle Vanilla 31B prose & dialogue fine-tune in 6-bit with the official MTP drafter.",
+            "why_choose": "High-precision 6-bit prose fine-tune; drafts cleanly with the official 31B MTP head.",
+            "best_for": "Prose, editing, and natural dialogue on 32 GB cards.",
+            "tradeoff": "23.5 GiB weights leave moderate KV headroom (IQ4_XS is 7.8 GiB smaller).",
+        },
+        "sprinkle-vanilla-iq4xs-24g": {
+            "category": "finetune", "tone": "good", "short": "Sprinkle Vanilla IQ4",
+            "title": "Sprinkle Vanilla 31B · IQ4_XS", "quant_badge": "SPRINKLE IQ4", "badge": "24 GB Prose",
+            "label": "[24-32 GB] Sprinkle Vanilla 31B IQ4_XS + MTP Q8", "tier": "24gb", "min_vram_gib": 20, "geom": "31b",
+            "target": "target_sprinkle_iq4_xs", "drafter": "mtp_31b_q8", "mmproj": "mmproj_sprinkle_f16",
+            "drafter_label": "Gemma 4 31B MTP head (Q8_0)", "spec_type": "ngram-mod,draft-mtp",
+            "context": 262144, "kv_k": "q8_0", "kv_v": "nvfp4", "batch_size": 2048, "ubatch_size": 512,
+            "default_profile": "gemma4-creative", "variant": "Sprinkle Vanilla 31B IQ4_XS",
+            "quality_label": "IQ4_XS, quantized by mradermacher",
+            "tagline": "Compact 15.7 GiB Sprinkle Vanilla 31B fine-tune with official MTP drafter for 24–32 GB GPUs.",
+            "why_choose": "Fits comfortably on 24 GB cards and gives huge context room on 32 GB cards.",
+            "best_for": "24 GB prose sessions or long-context 32 GB writing.",
+            "tradeoff": "4-bit weights vs Q6_K.",
+        },
+        "heretic-31b-q5km-32g": {
+            "category": "uncensored", "tone": "sub", "short": "Heretic 31B Q5_K_M",
+            "title": "Gemma 4 31B Heretic · Q5_K_M", "quant_badge": "HERETIC 31B Q5", "badge": "Uncensored 31B",
+            "label": "[32 GB] Gemma 4 31B Heretic Q5_K_M + MTP Q8", "tier": "32gb", "min_vram_gib": 26, "geom": "31b",
+            "target": "target_heretic_31b_q5_k_m", "drafter": "mtp_31b_q8", "mmproj": "mmproj_31b_bf16",
+            "drafter_label": "Gemma 4 31B MTP head (Q8_0)", "spec_type": "ngram-mod,draft-mtp",
+            "context": 262144, "kv_k": "q8_0", "kv_v": "nvfp4", "batch_size": 2048, "ubatch_size": 512,
+            "default_profile": "gemma4-creative", "variant": "Gemma 4 31B Heretic Q5_K_M",
+            "quality_label": "Q5_K_M, published by llmfan46",
+            "tagline": "Abliterated Gemma 4 31B (llmfan46 Heretic) in Q5_K_M with official MTP drafter.",
+            "why_choose": "Removes refusal directions without full retraining so official 31B MTP stays fast.",
+            "best_for": "Unrestricted research and creative work on 32 GB GPUs.",
+            "tradeoff": "20.3 GiB weights; use Q4_K_M on 24 GB cards.",
+        },
+        "heretic-31b-q4km-24g": {
+            "category": "uncensored", "tone": "sub", "short": "Heretic 31B Q4_K_M",
+            "title": "Gemma 4 31B Heretic · Q4_K_M", "quant_badge": "HERETIC 31B Q4", "badge": "24 GB Uncensored",
+            "label": "[24-32 GB] Gemma 4 31B Heretic Q4_K_M + MTP Q8", "tier": "24gb", "min_vram_gib": 22, "geom": "31b",
+            "target": "target_heretic_31b_q4_k_m", "drafter": "mtp_31b_q8", "mmproj": "mmproj_31b_bf16",
+            "drafter_label": "Gemma 4 31B MTP head (Q8_0)", "spec_type": "ngram-mod,draft-mtp",
+            "context": 262144, "kv_k": "q8_0", "kv_v": "nvfp4", "batch_size": 2048, "ubatch_size": 512,
+            "default_profile": "gemma4-creative", "variant": "Gemma 4 31B Heretic Q4_K_M",
+            "quality_label": "Q4_K_M, published by llmfan46",
+            "tagline": "Heretic 31B in Q4_K_M with official MTP drafter, sized for 24 GB GPUs.",
+            "why_choose": "~3 GiB smaller than Q5_K_M with the same abliterated behavior.",
+            "best_for": "24 GB cards or 32 GB cards needing very long context.",
+            "tradeoff": "4-bit weights vs Q5_K_M.",
+        },
+        "heretic-26b-a4b-q6k-32g": {
+            "category": "uncensored", "tone": "sub", "short": "Heretic 26B MoE Q6",
+            "title": "Gemma 4 26B-A4B Heretic · Q6_K", "quant_badge": "HERETIC MoE Q6", "badge": "Uncensored MoE",
+            "label": "[32 GB] Gemma 4 26B-A4B (MoE) Heretic Q6_K + MTP Q8", "tier": "32gb", "min_vram_gib": 26, "geom": "26b-a4b",
+            "target": "target_heretic_26b_q6_k", "drafter": "mtp_26b_q8", "mmproj": "mmproj_26b_bf16",
+            "drafter_label": "Gemma 4 26B-A4B MTP head (Q8_0)", "spec_type": "ngram-mod,draft-mtp",
+            "context": 262144, "kv_k": "f16", "kv_v": "f16", "batch_size": 4096, "ubatch_size": 1024,
+            "default_profile": "gemma4-creative", "variant": "Gemma 4 26B-A4B Heretic Q6_K",
+            "quality_label": "Q6_K, published by llmfan46",
+            "tagline": "Abliterated Gemma 4 26B-A4B MoE in Q6_K with exact F16 KV and official MTP drafter.",
+            "why_choose": "Fast 4B-active MoE with tiny KV cache and fewer refusals.",
+            "best_for": "Fast unrestricted sessions with long context on 32 GB cards.",
+            "tradeoff": "MoE architecture differs from dense 31B.",
+        },
+    }
+    for k, entry in raw.items():
+        entry["family"] = "gemma4"
+        entry["engine"] = "llama_gemma"
+        entry["api_model_id"] = "gemma-4"
+        entry["max_slots"] = 4
+        entry["bytes"] = GEMMA_ARTIFACTS[entry["target"]]["bytes"]
+    return raw
+
+
+def _inkling_models() -> dict[str, dict]:
+    raw: dict[str, dict] = {
+        "nvfp4-dflash2-32g": {
+            "category": "standard", "tone": "accent", "short": "Inkling NVFP4",
+            "title": "Inkling 2 Mini · NVFP4 Official", "quant_badge": "NVFP4", "badge": "32 GB Best Inkling",
+            "label": "[32 GB] Inkling 2 Mini NVFP4 + DFlash2 Q8 (262K-1M)", "tier": "32gb", "min_vram_gib": 24,
+            "blackwell_preferred": True, "target": "ink_target_nvfp4", "drafter": "ink_dflash2_q8",
+            "drafter_label": "DFlash2 Q8 (7 draft tokens · FP16 draft KV)", "spec_type": "draft-dflash2",
+            "draft_n_max": 7, "context": 262144, "kv_k": "nvfp4", "kv_v": "nvfp4",
+            "batch_size": 4096, "ubatch_size": 1024, "variant": "NVFP4 + DFlash2 Q8",
+            "quality_label": "Near-Lossless (KLD 0.0029 · 97.6% BF16 match)",
+            "tagline": "Official ggml-org NVFP4 experts + Q8_0 attention with DFlash2 Q8 — 270+ tok/s on RTX 5090.",
+            "why_choose": "Preserves Thinking Machines' native NVFP4 routed experts with zero re-quantization loss and up to 524K–1M context.",
+            "best_for": "Ultra-fast Inkling 2 Mini agentic coding on RTX 5090 (Blackwell).",
+            "tradeoff": "Native FP4 targets Blackwell GPUs; non-Blackwell cards use UD-Q4_K_XL or IQ4_NL.",
+        },
+        "q8xl-dflash2-32g": {
+            "category": "standard", "tone": "good", "short": "Inkling Q8_K_XL",
+            "title": "Inkling 2 Mini · UD-Q8_K_XL", "quant_badge": "Q8_K_XL", "badge": "Max Precision",
+            "label": "[32 GB] Inkling 2 Mini Q8_K_XL + DFlash2 BF16 (262K)", "tier": "32gb", "min_vram_gib": 28,
+            "target": "ink_target_q8_k_xl", "drafter": "ink_dflash2_bf16",
+            "drafter_label": "DFlash2 BF16 + ngram-mod (7 draft tokens)", "spec_type": "ngram-mod,draft-dflash2",
+            "draft_n_max": 7, "context": 262144, "kv_k": "q8_0", "kv_v": "q4_0",
+            "batch_size": 2048, "ubatch_size": 512, "variant": "UD-Q8_K_XL + DFlash2 BF16",
+            "quality_label": "Reference 8-Bit + Unquantized BF16 Drafter",
+            "tagline": "Full 8-bit dynamic weights paired with the unquantized BF16 DFlash2 reference drafter.",
+            "why_choose": "Works identically on any 32 GB GPU with maximum numerical fidelity.",
+            "best_for": "Hard refactors and comparing 4-bit against 8-bit reference on 32 GB GPUs.",
+            "tradeoff": "~28.5 GiB VRAM at 262K; reads ~30% more weight bytes per token than 4-bit.",
+        },
+        "q4xl-dflash2-32g": {
+            "category": "standard", "tone": "accent", "short": "Inkling Q4_K_XL",
+            "title": "Inkling 2 Mini · UD-Q4_K_XL", "quant_badge": "Q4_K_XL", "badge": "Universal 4-Bit",
+            "label": "[24-32 GB] Inkling 2 Mini Q4_K_XL + DFlash2 Q8 (262K)", "tier": "32gb", "min_vram_gib": 22,
+            "target": "ink_target_q4_k_xl", "drafter": "ink_dflash2_q8",
+            "drafter_label": "DFlash2 Q8 + ngram-mod (7 draft tokens)", "spec_type": "ngram-mod,draft-dflash2",
+            "draft_n_max": 7, "context": 262144, "kv_k": "q8_0", "kv_v": "q4_0",
+            "batch_size": 2048, "ubatch_size": 512, "variant": "UD-Q4_K_XL + DFlash2 Q8",
+            "quality_label": "High 4-Bit Dynamic (Unsloth selective precision)",
+            "tagline": "Unsloth Dynamic 4-bit XL + DFlash2 Q8 + ngram-mod — proven fast across all 24–32 GB GPUs.",
+            "why_choose": "Keeps sensitive attention & router layers at higher precision while compressing MoE experts to fast K-quant.",
+            "best_for": "Universal high-speed Inkling coding on any 24–32 GB NVIDIA or AMD GPU.",
+            "tradeoff": "Slightly higher KL divergence than native NVFP4 on Blackwell.",
+        },
+        "q4xl-dspark-32g": {
+            "category": "standard", "tone": "accent", "short": "Inkling Q4 · DSpark",
+            "title": "Inkling 2 Mini · Q4_K_XL + DSpark", "quant_badge": "DSpark", "badge": "Drafter A/B",
+            "label": "[24-32 GB] Inkling 2 Mini Q4_K_XL + DSpark Q8 (262K)", "tier": "32gb", "min_vram_gib": 22,
+            "target": "ink_target_q4_k_xl", "drafter": "ink_dspark_q8",
+            "drafter_label": "DSpark Q8 + ngram-mod (5 draft tokens)", "spec_type": "ngram-mod,draft-dspark",
+            "draft_n_max": 5, "context": 262144, "kv_k": "q8_0", "kv_v": "q4_0",
+            "batch_size": 2048, "ubatch_size": 512, "variant": "UD-Q4_K_XL + DSpark Q8",
+            "quality_label": "High 4-Bit Dynamic + Markov Drafter",
+            "tagline": "Same UD-Q4_K_XL weights paired with the mainline DSpark Markov drafter for A/B speed testing.",
+            "why_choose": "Tiny 504 MB Markov head with lower per-step latency; reuses UD-Q4_K_XL weights.",
+            "best_for": "A/B benchmarking DSpark vs DFlash2 on 24–32 GB GPUs.",
+            "tradeoff": "Usually accepts fewer tokens per round than DFlash2 on fresh code.",
+        },
+        "iq4xs-dflash2-24g": {
+            "category": "standard", "tone": "good", "short": "Inkling IQ4_XS",
+            "title": "Inkling 2 Mini · UD-IQ4_XS", "quant_badge": "IQ4_XS", "badge": "24 GB Inkling Best",
+            "label": "[24 GB] Inkling 2 Mini IQ4_XS + DFlash2 Q8 (262K)", "tier": "24gb", "min_vram_gib": 20,
+            "target": "ink_target_iq4_xs", "drafter": "ink_dflash2_q8",
+            "drafter_label": "DFlash2 Q8 + ngram-mod (7 draft tokens)", "spec_type": "ngram-mod,draft-dflash2",
+            "draft_n_max": 7, "context": 262144, "kv_k": "q8_0", "kv_v": "q4_0",
+            "batch_size": 2048, "ubatch_size": 512, "variant": "UD-IQ4_XS + DFlash2 Q8",
+            "quality_label": "Strong 4-Bit Dynamic (compact experts)",
+            "tagline": "Compact 15.7 GB 4-bit target so 24 GB GPUs keep full 262K context + DFlash2 Q8 without paging.",
+            "why_choose": "Saves ~2 GB vs Q4_K_XL so 24 GB cards (RTX 4090/3090, RX 7900 XTX) keep full 262K in VRAM.",
+            "best_for": "24 GB GPUs wanting Inkling 2 Mini 4-bit coding + full 262K repo context.",
+            "tradeoff": "Slightly more compressed than Q4_K_XL / IQ4_NL.",
+        },
+        "iq4nl-dflash2-24g": {
+            "category": "standard", "tone": "good", "short": "Inkling IQ4_NL",
+            "title": "Inkling 2 Mini · IQ4_NL Official", "quant_badge": "IQ4_NL", "badge": "Official imatrix",
+            "label": "[24 GB] Inkling 2 Mini IQ4_NL + DFlash2 Q8 (192K)", "tier": "24gb", "min_vram_gib": 22,
+            "target": "ink_target_iq4_nl", "drafter": "ink_dflash2_q8",
+            "drafter_label": "DFlash2 Q8 + ngram-mod (7 draft tokens)", "spec_type": "ngram-mod,draft-dflash2",
+            "draft_n_max": 7, "context": 196608, "kv_k": "q8_0", "kv_v": "q4_0",
+            "batch_size": 2048, "ubatch_size": 512, "variant": "IQ4_NL + DFlash2 Q8",
+            "quality_label": "Official imatrix (KLD 0.0095 · 95.5% match)",
+            "tagline": "Official ggml-org imatrix-calibrated 4-bit experts with Q8_0 attention for non-Blackwell 24–32 GB GPUs.",
+            "why_choose": "Calibrated by ggml-org with Q8_0 non-expert layers and F32 loop controllers.",
+            "best_for": "RTX 4090 / 3090 / RX 7900 XTX users preferring official ggml-org imatrix weights.",
+            "tradeoff": "Caps around ~192K on 24 GB (full 262K on 32 GB).",
+        },
+        "iq3-dflash2": {
+            "category": "standard", "tone": "good", "short": "Inkling IQ3_XXS",
+            "title": "Inkling 2 Mini · UD-IQ3_XXS", "quant_badge": "IQ3_XXS", "badge": "16 GB Ideal Default",
+            "label": "[16 GB] Inkling 2 Mini IQ3_XXS + DFlash2 Q4 (64K)", "tier": "16gb", "min_vram_gib": 14,
+            "target": "ink_target_iq3_xxs", "drafter": "ink_dflash2_q4",
+            "drafter_label": "DFlash2 Q4 + ngram-mod (7 draft tokens)", "spec_type": "ngram-mod,draft-dflash2",
+            "draft_n_max": 7, "context": 65536, "kv_k": "q8_0", "kv_v": "q4_0",
+            "batch_size": 2048, "ubatch_size": 512, "variant": "UD-IQ3_XXS + DFlash2 Q4",
+            "quality_label": "Balanced 3-Bit Dynamic (sensitive layers higher)",
+            "tagline": "Ideal 16 GB model: 11.7 GB 3-bit Inkling + 300 MB DFlash2 Q4 + ngram-mod fits 64K cleanly in 16 GB.",
+            "why_choose": "Engineered for AMD RX 6800 XT / RTX 4080 / 5080 (16 GB) so model + drafter + 64K KV stay 100% on-GPU with zero paging.",
+            "best_for": "Primary daily coding on 16 GB GPUs (RX 6800 XT, RTX 4080/5080) or low-VRAM co-running.",
+            "tradeoff": "3-bit expert compression vs 4-bit builds.",
+        },
+        "iq3-dflash2-q8": {
+            "category": "standard", "tone": "good", "short": "Inkling IQ3 + Q8",
+            "title": "Inkling 2 Mini · IQ3_XXS + Q8 Draft", "quant_badge": "IQ3 + Q8", "badge": "Higher Acceptance",
+            "label": "[16 GB] Inkling 2 Mini IQ3_XXS + DFlash2 Q8 (48K)", "tier": "16gb", "min_vram_gib": 14,
+            "target": "ink_target_iq3_xxs", "drafter": "ink_dflash2_q8",
+            "drafter_label": "DFlash2 Q8 + ngram-mod (7 draft tokens)", "spec_type": "ngram-mod,draft-dflash2",
+            "draft_n_max": 7, "context": 49152, "kv_k": "q8_0", "kv_v": "q4_0",
+            "batch_size": 2048, "ubatch_size": 512, "variant": "UD-IQ3_XXS + DFlash2 Q8",
+            "quality_label": "Balanced 3-Bit + Near-Lossless Q8 Drafter",
+            "tagline": "Upgrades the 16 GB drafter to Q8_0 (+238 MB) for higher draft acceptance under 48K context.",
+            "why_choose": "Better token prediction alignment on 16 GB GPUs when sessions stay under 48K.",
+            "best_for": "Peak decode speed on 16 GB GPUs for 8K–48K sessions.",
+            "tradeoff": "48K target context instead of 64K on 16 GB.",
+        },
+        "iq3-dspark": {
+            "category": "standard", "tone": "accent", "short": "Inkling IQ3 · DSpark",
+            "title": "Inkling 2 Mini · IQ3_XXS + DSpark", "quant_badge": "IQ3 + DSpark", "badge": "16 GB A/B",
+            "label": "[16 GB] Inkling 2 Mini IQ3_XXS + DSpark Q8 (48K)", "tier": "16gb", "min_vram_gib": 14,
+            "target": "ink_target_iq3_xxs", "drafter": "ink_dspark_q8",
+            "drafter_label": "DSpark Q8 + ngram-mod (5 draft tokens)", "spec_type": "ngram-mod,draft-dspark",
+            "draft_n_max": 5, "context": 49152, "kv_k": "q8_0", "kv_v": "q4_0",
+            "batch_size": 2048, "ubatch_size": 512, "variant": "UD-IQ3_XXS + DSpark",
+            "quality_label": "Balanced 3-Bit + Markov Drafter",
+            "tagline": "Swaps DFlash2 for mainline DSpark on 16 GB GPUs for Vulkan / ROCm A/B benchmarking.",
+            "why_choose": "Reuses UD-IQ3_XXS if installed; tests low-overhead Markov drafting on Vulkan drivers.",
+            "best_for": "Benchmarking DSpark vs DFlash2 on 16 GB AMD/NVIDIA cards.",
+            "tradeoff": "Shorter max draft length (5 vs 7).",
+        },
+        "q3xl-ngram": {
+            "category": "standard", "tone": "accent", "short": "Inkling Q3_K_XL",
+            "title": "Inkling 2 Mini · UD-Q3_K_XL", "quant_badge": "Q3_K_XL", "badge": "Max 16 GB Quality",
+            "label": "[16 GB] Inkling 2 Mini Q3_K_XL + ngram-mod (32K)", "tier": "16gb", "min_vram_gib": 15,
+            "target": "ink_target_q3_k_xl", "drafter": None,
+            "drafter_label": "ngram-mod only (0 MB extra VRAM)", "spec_type": "ngram-mod",
+            "draft_n_max": 16, "context": 32768, "kv_k": "q8_0", "kv_v": "q4_0",
+            "batch_size": 2048, "ubatch_size": 512, "variant": "UD-Q3_K_XL + ngram",
+            "quality_label": "Best 3-Bit Precision (13.6 GB XL quant)",
+            "tagline": "Spends the 16 GB budget on highest-precision 3-bit XL weights + zero-VRAM ngram-mod.",
+            "why_choose": "+2 GB weight precision vs IQ3_XXS while keeping fast edit drafting via ngram-mod.",
+            "best_for": "16 GB users prioritizing maximum Inkling coding accuracy over greenfield speed.",
+            "tradeoff": "32K context on 16 GB; no neural drafter.",
+        },
+        "q2xl-dflash2-12g": {
+            "category": "standard", "tone": "good", "short": "Inkling Q2_K_XL",
+            "title": "Inkling 2 Mini · UD-Q2_K_XL", "quant_badge": "Q2_K_XL", "badge": "12 GB Inkling",
+            "label": "[12-16 GB] Inkling 2 Mini Q2_K_XL + DFlash2 Q4 (64-128K)", "tier": "12gb", "min_vram_gib": 11,
+            "target": "ink_target_q2_k_xl", "drafter": "ink_dflash2_q4",
+            "drafter_label": "DFlash2 Q4 + ngram-mod (7 draft tokens)", "spec_type": "ngram-mod,draft-dflash2",
+            "draft_n_max": 7, "context": 131072, "kv_k": "q8_0", "kv_v": "q4_0",
+            "batch_size": 2048, "ubatch_size": 512, "variant": "UD-Q2_K_XL + DFlash2 Q4",
+            "quality_label": "Best 2-Bit Dynamic XL (attention kept higher)",
+            "tagline": "9.1 GB 2-bit XL quant: fits 12 GB GPUs completely in VRAM, or unlocks 128K + Vision on 16 GB.",
+            "why_choose": "Keeps attention above 2-bit while compressing MoE experts so 12 GB GPUs run Inkling + DFlash2 fully on-GPU.",
+            "best_for": "Running Inkling 2 Mini on 12 GB GPUs or 128K + Vision on 16 GB GPUs.",
+            "tradeoff": "2-bit MoE is weaker than 3-bit / 4-bit on complex reasoning.",
+        },
+        "iq2-128k-dflash2": {
+            "category": "standard", "tone": "good", "short": "Inkling IQ2_XXS",
+            "title": "Inkling 2 Mini · UD-IQ2_XXS", "quant_badge": "IQ2_XXS", "badge": "Smallest Inkling",
+            "label": "[12-16 GB] Inkling 2 Mini IQ2_XXS + DFlash2 Q8 (128K)", "tier": "12gb", "min_vram_gib": 10,
+            "target": "ink_target_iq2_xxs", "drafter": "ink_dflash2_q8",
+            "drafter_label": "DFlash2 Q8 + ngram-mod (7 draft tokens)", "spec_type": "ngram-mod,draft-dflash2",
+            "draft_n_max": 7, "context": 131072, "kv_k": "q8_0", "kv_v": "q8_0",
+            "batch_size": 2048, "ubatch_size": 512, "variant": "UD-IQ2_XXS + DFlash2 Q8",
+            "quality_label": "Ultra-Compact 2-Bit (8.5 GB target)",
+            "tagline": "Smallest verified Inkling checkpoint (8.5 GB) for tight 12 GB budgets or heavy 16 GB multitasking.",
+            "why_choose": "Saves another 650 MB vs Q2_K_XL while keeping DFlash2 Q8 acceleration.",
+            "best_for": "Tight 12 GB VRAM or running 128K + Vision alongside heavy apps on 16 GB.",
+            "tradeoff": "Most aggressive quantization in the Inkling catalog.",
+        },
+        # Cybersecurity
+        "cyber-iq4nl-32g": {
+            "category": "cybersecurity", "tone": "warn", "short": "Inkling Cyber IQ4",
+            "title": "Inkling Cyber · IQ4_NL", "quant_badge": "CYBER IQ4", "badge": "Cybersecurity",
+            "label": "[24-32 GB] Inkling Cyber IQ4_NL + DFlash2 Q8 (262K)", "tier": "32gb", "min_vram_gib": 22,
+            "target": "ink_target_cyber_iq4_nl", "drafter": "ink_dflash2_q8",
+            "drafter_label": "DFlash2 Q8 + ngram-mod (7 draft tokens)", "spec_type": "ngram-mod,draft-dflash2",
+            "draft_n_max": 7, "context": 262144, "kv_k": "q8_0", "kv_v": "q4_0",
+            "batch_size": 2048, "ubatch_size": 512, "variant": "Cyber IQ4_NL + DFlash2 Q8",
+            "quality_label": "4-Bit imatrix (99.9935% base weights intact)",
+            "tagline": "Surgical 0.0065% weight edit for authorized security research, pentesting, and detection engineering.",
+            "why_choose": "Modifies only 20/704 tensors so base coding sharpness and DFlash2 Q8 acceptance remain near stock.",
+            "best_for": "Authorized pentesting, CTF, CVE analysis, and detection rules on 24–32 GB GPUs.",
+            "tradeoff": "17.6 GB weights (~160–192K on 24 GB, full 262K on 32 GB).",
+        },
+        "cyber-iq3-16g": {
+            "category": "cybersecurity", "tone": "warn", "short": "Inkling Cyber IQ3",
+            "title": "Inkling Cyber · UD-IQ3_XXS", "quant_badge": "CYBER IQ3", "badge": "16 GB Cyber",
+            "label": "[16 GB] Inkling Cyber IQ3_XXS + DFlash2 Q4 (64K)", "tier": "16gb", "min_vram_gib": 14,
+            "target": "ink_target_cyber_iq3_xxs", "drafter": "ink_dflash2_q4",
+            "drafter_label": "DFlash2 Q4 + ngram-mod (7 draft tokens)", "spec_type": "ngram-mod,draft-dflash2",
+            "draft_n_max": 7, "context": 65536, "kv_k": "q8_0", "kv_v": "q4_0",
+            "batch_size": 2048, "ubatch_size": 512, "variant": "Cyber UD-IQ3_XXS + DFlash2 Q4",
+            "quality_label": "Balanced 3-Bit Dynamic (Cybersecurity)",
+            "tagline": "11.6 GB 3-bit Cybersecurity Inkling + DFlash2 Q4 fitting 64K cleanly on 16 GB GPUs.",
+            "why_choose": "Dynamic 3-bit Cybersecurity build staying 100% in VRAM on RX 6800 XT / RTX 4080.",
+            "best_for": "Security auditing, CTF solving, and triage on 16 GB GPUs.",
+            "tradeoff": "3-bit compression vs Cyber IQ4_NL.",
+        },
+        "cyber-q2xl-12g": {
+            "category": "cybersecurity", "tone": "warn", "short": "Inkling Cyber Q2",
+            "title": "Inkling Cyber · UD-Q2_K_XL", "quant_badge": "CYBER Q2", "badge": "12 GB Cyber",
+            "label": "[12-16 GB] Inkling Cyber Q2_K_XL + DFlash2 Q4 (64-128K)", "tier": "12gb", "min_vram_gib": 11,
+            "target": "ink_target_cyber_q2_k_xl", "drafter": "ink_dflash2_q4",
+            "drafter_label": "DFlash2 Q4 + ngram-mod (7 draft tokens)", "spec_type": "ngram-mod,draft-dflash2",
+            "draft_n_max": 7, "context": 131072, "kv_k": "q4_0", "kv_v": "q4_0",
+            "batch_size": 2048, "ubatch_size": 512, "variant": "Cyber UD-Q2_K_XL + DFlash2 Q4",
+            "quality_label": "Compact 2-Bit Dynamic XL (Cybersecurity)",
+            "tagline": "Compact 9.1 GB Cybersecurity build for 12 GB GPUs or 128K log triage on 16 GB GPUs.",
+            "why_choose": "Keeps attention layers high-precision while fitting DFlash2 Q4 inside 12 GB VRAM.",
+            "best_for": "Security research on 12 GB GPUs or 128K log triage on 16 GB GPUs.",
+            "tradeoff": "2-bit MoE compression.",
+        },
+        # Uncensored & Anti-Overthink
+        "unbound-q4km-32g": {
+            "category": "uncensored", "tone": "accent", "short": "Unbound v3.1 Q4",
+            "title": "Inkling Unbound v3.1 · Q4_K_M", "quant_badge": "UNBOUND Q4", "badge": "Uncensored · Prime",
+            "label": "[24-32 GB] Inkling Unbound v3.1 Q4_K_M + DFlash2 Q8 (262K)", "tier": "32gb", "min_vram_gib": 22,
+            "target": "ink_target_unbound_q4_k_m", "drafter": "ink_dflash2_q8",
+            "drafter_label": "DFlash2 Q8 + ngram-mod (7 draft tokens)", "spec_type": "ngram-mod,draft-dflash2",
+            "draft_n_max": 7, "context": 262144, "kv_k": "q8_0", "kv_v": "q4_0",
+            "batch_size": 2048, "ubatch_size": 512, "variant": "Unbound v3.1 Q4_K_M + DFlash2 Q8",
+            "quality_label": "Strong 4-Bit (Abliterated + Prime anti-overthink)",
+            "tagline": "Uncensored Inkling v3.1 with the Prime add-on that curbs runaway thinking loops and acts faster.",
+            "why_choose": "Combines conversation-aware abliteration with shorter reasoning traces + full DFlash2 Q8 speed.",
+            "best_for": "Uncensored coding & research on 24–32 GB GPUs with snappier thinking.",
+            "tradeoff": "17.8 GB weights (~160K on 24 GB, full 262K on 32 GB).",
+        },
+        "uncensored-q4k-32g": {
+            "category": "uncensored", "tone": "sub", "short": "Uncensored AD-Q4",
+            "title": "Inkling Uncensored · AD-Q4_K", "quant_badge": "UNCENS Q4", "badge": "Compact Uncensored",
+            "label": "[24-32 GB] Inkling Uncensored AD-Q4_K + DFlash2 Q8 (262K)", "tier": "24gb", "min_vram_gib": 20,
+            "target": "ink_target_uncensored_q4_k", "drafter": "ink_dflash2_q8",
+            "drafter_label": "DFlash2 Q8 + ngram-mod (7 draft tokens)", "spec_type": "ngram-mod,draft-dflash2",
+            "draft_n_max": 7, "context": 262144, "kv_k": "q8_0", "kv_v": "q4_0",
+            "batch_size": 2048, "ubatch_size": 512, "variant": "Uncensored AD-Q4_K + DFlash2 Q8",
+            "quality_label": "High 4-Bit Adaptive Dynamic (AtomicChat)",
+            "tagline": "Compact 16.5 GB Adaptive-Dynamic 4-bit uncensored Inkling — extra room for 262K–512K.",
+            "why_choose": "Saves ~1.2 GB vs Q4_K_M while keeping full DFlash2 Q8 acceleration.",
+            "best_for": "Uncensored daily coding on 24–32 GB GPUs with maximum 4-bit context.",
+            "tradeoff": "Retains base Inkling thinking length (choose Unbound v3.1 for Prime anti-overthink).",
+        },
+        "unbound-q6k-32g": {
+            "category": "uncensored", "tone": "good", "short": "Unbound v3.1 Q6",
+            "title": "Inkling Unbound v3.1 · Q6_K", "quant_badge": "UNBOUND Q6", "badge": "Uncensored 6-Bit",
+            "label": "[32 GB] Inkling Unbound v3.1 Q6_K + DFlash2 Q8 (262K)", "tier": "32gb", "min_vram_gib": 28,
+            "target": "ink_target_unbound_q6_k", "drafter": "ink_dflash2_q8",
+            "drafter_label": "DFlash2 Q8 + ngram-mod (7 draft tokens)", "spec_type": "ngram-mod,draft-dflash2",
+            "draft_n_max": 7, "context": 262144, "kv_k": "q8_0", "kv_v": "q4_0",
+            "batch_size": 2048, "ubatch_size": 512, "variant": "Unbound v3.1 Q6_K + DFlash2 Q8",
+            "quality_label": "Near-Lossless 6-Bit + Prime anti-overthink",
+            "tagline": "Highest-precision uncensored Inkling build on 32 GB GPUs with Prime anti-overthink.",
+            "why_choose": "Upgrades experts and attention to 6-bit (23.6 GB) with shorter reasoning chains.",
+            "best_for": "Complex refactors and writing on 32 GB GPUs needing max uncensored precision.",
+            "tradeoff": "~28.7 GiB total VRAM at 262K.",
+        },
+        "uncensored-iq3-16g": {
+            "category": "uncensored", "tone": "sub", "short": "Uncensored IQ3",
+            "title": "Inkling Uncensored · AD-IQ3_XXS", "quant_badge": "UNCENS IQ3", "badge": "16 GB Uncensored",
+            "label": "[16 GB] Inkling Uncensored IQ3_XXS + DFlash2 Q4 (48K)", "tier": "16gb", "min_vram_gib": 14,
+            "target": "ink_target_uncensored_iq3_xxs", "drafter": "ink_dflash2_q4",
+            "drafter_label": "DFlash2 Q4 + ngram-mod (7 draft tokens)", "spec_type": "ngram-mod,draft-dflash2",
+            "draft_n_max": 7, "context": 49152, "kv_k": "q8_0", "kv_v": "q4_0",
+            "batch_size": 2048, "ubatch_size": 512, "variant": "Uncensored AD-IQ3_XXS + DFlash2 Q4",
+            "quality_label": "Balanced 3-Bit Adaptive Dynamic (Uncensored)",
+            "tagline": "12.7 GB uncensored 3-bit Inkling + DFlash2 Q4 staying 100% in VRAM on 16 GB GPUs.",
+            "why_choose": "Full DFlash2 acceleration on 16 GB GPUs with ~40–48K context.",
+            "best_for": "16 GB GPUs wanting uncensored Inkling with DFlash2 speed.",
+            "tradeoff": "+1.0 GB vs stock IQ3_XXS.",
+        },
+        "unbound-iq3m-16g": {
+            "category": "uncensored", "tone": "accent", "short": "Unbound v3.1 IQ3",
+            "title": "Inkling Unbound v3.1 · IQ3_M", "quant_badge": "UNBOUND IQ3", "badge": "16 GB Prime",
+            "label": "[16 GB] Inkling Unbound v3.1 IQ3_M + ngram-mod (48K)", "tier": "16gb", "min_vram_gib": 15,
+            "target": "ink_target_unbound_iq3_m", "drafter": None,
+            "drafter_label": "ngram-mod only (0 MB extra VRAM)", "spec_type": "ngram-mod",
+            "draft_n_max": 16, "context": 49152, "kv_k": "q8_0", "kv_v": "q4_0",
+            "batch_size": 2048, "ubatch_size": 512, "variant": "Unbound v3.1 IQ3_M + ngram",
+            "quality_label": "Higher 3-Bit IQ3_M + Prime anti-overthink",
+            "tagline": "Higher-precision 13.3 GB Unbound v3.1 for 16 GB GPUs with zero-VRAM ngram-mod.",
+            "why_choose": "Better 3-bit precision plus shorter Prime thinking traces in 16 GB VRAM.",
+            "best_for": "16 GB GPUs wanting max 3-bit uncensored precision and concise reasoning.",
+            "tradeoff": "Uses ngram-mod instead of DFlash2 to stay in 16 GB.",
+        },
+        "uncensored-iq2-12g": {
+            "category": "uncensored", "tone": "sub", "short": "Uncensored IQ2",
+            "title": "Inkling Uncensored · AD-IQ2_M", "quant_badge": "UNCENS IQ2", "badge": "12 GB Uncensored",
+            "label": "[12-16 GB] Inkling Uncensored AD-IQ2_M + DFlash2 Q4 (64-128K)", "tier": "12gb", "min_vram_gib": 10,
+            "target": "ink_target_uncensored_iq2_m", "drafter": "ink_dflash2_q4",
+            "drafter_label": "DFlash2 Q4 + ngram-mod (7 draft tokens)", "spec_type": "ngram-mod,draft-dflash2",
+            "draft_n_max": 7, "context": 131072, "kv_k": "q4_0", "kv_v": "q4_0",
+            "batch_size": 2048, "ubatch_size": 512, "variant": "Uncensored AD-IQ2_M + DFlash2 Q4",
+            "quality_label": "Compact 2-Bit Adaptive Dynamic (Uncensored)",
+            "tagline": "Compact 8.7 GB uncensored Inkling + DFlash2 Q4 for 12 GB GPUs or 128K on 16 GB.",
+            "why_choose": "Leaves ample VRAM on 12 GB cards for DFlash2 Q4 + 48–64K context.",
+            "best_for": "Uncensored local inference on 12 GB GPUs.",
+            "tradeoff": "2-bit quantization loses sharpness vs 3/4-bit.",
+        },
+    }
+    for k, entry in raw.items():
+        entry["family"] = "inkling"
+        entry["engine"] = "llama_inkling"
+        entry["api_model_id"] = "inkling-2-mini"
+        entry["mmproj"] = "ink_mmproj_f16"
+        entry["max_slots"] = 4
+        entry["bytes"] = INKLING_ARTIFACTS[entry["target"]]["bytes"]
+    return raw
+
+
+# ---- Complete Unified Curated Model Dictionary (48 models) ----
+MODELS: dict[str, dict] = {
+    **_qwen4_models(),
+    **_qwen38_models(),
+    **_gemma4_models(),
+    **_inkling_models(),
+}
+
+# ---- Legacy & Convenience Aliases ----
+MODEL_ALIASES: dict[str, str] = {
+    "basalt": "qwen4-basalt",
+    "qwen4": "qwen4-q4",
+    "qwen38": "qwen38-gittensor",
+    "gittensor": "qwen38-gittensor",
+    "gdnfp4": "qwen38-gdnfp4",
+    "whitehat": "qwen38-whitehat",
+    "huihui": "qwen38-huihui",
+    "fleetml": "qwen38-fleetml",
+    "aeon": "qwen38-aeon",
+    "gemma4": "gemma4-31b-q4xl-32g",
+    "gemma4-31b": "gemma4-31b-q4xl-32g",
+    "gemma4-26b": "gemma4-26b-a4b-q4xl-24g",
+    "gemma4-12b": "gemma4-12b-q4xl-12g",
+    "gemma4-e4b": "gemma4-e4b-q8-12g",
+    "artemis": "artemis-v1.2-q5ks-32g",
+    "artemis-v1.2-q5ks-bf16mtp-32g": "artemis-v1.2-q5ks-32g",
+    "sprinkle": "sprinkle-vanilla-q6k-32g",
+    "inkling": "iq3-dflash2",
+    "inkling-nvfp4": "nvfp4-dflash2-32g",
+}
+
+SPEC_EXPLAINED: dict[str, str] = {
+    "ngram-mod,draft-mtp": "Combines zero-VRAM prompt n-gram drafting for edits with the Gemma 4 MTP head for novel tokens.",
+    "draft-mtp": "MTP drafter proposes tokens per round verified by the target model (exact output preserved).",
+    "draft-dflash": "DFlash block drafter for Gemma 4 (fast on code, uses ~3 GiB VRAM).",
+    "draft-dflash2": "DFlash2 5-layer block-diffusion drafter with exact F16 draft KV (up to 7 tokens/round).",
+    "ngram-mod,draft-dflash2": "Prompt ngram-mod for edits stacked with DFlash2 block-diffusion drafter (exact F16 draft KV).",
+    "ngram-mod,draft-dspark": "Prompt ngram-mod stacked with lightweight DSpark Markov drafter (up to 5 tokens/round).",
+    "ngram-mod": "Zero-VRAM prompt n-gram speculative decoding — accelerates edits and quotes.",
+    "dspine": "Native q27 DSpine Block 16 adaptive speculative decoder (4-16 tokens/round).",
+    "dflash2": "Native q27 DFlash2 Block 8 speculative decoder (great for 4+ concurrent lanes).",
+    "none": "Speculative decoding disabled. Every token is one full forward pass.",
+}
+
+
+def resolve_model_id(raw_id: str) -> str:
+    """Resolve legacy aliases and normalize a model key (leaving 'local:...' untouched)."""
+    if not raw_id:
+        return ""
+    cleaned = raw_id.strip()
+    if cleaned.startswith("local:"):
+        return cleaned
+    return MODEL_ALIASES.get(cleaned.lower(), MODEL_ALIASES.get(cleaned, cleaned))
+
+
+def get_model(model_id: str, library: LocalLibrary | None = None) -> dict | None:
+    """Return metadata dict for any curated model ID or discovered local GGUF ('local:...')."""
+    mid = resolve_model_id(model_id)
+    if mid in MODELS:
+        return dict(MODELS[mid], id=mid)
+    if mid.startswith("local:") and library is not None:
+        lm = library.find_model(mid)
+        if lm:
+            arch = lm.get("architecture") or ""
+            family = "inkling" if arch == "inkling2_loop" else ("gemma4" if arch == "gemma4" else "local")
+            engine = "llama_inkling" if arch == "inkling2_loop" else ("llama_gemma" if arch == "gemma4" else "llama_local")
+            api_id = "inkling-2-mini" if arch == "inkling2_loop" else ("gemma-4" if arch == "gemma4" else lm.get("id", "local-model").replace("local:", ""))
+            geom_d = lm.get("geometry") or {}
+            return {
+                "id": mid,
+                "family": family,
+                "source_family": "local",
+                "engine": engine,
+                "category": "local",
+                "tone": "accent",
+                "short": lm.get("name", mid)[:30],
+                "title": lm.get("name") or lm.get("filename") or mid,
+                "quant_badge": lm.get("quant") or "GGUF",
+                "badge": "Local GGUF",
+                "label": f"[Local] {lm.get('name', mid)} ({lm.get('quant') or 'GGUF'})",
+                "tier": "local",
+                "api_model_id": api_id,
+                "context": int(geom_d.get("context_length") or 131072),
+                "max_slots": 4,
+                "bytes": int(lm.get("bytes") or 0),
+                "variant": f"{lm.get('name', mid)} ({lm.get('quant') or 'GGUF'})",
+                "quality_label": f"Local {lm.get('quant') or 'GGUF'} ({lm.get('gb', 0)} GB)",
+                "tagline": f"Local GGUF from {Path(lm['path']).parent} ({lm.get('architecture') or 'gguf'}).",
+                "why_choose": "Loaded directly in-place from your local drive with zero copying and automatic drafter/vision pairing.",
+                "best_for": "Running your own community fine-tunes, imatrix quants, or custom GGUF models.",
+                "tradeoff": "VRAM and context limits are read directly from the GGUF header.",
+                "local_meta": lm,
+                "is_local": True,
+                "path": lm["path"],
+                "default_profile": "gemma4-balanced",
+            }
+    return None
+
+
+def family_of(model_id: str, library: LocalLibrary | None = None) -> str:
+    spec = get_model(model_id, library)
+    if spec:
+        return str(spec["family"])
+    return "gemma4"
+
+
+def engine_of(model_id: str, library: LocalLibrary | None = None) -> str:
+    spec = get_model(model_id, library)
+    if spec:
+        return str(spec["engine"])
+    return "llama_gemma"
+
+
+def model_api_id(model_id: str, library: LocalLibrary | None = None) -> str:
+    spec = get_model(model_id, library)
+    if spec and spec.get("api_model_id"):
+        return str(spec["api_model_id"])
+    return "ai-station"
+
+
+def subagent_api_id(model_id: str, library: LocalLibrary | None = None) -> str:
+    return model_api_id(model_id, library) + "-subagent"
+
+
+def geometry_for_model(model_id: str, local_meta: dict | None = None) -> ModelGeometry:
+    """Return exact ModelGeometry for a curated Gemma 4 / Inkling preset or a local GGUF."""
+    if local_meta and isinstance(local_meta.get("geometry"), dict):
+        g = local_meta["geometry"]
+        return ModelGeometry(
+            family=str(g.get("family") or "GGUF"),
+            embedding_length=int(g.get("embedding_length") or 5376),
+            block_count=int(g.get("block_count") or 60),
+            context_length=int(g.get("context_length") or 131_072),
+            n_full_kv_layers=int(g.get("n_full_kv_layers") or 10),
+            n_swa_kv_layers=int(g.get("n_swa_kv_layers") or 50),
+            full_kv_heads=int(g.get("full_kv_heads") or 4),
+            swa_kv_heads=int(g.get("swa_kv_heads") or 16),
+            head_dim_full=int(g.get("head_dim_full") or 512),
+            head_dim_swa=int(g.get("head_dim_swa") or 256),
+            sliding_window=int(g.get("sliding_window") or 1024),
+            shared_kv_layers=int(g.get("shared_kv_layers") or 0),
+            expert_count=int(g.get("expert_count") or 0),
+            expert_used_count=int(g.get("expert_used_count") or 0),
+            cpu_only_bytes=int(g.get("cpu_only_bytes") or 0),
+        )
+    mid = resolve_model_id(model_id)
+    spec = MODELS.get(mid)
+    if spec:
+        if spec.get("geom") and spec["geom"] in KNOWN_GEOMETRIES:
+            return KNOWN_GEOMETRIES[spec["geom"]]
+        if spec.get("family") == "inkling":
+            return KNOWN_GEOMETRIES["inkling2"]
+    return KNOWN_GEOMETRIES["31b"]
+
+
+def list_models_by_family(family: str | None = None) -> list[str]:
+    if not family or family == "all":
+        return list(MODELS.keys())
+    return [k for k, v in MODELS.items() if v.get("family") == family]

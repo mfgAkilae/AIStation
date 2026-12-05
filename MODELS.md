@@ -1,0 +1,43 @@
+# AI Station — Model Catalog
+
+AI Station includes **48 curated models** across **4 model families** plus automatic discovery of arbitrary **Local GGUFs**.
+
+## 1. Qwen4 35B A3B (5 models · 1M Context)
+
+| Model ID | Engine | Quant | Best For |
+| :--- | :--- | :--- | :--- |
+| `qwen4-basalt` | Basalt 0.6.2 | NVFP4 pack (45.4 GB) | **32 GB Blackwell Ideal Default** — 1M ctx, 4 slots, auto RAM/SSD placement, Looped-Qwen4 T=2/T=3/LoopCD |
+| `qwen4-nvfp4` | llama.cpp b12977 | NVFP4 + PLE GGUF | llama.cpp 4-profile tuning (`coding`, `coding-ram`, `coding-agents`, `throughput`) |
+| `qwen4-q4` | llama.cpp b12977 | Q4_K_M + MTP | 1M context Qwen4 on 24–32 GB NVIDIA GPUs with dynamic `--n-cpu-moe` |
+| `qwen4-q6` | llama.cpp b12977 | Q6_K + Q8 MTP | High-precision 6-bit Qwen4 on 32 GB GPU + 64+ GB RAM |
+| `qwen4-q8` | llama.cpp b12977 | Q8_0 + Q8 MTP | Reference 8-bit Qwen4 on 32 GB GPU + 96+ GB RAM |
+
+## 2. Qwen3.8 27B (6 models · 500+ tok/s · q27 0.8.1)
+
+| Model ID | Category | Quant | Notes |
+| :--- | :--- | :--- | :--- |
+| `qwen38-gittensor` | Standard | NVFP4 + DSpine b16 | **32 GB Blackwell (< 32 GB RAM) Ideal Default** — 100% VRAM, 262K, 500+ tok/s |
+| `qwen38-gdnfp4` | Standard | NVFP4 + FP8 Attn | Higher attention fidelity |
+| `qwen38-whitehat` | Cybersecurity | NVFP4 | Quadux IT security / red-team fine-tune |
+| `qwen38-huihui` | Uncensored | NVFP4 | Surgically abliterated middle layers (18–51) |
+| `qwen38-fleetml` | Uncensored | NVFP4 | OrcaRouter direct uncensored build |
+| `qwen38-aeon` | Uncensored | NVFP4 + FP8 Mixed | Highest-precision uncensored Qwen3.8 |
+
+## 3. Gemma 4 (16 curated models · llama.cpp b12910 CUDA / Vulkan / ROCm)
+
+- **Official 31B Dense:** `gemma4-31b-q4xl-32g` (**32 GB non-Blackwell Ideal Default**), `gemma4-31b-q5xl-32g`, `gemma4-31b-qat-24g` (Google QAT + QAT MTP)
+- **Official 26B-A4B MoE:** `gemma4-26b-a4b-q6k-32g`, `gemma4-26b-a4b-q4xl-24g` (**24 GB Ideal Default**), `gemma4-26b-a4b-iq3-16g`
+- **Official 12B & E4B:** `gemma4-12b-q8-16g`, `gemma4-12b-q4xl-12g` (**12 GB Ideal Default**), `gemma4-e4b-q8-12g` (**8–10 GB Ideal Default**)
+- **Featured Fine-Tunes:** `artemis-v1.2-q5ks-32g`, `artemis-v1.2-q4km-24g`, `sprinkle-vanilla-q6k-32g`, `sprinkle-vanilla-iq4xs-24g`
+- **Uncensored (Heretic):** `heretic-31b-q5km-32g`, `heretic-31b-q4km-24g`, `heretic-26b-a4b-q6k-32g`
+
+## 4. Inkling 2 Mini (21 curated models · llama.cpp b12910 CUDA / Vulkan / ROCm)
+
+- **32 GB / 24 GB Standard:** `nvfp4-dflash2-32g`, `q8xl-dflash2-32g`, `q4xl-dflash2-32g`, `q4xl-dspark-32g`, `iq4xs-dflash2-24g`, `iq4nl-dflash2-24g`
+- **16 GB / 12 GB Standard:** `iq3-dflash2` (**16 GB Ideal Default**), `iq3-dflash2-q8`, `iq3-dspark`, `q3xl-ngram`, `q2xl-dflash2-12g`, `iq2-128k-dflash2`
+- **Cybersecurity:** `cyber-iq4nl-32g`, `cyber-iq3-16g`, `cyber-q2xl-12g`
+- **Uncensored / Unbound v3.1 (Prime anti-overthink):** `unbound-q4km-32g`, `uncensored-q4k-32g`, `unbound-q6k-32g`, `uncensored-iq3-16g`, `unbound-iq3m-16g`, `uncensored-iq2-12g`
+
+## 5. Arbitrary Local GGUFs
+
+Drop any `.gguf` into your models folder, add a folder to `scan_dirs`, or run `python run-station.py --model-file C:\path\to\model.gguf`. AI Station parses the GGUF v3 header directly in Python to compute exact VRAM/KV budgets and automatically pair compatible MTP/DFlash drafters and vision `mmproj` files.

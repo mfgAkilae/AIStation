@@ -1,0 +1,102 @@
+"""Tests for the unified 48-model catalog, aliases, and calibrated VRAM planning invariants."""
+
+from __future__ import annotations
+
+import unittest
+
+from ai_station import catalog, vram
+from ai_station.config import Config
+
+
+class CatalogAndVramTests(unittest.TestCase):
+    def test_catalog_completeness_and_uniqueness(self) -> None:
+        self.assertEqual(len(catalog.MODELS), 48)
+        fams = {m["family"] for m in catalog.MODELS.values()}
+        self.assertEqual(fams, {"qwen4", "qwen38", "gemma4", "inkling"})
+        for mid, spec in catalog.MODELS.items():
+            self.assertTrue(spec.get("title"), mid)
+            self.assertTrue(spec.get("engine"), mid)
+            self.assertTrue(spec.get("api_model_id"), mid)
+            if spec["engine"] in ("llama_gemma", "llama_inkling"):
+                self.assertIn(spec["target"], catalog.ALL_ARTIFACTS, mid)
+                if spec.get("drafter"):
+                    self.assertIn(spec["drafter"], catalog.ALL_ARTIFACTS, mid)
+
+    def test_aliases_resolve_to_valid_models(self) -> None:
+        for alias, target in catalog.MODEL_ALIASES.items():
+            self.assertIn(target, catalog.MODELS, alias)
+            self.assertEqual(catalog.resolve_model_id(alias), target)
+
+    def test_gemma4_auto_kv_never_chooses_fp8(self) -> None:
+        for steps in (vram.GEMMA_KV_STEPS_FP4, vram.GEMMA_KV_STEPS_STOCK):
+            for k, v in steps:
+                self.assertNotEqual(k, "f8_e4m3")
+                self.assertNotEqual(v, "f8_e4m3")
+
+        rtx5090 = {"index": 0, "name": "NVIDIA GeForce RTX 5090", "vendor": "nvidia", "mem_total": 32607.0, "mem_free": 26000.0, "nvfp4": True}
+        cfg = Config(model="gemma4-31b-q4xl-32g", kv_cache="auto")
+        plan = vram.plan_fit(cfg, "gemma4-31b-q4xl-32g", rtx5090)
+        self.assertTrue(plan["ok"])
+        self.assertNotEqual(plan["kv_k"], "f8_e4m3")
+        self.assertNotEqual(plan["kv_v"], "f8_e4m3")
+
+        # Explicit FP8 on Blackwell triggers warning
+        cfg_fp8 = Config(model="gemma4-31b-q4xl-32g", kv_cache="f8_e4m3/f8_e4m3")
+        plan_fp8 = vram.plan_fit(cfg_fp8, "gemma4-31b-q4xl-32g", rtx5090)
+        self.assertTrue(any("FP8" in w for w in plan_fp8["warnings"]))
+
+    def test_gemma4_non_blackwell_swaps_nvfp4_to_q4_0(self) -> None:
+        rtx3090 = {"index": 0, "name": "NVIDIA GeForce RTX 3090", "vendor": "nvidia", "mem_total": 24576.0, "mem_free": 23000.0}
+        cfg = Config(model="gemma4-31b-qat-24g", kv_cache="auto")
+        plan = vram.plan_fit(cfg, "gemma4-31b-qat-24g", rtx3090)
+        self.assertTrue(plan["ok"])
+        self.assertNotEqual(plan["kv_v"], "nvfp4")
+
+    def test_gemma4_qat_uses_qat_mtp_drafter(self) -> None:
+        self.assertEqual(catalog.MODELS["gemma4-31b-qat-24g"]["drafter"], "mtp_31b_qat_q8")
+
+    def test_gemma4_second_gpu_split_expands_context(self) -> None:
+        gpu0 = {"index": 0, "name": "NVIDIA GeForce RTX 4090", "vendor": "nvidia", "mem_total": 24576.0, "mem_free": 22500.0}
+        gpu1 = {"index": 1, "name": "NVIDIA GeForce RTX 3080 Ti", "vendor": "nvidia", "mem_total": 12288.0, "mem_free": 11500.0}
+        cfg = Config(model="gemma4-31b-q5xl-32g", second_gpu=True)
+        plan = vram.plan_fit(cfg, "gemma4-31b-q5xl-32g", gpu0, second_card=gpu1)
+        self.assertTrue(plan["ok"])
+        self.assertTrue(plan["split"])
+
+    def test_inkling_dflash2_f16_draft_kv_and_ubatch_stepdown(self) -> None:
+        self.assertEqual(vram.inkling_draft_kv_types("nvfp4", "nvfp4", "draft-dflash2"), ("f16", "f16"))
+        b, ub = vram.inkling_effective_batch_sizes(catalog.MODELS["nvfp4-dflash2-32g"], 786_432)
+        self.assertEqual(ub, 512)
+        rx6800 = {"index": 0, "name": "AMD Radeon RX 6800 XT", "vendor": "amd", "mem_total": 16368.0, "mem_free": 15200.0}
+        plan = vram.plan_fit(Config(model="iq3-dflash2"), "iq3-dflash2", rx6800)
+        self.assertTrue(plan["ok"])
+        self.assertGreaterEqual(plan["context"], 32768)
+
+    def test_q27_requires_blackwell_and_fits_5090(self) -> None:
+        rtx5090 = {"index": 0, "name": "NVIDIA GeForce RTX 5090", "vendor": "nvidia", "mem_total": 32607.0, "mem_free": 30000.0}
+        rtx4090 = {"index": 0, "name": "NVIDIA GeForce RTX 4090", "vendor": "nvidia", "mem_total": 24576.0, "mem_free": 23000.0}
+        p5090 = vram.plan_fit(Config(model="qwen38-gittensor"), "qwen38-gittensor", rtx5090)
+        p4090 = vram.plan_fit(Config(model="qwen38-gittensor"), "qwen38-gittensor", rtx4090)
+        self.assertTrue(p5090["ok"])
+        self.assertEqual(p5090["context"], 262_144)
+        self.assertFalse(p4090["ok"])
+
+    def test_basalt_ram_vs_ssd_and_physical_vram_cap(self) -> None:
+        rtx5090 = {"index": 0, "name": "NVIDIA GeForce RTX 5090", "vendor": "nvidia", "mem_total": 32607.0, "mem_free": 22000.0}
+        p_ram = vram.plan_fit(Config(model="qwen4-basalt", basalt_memory="auto"), "qwen4-basalt", rtx5090, host_ram_gib=64.0)
+        p_ssd = vram.plan_fit(Config(model="qwen4-basalt", basalt_memory="auto"), "qwen4-basalt", rtx5090, host_ram_gib=32.0)
+        self.assertTrue(p_ram["ok"])
+        self.assertEqual(p_ram["basalt_memory_effective"], "ram")
+        self.assertEqual(p_ssd["basalt_memory_effective"], "ssd")
+        self.assertLess(p_ram["basalt_cache_slots"], 10240)
+
+    def test_qwen4_llamacpp_dynamic_cpu_moe(self) -> None:
+        rtx4090 = {"index": 0, "name": "NVIDIA GeForce RTX 4090", "vendor": "nvidia", "mem_total": 24576.0, "mem_free": 22000.0}
+        plan = vram.plan_fit(Config(model="qwen4-q4"), "qwen4-q4", rtx4090, host_ram_gib=64.0, avail_ram_gib=50.0)
+        self.assertTrue(plan["ok"])
+        self.assertEqual(plan["context"], 1_048_576)
+        self.assertGreater(plan["cpu_layers"], 18)
+
+
+if __name__ == "__main__":
+    unittest.main()

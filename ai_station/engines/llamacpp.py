@@ -1,0 +1,593 @@
+"""llama.cpp b12910 binary discovery, SHA-256 verified install, KV probe, and command builders
+for Gemma 4, Inkling 2 Mini, and arbitrary local GGUF models.
+
+Reuses sibling GemmaStation / InklingStation b12910 binaries automatically when pinned commit matches.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import shlex
+import shutil
+import stat
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Callable
+
+from ..config import (
+    Config,
+    canonical_template_path,
+    discover_sibling_assets,
+)
+from .runtime_download import (
+    DownloadCancelled,
+    download_file_resumable,
+    extract_archive,
+    file_sha256,
+    set_aside,
+)
+
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+_ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+_DEVICE_LINE = re.compile(r"^\s*([A-Za-z0-9_.-]+):\s*(.+?)\s*(?:\([^)]*\))?\s*$")
+
+LLAMA_CPP_TAG = "b12910"
+LLAMA_CPP_WIN_VULKAN_ASSET = f"llama-{LLAMA_CPP_TAG}-bin-win-vulkan-x64.zip"
+LLAMA_CPP_LINUX_VULKAN_ASSET = f"llama-{LLAMA_CPP_TAG}-bin-ubuntu-vulkan-x64.tar.gz"
+LLAMA_CPP_WIN_CUDA_ASSET = f"llama-{LLAMA_CPP_TAG}-bin-win-cuda-13.5-x64.zip"
+LLAMA_CPP_WIN_CUDART_ASSET = "cudart-llama-bin-win-cuda-13.5-x64.zip"
+LLAMA_CPP_WIN_CUDA_NVFP4_ASSET = f"llama-{LLAMA_CPP_TAG}-nvfp4kv-bin-win-cuda-13.5-x64.zip"
+LLAMA_CPP_WIN_CUDA_NVFP4_URL = (
+    f"https://github.com/mfgAkilae/InklingStation/releases/download/v0.11.0/{LLAMA_CPP_WIN_CUDA_NVFP4_ASSET}"
+)
+LLAMA_CPP_WIN_CUDA_NVFP4_COMMIT = "6d0716c"
+LLAMA_CPP_LINUX_CUDA_ASSET = f"llama-{LLAMA_CPP_TAG}-bin-ubuntu-cuda-13.5-x64.tar.gz"
+LLAMA_CPP_LINUX_CUDART_ASSET = f"cudart-llama-{LLAMA_CPP_TAG}-bin-ubuntu-cuda-13.5-x64.tar.gz"
+
+ENGINE_SHA256: dict[str, str] = {
+    LLAMA_CPP_WIN_CUDA_NVFP4_ASSET: "18448c9a5834bc64510d4ea73bbfb8888866af9fc8ec22d4bac234d7f79336af",
+    LLAMA_CPP_WIN_CUDA_ASSET: "73667a1ad09379a3fa082b2c235503749dba5e110ce388ff93ab5a91f73f1287",
+    LLAMA_CPP_WIN_CUDART_ASSET: "c2bf4cc202bfbaaa7a0b75f5082457c3811326947bb216059b72839d844e9cba",
+    LLAMA_CPP_WIN_VULKAN_ASSET: "7d4a55a05605d63001516353adf475eebadf104f92ce6d23114098571c4f1b5d",
+    LLAMA_CPP_LINUX_CUDA_ASSET: "f67aa169424e7ee5854b924913143719e3ae426c5a8d6539c3ca147c389581b1",
+    LLAMA_CPP_LINUX_CUDART_ASSET: "ed9c8a2c4c5ac0c0e663ed66cf1bbd833d5b9a85dac5bfa0c48b77fa55a3995b",
+    LLAMA_CPP_LINUX_VULKAN_ASSET: "52752e015a556d14692e4c941b133c41b038468030c2eafcc03be55fcf665e5d",
+}
+
+STOCK_KV = {"nvfp4": "q4_0", "f8_e4m3": "q8_0"}
+SPLIT_FIT_TARGET_MIB = 768
+
+_version_cache: dict[tuple[str, int, int], str] = {}
+_kv_support_cache: dict[tuple[str, float, str], bool] = {}
+_engine_cache: dict[tuple[str, str, str], tuple[float, Path]] = {}
+
+
+def release_assets(backend: str, tag: str = LLAMA_CPP_TAG, *, prefer_nvfp4_kv: bool = True) -> list[tuple[str, str]]:
+    base = f"https://github.com/ggml-org/llama.cpp/releases/download/{tag}"
+    if backend == "cuda":
+        if os.name == "nt" and prefer_nvfp4_kv and tag == LLAMA_CPP_TAG:
+            return [(LLAMA_CPP_WIN_CUDA_NVFP4_URL, LLAMA_CPP_WIN_CUDA_NVFP4_ASSET)]
+        assets = (
+            [LLAMA_CPP_WIN_CUDA_ASSET, LLAMA_CPP_WIN_CUDART_ASSET]
+            if os.name == "nt"
+            else [LLAMA_CPP_LINUX_CUDA_ASSET, LLAMA_CPP_LINUX_CUDART_ASSET]
+        )
+    else:
+        assets = [LLAMA_CPP_WIN_VULKAN_ASSET if os.name == "nt" else LLAMA_CPP_LINUX_VULKAN_ASSET]
+    return [(f"{base}/{name}", name) for name in assets]
+
+
+def backend_bin_dir(config: Config, backend: str) -> Path:
+    if backend == "rocm":
+        return config.resolved_bin_dir() / "rocm-gfx1030"
+    return config.resolved_bin_dir() / f"{LLAMA_CPP_TAG}-{backend}"
+
+
+def _cuda_runtime_present(server_path: Path) -> bool:
+    folder = server_path.parent
+    patterns = ("cudart64_*.dll", "cublas64_*.dll") if os.name == "nt" else ("libcudart.so*", "libcublas.so*")
+    return any(list(folder.glob(pat)) for pat in patterns)
+
+
+def llama_server_version(server: Path) -> str:
+    try:
+        info = server.stat()
+    except OSError:
+        return ""
+    key = (str(server), info.st_size, info.st_mtime_ns)
+    if key not in _version_cache:
+        text = ""
+        try:
+            result = subprocess.run(
+                [str(server), "--version"], capture_output=True, text=True, timeout=15, creationflags=NO_WINDOW,
+            )
+            for line in ((result.stderr or "") + "\n" + (result.stdout or "")).splitlines():
+                if line.lower().startswith("version:"):
+                    text = line.split(":", 1)[1].strip()
+                    break
+        except (OSError, subprocess.SubprocessError):
+            text = ""
+        _version_cache[key] = text
+    return _version_cache[key]
+
+
+def is_pinned_engine(server: Path, backend: str) -> bool:
+    if backend != "cuda" or os.name != "nt":
+        return True
+    return LLAMA_CPP_WIN_CUDA_NVFP4_COMMIT in llama_server_version(server)
+
+
+def find_llama_server(config: Config, backend: str = "vulkan") -> Path | None:
+    """Locate llama-server b12910: explicit -> AIStation/bin -> sibling Gemma/Inkling bin -> PATH."""
+    exe = "llama-server.exe" if os.name == "nt" else "llama-server"
+    if config.llama_server_bin:
+        p = Path(config.llama_server_bin)
+        return p if p.is_file() else None
+
+    sub = "rocm-gfx1030" if backend == "rocm" else f"{LLAMA_CPP_TAG}-{backend}"
+    own = backend_bin_dir(config, backend)
+    folders = [own, *(root / sub for root in discover_sibling_assets()["llama_bin_roots"])]
+    for folder in folders:
+        if not folder.is_dir():
+            continue
+        for candidate in [folder / exe, *folder.rglob(exe)]:
+            if candidate.is_file():
+                if backend == "cuda" and not _cuda_runtime_present(candidate):
+                    continue
+                if folder != own and not is_pinned_engine(candidate, backend):
+                    continue
+                return candidate
+    on_path = shutil.which(exe)
+    return Path(on_path) if on_path else None
+
+
+def installed_server(config: Config, backend: str) -> Path | None:
+    if config.mock:
+        return None
+    key = (backend, str(config.llama_server_bin), str(config.resolved_bin_dir()))
+    cached = _engine_cache.get(key)
+    now = time.monotonic()
+    if cached and now - cached[0] < 30.0 and cached[1].is_file():
+        return cached[1]
+    server = find_llama_server(config, backend=backend)
+    if server is None:
+        _engine_cache.pop(key, None)
+        return None
+    _engine_cache[key] = (now, Path(server))
+    return Path(server)
+
+
+def server_supports_kv_type(server_bin: Path, kv_type: str, backend: str = "cuda") -> bool:
+    if kv_type in ("f16", "f32", "bf16", "q8_0", "q4_0", "q4_1", "q5_0", "q5_1", "iq4_nl"):
+        return True
+    if not server_bin.is_file():
+        return False
+    try:
+        mtime = server_bin.stat().st_mtime
+    except OSError:
+        mtime = 0.0
+    cache_key = (str(server_bin), mtime, kv_type)
+    cached = _kv_support_cache.get(cache_key)
+    if cached is not None:
+        return cached
+    env = dict(os.environ)
+    if backend == "cuda" and sys.platform != "win32":
+        lib_dir = str(server_bin.parent)
+        env["LD_LIBRARY_PATH"] = f"{lib_dir}:{env['LD_LIBRARY_PATH']}" if env.get("LD_LIBRARY_PATH") else lib_dir
+    elif backend == "vulkan" and sys.platform == "win32":
+        env.setdefault("VK_LOADER_LAYERS_DISABLE", "~implicit~")
+    try:
+        res = subprocess.run([str(server_bin), "--help"], capture_output=True, text=True, timeout=8, creationflags=NO_WINDOW, env=env)
+        text = (res.stdout or "") + "\n" + (res.stderr or "")
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    m = re.search(r"--cache-type-k\b[^\n]*\n(?:[ \t]+[^\n]*\n){0,4}", text)
+    block = m.group(0) if m else text
+    supported = re.search(rf"\b{re.escape(kv_type)}\b", block) is not None
+    _kv_support_cache[cache_key] = supported
+    return supported
+
+
+def engine_has_kv(config: Config, backend: str, kv_type: str = "nvfp4", server_bin: Path | None = None) -> bool:
+    if kv_type not in STOCK_KV:
+        return True
+    server = Path(server_bin) if server_bin else installed_server(config, backend)
+    if server is None:
+        return kv_type != "nvfp4" or (backend == "cuda" and os.name == "nt")
+    return server_supports_kv_type(server, kv_type, backend=backend)
+
+
+def sanitize_kv_for_server(server_bin: Path, kv_k: str, kv_v: str, backend: str = "cuda") -> tuple[str, str]:
+    """Downgrade custom KV formats (nvfp4/f8_e4m3) to stock llama.cpp equivalents if unsupported by `server_bin`."""
+    out_k = kv_k if server_supports_kv_type(server_bin, kv_k, backend=backend) else STOCK_KV.get(kv_k, kv_k)
+    out_v = kv_v if server_supports_kv_type(server_bin, kv_v, backend=backend) else STOCK_KV.get(kv_v, kv_v)
+    return out_k, out_v
+
+
+def parse_ggml_devices(output: str) -> list[tuple[str, str]]:
+    devices: list[tuple[str, str]] = []
+    for raw in output.splitlines():
+        line = _ANSI.sub("", raw).strip()
+        if not line or line.lower().startswith("available devices"):
+            continue
+        match = _DEVICE_LINE.match(line)
+        if not match:
+            continue
+        dev_id, desc = match.group(1), match.group(2).strip()
+        if any(dev_id.lower().startswith(p) for p in ("vulkan", "cuda", "rocm", "hip", "sycl", "metal")):
+            devices.append((dev_id, desc))
+    return devices
+
+
+def match_ggml_device(devices: list[tuple[str, str]], card_name: str, backend: str) -> str | None:
+    if not devices or not card_name:
+        return None
+    prefixes = {"vulkan": ("vulkan",), "rocm": ("rocm", "hip"), "cuda": ("cuda",)}.get(backend, ())
+    pool = [(d, desc) for d, desc in devices if not prefixes or d.lower().startswith(prefixes)]
+    if not pool:
+        return None
+    target = card_name.lower()
+    for dev_id, desc in pool:
+        if target in desc.lower() or desc.lower() in target:
+            return dev_id
+    tokens = [tok for tok in re.findall(r"[a-z0-9]+", target) if len(tok) >= 2 and tok not in ("nvidia", "geforce", "amd", "radeon", "graphics")]
+    if tokens:
+        scored = sorted(((sum(1 for tok in tokens if tok in desc.lower()), dev_id) for dev_id, desc in pool), key=lambda item: -item[0])
+        if scored and scored[0][0] > 0:
+            return scored[0][1]
+    return None
+
+
+def resolve_ggml_device(server_bin: Path, card: dict | None, backend: str) -> str | None:
+    if backend not in ("vulkan", "rocm") or not card or not card.get("name") or not server_bin.is_file():
+        return None
+    env = dict(os.environ)
+    if backend == "rocm" and sys.platform != "win32":
+        env.setdefault("HSA_OVERRIDE_GFX_VERSION", "10.3.0")
+    elif backend == "vulkan" and sys.platform == "win32":
+        env.setdefault("VK_LOADER_LAYERS_DISABLE", "~implicit~")
+    try:
+        result = subprocess.run([str(server_bin), "--list-devices"], capture_output=True, text=True, timeout=8, creationflags=NO_WINDOW, env=env)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return match_ggml_device(parse_ggml_devices((result.stdout or "") + "\n" + (result.stderr or "")), card["name"], backend)
+
+
+def _flatten_libs_next_to_server(server: Path, root: Path) -> None:
+    server_dir = server.parent
+    exts = (".dll",) if os.name == "nt" else (".so",)
+    for item in root.rglob("*"):
+        if not item.is_file() or item.parent == server_dir:
+            continue
+        if any(ext in item.name for ext in exts):
+            dest = server_dir / item.name
+            if not dest.exists():
+                shutil.copy2(item, dest)
+
+
+def install_llama_cpp(
+    config: Config,
+    backend: str = "vulkan",
+    progress: Callable[[str], None] | None = None,
+    on_bytes: Callable[[int, int], None] | None = None,
+    cancel_event: threading.Event | None = None,
+) -> Path:
+    existing = find_llama_server(config, backend=backend)
+    if existing is not None:
+        if progress:
+            progress(f"llama-server ({backend}) already present: {existing}")
+        return existing
+    if backend == "rocm":
+        raise RuntimeError("ROCm builds are not downloaded automatically. Set --llama-bin to your ROCm llama-server.")
+
+    assets = release_assets(backend, LLAMA_CPP_TAG)
+    bin_dir = config.resolved_bin_dir()
+    target_dir = backend_bin_dir(config, backend)
+    staging = target_dir.with_name(target_dir.name + ".partial")
+    exe = "llama-server.exe" if os.name == "nt" else "llama-server"
+
+    def unpack(asset_list: list[tuple[str, str]]) -> None:
+        shutil.rmtree(staging, ignore_errors=True)
+        for url, asset in asset_list:
+            archive = bin_dir / asset
+            expected = ENGINE_SHA256.get(asset)
+            if expected and archive.is_file() and file_sha256(archive, cancel_event=cancel_event) != expected:
+                archive.unlink()
+            if progress:
+                progress(f"=== Downloading llama.cpp {LLAMA_CPP_TAG} ({asset})")
+            download_file_resumable(
+                url, archive, progress=progress, on_bytes=on_bytes, cancel_event=cancel_event,
+                label=asset, expected_sha256=expected,
+            )
+            if progress:
+                progress(f"--- Extracting {asset} to {target_dir}")
+            extract_archive(archive, staging)
+            archive.unlink(missing_ok=True)
+
+    try:
+        try:
+            unpack(assets)
+        except DownloadCancelled:
+            raise
+        except Exception as exc:
+            if not (backend == "cuda" and os.name == "nt" and assets and assets[0][1] == LLAMA_CPP_WIN_CUDA_NVFP4_ASSET):
+                raise
+            if progress:
+                progress(f"WARNING: Custom NVFP4-KV CUDA 13.5 bundle unavailable ({exc}); falling back to stock {LLAMA_CPP_TAG} CUDA 13.5.")
+            unpack(release_assets(backend, LLAMA_CPP_TAG, prefer_nvfp4_kv=False))
+
+        found = [p for p in [staging / exe, *staging.rglob(exe)] if p.is_file()]
+        if not found:
+            raise RuntimeError("llama-server not found after archive extraction")
+        staged_server = found[0]
+        if backend == "cuda":
+            _flatten_libs_next_to_server(staged_server, staging)
+        if os.name != "nt":
+            staged_server.chmod(staged_server.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+        relative = staged_server.relative_to(staging)
+        kept = set_aside(target_dir)
+        if kept is not None and progress:
+            progress(f"--- Moved incomplete {target_dir.name} aside as {kept.name}")
+        os.replace(staging, target_dir)
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
+
+    server = target_dir / relative
+    if progress:
+        progress(f"llama-server ({backend}) ready: {server}")
+    return server
+
+
+def _common_env(config: Config, server_bin: Path, backend: str, gpu_index: int | None, second_gpu_index: int | None) -> dict[str, str]:
+    split = second_gpu_index is not None and gpu_index is not None
+    env = dict(os.environ)
+    if backend == "cuda":
+        env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
+        if gpu_index is not None:
+            env["CUDA_VISIBLE_DEVICES"] = f"{gpu_index},{second_gpu_index}" if split else str(gpu_index)
+        env.setdefault("GGML_CUDA_PDL", "1")
+        env.setdefault("GGML_CUDA_GRAPH_OPT", "1")
+        env.setdefault("GGML_CUDA_GRAPH_CHUNK_SIZE", "4096")
+        if sys.platform != "win32":
+            lib_dir = str(server_bin.parent)
+            env["LD_LIBRARY_PATH"] = f"{lib_dir}:{env['LD_LIBRARY_PATH']}" if env.get("LD_LIBRARY_PATH") else lib_dir
+    elif backend == "vulkan" and sys.platform == "win32":
+        env.setdefault("VK_LOADER_LAYERS_DISABLE", "~implicit~")
+    elif backend == "rocm" and sys.platform != "win32":
+        env.setdefault("HSA_OVERRIDE_GFX_VERSION", "10.3.0")
+    if config.extra_env.strip():
+        for pair in config.extra_env.strip().split():
+            if "=" in pair:
+                k, v = pair.split("=", 1)
+                if k:
+                    env[k] = v
+    return env
+
+
+def build_gemma_command(
+    config: Config,
+    server_bin: Path,
+    *,
+    target_path: Path,
+    model_id: str,
+    subagent_model_id: str,
+    context: int,
+    kv_k: str,
+    kv_v: str,
+    batch_size: int,
+    ubatch_size: int,
+    backend: str,
+    tuning: dict,
+    spec_type: str = "none",
+    drafter_path: Path | None = None,
+    draft_max: int = 4,
+    mmproj_path: Path | None = None,
+    gpu_index: int | None = None,
+    second_gpu_index: int | None = None,
+    device_id: str | None = None,
+) -> tuple[list[str], dict[str, str]]:
+    """Build tuned llama-server command line for Gemma 4 (or generic local GGUFs)."""
+    split = second_gpu_index is not None and gpu_index is not None
+    slots = max(1, min(4, int(config.slots)))
+    aliases = f"{model_id},{subagent_model_id}" if (config.main_first and slots > 1) else model_id
+
+    cmd: list[str] = [
+        str(server_bin),
+        "--model", str(target_path),
+        "--alias", aliases,
+        "--host", config.bind_host,
+        "--port", str(config.api_port),
+        "--ctx-size", str(context),
+        "--parallel", str(slots),
+    ]
+    if split:
+        cmd += ["--split-mode", "layer", "--main-gpu", "0", "--fit", "on", "--fit-target", str(SPLIT_FIT_TARGET_MIB)]
+    else:
+        cmd += ["--n-gpu-layers", "99", "--split-mode", "none", "--main-gpu", "0"]
+    if slots > 1:
+        cmd += ["--kv-unified"]
+    if config.api_key:
+        cmd += ["--api-key-file", str(config.key_file_path)]
+    if device_id and not split:
+        cmd += ["--device", device_id]
+
+    cmd += [
+        "--flash-attn", "on",
+        "--cache-type-k", kv_k,
+        "--cache-type-v", kv_v,
+        "--batch-size", str(batch_size),
+        "--ubatch-size", str(ubatch_size),
+        "--cache-ram", str(config.effective_cache_ram_mib),
+        "--ctx-checkpoints", str(config.ctx_checkpoints),
+        "--checkpoint-min-step", str(config.checkpoint_min_step),
+        "--jinja",
+    ]
+    if config.idle_unload_minutes > 0:
+        cmd += ["--sleep-idle-seconds", str(int(config.idle_unload_minutes) * 60)]
+
+    if tuning.get("chat_template_mode") == "canonical":
+        tmpl = canonical_template_path()
+        if tmpl.is_file():
+            cmd += ["--chat-template-file", str(tmpl)]
+
+    # Gemma 4 thinking is boolean on/off + optional budget; NEVER pass --reasoning-effort!
+    reasoning_flag = "off" if tuning.get("reasoning") == "off" else "on"
+    reasoning_budget = int(tuning.get("reasoning_budget", -1))
+    cmd += ["--reasoning", reasoning_flag]
+    if reasoning_flag != "off" and reasoning_budget >= 0:
+        cmd += ["--reasoning-budget", str(reasoning_budget)]
+
+    temp = float(tuning.get("temp", 1.0))
+    top_p = float(tuning.get("top_p", 0.95))
+    top_k = int(tuning.get("top_k", 64))
+    min_p = float(tuning.get("min_p", 0.05))
+    repeat_penalty = float(tuning.get("repeat_penalty", 1.0))
+    presence_penalty = float(tuning.get("presence_penalty", 0.0))
+    dry_multiplier = float(tuning.get("dry_multiplier", 0.0))
+
+    has_penalties = abs(repeat_penalty - 1.0) > 1e-4 or abs(presence_penalty) > 1e-4
+    has_dry = dry_multiplier > 1e-4
+    chain: list[str] = []
+    if has_penalties:
+        chain.append("penalties")
+    if has_dry:
+        chain.append("dry")
+    chain.extend(["top_k", "top_p"])
+    if min_p > 1e-5:
+        chain.append("min_p")
+    chain.append("temperature")
+
+    if not has_penalties and not has_dry:
+        cmd += ["--backend-sampling"]
+    cmd += [
+        "--samplers", ";".join(chain),
+        "--temp", f"{temp:g}",
+        "--top-p", f"{top_p:g}",
+        "--top-k", str(top_k),
+        "--min-p", f"{min_p:g}",
+        "--repeat-penalty", f"{repeat_penalty:g}",
+    ]
+    if abs(presence_penalty) > 1e-4:
+        cmd += ["--presence-penalty", f"{presence_penalty:g}"]
+    if has_dry:
+        cmd += ["--dry-multiplier", f"{dry_multiplier:g}"]
+    cmd += ["--metrics"]
+
+    if config.vision and mmproj_path is not None:
+        cmd += ["--mmproj", str(mmproj_path)]
+
+    if config.spec_enabled and spec_type and spec_type != "none":
+        cmd += ["--spec-type", spec_type]
+        if drafter_path is not None and "draft-" in spec_type:
+            cmd += ["--spec-draft-model", str(drafter_path), "--n-gpu-layers-draft", "99"]
+            if "dflash" in spec_type:
+                cmd += ["--spec-draft-type-k", "f16", "--spec-draft-type-v", "f16"]
+            cmd += [
+                "--spec-draft-n-max", str(draft_max),
+                "--spec-draft-n-min", "0",
+                "--spec-draft-sampling", config.draft_sampling,
+            ]
+        elif draft_max:
+            cmd += ["--spec-draft-n-max", str(draft_max)]
+
+    if config.extra_args.strip():
+        cmd += shlex.split(config.extra_args.strip(), posix=os.name != "nt")
+
+    return cmd, _common_env(config, server_bin, backend, gpu_index, second_gpu_index)
+
+
+def build_inkling_command(
+    config: Config,
+    server_bin: Path,
+    *,
+    target_path: Path,
+    model_id: str,
+    subagent_model_id: str,
+    context: int,
+    kv_k: str,
+    kv_v: str,
+    batch_size: int,
+    ubatch_size: int,
+    backend: str,
+    spec_type: str = "none",
+    drafter_path: Path | None = None,
+    draft_max: int = 7,
+    mmproj_path: Path | None = None,
+    gpu_index: int | None = None,
+    device_id: str | None = None,
+) -> tuple[list[str], dict[str, str]]:
+    """Build tuned llama-server command line for Inkling 2 Mini (CUDA 13.5 / Vulkan / ROCm)."""
+    slots = max(1, min(4, int(config.slots)))
+    aliases = f"{model_id},{subagent_model_id}" if (config.main_first and slots > 1) else model_id
+
+    cmd: list[str] = [
+        str(server_bin),
+        "--model", str(target_path),
+        "--alias", aliases,
+        "--host", config.bind_host,
+        "--port", str(config.api_port),
+        "--ctx-size", str(context),
+        "--parallel", str(slots),
+        "--n-gpu-layers", "99",
+        "--split-mode", "none",
+        "--main-gpu", "0",
+    ]
+    if slots > 1:
+        cmd += ["--kv-unified"]
+    if config.api_key:
+        cmd += ["--api-key-file", str(config.key_file_path)]
+    if device_id:
+        cmd += ["--device", device_id]
+
+    cmd += [
+        "--flash-attn", "on",
+        "--cache-type-k", kv_k,
+        "--cache-type-v", kv_v,
+        "--batch-size", str(batch_size),
+        "--ubatch-size", str(ubatch_size),
+        "--cache-ram", str(config.effective_cache_ram_mib),
+        "--ctx-checkpoints", str(config.ctx_checkpoints),
+        "--checkpoint-min-step", str(config.checkpoint_min_step),
+        "--jinja",
+        "--reasoning", "on",
+        "--reasoning-effort", config.reasoning_effort,
+        "--backend-sampling",
+        "--samplers", "top_k;top_p;temperature",
+        "--temp", "1.0",
+        "--top-p", "0.95",
+        "--top-k", "64",
+        "--min-p", "0.0",
+        "--repeat-penalty", "1.0",
+        "--metrics",
+    ]
+    if config.idle_unload_minutes > 0:
+        cmd += ["--sleep-idle-seconds", str(int(config.idle_unload_minutes) * 60)]
+
+    if config.vision and mmproj_path is not None:
+        cmd += ["--mmproj", str(mmproj_path)]
+
+    if config.spec_enabled and spec_type and spec_type != "none":
+        cmd += ["--spec-type", spec_type]
+        if drafter_path is not None and "draft-" in spec_type:
+            # DFlash2 draft KV stays F16 (+26.8% acceptance vs quantized draft KV, tiny ~14-27 MiB cost)
+            dk, dv = ("f16", "f16") if "dflash" in spec_type.lower() else (kv_k, kv_v)
+            cmd += [
+                "--spec-draft-model", str(drafter_path),
+                "--n-gpu-layers-draft", "99",
+                "--spec-draft-type-k", dk,
+                "--spec-draft-type-v", dv,
+                "--spec-draft-n-max", str(draft_max),
+                "--spec-draft-n-min", "0",
+                "--spec-draft-sampling", config.draft_sampling,
+            ]
+        elif draft_max:
+            cmd += ["--spec-draft-n-max", str(draft_max)]
+
+    if config.extra_args.strip():
+        cmd += shlex.split(config.extra_args.strip(), posix=os.name != "nt")
+
+    return cmd, _common_env(config, server_bin, backend, gpu_index, None)

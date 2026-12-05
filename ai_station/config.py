@@ -1,0 +1,681 @@
+"""Unified configuration, paths, sibling-station discovery, and tuning defaults for AI Station."""
+
+from __future__ import annotations
+
+import ipaddress
+import json
+import os
+import re
+import shutil
+import string
+import sys
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from . import installer
+from .gguf_meta import LocalLibrary, scan_local_library
+
+APP_TITLE = "AI Station"
+CONFIG_NAME = "ai-station.json"
+DEFAULT_API_PORT = 8003
+DEFAULT_STATION_PORT = 8013
+OUTPUT_LIMIT = 32768
+MAX_SLOTS = 8
+MAX_LLAMA_SLOTS = 4
+MAX_DRAFT_TOKENS = 16
+MAX_RAM_CACHE_GIB = 128
+MAX_IDLE_UNLOAD_MINUTES = 1440
+MIN_FIT_CONTEXT = 8192
+NATIVE_MAX_CONTEXT = 1_048_576
+MIN_SUBAGENT_CONTEXT = 32768
+MAX_SUBAGENT_CONTEXT = 262_144
+
+AGENT_IDS: tuple[str, ...] = ("t3code", "opencode", "pi", "deepseek", "copilot")
+LOCAL_HOST = "127.0.0.1"
+ANY_HOST = "0.0.0.0"
+KEY_FILE = "api-key"
+API_KEY_PATTERN = re.compile(r"[A-Za-z0-9._~+/=-]{8,128}")
+
+VALID_BACKENDS: tuple[str, ...] = ("auto", "cuda", "vulkan", "rocm")
+VALID_REASONING_EFFORTS: tuple[str, ...] = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
+QWEN4_PROFILES: tuple[str, ...] = ("coding", "coding-ram", "coding-agents", "throughput")
+BASALT_MEMORY_MODES: tuple[str, ...] = ("auto", "ram", "ssd")
+BASALT_LOOP_MODES: tuple[str, ...] = ("off", "t2", "t3", "t3_cd")
+Q27_SPEC_MODES: tuple[str, ...] = ("dspine", "dflash2", "none")
+Q27_KV_TYPES: tuple[str, ...] = ("nvfp4", "fp8")
+DRAFT_SAMPLING_MODES: tuple[str, ...] = ("probabilistic", "greedy")
+REASONING_MODES: tuple[str, ...] = ("auto", "on", "off")
+TEMPLATE_MODES: tuple[str, ...] = ("embedded", "canonical")
+GEMMA_SPEC_MODES: tuple[str, ...] = ("auto", "draft-mtp", "ngram-mod,draft-mtp", "draft-dflash", "ngram-mod", "none")
+
+KV_CACHE_CHOICES: tuple[str, ...] = (
+    "auto",
+    "nvfp4/nvfp4",
+    "f8_e4m3/nvfp4",
+    "q8_0/nvfp4",
+    "f8_e4m3/f8_e4m3",
+    "q8_0/q4_0",
+    "q4_0/q4_0",
+    "iq4_nl/iq4_nl",
+    "q8_0/q8_0",
+    "f16/f16",
+)
+
+KV_BYTES_PER_ELEMENT: dict[str, float] = {
+    "f16": 2.0,
+    "bf16": 2.0,
+    "q8_0": 34.0 / 32.0,
+    "f8_e4m3": 1.0,
+    "q5_1": 24.0 / 32.0,
+    "q5_0": 22.0 / 32.0,
+    "q4_1": 20.0 / 32.0,
+    "q4_0": 18.0 / 32.0,
+    "iq4_nl": 18.0 / 32.0,
+    "nvfp4": 36.0 / 64.0,
+}
+
+GEMMA_TUNING_PROFILES: dict[str, dict] = {
+    "auto": {
+        "label": "Auto (per model)",
+        "short": "Auto",
+        "description": "Applies each Gemma 4 model's optimal profile (Creative for prose fine-tunes, Coding for official instruct).",
+    },
+    "gemma4-balanced": {
+        "label": "Google defaults",
+        "short": "Official",
+        "description": "Google's recommended sampling: T=1.0, top_p=0.95, top_k=64, GPU sampling, thinking on.",
+        "temp": 1.0, "top_p": 0.95, "top_k": 64, "min_p": 0.0,
+        "repeat_penalty": 1.0, "presence_penalty": 0.0, "dry_multiplier": 0.0,
+        "reasoning": "on", "reasoning_budget": -1, "chat_template_mode": "embedded",
+    },
+    "gemma4-coding": {
+        "label": "Coding & agents",
+        "short": "Coding",
+        "description": "Tuned for coding agents: T=1.0, top_p=0.95, top_k=64, min_p=0.01, thinking on, canonical 2026-07-09 tool fix.",
+        "temp": 1.0, "top_p": 0.95, "top_k": 64, "min_p": 0.01,
+        "repeat_penalty": 1.0, "presence_penalty": 0.0, "dry_multiplier": 0.0,
+        "reasoning": "on", "reasoning_budget": -1, "chat_template_mode": "canonical",
+    },
+    "gemma4-creative": {
+        "label": "Creative & prose",
+        "short": "Creative",
+        "description": "Sweet spot for Artemis v1.2, Sprinkle Vanilla & prose fine-tunes: T=1.0, top_p=0.95, top_k=64, min_p=0.05.",
+        "temp": 1.0, "top_p": 0.95, "top_k": 64, "min_p": 0.05,
+        "repeat_penalty": 1.0, "presence_penalty": 0.0, "dry_multiplier": 0.0,
+        "reasoning": "on", "reasoning_budget": -1, "chat_template_mode": "embedded",
+    },
+    "gemma4-fast": {
+        "label": "Direct answers (thinking off)",
+        "short": "Direct",
+        "description": "Lowest latency direct answers without thinking channel (T=0.8, top_p=0.95, top_k=64, min_p=0.05).",
+        "temp": 0.8, "top_p": 0.95, "top_k": 64, "min_p": 0.05,
+        "repeat_penalty": 1.0, "presence_penalty": 0.0, "dry_multiplier": 0.0,
+        "reasoning": "off", "reasoning_budget": 0, "chat_template_mode": "embedded",
+    },
+    "custom": {
+        "label": "Custom",
+        "short": "Custom",
+        "description": "Uses the manual sampling sliders and thinking budget configured below.",
+    },
+}
+VALID_TUNING_PROFILES: tuple[str, ...] = tuple(GEMMA_TUNING_PROFILES.keys())
+
+_BLACKWELL_RE = re.compile(r"rtx\s*50\d\d|rtx\s*pro\s*[456]000\s*blackwell|blackwell|\bb[12]00\b|\bgb200\b", re.I)
+
+
+def is_blackwell(card: dict | None) -> bool:
+    if not card or not card.get("name"):
+        return False
+    return bool(_BLACKWELL_RE.search(card["name"]))
+
+
+def is_local_drive(root: str) -> bool:
+    if os.name != "nt":
+        return True
+    try:
+        import ctypes
+        return ctypes.windll.kernel32.GetDriveTypeW(root) == 3
+    except Exception:
+        return True
+
+
+def app_dir() -> Path:
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent.parent
+
+
+def data_dir() -> Path:
+    if os.name == "nt":
+        base = os.environ.get("LOCALAPPDATA") or str(Path.home())
+        path = Path(base) / "AIStation"
+    else:
+        base = os.environ.get("XDG_DATA_HOME") or str(Path.home() / ".local" / "share")
+        path = Path(base) / "ai-station"
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def config_dir() -> Path:
+    if os.name == "nt":
+        return data_dir()
+    base = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
+    path = Path(base) / "ai-station"
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def resource_path(name: str) -> Path:
+    bundle = getattr(sys, "_MEIPASS", None)
+    if bundle:
+        return Path(bundle) / "ai_station" / name
+    return Path(__file__).resolve().parent / name
+
+
+def canonical_template_path() -> Path:
+    return resource_path("templates/gemma4-canonical-2026-07-09.jinja")
+
+
+def suggest_storage_dir() -> str:
+    """Default root folder for downloaded engines & models: largest local Windows drive or XDG data dir."""
+    if not installer.is_packaged():
+        return str(app_dir())
+    if os.name != "nt":
+        return str(data_dir())
+    best, free = "C", -1
+    for letter in string.ascii_uppercase[2:]:
+        root = f"{letter}:\\"
+        if not is_local_drive(root):
+            continue
+        try:
+            usage = shutil.disk_usage(root)
+        except OSError:
+            continue
+        if usage.free > free:
+            best, free = letter, usage.free
+    return f"{best}:\\AIStation"
+
+
+def _read_json_quiet(path: Path) -> dict:
+    try:
+        if path.is_file():
+            data = json.loads(path.read_text(encoding="utf-8-sig"))
+            return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        pass
+    return {}
+
+
+def discover_sibling_assets() -> dict[str, list[Path]]:
+    """Read-only discovery of sibling QwenStation / GemmaStation / InklingStation folders for zero-copy reuse."""
+    qwen_prefixes: list[Path] = []
+    llama_bin_roots: list[Path] = []
+    model_dirs: list[Path] = []
+
+    def add(bucket: list[Path], candidate: Path | str | None) -> None:
+        if not candidate:
+            return
+        p = Path(candidate)
+        try:
+            if not p.is_dir():
+                return
+            rp = p.resolve()
+        except OSError:
+            return
+        if str(rp).lower() not in {str(x).lower() for x in bucket}:
+            bucket.append(rp)
+
+    if os.name == "nt":
+        local_app = Path(os.environ.get("LOCALAPPDATA") or str(Path.home()))
+        q_cfg = _read_json_quiet(local_app / "QwenStation-q27" / "qwen-station.json")
+        g_cfg = _read_json_quiet(local_app / "GemmaStation" / "gemma-station.json")
+        i_cfg = _read_json_quiet(local_app / "InklingStation" / "inkling-station.json")
+
+        for key in ("prefix", "engine_location"):
+            add(qwen_prefixes, q_cfg.get(key))
+        add(qwen_prefixes, local_app / "QwenStation-q27")
+        add(model_dirs, q_cfg.get("model_base"))
+        if q_cfg.get("prefix"):
+            add(model_dirs, Path(q_cfg["prefix"]) / "models")
+
+        add(model_dirs, g_cfg.get("models_dir"))
+        for sd in g_cfg.get("scan_dirs") or []:
+            add(model_dirs, sd)
+        add(model_dirs, i_cfg.get("models_dir"))
+
+        add(llama_bin_roots, local_app / "GemmaStation" / "bin")
+        add(llama_bin_roots, local_app / "InklingStation" / "bin")
+
+        for letter in string.ascii_uppercase[2:]:
+            root = f"{letter}:\\"
+            if not is_local_drive(root):
+                continue
+            for sub in ("AI\\QwenStation", "QwenStation-q27", "QwenStation"):
+                add(qwen_prefixes, Path(root + sub))
+                add(model_dirs, Path(root + sub) / "models")
+            for sub in ("GemmaStation\\models", "InklingStation\\models", "AI\\llm", "AI\\models", "LLM", "models"):
+                add(model_dirs, Path(root + sub))
+            for sub in ("dev\\GemmaStation\\bin", "dev\\InklingStation\\bin"):
+                add(llama_bin_roots, Path(root + sub))
+            add(model_dirs, Path(root + "AI\\llm\\Qwen3.8-vLLM"))
+
+        home = Path(os.environ.get("USERPROFILE") or str(Path.home()))
+        add(model_dirs, local_app / "llama.cpp")
+    else:
+        home = Path.home()
+        xdg_cfg = Path(os.environ.get("XDG_CONFIG_HOME") or str(home / ".config"))
+        xdg_data = Path(os.environ.get("XDG_DATA_HOME") or str(home / ".local" / "share"))
+        q_cfg = _read_json_quiet(xdg_cfg / "qwen-station-q27" / "qwen-station.json")
+        g_cfg = _read_json_quiet(xdg_data / "gemma-station" / "gemma-station.json")
+        i_cfg = _read_json_quiet(xdg_data / "inkling-station" / "inkling-station.json")
+
+        for key in ("prefix", "engine_location"):
+            add(qwen_prefixes, q_cfg.get(key))
+        add(qwen_prefixes, xdg_data / "qwen-station-q27")
+        add(qwen_prefixes, xdg_data / "qwen-station")
+        add(qwen_prefixes, Path("/opt/qwen-station"))
+        add(model_dirs, q_cfg.get("model_base"))
+        add(model_dirs, g_cfg.get("models_dir"))
+        for sd in g_cfg.get("scan_dirs") or []:
+            add(model_dirs, sd)
+        add(model_dirs, i_cfg.get("models_dir"))
+        add(llama_bin_roots, xdg_data / "gemma-station" / "bin")
+        add(llama_bin_roots, xdg_data / "inkling-station" / "bin")
+        for p in (home / "models", home / "AI" / "llm", home / ".cache" / "llama.cpp"):
+            add(model_dirs, p)
+
+    for p in (home / ".lmstudio" / "models", home / ".cache" / "lm-studio" / "models", home / ".cache" / "huggingface" / "hub"):
+        add(model_dirs, p)
+
+    return {
+        "qwen_prefixes": qwen_prefixes,
+        "llama_bin_roots": llama_bin_roots,
+        "model_dirs": model_dirs,
+    }
+
+
+def default_scan_dirs() -> list[str]:
+    return [str(p) for p in discover_sibling_assets()["model_dirs"]]
+
+
+def resolve_backend(requested: str, card: dict | None) -> str:
+    if requested != "auto":
+        return requested
+    if card:
+        name = (card.get("name") or "").lower()
+        source = (card.get("source") or "").lower()
+        if "nvidia" in name or "geforce" in name or "rtx" in name or "quadro" in name or source == "nvidia-smi":
+            return "cuda"
+    return "vulkan"
+
+
+@dataclass
+class Config:
+    # Active model selection (empty = auto-select hardware-ideal default at startup)
+    model: str = ""
+    model_explicit: bool = False
+    backend: str = "auto"
+    gpu_match: str = ""
+
+    # API & network
+    api_host: str = LOCAL_HOST
+    api_key: str = ""
+    api_port: int = DEFAULT_API_PORT
+    station_port: int = DEFAULT_STATION_PORT
+    lan: bool = False
+
+    # App behavior & coding agents (opt-in!)
+    autostart: bool = True
+    close_action: str = "stop"
+    open_window: bool = True
+    check_updates: bool = True
+    register_clients: bool = True
+    agents: list[str] = field(default_factory=list)
+
+    # Shared inference controls
+    context_size: int = 0
+    kv_cache: str = "auto"
+    slots: int = 1
+    main_first: bool = False
+    subagent_context: int = 0
+    vision: bool = False
+    fit_context: bool = True
+    spec_enabled: bool = True
+    ram_cache_gib: int = 8
+    ctx_checkpoints: int = 16
+    checkpoint_min_step: int = 8192
+    idle_unload_minutes: int = 0
+    second_gpu: bool = False
+
+    # Qwen4 / Basalt options
+    qwen4_profile: str = "coding"
+    basalt_memory: str = "auto"
+    basalt_loop: str = "off"
+
+    # Qwen3.8 (q27) options
+    q27_spec: str = "dspine"
+    q27_kv: str = "nvfp4"
+
+    # Gemma 4 tuning options
+    tuning_profile: str = "auto"
+    reasoning_mode: str = "auto"
+    reasoning_budget: int = -1
+    chat_template_mode: str = "embedded"
+    temp: float = 1.0
+    top_p: float = 0.95
+    top_k: int = 64
+    min_p: float = 0.05
+    repeat_penalty: float = 1.0
+    presence_penalty: float = 0.0
+    dry_multiplier: float = 0.0
+    gemma_spec_mode: str = "auto"
+    drafter_override: str = ""
+
+    # Inkling 2 Mini options
+    reasoning_effort: str = "medium"
+    draft_tokens: int = 0
+    draft_sampling: str = "probabilistic"
+
+    # Storage, local GGUFs & overrides
+    storage_dir: str = ""
+    models_dir: str = ""
+    llama_server_bin: str = ""
+    scan_dirs: list[str] = field(default_factory=default_scan_dirs)
+    custom_models: list[str] = field(default_factory=list)
+    extra_args: str = ""
+    extra_env: str = ""
+    mock: bool = False
+    config_path: str = ""
+    extra: dict = field(default_factory=dict)
+
+    @property
+    def bind_host(self) -> str:
+        if self.api_host and self.api_host != LOCAL_HOST:
+            return self.api_host
+        return ANY_HOST if self.lan else LOCAL_HOST
+
+    @property
+    def shared(self) -> bool:
+        return self.bind_host != LOCAL_HOST
+
+    @property
+    def local_host(self) -> str:
+        host = self.bind_host
+        return host if not self.mock and host != ANY_HOST else LOCAL_HOST
+
+    @property
+    def api_base_url(self) -> str:
+        return f"http://{self.local_host}:{self.api_port}/v1"
+
+    @property
+    def effective_cache_ram_mib(self) -> int:
+        return max(0, int(self.ram_cache_gib)) * 1024
+
+    @property
+    def key_file_path(self) -> Path:
+        return data_dir() / KEY_FILE
+
+    def resolved_work_dir(self) -> Path:
+        if self.storage_dir:
+            return Path(self.storage_dir)
+        if installer.is_packaged():
+            return data_dir()
+        return app_dir()
+
+    def resolved_models_dir(self) -> Path:
+        if self.models_dir:
+            return Path(self.models_dir)
+        return self.resolved_work_dir() / "models"
+
+    def resolved_bin_dir(self) -> Path:
+        return self.resolved_work_dir() / "bin"
+
+    def resolved_engine_dir(self) -> Path:
+        return self.resolved_work_dir() / "engine"
+
+    def all_scan_dirs(self) -> list[Path]:
+        dirs: list[Path] = []
+        seen: set[str] = set()
+        for raw in [str(self.resolved_models_dir()), *self.scan_dirs]:
+            if not raw:
+                continue
+            p = Path(raw)
+            key = str(p).lower()
+            if key not in seen:
+                seen.add(key)
+                dirs.append(p)
+        return dirs
+
+    def scan_library(self) -> LocalLibrary:
+        return scan_local_library(self.all_scan_dirs(), extra_files=self.custom_models)
+
+    def resolve_gemma_tuning(self, default_profile: str = "gemma4-balanced", local_meta: dict | None = None) -> dict:
+        prof_id = self.tuning_profile
+        if prof_id == "auto":
+            if local_meta:
+                low = (local_meta.get("filename", "") + " " + local_meta.get("name", "")).lower()
+                if any(k in low for k in ("artemis", "sprinkle", "spectre", "garnet", "scotoma", "unslop", "heretic")):
+                    prof_id = "gemma4-creative"
+                else:
+                    prof_id = default_profile or "gemma4-balanced"
+            else:
+                prof_id = default_profile or "gemma4-balanced"
+        if prof_id == "custom" or prof_id not in GEMMA_TUNING_PROFILES or "temp" not in GEMMA_TUNING_PROFILES[prof_id]:
+            return {
+                "profile": "custom",
+                "profile_label": GEMMA_TUNING_PROFILES["custom"]["label"],
+                "temp": float(self.temp),
+                "top_p": float(self.top_p),
+                "top_k": int(self.top_k),
+                "min_p": float(self.min_p),
+                "repeat_penalty": float(self.repeat_penalty),
+                "presence_penalty": float(self.presence_penalty),
+                "dry_multiplier": float(self.dry_multiplier),
+                "reasoning": "on" if self.reasoning_mode == "auto" else self.reasoning_mode,
+                "reasoning_budget": int(self.reasoning_budget),
+                "chat_template_mode": self.chat_template_mode,
+            }
+        p = GEMMA_TUNING_PROFILES[prof_id]
+        return {
+            "profile": prof_id,
+            "profile_label": p["label"],
+            "temp": float(p["temp"]),
+            "top_p": float(p["top_p"]),
+            "top_k": int(p["top_k"]),
+            "min_p": float(p["min_p"]),
+            "repeat_penalty": float(p["repeat_penalty"]),
+            "presence_penalty": float(p["presence_penalty"]),
+            "dry_multiplier": float(p["dry_multiplier"]),
+            "reasoning": p["reasoning"] if self.reasoning_mode == "auto" else self.reasoning_mode,
+            "reasoning_budget": int(self.reasoning_budget) if self.reasoning_budget != -1 else int(p["reasoning_budget"]),
+            "chat_template_mode": (
+                self.chat_template_mode
+                if self.chat_template_mode == "canonical"
+                else p.get("chat_template_mode", "embedded")
+            ),
+        }
+
+    def validate(self) -> None:
+        if self.backend not in VALID_BACKENDS:
+            raise ValueError(f"backend must be one of {VALID_BACKENDS}")
+        if self.close_action not in ("stop", "keep"):
+            raise ValueError("close_action must be 'stop' or 'keep'")
+        if self.kv_cache not in KV_CACHE_CHOICES:
+            raise ValueError(f"kv_cache must be one of {KV_CACHE_CHOICES}")
+        if self.qwen4_profile not in QWEN4_PROFILES:
+            raise ValueError(f"qwen4_profile must be one of {QWEN4_PROFILES}")
+        if self.basalt_memory not in BASALT_MEMORY_MODES:
+            raise ValueError(f"basalt_memory must be one of {BASALT_MEMORY_MODES}")
+        if self.basalt_loop not in BASALT_LOOP_MODES:
+            raise ValueError(f"basalt_loop must be one of {BASALT_LOOP_MODES}")
+        if self.q27_spec not in Q27_SPEC_MODES:
+            raise ValueError(f"q27_spec must be one of {Q27_SPEC_MODES}")
+        if self.q27_kv not in Q27_KV_TYPES:
+            raise ValueError(f"q27_kv must be one of {Q27_KV_TYPES}")
+        if self.tuning_profile not in VALID_TUNING_PROFILES:
+            raise ValueError(f"tuning_profile must be one of {VALID_TUNING_PROFILES}")
+        if self.reasoning_mode not in REASONING_MODES:
+            raise ValueError(f"reasoning_mode must be one of {REASONING_MODES}")
+        if self.chat_template_mode not in TEMPLATE_MODES:
+            raise ValueError(f"chat_template_mode must be one of {TEMPLATE_MODES}")
+        if self.gemma_spec_mode not in GEMMA_SPEC_MODES:
+            raise ValueError(f"gemma_spec_mode must be one of {GEMMA_SPEC_MODES}")
+        if self.reasoning_effort not in VALID_REASONING_EFFORTS:
+            raise ValueError(f"reasoning_effort must be one of {VALID_REASONING_EFFORTS}")
+        if self.draft_sampling not in DRAFT_SAMPLING_MODES:
+            raise ValueError(f"draft_sampling must be one of {DRAFT_SAMPLING_MODES}")
+        if self.context_size != 0 and not (MIN_FIT_CONTEXT <= self.context_size <= NATIVE_MAX_CONTEXT):
+            raise ValueError(f"context_size must be 0 or between {MIN_FIT_CONTEXT} and {NATIVE_MAX_CONTEXT}")
+        if not 1 <= self.slots <= MAX_SLOTS:
+            raise ValueError(f"slots must be between 1 and {MAX_SLOTS}")
+        if self.subagent_context != 0 and not (MIN_SUBAGENT_CONTEXT <= self.subagent_context <= MAX_SUBAGENT_CONTEXT):
+            raise ValueError(f"subagent_context must be 0 or between {MIN_SUBAGENT_CONTEXT} and {MAX_SUBAGENT_CONTEXT}")
+        if not 0 <= self.draft_tokens <= MAX_DRAFT_TOKENS:
+            raise ValueError(f"draft_tokens must be between 0 and {MAX_DRAFT_TOKENS}")
+        if not 0 <= self.ram_cache_gib <= MAX_RAM_CACHE_GIB:
+            raise ValueError(f"ram_cache_gib must be between 0 and {MAX_RAM_CACHE_GIB}")
+        if not 0 <= self.idle_unload_minutes <= MAX_IDLE_UNLOAD_MINUTES:
+            raise ValueError(f"idle_unload_minutes must be between 0 and {MAX_IDLE_UNLOAD_MINUTES}")
+        if not -1 <= self.reasoning_budget <= 131_072:
+            raise ValueError("reasoning_budget must be -1, 0, or up to 131,072")
+        if not 0.0 <= float(self.temp) <= 2.5:
+            raise ValueError("temp must be between 0.0 and 2.5")
+        if not 0.05 <= float(self.top_p) <= 1.0:
+            raise ValueError("top_p must be between 0.05 and 1.0")
+        if not 0 <= int(self.top_k) <= 500:
+            raise ValueError("top_k must be between 0 and 500")
+        if not 0.0 <= float(self.min_p) <= 0.5:
+            raise ValueError("min_p must be between 0.0 and 0.5")
+        if not 0.8 <= float(self.repeat_penalty) <= 2.0:
+            raise ValueError("repeat_penalty must be between 0.8 and 2.0")
+        if not -2.0 <= float(self.presence_penalty) <= 2.0:
+            raise ValueError("presence_penalty must be between -2.0 and 2.0")
+        if not 0.0 <= float(self.dry_multiplier) <= 3.0:
+            raise ValueError("dry_multiplier must be between 0.0 and 3.0")
+        try:
+            ipaddress.IPv4Address(self.api_host or LOCAL_HOST)
+        except ValueError as exc:
+            raise ValueError(f"Invalid api_host: {self.api_host}") from exc
+        if self.api_key and not API_KEY_PATTERN.fullmatch(self.api_key):
+            raise ValueError("Invalid api_key format")
+        if any(a not in AGENT_IDS for a in self.agents):
+            raise ValueError(f"agents must be a subset of {AGENT_IDS}")
+        if not isinstance(self.api_port, int) or isinstance(self.api_port, bool) or not 1 <= self.api_port <= 65535:
+            raise ValueError("api_port must be between 1 and 65535")
+        if not isinstance(self.station_port, int) or isinstance(self.station_port, bool) or not 0 <= self.station_port <= 65535:
+            raise ValueError("station_port must be between 0 and 65535")
+
+
+_FILE_KEYS: dict[str, type | tuple[type, ...]] = {
+    "model": str,
+    "backend": str,
+    "gpu_match": str,
+    "api_host": str,
+    "api_key": str,
+    "api_port": int,
+    "station_port": int,
+    "lan": bool,
+    "autostart": bool,
+    "close_action": str,
+    "open_window": bool,
+    "check_updates": bool,
+    "register_clients": bool,
+    "agents": list,
+    "context_size": int,
+    "kv_cache": str,
+    "slots": int,
+    "main_first": bool,
+    "subagent_context": int,
+    "vision": bool,
+    "fit_context": bool,
+    "spec_enabled": bool,
+    "ram_cache_gib": int,
+    "ctx_checkpoints": int,
+    "checkpoint_min_step": int,
+    "idle_unload_minutes": int,
+    "second_gpu": bool,
+    "qwen4_profile": str,
+    "basalt_memory": str,
+    "basalt_loop": str,
+    "q27_spec": str,
+    "q27_kv": str,
+    "tuning_profile": str,
+    "reasoning_mode": str,
+    "reasoning_budget": int,
+    "chat_template_mode": str,
+    "temp": (int, float),
+    "top_p": (int, float),
+    "top_k": int,
+    "min_p": (int, float),
+    "repeat_penalty": (int, float),
+    "presence_penalty": (int, float),
+    "dry_multiplier": (int, float),
+    "gemma_spec_mode": str,
+    "drafter_override": str,
+    "reasoning_effort": str,
+    "draft_tokens": int,
+    "draft_sampling": str,
+    "storage_dir": str,
+    "models_dir": str,
+    "llama_server_bin": str,
+    "scan_dirs": list,
+    "custom_models": list,
+    "extra_args": str,
+    "extra_env": str,
+}
+
+
+def settings_path() -> Path:
+    return config_dir() / CONFIG_NAME
+
+
+def save_settings(values: dict, path: Path | None = None) -> Path:
+    path = path or settings_path()
+    current: dict = {}
+    if path.is_file():
+        with path.open("r", encoding="utf-8-sig") as handle:
+            loaded = json.load(handle)
+        if isinstance(loaded, dict):
+            current = loaded
+    current.update(values)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(current, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return path
+
+
+def load_config(explicit_path: str | None = None, overrides: dict | None = None) -> Config:
+    config = Config()
+    path = Path(explicit_path) if explicit_path else app_dir() / CONFIG_NAME
+    if not explicit_path and not path.is_file():
+        path = settings_path()
+    file_values: dict = {}
+    if path.is_file():
+        with path.open("r", encoding="utf-8-sig") as handle:
+            loaded = json.load(handle)
+        if not isinstance(loaded, dict):
+            raise ValueError(f"{path}: configuration must be a JSON object")
+        file_values = loaded
+        config.config_path = str(path)
+    elif explicit_path:
+        raise FileNotFoundError(explicit_path)
+    for key, kind in _FILE_KEYS.items():
+        if key not in file_values:
+            continue
+        value = file_values[key]
+        is_float_field = isinstance(kind, tuple)
+        if isinstance(value, bool) and (kind is int or is_float_field):
+            raise ValueError(f"{path}: '{key}' has the wrong type")
+        if not isinstance(value, kind):
+            raise ValueError(f"{path}: '{key}' has the wrong type")
+        setattr(config, key, float(value) if is_float_field else value)
+    if "api_host" not in file_values and file_values.get("lan"):
+        config.api_host = ANY_HOST
+    if file_values.get("model"):
+        config.model_explicit = True
+    for key, value in (overrides or {}).items():
+        if value is not None:
+            setattr(config, key, value)
+            if key == "model" and value:
+                config.model_explicit = True
+    config.validate()
+    return config

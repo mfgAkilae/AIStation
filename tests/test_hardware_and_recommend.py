@@ -1,0 +1,98 @@
+"""Tests for GPU discovery, host RAM detection, and hardware-ideal default recommendations."""
+
+from __future__ import annotations
+
+import unittest
+from pathlib import Path
+import tempfile
+
+from ai_station import hardware
+
+
+class HardwareRecommendTests(unittest.TestCase):
+    def test_rtx_5090_high_ram_picks_qwen4_basalt(self) -> None:
+        card = {"index": 0, "name": "NVIDIA GeForce RTX 5090", "vendor": "nvidia", "mem_total": 32607.0, "mem_free": 30200.0}
+        rec = hardware.recommend_for_hardware(card, host_ram_gib=128.0, avail_ram_gib=96.0)
+        self.assertEqual(rec["model_id"], "qwen4-basalt")
+        self.assertEqual(rec["family_picks"]["qwen4"], "qwen4-basalt")
+        self.assertEqual(rec["family_picks"]["qwen38"], "qwen38-gittensor")
+        self.assertEqual(rec["family_picks"]["gemma4"], "gemma4-31b-q4xl-32g")
+        self.assertEqual(rec["family_picks"]["inkling"], "nvfp4-dflash2-32g")
+
+    def test_rtx_5090_low_ram_picks_qwen38_gittensor(self) -> None:
+        card = {"index": 0, "name": "NVIDIA GeForce RTX 5090", "vendor": "nvidia", "mem_total": 32607.0, "mem_free": 30200.0}
+        rec = hardware.recommend_for_hardware(card, host_ram_gib=24.0, avail_ram_gib=18.0)
+        self.assertEqual(rec["model_id"], "qwen38-gittensor")
+
+    def test_32gb_non_blackwell_picks_gemma4_31b(self) -> None:
+        card = {"index": 0, "name": "NVIDIA RTX 6000 Ada Generation", "vendor": "nvidia", "mem_total": 32768.0, "mem_free": 31000.0}
+        rec = hardware.recommend_for_hardware(card, host_ram_gib=64.0)
+        self.assertEqual(rec["model_id"], "gemma4-31b-q4xl-32g")
+        self.assertEqual(rec["family_picks"]["qwen4"], "qwen4-q4")
+        self.assertIsNone(rec["family_picks"]["qwen38"])
+        self.assertEqual(rec["family_picks"]["inkling"], "q4xl-dflash2-32g")
+
+    def test_24gb_gpu_picks_gemma4_26b_moe(self) -> None:
+        for name, vendor in (("NVIDIA GeForce RTX 4090", "nvidia"), ("AMD Radeon RX 7900 XTX", "amd")):
+            card = {"index": 0, "name": name, "vendor": vendor, "mem_total": 24576.0, "mem_free": 23000.0}
+            rec = hardware.recommend_for_hardware(card, host_ram_gib=64.0)
+            self.assertEqual(rec["model_id"], "gemma4-26b-a4b-q4xl-24g")
+            self.assertEqual(rec["family_picks"]["inkling"], "iq4xs-dflash2-24g")
+
+    def test_16gb_gpu_picks_inkling_iq3(self) -> None:
+        card = {"index": 0, "name": "AMD Radeon RX 6800 XT", "vendor": "amd", "mem_total": 16368.0, "mem_free": 15200.0}
+        rec = hardware.recommend_for_hardware(card, host_ram_gib=32.0)
+        self.assertEqual(rec["model_id"], "iq3-dflash2")
+        self.assertEqual(rec["family_picks"]["gemma4"], "gemma4-12b-q8-16g")
+
+    def test_12gb_gpu_picks_gemma4_12b(self) -> None:
+        card = {"index": 1, "name": "NVIDIA GeForce RTX 3080 Ti", "vendor": "nvidia", "mem_total": 12288.0, "mem_free": 11800.0}
+        rec = hardware.recommend_for_hardware(card, host_ram_gib=32.0)
+        self.assertEqual(rec["model_id"], "gemma4-12b-q4xl-12g")
+        self.assertEqual(rec["family_picks"]["inkling"], "q2xl-dflash2-12g")
+
+    def test_8gb_gpu_picks_gemma4_e4b(self) -> None:
+        card = {"index": 0, "name": "NVIDIA GeForce RTX 4060", "vendor": "nvidia", "mem_total": 8192.0, "mem_free": 7600.0}
+        rec = hardware.recommend_for_hardware(card, host_ram_gib=16.0)
+        self.assertEqual(rec["model_id"], "gemma4-e4b-q8-12g")
+        self.assertIsNone(rec["family_picks"]["inkling"])
+
+    def test_multi_gpu_selection_and_manual_override(self) -> None:
+        rows = [
+            {"index": 0, "name": "Microsoft Basic Display Adapter", "vendor": "unknown", "mem_total": 0.0, "mem_free": 0.0},
+            {"index": 1, "name": "AMD Radeon(TM) Graphics", "vendor": "amd", "mem_total": 512.0, "mem_free": 400.0},
+            {"index": 2, "name": "NVIDIA GeForce RTX 3080 Ti", "vendor": "nvidia", "mem_total": 12288.0, "mem_free": 11900.0},
+            {"index": 3, "name": "NVIDIA GeForce RTX 5090", "vendor": "nvidia", "mem_total": 32607.0, "mem_free": 30000.0},
+        ]
+        sel = hardware.select_relevant_gpu(rows, host_ram_gib=128.0)
+        self.assertEqual(sel["card"]["name"], "NVIDIA GeForce RTX 5090")
+        self.assertEqual(sel["recommended_model"], "qwen4-basalt")
+
+        sel_3080 = hardware.select_relevant_gpu(rows, match="3080 Ti", host_ram_gib=128.0)
+        self.assertEqual(sel_3080["card"]["name"], "NVIDIA GeForce RTX 3080 Ti")
+        self.assertEqual(sel_3080["recommended_model"], "gemma4-12b-q4xl-12g")
+
+    def test_nvidia_and_windows_and_sysfs_parsers(self) -> None:
+        nv = hardware.parse_nvidia_line("0, NVIDIA GeForce RTX 5090, 12, 2400, 32607, 30207, 45.2, 575.0, 42, 30")
+        self.assertIsNotNone(nv)
+        self.assertEqual(nv["mem_total"], 32607.0)
+        win = hardware.parse_windows_payload({
+            "adapters": [{"index": 0, "name": "AMD Radeon RX 6800 XT", "mem_total": 16368, "driver": "24.1"}],
+            "counters": [{"luid": "luid_0x0_0x1", "mem_used": 1200, "mem_shared": 100, "util": 9.5}],
+        })
+        self.assertEqual(len(win), 1)
+        self.assertEqual(win[0]["mem_free"], 15168.0)
+        with tempfile.TemporaryDirectory() as tmp:
+            dev = Path(tmp) / "card0" / "device"
+            dev.mkdir(parents=True)
+            (dev / "mem_info_vram_total").write_text(str(16 * 1024**3), encoding="utf-8")
+            (dev / "mem_info_vram_used").write_text(str(1 * 1024**3), encoding="utf-8")
+            (dev / "vendor").write_text("0x1002", encoding="utf-8")
+            (dev / "device").write_text("0x73bf", encoding="utf-8")
+            sysfs = hardware.query_linux_sysfs(Path(tmp))
+            self.assertEqual(len(sysfs), 1)
+            self.assertIn("6800 XT", sysfs[0]["name"])
+
+
+if __name__ == "__main__":
+    unittest.main()

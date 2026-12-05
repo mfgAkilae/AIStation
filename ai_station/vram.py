@@ -1,0 +1,1086 @@
+"""Single source of truth for VRAM, KV-cache, context fitting, and launch planning across all 4 families."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+from . import catalog
+from .config import (
+    KV_BYTES_PER_ELEMENT,
+    MIN_FIT_CONTEXT,
+    MIN_SUBAGENT_CONTEXT,
+    NATIVE_MAX_CONTEXT,
+    Config,
+    is_blackwell,
+)
+from .engines import basalt as basalt_engine
+from .engines import llamacpp as llamacpp_engine
+from .engines import q27 as q27_engine
+from .engines import qwen4 as qwen4_engine
+from .gguf_meta import LocalLibrary, ModelGeometry
+
+# ---- Calibrated Gemma 4 VRAM constants (llama.cpp b12910) ----
+GEMMA_NATIVE_MAX_CONTEXT = 262_144
+GEMMA_RUNTIME_BASE_GIB = 0.21
+GEMMA_RUNTIME_CARD_FRACTION = 0.0141
+GEMMA_RUNTIME_CARD_DEFAULT_GIB = 32.0
+GEMMA_RUNTIME_UBATCH_GIB = 0.035
+GEMMA_DRAFTER_MTP_GIB = 0.07
+GEMMA_DRAFTER_DFLASH_GIB = 1.33
+GEMMA_DFLASH_BYTES_PER_TOKEN = 5120
+GEMMA_EXTRA_SLOT_GIB = 0.07
+MIN_COMFORT_CONTEXT = 32_768
+SPLIT_FIT_TARGET_MIB = 768
+SPLIT_BASE_GIB = 0.37
+SPLIT_BYTES_PER_TOKEN = 6144
+SPLIT_LAYER_MARGIN_GIB = 0.5
+MIN_SECOND_GPU_FREE_MIB = 4096
+GEMMA_VISION_RUNTIME_GIB = 0.16
+MASK_BYTES_PER_UBATCH_ROW = 2
+LINEAR_SAFETY = 1.02
+OS_HEADROOM_WIN_GIB = 0.60
+OS_HEADROOM_LINUX_GIB = 0.35
+FIT_STEP = 8192
+SMALL_KV_F16_BYTES = 40_000
+
+# Auto KV ladder for Gemma 4 — NEVER includes FP8 (breaks MTP drafter on Blackwell).
+GEMMA_KV_STEPS_FP4: tuple[tuple[str, str], ...] = (
+    ("f16", "f16"), ("q8_0", "q8_0"), ("q8_0", "nvfp4"), ("nvfp4", "nvfp4"),
+)
+GEMMA_KV_STEPS_STOCK: tuple[tuple[str, str], ...] = (
+    ("f16", "f16"), ("q8_0", "q8_0"), ("q8_0", "q4_0"), ("q4_0", "q4_0"),
+)
+AUTO_MTP_SPEC = "ngram-mod,draft-mtp"
+DEFAULT_MTP_DRAFT_TOKENS = 4
+DEFAULT_DFLASH_DRAFT_TOKENS = 7
+DEFAULT_NGRAM_DRAFT_TOKENS = 12
+
+# ---- Calibrated Inkling 2 Mini VRAM constants (llama.cpp b12910) ----
+INK_KV_BYTES_PER_TOKEN: dict[tuple[str, str], int] = {
+    ("f16", "f16"): 32_768,
+    ("q8_0", "q8_0"): 17_600,
+    ("f8_e4m3", "f8_e4m3"): 16_384,
+    ("q8_0", "q4_0"): 13_600,
+    ("q8_0", "nvfp4"): 13_600,
+    ("f8_e4m3", "nvfp4"): 13_000,
+    ("q4_0", "q4_0"): 9_600,
+    ("nvfp4", "nvfp4"): 9_600,
+    ("iq4_nl", "iq4_nl"): 9_216,
+}
+INK_DFLASH2_KV_BYTES_PER_TOKEN: dict[tuple[str, str], int] = {
+    ("f16", "f16"): 8_200,
+    ("q8_0", "q8_0"): 6_800,
+    ("f8_e4m3", "f8_e4m3"): 1_400,
+    ("q8_0", "q4_0"): 5_400,
+    ("q8_0", "nvfp4"): 5_400,
+    ("f8_e4m3", "nvfp4"): 1_200,
+    ("q4_0", "q4_0"): 3_300,
+    ("nvfp4", "nvfp4"): 1_000,
+    ("iq4_nl", "iq4_nl"): 400,
+}
+INK_RUNTIME_BASE_GIB = 1.25
+INK_DRAFTER_RUNTIME_GIB = 0.25
+INK_EXTRA_SLOT_GIB = 0.35
+INK_VISION_RUNTIME_GIB = 0.72
+INK_OS_HEADROOM_WIN_GIB = 0.85
+INK_OS_HEADROOM_LINUX_GIB = 0.45
+
+# ---- Calibrated Qwen3.8 q27 0.8.1 VRAM constants ----
+Q27_KV_CALIBRATION: dict[str, tuple[float, int]] = {
+    "nvfp4": (0.8, 58_000),
+    "fp8": (0.8, 33_000),
+}
+Q27_KV_MARGIN = 1.04
+Q27_MIN_FIT_CONTEXT = 32_768
+Q27_FIT_STEP = 32_768
+Q27_PARK_GIB = 0.2
+Q27_KV_RESERVE_TOKENS = 4096
+Q27_WDDM_MARGIN_GIB = 0.6
+Q27_AUTO_BUDGET_CAP_GIB = 30.3
+
+
+def has_fp4(card: dict | None) -> bool:
+    """True when NVFP4 KV is natively supported on this card + engine."""
+    return is_blackwell(card) and bool(card.get("nvfp4", True))
+
+
+def gpu_vram_tier(mem_total_mib: float | None) -> str:
+    if not mem_total_mib:
+        return "32gb"
+    if mem_total_mib >= 28_000:
+        return "32gb"
+    if mem_total_mib >= 22_000:
+        return "24gb"
+    if mem_total_mib >= 14_500:
+        return "16gb"
+    if mem_total_mib >= 10_500:
+        return "12gb"
+    return "8gb"
+
+
+def kv_for_card(kv_k: str, kv_v: str, card: dict | None) -> tuple[str, str]:
+    """Downgrade NVFP4 KV to Q4_0 on cards/engines without Blackwell FP4 KV support."""
+    if card is None or has_fp4(card):
+        return kv_k, kv_v
+    return ("q4_0" if kv_k == "nvfp4" else kv_k), ("q4_0" if kv_v == "nvfp4" else kv_v)
+
+
+def parse_kv_cache(kv_cache: str, default_k: str, default_v: str) -> tuple[str, str]:
+    if kv_cache and kv_cache != "auto" and "/" in kv_cache:
+        k, v = kv_cache.split("/", 1)
+        if k in KV_BYTES_PER_ELEMENT and v in KV_BYTES_PER_ELEMENT:
+            return k, v
+    return default_k, default_v
+
+
+def auto_gemma_spec_for(drafter_spec: str) -> str:
+    return AUTO_MTP_SPEC if drafter_spec == "draft-mtp" else drafter_spec
+
+
+def breaks_mtp_drafter(kv_k: str, kv_v: str, card: dict | None) -> bool:
+    """FP8 KV on RTX 50-series breaks the Gemma 4 MTP drafter (acceptance drops from 30-100% to 5-48%)."""
+    return "f8_e4m3" in (kv_k, kv_v) and is_blackwell(card)
+
+
+def compute_subagent_context(pool_context: int, slots: int, main_first: bool, custom: int = 0) -> tuple[int, bool]:
+    if not main_first or slots <= 1 or pool_context <= 0:
+        return 0, False
+    if custom > 0:
+        chosen = min(pool_context, custom)
+        return chosen, pool_context >= chosen * 2
+    half = (pool_context // 2 // FIT_STEP) * FIT_STEP
+    sub_ctx = min(pool_context, max(MIN_SUBAGENT_CONTEXT, half))
+    return sub_ctx, pool_context >= MIN_SUBAGENT_CONTEXT * 2
+
+
+# =============================================================================
+# GEMMA 4 & GENERIC LOCAL GGUF MATH
+# =============================================================================
+
+def gemma_kv_bytes_per_token(
+    geom: ModelGeometry,
+    kv_k: str,
+    kv_v: str,
+    *,
+    include_f16_extra: bool = True,
+    ubatch_size: int = 512,
+) -> int:
+    bpe_k = KV_BYTES_PER_ELEMENT.get(kv_k, 1.0625)
+    bpe_v = KV_BYTES_PER_ELEMENT.get(kv_v, 0.5625)
+    elems_per_side = geom.n_full_kv_layers * geom.full_kv_heads * geom.head_dim_full
+    linear_kv = int(round(elems_per_side * (bpe_k + bpe_v)))
+    extra = 0
+    if include_f16_extra:
+        if geom.head_dim_full > 256:
+            one_layer_f16 = geom.full_kv_heads * geom.head_dim_full * 2
+            if kv_k != "f16":
+                extra += one_layer_f16
+            if kv_v != "f16":
+                extra += one_layer_f16
+        extra += MASK_BYTES_PER_UBATCH_ROW * max(256, int(ubatch_size))
+    return linear_kv + extra
+
+
+def gemma_swa_fixed_gib(
+    geom: ModelGeometry,
+    kv_k: str,
+    kv_v: str,
+    slots: int = 1,
+    ubatch_size: int = 512,
+) -> float:
+    if geom.n_swa_kv_layers <= 0 or geom.sliding_window <= 0:
+        return 0.0
+    bpe_k = KV_BYTES_PER_ELEMENT.get(kv_k, 1.0625)
+    bpe_v = KV_BYTES_PER_ELEMENT.get(kv_v, 0.5625)
+    cells = geom.sliding_window * max(1, int(slots)) + max(256, int(ubatch_size))
+    per_cell = geom.n_swa_kv_layers * geom.swa_kv_heads * geom.head_dim_swa * (bpe_k + bpe_v)
+    return cells * per_cell / (1024 ** 3)
+
+
+def gemma_estimate_kv_gib(
+    geom: ModelGeometry,
+    context: int,
+    kv_k: str,
+    kv_v: str,
+    *,
+    slots: int = 1,
+    unified: bool = True,
+    ubatch_size: int = 512,
+) -> float:
+    bpt = gemma_kv_bytes_per_token(geom, kv_k, kv_v, ubatch_size=ubatch_size)
+    mult = 1 if unified else max(1, slots)
+    linear_gib = (context * mult * bpt) / (1024 ** 3)
+    return linear_gib + gemma_swa_fixed_gib(geom, kv_k, kv_v, slots=slots, ubatch_size=ubatch_size)
+
+
+def gemma_kv_steps(kv_k: str, kv_v: str, fp4: bool | None = None) -> list[tuple[str, str]]:
+    def size(pair: tuple[str, str]) -> float:
+        return KV_BYTES_PER_ELEMENT.get(pair[0], 2.0) + KV_BYTES_PER_ELEMENT.get(pair[1], 2.0)
+
+    if fp4 is None:
+        fp4 = "nvfp4" in (kv_k, kv_v)
+    steps = GEMMA_KV_STEPS_FP4 if fp4 else GEMMA_KV_STEPS_STOCK
+    return [pair for pair in steps if size(pair) < size((kv_k, kv_v))]
+
+
+def gemma_has_small_kv(geom: ModelGeometry) -> bool:
+    return gemma_kv_bytes_per_token(geom, "f16", "f16") < SMALL_KV_F16_BYTES
+
+
+def recommend_kv_for_local(weight_bytes: int, geom: ModelGeometry, card: dict | None = None) -> tuple[str, str]:
+    del weight_bytes
+    if gemma_has_small_kv(geom):
+        return ("f16", "f16")
+    return ("q8_0", "nvfp4") if has_fp4(card) else ("q8_0", "q4_0")
+
+
+def gemma_default_batch_sizes(spec: dict | None, geom: ModelGeometry) -> tuple[int, int]:
+    if spec and spec.get("batch_size"):
+        return int(spec.get("batch_size", 2048)), int(spec.get("ubatch_size", 512))
+    return (4096, 1024) if geom.is_moe else (2048, 512)
+
+
+def gemma_effective_batch_sizes(
+    weight_bytes: int,
+    geom: ModelGeometry,
+    free_mib: float | None = None,
+    preset_b: int = 2048,
+    preset_ub: int = 512,
+) -> tuple[int, int]:
+    del geom
+    b = max(512, int(preset_b or 2048))
+    ub = max(256, int(preset_ub or 512))
+    if free_mib is not None and ub > 512:
+        spare_gib = free_mib / 1024.0 - weight_bytes / (1024 ** 3)
+        if spare_gib < 7.5:
+            return min(b, 2048), 512
+    return b, ub
+
+
+def gemma_runtime_gib(geom: ModelGeometry, ubatch_size: int = 512, card_total_mib: float | None = None) -> float:
+    card_gib = (float(card_total_mib) / 1024.0) if card_total_mib else GEMMA_RUNTIME_CARD_DEFAULT_GIB
+    extra_ubatch = max(0.0, max(256, int(ubatch_size)) / 512.0 - 1.0)
+    width = geom.embedding_length / 1024.0
+    return GEMMA_RUNTIME_BASE_GIB + GEMMA_RUNTIME_CARD_FRACTION * card_gib + GEMMA_RUNTIME_UBATCH_GIB * width * extra_ubatch
+
+
+def gemma_fixed_vram_gib(
+    weight_bytes: int,
+    geom: ModelGeometry,
+    *,
+    drafter_bytes: int = 0,
+    drafter_type: str = "",
+    mmproj_bytes: int = 0,
+    vision: bool = False,
+    slots: int = 1,
+    ubatch_size: int = 512,
+    card_total_mib: float | None = None,
+) -> float:
+    runtime = gemma_runtime_gib(geom, ubatch_size, card_total_mib)
+    total_bytes = max(0, int(weight_bytes) - int(geom.cpu_only_bytes))
+    if drafter_bytes > 0:
+        total_bytes += drafter_bytes
+        runtime += GEMMA_DRAFTER_DFLASH_GIB if "dflash" in drafter_type else GEMMA_DRAFTER_MTP_GIB
+    if vision:
+        runtime += (mmproj_bytes / (1024 ** 3) + GEMMA_VISION_RUNTIME_GIB) if mmproj_bytes > 0 else 1.25
+    runtime += max(0, int(slots) - 1) * GEMMA_EXTRA_SLOT_GIB
+    return total_bytes / (1024 ** 3) + runtime
+
+
+def gemma_drafter_bytes_per_token(
+    geom: ModelGeometry, kv_k: str, kv_v: str, drafter_type: str = "", ubatch_size: int = 512,
+) -> int:
+    kind = (drafter_type or "").lower()
+    if "dflash" in kind:
+        return GEMMA_DFLASH_BYTES_PER_TOKEN
+    if "mtp" not in kind:
+        return 0
+    cost = MASK_BYTES_PER_UBATCH_ROW * max(256, int(ubatch_size))
+    if geom.head_dim_full > 256:
+        cost += geom.full_kv_heads * geom.head_dim_full * 2 * (int(kv_k != "f16") + int(kv_v != "f16"))
+    return cost
+
+
+def gemma_split_extra(
+    geom: ModelGeometry, kv_k: str, kv_v: str, drafter_type: str, ubatch_size: int, second_card_total_mib: float,
+) -> tuple[float, int]:
+    buffers = gemma_kv_bytes_per_token(geom, kv_k, kv_v, ubatch_size=ubatch_size) - gemma_kv_bytes_per_token(
+        geom, kv_k, kv_v, include_f16_extra=False, ubatch_size=ubatch_size
+    )
+    fixed = SPLIT_BASE_GIB + GEMMA_RUNTIME_CARD_FRACTION * float(second_card_total_mib) / 1024.0
+    per_token = buffers + SPLIT_BYTES_PER_TOKEN
+    if "draft-" in (drafter_type or "").lower():
+        fixed += 0.03
+        per_token += gemma_drafter_bytes_per_token(geom, kv_k, kv_v, "draft-mtp", ubatch_size) + SPLIT_BYTES_PER_TOKEN
+    return fixed, per_token
+
+
+def second_gpu_reason(fit_one: dict | None, fit_both: dict | None, target_ctx: int, context_explicit: bool) -> str:
+    if fit_both is None:
+        return ""
+    if fit_one is None:
+        return "Model does not fit on the primary GPU"
+    one_ctx, both_ctx = int(fit_one["context"]), int(fit_both["context"])
+    if both_ctx <= one_ctx:
+        return ""
+    if context_explicit and one_ctx < target_ctx:
+        return f"Requested context ({target_ctx:,}) exceeds primary GPU ({one_ctx:,} fit)"
+    if not context_explicit and one_ctx < MIN_COMFORT_CONTEXT:
+        return f"Only {one_ctx:,} tokens fit on the primary GPU"
+    return ""
+
+
+def drafter_tradeoff(fit_with: dict | None, fit_without: dict | None, target_ctx: int, context_explicit: bool) -> str:
+    if fit_without is None:
+        return ""
+    if fit_with is None:
+        return "Not enough free VRAM for the speculative drafter"
+    with_ctx, without_ctx = int(fit_with["context"]), int(fit_without["context"])
+    if without_ctx <= with_ctx:
+        return ""
+    if context_explicit and with_ctx < target_ctx <= without_ctx:
+        return f"Requested context ({target_ctx:,}) only fits without drafter ({with_ctx:,} with it)"
+    if not context_explicit and with_ctx < MIN_COMFORT_CONTEXT:
+        return f"With drafter only {with_ctx:,} tokens fit"
+    return ""
+
+
+def fit_gemma_for_model(
+    free_mib: float,
+    weight_bytes: int,
+    geom: ModelGeometry,
+    *,
+    target_ctx: int | None = None,
+    kv_k: str = "q8_0",
+    kv_v: str = "nvfp4",
+    kv_explicit: bool = False,
+    drafter_bytes: int = 0,
+    drafter_type: str = "",
+    mmproj_bytes: int = 0,
+    vision: bool = False,
+    slots: int = 1,
+    batch_size: int = 2048,
+    ubatch_size: int = 512,
+    os_headroom_gib: float | None = None,
+    card_total_mib: float | None = None,
+    second_card_total_mib: float | None = None,
+    fp4_kv: bool | None = None,
+) -> dict | None:
+    max_native = min(NATIVE_MAX_CONTEXT, geom.context_length or GEMMA_NATIVE_MAX_CONTEXT)
+    wanted_ctx = min(max_native, target_ctx or max_native)
+    headroom = os_headroom_gib
+    if headroom is None:
+        if second_card_total_mib:
+            headroom = 2 * SPLIT_FIT_TARGET_MIB / 1024.0 + SPLIT_LAYER_MARGIN_GIB
+        else:
+            headroom = OS_HEADROOM_WIN_GIB if os.name == "nt" else OS_HEADROOM_LINUX_GIB
+
+    b, ub = gemma_effective_batch_sizes(weight_bytes, geom, free_mib=free_mib, preset_b=batch_size, preset_ub=ubatch_size)
+    fixed_gib = gemma_fixed_vram_gib(
+        weight_bytes, geom,
+        drafter_bytes=drafter_bytes, drafter_type=drafter_type,
+        mmproj_bytes=mmproj_bytes, vision=vision,
+        slots=slots, ubatch_size=ub, card_total_mib=card_total_mib,
+    )
+    active_drafter = drafter_type if drafter_bytes > 0 else ""
+
+    def try_kv(k_type: str, v_type: str) -> dict | None:
+        swa_gib = gemma_swa_fixed_gib(geom, k_type, v_type, slots=slots, ubatch_size=ub)
+        split_fixed, split_bpt = (
+            gemma_split_extra(geom, k_type, v_type, active_drafter, ub, second_card_total_mib)
+            if second_card_total_mib else (0.0, 0)
+        )
+        avail_linear_gib = free_mib / 1024.0 - fixed_gib - split_fixed - swa_gib - headroom
+        if avail_linear_gib <= 0:
+            return None
+        extra_bpt = gemma_drafter_bytes_per_token(geom, k_type, v_type, active_drafter, ub) + split_bpt
+        bpt = gemma_kv_bytes_per_token(geom, k_type, v_type, ubatch_size=ub) + extra_bpt
+        if bpt <= 0:
+            return None
+        raw_tokens = int((avail_linear_gib * (1024 ** 3)) / (bpt * LINEAR_SAFETY))
+        fitted = wanted_ctx if raw_tokens >= wanted_ctx else (raw_tokens // FIT_STEP) * FIT_STEP
+        if fitted < MIN_FIT_CONTEXT:
+            return None
+        kv_gib = gemma_estimate_kv_gib(geom, fitted, k_type, v_type, slots=slots, ubatch_size=ub) + fitted * extra_bpt / (1024 ** 3)
+        return {
+            "context": fitted,
+            "kv_gib": round(kv_gib, 2),
+            "fixed_gib": round(fixed_gib + split_fixed, 2),
+            "needed_gib": round(fixed_gib + split_fixed + kv_gib + headroom, 2),
+            "kv_k": k_type,
+            "kv_v": v_type,
+            "kv_downgraded": False,
+            "batch_size": b,
+            "ubatch_size": ub,
+            "split": bool(second_card_total_mib),
+        }
+
+    attempt = try_kv(kv_k, kv_v)
+    if kv_explicit or (attempt is not None and attempt["context"] >= wanted_ctx):
+        return attempt
+
+    best = attempt
+    for step_k, step_v in gemma_kv_steps(kv_k, kv_v, fp4_kv):
+        smaller = try_kv(step_k, step_v)
+        if smaller is None or (best is not None and smaller["context"] <= best["context"]):
+            continue
+        smaller["kv_downgraded"] = True
+        best = smaller
+        if best["context"] >= wanted_ctx:
+            break
+    return best
+
+
+# =============================================================================
+# INKLING 2 MINI MATH
+# =============================================================================
+
+def inkling_effective_batch_sizes(spec: dict | None, context: int) -> tuple[int, int]:
+    b = int((spec or {}).get("batch_size") or 2048)
+    ub = int((spec or {}).get("ubatch_size") or 512)
+    if context > 524_288 and ub > 512:
+        return min(b, 2048), 512
+    return b, ub
+
+
+def inkling_kv_bytes_per_token(kv_k: str, kv_v: str, *, dflash2: bool = False) -> int:
+    base = INK_KV_BYTES_PER_TOKEN.get((kv_k, kv_v), 17_600)
+    if dflash2:
+        base += INK_DFLASH2_KV_BYTES_PER_TOKEN.get((kv_k, kv_v), 6_800)
+    return base
+
+
+def inkling_draft_kv_types(kv_k: str, kv_v: str, spec_type: str = "") -> tuple[str, str]:
+    """DFlash2 draft KV ALWAYS stays F16/F16 (+26.8% acceptance vs quantized draft KV, ~14-27 MiB cost)."""
+    if "dflash" in (spec_type or "").lower():
+        return "f16", "f16"
+    return kv_k, kv_v
+
+
+def fit_inkling_context(
+    free_mib: float,
+    spec: dict,
+    *,
+    target_ctx: int | None = None,
+    kv_override: tuple[str, str] | None = None,
+    kv_explicit: bool = False,
+    vision: bool = False,
+    slots: int = 1,
+    spec_enabled: bool = True,
+    card: dict | None = None,
+    os_headroom_gib: float | None = None,
+) -> dict | None:
+    wanted_ctx = min(NATIVE_MAX_CONTEXT, target_ctx or int(spec.get("context", 262_144)))
+    headroom = os_headroom_gib if os_headroom_gib is not None else (
+        INK_OS_HEADROOM_WIN_GIB if os.name == "nt" else INK_OS_HEADROOM_LINUX_GIB
+    )
+    b, ub = inkling_effective_batch_sizes(spec, wanted_ctx)
+
+    weight_bytes = int(spec.get("bytes") or 0)
+    if spec.get("target") in catalog.ALL_ARTIFACTS:
+        weight_bytes = catalog.ALL_ARTIFACTS[spec["target"]]["bytes"]
+    runtime = INK_RUNTIME_BASE_GIB
+    if ub > 512:
+        runtime += 1.75 * ((ub - 512) / 512.0)
+
+    drafter_key = spec.get("drafter") if spec_enabled else None
+    drafter_bytes = catalog.ALL_ARTIFACTS[drafter_key]["bytes"] if drafter_key in catalog.ALL_ARTIFACTS else 0
+    if drafter_bytes:
+        runtime += INK_DRAFTER_RUNTIME_GIB
+    if vision:
+        runtime += INK_VISION_RUNTIME_GIB
+    runtime += max(0, int(slots) - 1) * INK_EXTRA_SLOT_GIB
+    fixed_gib = (weight_bytes + drafter_bytes) / (1024 ** 3) + runtime
+
+    avail_for_kv = free_mib / 1024.0 - fixed_gib - headroom
+    if avail_for_kv <= 0:
+        return None
+
+    default_k, default_v = kv_for_card(spec.get("kv_k", "q8_0"), spec.get("kv_v", "q4_0"), card)
+    kv_k, kv_v = kv_override if kv_override else (default_k, default_v)
+    dflash2 = spec_enabled and ("dflash" in str(spec.get("spec_type") or "").lower())
+
+    def try_pair(k_t: str, v_t: str, downgraded: bool = False) -> dict | None:
+        bpt = inkling_kv_bytes_per_token(k_t, v_t, dflash2=dflash2)
+        raw_tokens = int((avail_for_kv * (1024 ** 3)) / (bpt * 1.05))
+        fitted = wanted_ctx if raw_tokens >= wanted_ctx else (raw_tokens // FIT_STEP) * FIT_STEP
+        if fitted < MIN_FIT_CONTEXT:
+            return None
+        kv_gib = (fitted * bpt) / (1024 ** 3)
+        return {
+            "context": fitted,
+            "kv_gib": round(kv_gib, 2),
+            "fixed_gib": round(fixed_gib, 2),
+            "needed_gib": round(fixed_gib + kv_gib + headroom, 2),
+            "kv_k": k_t,
+            "kv_v": v_t,
+            "kv_downgraded": downgraded,
+            "batch_size": b,
+            "ubatch_size": ub,
+            "split": False,
+        }
+
+    attempt = try_pair(kv_k, kv_v, downgraded=False)
+    if kv_explicit or (attempt is not None and attempt["context"] >= wanted_ctx):
+        return attempt
+
+    fallback_pairs = [("nvfp4", "nvfp4"), ("q4_0", "q4_0")] if has_fp4(card) else [("q4_0", "q4_0")]
+    best = attempt
+    for fk, fv in fallback_pairs:
+        if (fk, fv) == (kv_k, kv_v):
+            continue
+        cand = try_pair(fk, fv, downgraded=True)
+        if cand is not None and (best is None or cand["context"] > best["context"]):
+            best = cand
+            if best["context"] >= wanted_ctx:
+                break
+    return best
+
+
+# =============================================================================
+# QWEN 3.8 (q27) MATH
+# =============================================================================
+
+def q27_kv_pool_bytes(context: int, kv_type: str = "nvfp4") -> int:
+    fixed, per_gib = Q27_KV_CALIBRATION.get(kv_type, Q27_KV_CALIBRATION["nvfp4"])
+    return int((fixed + context / per_gib) * Q27_KV_MARGIN * (2 ** 30))
+
+
+def q27_estimated_kv_pool_bytes(free_mib: float, total_mib: float, reserve_gib: float) -> int:
+    free_gib = free_mib / 1024.0
+    used_gib = max(0.0, (total_mib - free_mib) / 1024.0)
+    budget_gib = max(0.0, min(free_gib - Q27_WDDM_MARGIN_GIB, Q27_AUTO_BUDGET_CAP_GIB - used_gib))
+    return max(0, int((budget_gib - reserve_gib) * (2 ** 30)))
+
+
+def q27_subagent_context(
+    kv_bytes: int, context: int, kv_type: str = "nvfp4", custom: int = 0,
+) -> tuple[int, bool]:
+    per_gib = Q27_KV_CALIBRATION.get(kv_type, Q27_KV_CALIBRATION["nvfp4"])[1]
+    pool_tokens = (kv_bytes / (2 ** 30)) * per_gib
+    left = pool_tokens - context - Q27_PARK_GIB * per_gib - Q27_KV_RESERVE_TOKENS
+    available = max(0, int(left)) // 1024 * 1024
+    if custom > 0:
+        chosen = min(context, custom)
+        return chosen, available >= chosen
+    return min(context, max(65_536, available)), available >= 65_536
+
+
+def fit_q27_context(
+    free_mib: float,
+    model_id: str,
+    *,
+    max_context: int = q27_engine.NATIVE_CONTEXT,
+    kv_type: str = "nvfp4",
+    card: dict | None = None,
+) -> dict | None:
+    if card is not None and not is_blackwell(card):
+        return None
+    wp = q27_engine.WEIGHT_PROFILES.get(model_id) or q27_engine.WEIGHT_PROFILES["qwen38-gittensor"]
+    reserve_gib = float(wp.get("reserve_gib", 17.5))
+    room = free_mib / 1024.0 - reserve_gib
+    fixed, per_gib = Q27_KV_CALIBRATION.get(kv_type, Q27_KV_CALIBRATION["nvfp4"])
+    tokens = (room / Q27_KV_MARGIN - fixed) * per_gib
+    context = min(max_context, int(tokens) // Q27_FIT_STEP * Q27_FIT_STEP)
+    if context < Q27_MIN_FIT_CONTEXT:
+        return None
+    kv_gib = q27_kv_pool_bytes(context, kv_type) / (2 ** 30)
+    return {
+        "context": context,
+        "kv_gib": round(kv_gib, 2),
+        "fixed_gib": round(reserve_gib, 2),
+        "needed_gib": round(reserve_gib + kv_gib, 2),
+        "kv_k": kv_type,
+        "kv_v": kv_type,
+        "kv_downgraded": False,
+        "split": False,
+    }
+
+
+# =============================================================================
+# UNIFIED PLANNER (Single Source of Truth across Start, Settings, --check, --dry-run)
+# =============================================================================
+
+def _resolve_gemma_drafter(
+    config: Config,
+    model_id: str,
+    spec: dict,
+    geom: ModelGeometry,
+    library: LocalLibrary | None,
+) -> tuple[dict | None, str]:
+    """Return (drafter_meta, spec_type) for a Gemma 4 curated or local model."""
+    if not config.spec_enabled or config.gemma_spec_mode == "none":
+        return None, "none"
+
+    is_local = bool(spec.get("is_local"))
+    local_meta = spec.get("local_meta")
+
+    if config.drafter_override:
+        if config.drafter_override == "none":
+            return None, "ngram-mod" if config.gemma_spec_mode == "ngram-mod" else "none"
+        if config.drafter_override in catalog.GEMMA_ARTIFACTS:
+            art = catalog.GEMMA_ARTIFACTS[config.drafter_override]
+            d_meta = {"key": config.drafter_override, "bytes": art["bytes"], "spec_type": art.get("spec_type", "draft-mtp"), "label": art["local"]}
+            mode = auto_gemma_spec_for(d_meta["spec_type"]) if config.gemma_spec_mode == "auto" else config.gemma_spec_mode
+            return d_meta, mode
+        if library is not None:
+            for d in library.drafters:
+                if d["path"] == config.drafter_override or d["filename"] == config.drafter_override:
+                    mode = auto_gemma_spec_for(d["spec_type"]) if config.gemma_spec_mode == "auto" else config.gemma_spec_mode
+                    return d, mode
+
+    if config.gemma_spec_mode == "ngram-mod":
+        return None, "ngram-mod"
+
+    if not is_local:
+        dkey = spec.get("drafter")
+        if dkey and dkey in catalog.GEMMA_ARTIFACTS:
+            art = catalog.GEMMA_ARTIFACTS[dkey]
+            d_meta = {"key": dkey, "bytes": art["bytes"], "spec_type": art.get("spec_type", "draft-mtp"), "label": spec.get("drafter_label") or art["local"]}
+            if config.gemma_spec_mode == "draft-dflash" and geom.embedding_length == 5376:
+                df = catalog.GEMMA_ARTIFACTS["dflash_31b_q8"]
+                d_meta = {"key": "dflash_31b_q8", "bytes": df["bytes"], "spec_type": "draft-dflash", "label": "Gemma 4 31B DFlash (Q8_0)"}
+            mode = spec.get("spec_type") or auto_gemma_spec_for(d_meta["spec_type"])
+            if config.gemma_spec_mode != "auto":
+                mode = config.gemma_spec_mode
+            return d_meta, mode
+        return None, "ngram-mod" if config.gemma_spec_mode == "auto" else config.gemma_spec_mode
+
+    # Local Gemma 4 GGUF: auto-pair compatible local drafter if present
+    if local_meta and local_meta.get("architecture") == "gemma4" and library is not None:
+        matched = library.best_drafter_for(local_meta)
+        if matched:
+            mode = auto_gemma_spec_for(matched["spec_type"]) if config.gemma_spec_mode == "auto" else config.gemma_spec_mode
+            return matched, mode
+    return None, "ngram-mod" if config.gemma_spec_mode == "auto" else config.gemma_spec_mode
+
+
+def plan_fit(
+    config: Config,
+    model_id: str,
+    card: dict | None,
+    *,
+    host_ram_gib: float = 0.0,
+    avail_ram_gib: float = 0.0,
+    second_card: dict | None = None,
+    library: LocalLibrary | None = None,
+) -> dict:
+    """Compute the exact launch plan & VRAM budget for any model across all 4 engines."""
+    mid = catalog.resolve_model_id(model_id)
+    spec = catalog.get_model(mid, library)
+    if spec is None:
+        return {"ok": False, "model_id": mid, "error": f"Unknown model: {model_id}"}
+
+    family = spec["family"]
+    engine = spec["engine"]
+    free_mib = float(card.get("mem_free") or 0.0) if card else 0.0
+    total_mib = float(card.get("mem_total") or 0.0) if card else 0.0
+    notes: list[str] = []
+    warnings: list[str] = []
+
+    # ---- 1. Qwen4 Basalt ----
+    if engine == "basalt":
+        blackwell = is_blackwell(card)
+        if card and not blackwell:
+            warnings.append("Basalt NVFP4 requires an RTX 50-series Blackwell GPU (sm_120).")
+        mem_mode = config.basalt_memory
+        if mem_mode == "auto":
+            effective_mem = "ram" if host_ram_gib >= 48.0 else "ssd"
+        else:
+            effective_mem = mem_mode
+        if effective_mem == "ram" and host_ram_gib > 0 and host_ram_gib < 44.0:
+            warnings.append(f"RAM placement selected with {host_ram_gib:.0f} GiB RAM; >= 48 GiB recommended (use SSD mode if tight).")
+        loop_mode = config.basalt_loop
+        reserve_mib = 6656 if loop_mode != "off" else 6144
+        cache_slots = max(1, min(10240, (int(free_mib) - reserve_mib) * 16 // 27)) if free_mib > reserve_mib else 0
+        ok = (not card) or (blackwell and free_mib >= 10_000 and total_mib >= 28_000)
+        slots = max(1, min(4, int(config.slots)))
+        notes.append(f"Basalt 0.6.2 NVFP4 · placement: {effective_mem.upper()} · {slots} slot(s) · elastic GPU KV")
+        if cache_slots and cache_slots < 10240:
+            notes.append(f"Physical VRAM cap: --expert-cache {cache_slots} (prevents Windows WDDM spillover)")
+        if loop_mode != "off":
+            lp = basalt_engine.LOOP_PROFILES.get(loop_mode, {})
+            notes.append(f"Looped-Qwen4 active: {lp.get('label', loop_mode)}")
+        return {
+            "ok": ok,
+            "model_id": mid,
+            "family": family,
+            "engine": engine,
+            "context": 1_048_576,
+            "slots": slots,
+            "kv_k": "nvfp4",
+            "kv_v": "nvfp4",
+            "kv_label": "NVFP4 elastic",
+            "kv_downgraded": False,
+            "fixed_gib": round(min(26.5, max(10.0, free_mib / 1024.0 - 1.0)), 1) if free_mib else 26.5,
+            "kv_gib": 0.0,
+            "needed_gib": 26.5,
+            "free_gib": round(free_mib / 1024.0, 2),
+            "spec_type": "mtp" if config.spec_enabled else "none",
+            "basalt_memory_effective": effective_mem,
+            "basalt_cache_slots": cache_slots,
+            "basalt_loop": loop_mode,
+            "split": False,
+            "notes": notes,
+            "warnings": warnings,
+            "error": "" if ok else ("Requires 32 GB RTX 50-series Blackwell GPU" if not blackwell or total_mib < 28_000 else f"Only {free_mib / 1024:.1f} GiB VRAM free"),
+        }
+
+    # ---- 2. Qwen4 llama.cpp ----
+    if engine == "llama_qwen4":
+        prof = qwen4_engine.GGUF_PROFILES[mid]
+        q4_mode = config.qwen4_profile
+        tuning = prof["modes"][q4_mode]
+        slots = max(1, min(tuning.max_slots, int(config.slots)))
+        ctx = tuning.slot_context(slots)
+        cpu_layers, min_free_mib = qwen4_engine.expert_placement(mid, q4_mode, free_mib if card else None)
+        is_nvidia = (card is None) or (card.get("vendor") == "nvidia")
+        blackwell_ok = (not spec.get("blackwell_required")) or (card is None) or is_blackwell(card)
+        ok = is_nvidia and blackwell_ok and ((not card) or free_mib >= min_free_mib)
+        if not is_nvidia:
+            warnings.append("Qwen4 llama.cpp b12977-nvfp4kv requires an NVIDIA CUDA GPU.")
+        if not blackwell_ok:
+            warnings.append("Qwen4 NVFP4 GGUF requires an RTX 50-series Blackwell GPU; use Qwen4 Q4_K_M on non-Blackwell CUDA.")
+        if host_ram_gib > 0 and cpu_layers > 0:
+            est_ram = round(cpu_layers * prof["expert_layer_mib"] / 1024.0 + 12.0, 1)
+            notes.append(f"Dynamic MoE split: {40 - cpu_layers}/40 expert layers on GPU, {cpu_layers}/40 in RAM (~{est_ram:.0f} GiB host RAM)")
+            if avail_ram_gib > 0 and avail_ram_gib < est_ram * 0.75:
+                warnings.append(f"Low available host RAM ({avail_ram_gib:.0f} GiB free vs ~{est_ram:.0f} GiB needed for CPU experts).")
+        notes.append(f"Profile: {q4_mode} · {ctx:,} ctx · {slots} slot(s) · {tuning.kv_label} KV")
+        return {
+            "ok": ok,
+            "model_id": mid,
+            "family": family,
+            "engine": engine,
+            "context": ctx,
+            "pool_context": tuning.pool_tokens if tuning.shared_pool else ctx * slots,
+            "slots": slots,
+            "kv_k": tuning.cache_k,
+            "kv_v": tuning.cache_v,
+            "kv_label": tuning.kv_label,
+            "kv_downgraded": False,
+            "fixed_gib": round(min_free_mib / 1024.0, 1),
+            "kv_gib": 0.0,
+            "needed_gib": round(min_free_mib / 1024.0, 1),
+            "free_gib": round(free_mib / 1024.0, 2),
+            "cpu_layers": cpu_layers,
+            "spec_type": "draft-mtp" if (config.spec_enabled and tuning.draft_tokens) else "none",
+            "split": False,
+            "notes": notes,
+            "warnings": warnings,
+            "error": "" if ok else (warnings[0] if warnings else f"Needs >= {min_free_mib / 1024:.1f} GiB free VRAM ({free_mib / 1024:.1f} GiB free)"),
+        }
+
+    # ---- 3. Qwen3.8 q27 ----
+    if engine == "q27":
+        blackwell = (card is None) or is_blackwell(card)
+        target_ctx = min(q27_engine.NATIVE_CONTEXT, config.context_size or q27_engine.NATIVE_CONTEXT)
+        kv_type = config.q27_kv
+        wp = q27_engine.WEIGHT_PROFILES.get(mid) or q27_engine.WEIGHT_PROFILES["qwen38-gittensor"]
+        fit = fit_q27_context(free_mib if card else 31_000.0, mid, max_context=target_ctx, kv_type=kv_type, card=card)
+        if not blackwell:
+            warnings.append("q27 0.8.1 native NVFP4 requires an RTX 50-series Blackwell GPU (sm_120, 32 GB).")
+        slots = max(1, min(8, int(config.slots)))
+        if fit is None:
+            return {
+                "ok": False,
+                "model_id": mid,
+                "family": family,
+                "engine": engine,
+                "context": 0,
+                "slots": slots,
+                "kv_k": kv_type,
+                "kv_v": kv_type,
+                "kv_label": kv_type.upper(),
+                "fixed_gib": float(wp.get("reserve_gib", 17.5)),
+                "kv_gib": 0.0,
+                "needed_gib": round(float(wp.get("reserve_gib", 17.5)) + 3.0, 1),
+                "free_gib": round(free_mib / 1024.0, 2),
+                "spec_type": config.q27_spec if config.spec_enabled else "none",
+                "split": False,
+                "notes": notes,
+                "warnings": warnings,
+                "error": warnings[0] if warnings else f"Not enough free VRAM for {spec['short']} ({free_mib / 1024:.1f} GiB free)",
+            }
+        kv_bytes = q27_estimated_kv_pool_bytes(free_mib if card else 31_000.0, total_mib if card else 32_607.0, float(wp["reserve_gib"]))
+        sub_ctx, sub_fits = (
+            q27_subagent_context(kv_bytes, fit["context"], kv_type, config.subagent_context)
+            if (config.main_first and slots > 1) else (0, False)
+        )
+        notes.append(f"q27 {q27_engine.Q27_VERSION} · {fit['context']:,} ctx · {kv_type.upper()} KV · {config.q27_spec if config.spec_enabled else 'no spec'}")
+        if config.vision:
+            notes.append("Vision tower streams from pinned host RAM (0 GiB VRAM)")
+        return {
+            "ok": True,
+            "model_id": mid,
+            "family": family,
+            "engine": engine,
+            "context": fit["context"],
+            "slots": slots,
+            "subagent_context": sub_ctx,
+            "subagent_fits": sub_fits,
+            "kv_k": kv_type,
+            "kv_v": kv_type,
+            "kv_label": kv_type.upper(),
+            "kv_downgraded": False,
+            "fixed_gib": fit["fixed_gib"],
+            "kv_gib": fit["kv_gib"],
+            "needed_gib": fit["needed_gib"],
+            "free_gib": round(free_mib / 1024.0, 2),
+            "spec_type": config.q27_spec if config.spec_enabled else "none",
+            "split": False,
+            "notes": notes,
+            "warnings": warnings,
+            "error": "",
+        }
+
+    # ---- 4. Inkling 2 Mini (llama.cpp b12910) ----
+    if engine == "llama_inkling":
+        slots = max(1, min(4, int(config.slots)))
+        kv_explicit = config.kv_cache != "auto" and "/" in config.kv_cache
+        default_k, default_v = kv_for_card(spec.get("kv_k", "q8_0"), spec.get("kv_v", "q4_0"), card)
+        kv_pair = parse_kv_cache(config.kv_cache, default_k, default_v)
+        if not has_fp4(card) and "nvfp4" in kv_pair:
+            kv_pair = kv_for_card(kv_pair[0], kv_pair[1], card)
+            notes.append("NVFP4 KV swapped to Q4_0 on non-Blackwell GPU/backend")
+        target_ctx = config.context_size if config.context_size > 0 else int(spec.get("context", 262_144))
+        eff_free = free_mib if card else 16_000.0
+        fit = fit_inkling_context(
+            eff_free, spec,
+            target_ctx=target_ctx,
+            kv_override=kv_pair,
+            kv_explicit=kv_explicit,
+            vision=config.vision,
+            slots=slots,
+            spec_enabled=config.spec_enabled,
+            card=card,
+        )
+        if fit is None:
+            return {
+                "ok": False,
+                "model_id": mid,
+                "family": family,
+                "engine": engine,
+                "context": 0,
+                "slots": slots,
+                "kv_k": kv_pair[0],
+                "kv_v": kv_pair[1],
+                "kv_label": f"{kv_pair[0]}/{kv_pair[1]}",
+                "fixed_gib": round(spec.get("bytes", 0) / (1024 ** 3) + INK_RUNTIME_BASE_GIB, 2),
+                "kv_gib": 0.0,
+                "needed_gib": round(spec.get("bytes", 0) / (1024 ** 3) + INK_RUNTIME_BASE_GIB + 1.5, 2),
+                "free_gib": round(free_mib / 1024.0, 2),
+                "spec_type": spec.get("spec_type", "none") if config.spec_enabled else "none",
+                "split": False,
+                "notes": notes,
+                "warnings": warnings,
+                "error": f"Not enough free VRAM for {spec['short']} ({free_mib / 1024:.1f} GiB free)",
+            }
+        spec_type = str(spec.get("spec_type") or "none") if config.spec_enabled else "none"
+        if fit.get("kv_downgraded"):
+            notes.append(f"KV cache stepped down to {fit['kv_k']}/{fit['kv_v']} to fit {fit['context']:,} tokens")
+        if "dflash" in spec_type.lower():
+            notes.append("DFlash2 draft KV pinned to F16/F16 (+26.8% draft acceptance)")
+        sub_ctx, sub_fits = compute_subagent_context(fit["context"], slots, config.main_first, config.subagent_context)
+        return {
+            "ok": True,
+            "model_id": mid,
+            "family": family,
+            "engine": engine,
+            "context": fit["context"],
+            "slots": slots,
+            "subagent_context": sub_ctx,
+            "subagent_fits": sub_fits,
+            "kv_k": fit["kv_k"],
+            "kv_v": fit["kv_v"],
+            "kv_label": f"{fit['kv_k']}/{fit['kv_v']}",
+            "kv_downgraded": fit["kv_downgraded"],
+            "batch_size": fit["batch_size"],
+            "ubatch_size": fit["ubatch_size"],
+            "fixed_gib": fit["fixed_gib"],
+            "kv_gib": fit["kv_gib"],
+            "needed_gib": fit["needed_gib"],
+            "free_gib": round(free_mib / 1024.0, 2),
+            "spec_type": spec_type,
+            "draft_max": config.draft_tokens or int(spec.get("draft_n_max", 7)),
+            "split": False,
+            "notes": notes,
+            "warnings": warnings,
+            "error": "",
+        }
+
+    # ---- 5. Gemma 4 & Generic Local GGUFs (llama.cpp b12910) ----
+    slots = max(1, min(4, int(config.slots)))
+    local_meta = spec.get("local_meta")
+    geom = catalog.geometry_for_model(mid, local_meta)
+    weight_bytes = int(local_meta["bytes"]) if local_meta else int(catalog.ALL_ARTIFACTS[spec["target"]]["bytes"])
+    drafter_meta, spec_type = _resolve_gemma_drafter(config, mid, spec, geom, library)
+    drafter_bytes = int(drafter_meta["bytes"]) if drafter_meta else 0
+    drafter_type = str(drafter_meta.get("spec_type") or "") if drafter_meta else ""
+
+    mmproj_bytes = 0
+    if spec.get("mmproj") and spec["mmproj"] in catalog.ALL_ARTIFACTS:
+        mmproj_bytes = int(catalog.ALL_ARTIFACTS[spec["mmproj"]]["bytes"])
+    elif local_meta and library is not None:
+        mm = library.best_mmproj_for(local_meta)
+        if mm:
+            mmproj_bytes = int(mm["bytes"])
+
+    kv_explicit = config.kv_cache != "auto" and "/" in config.kv_cache
+    if spec.get("kv_k") and spec.get("kv_v"):
+        default_k, default_v = kv_for_card(spec["kv_k"], spec["kv_v"], card)
+    else:
+        default_k, default_v = recommend_kv_for_local(weight_bytes, geom, card)
+    kv_k, kv_v = parse_kv_cache(config.kv_cache, default_k, default_v)
+    if not has_fp4(card) and ("nvfp4" in (kv_k, kv_v)):
+        kv_k, kv_v = kv_for_card(kv_k, kv_v, card)
+
+    if family == "gemma4" and drafter_bytes > 0 and "mtp" in spec_type and breaks_mtp_drafter(kv_k, kv_v, card):
+        warnings.append("FP8 KV breaks Gemma 4 MTP drafter acceptance on RTX 50-series; switch KV to Auto, Q8_0/NVFP4, or F16.")
+
+    b, ub = gemma_default_batch_sizes(spec if not spec.get("is_local") else None, geom)
+    target_ctx = config.context_size if config.context_size > 0 else int(spec.get("context", geom.context_length or GEMMA_NATIVE_MAX_CONTEXT))
+    context_explicit = config.context_size > 0
+    eff_free = free_mib if card else 31_000.0
+    card_total = total_mib if card else 32_607.0
+    fp4 = has_fp4(card) if card else True
+
+    def _run_fit(f_mib: float, d_bytes: int, d_type: str, sec_total: float | None = None) -> dict | None:
+        return fit_gemma_for_model(
+            f_mib, weight_bytes, geom,
+            target_ctx=target_ctx,
+            kv_k=kv_k, kv_v=kv_v, kv_explicit=kv_explicit,
+            drafter_bytes=d_bytes, drafter_type=d_type,
+            mmproj_bytes=mmproj_bytes, vision=config.vision,
+            slots=slots, batch_size=b, ubatch_size=ub,
+            card_total_mib=card_total, second_card_total_mib=sec_total, fp4_kv=fp4,
+        )
+
+    fit = _run_fit(eff_free, drafter_bytes, drafter_type)
+    dropped_drafter = False
+    used_second_gpu = False
+    split_reason = ""
+
+    # Check if optional 2nd GPU split helps when enabled
+    if config.second_gpu and second_card and (second_card.get("mem_free") or 0) >= MIN_SECOND_GPU_FREE_MIB:
+        both_free = eff_free + float(second_card["mem_free"])
+        sec_total = float(second_card.get("mem_total") or second_card["mem_free"])
+        fit_both = _run_fit(both_free, drafter_bytes, drafter_type, sec_total=sec_total)
+        split_reason = second_gpu_reason(fit, fit_both, target_ctx, context_explicit)
+        if split_reason and fit_both is not None:
+            fit = fit_both
+            used_second_gpu = True
+            notes.append(f"2-GPU layer split active ({split_reason})")
+
+    # Check drafter tradeoff if single-GPU fit is tight or impossible
+    if drafter_bytes > 0 and not used_second_gpu and config.gemma_spec_mode == "auto":
+        fit_no_draft = _run_fit(eff_free, 0, "")
+        tradeoff = drafter_tradeoff(fit, fit_no_draft, target_ctx, context_explicit)
+        if tradeoff and fit_no_draft is not None:
+            fit = fit_no_draft
+            dropped_drafter = True
+            spec_type = "ngram-mod"
+            drafter_meta = None
+            notes.append(f"Drafter skipped: {tradeoff}; using zero-VRAM ngram-mod")
+
+    if fit is None:
+        return {
+            "ok": False,
+            "model_id": mid,
+            "family": family,
+            "engine": engine,
+            "context": 0,
+            "slots": slots,
+            "kv_k": kv_k,
+            "kv_v": kv_v,
+            "kv_label": f"{kv_k}/{kv_v}",
+            "fixed_gib": round(gemma_fixed_vram_gib(weight_bytes, geom, drafter_bytes=drafter_bytes, drafter_type=drafter_type, mmproj_bytes=mmproj_bytes, vision=config.vision, slots=slots, card_total_mib=card_total), 2),
+            "kv_gib": 0.0,
+            "needed_gib": round(gemma_fixed_vram_gib(weight_bytes, geom, drafter_bytes=drafter_bytes, drafter_type=drafter_type, mmproj_bytes=mmproj_bytes, vision=config.vision, slots=slots, card_total_mib=card_total) + 1.2, 2),
+            "free_gib": round(free_mib / 1024.0, 2),
+            "spec_type": spec_type,
+            "split": False,
+            "notes": notes,
+            "warnings": warnings,
+            "error": f"Not enough free VRAM for {spec['short']} ({free_mib / 1024:.1f} GiB free)",
+        }
+
+    if fit.get("kv_downgraded"):
+        notes.append(f"KV stepped down to {fit['kv_k']}/{fit['kv_v']} to fit {fit['context']:,} tokens")
+    tuning = config.resolve_gemma_tuning(spec.get("default_profile", "gemma4-balanced"), local_meta=local_meta)
+    default_draft_max = 6 if tuning.get("profile") == "gemma4-coding" else (
+        DEFAULT_DFLASH_DRAFT_TOKENS if "dflash" in spec_type else (
+            DEFAULT_MTP_DRAFT_TOKENS if "mtp" in spec_type else DEFAULT_NGRAM_DRAFT_TOKENS
+        )
+    )
+    sub_ctx, sub_fits = compute_subagent_context(fit["context"], slots, config.main_first, config.subagent_context)
+    return {
+        "ok": True,
+        "model_id": mid,
+        "family": family,
+        "engine": engine,
+        "context": fit["context"],
+        "slots": slots,
+        "subagent_context": sub_ctx,
+        "subagent_fits": sub_fits,
+        "kv_k": fit["kv_k"],
+        "kv_v": fit["kv_v"],
+        "kv_label": f"{fit['kv_k']}/{fit['kv_v']}",
+        "kv_downgraded": fit["kv_downgraded"],
+        "batch_size": fit["batch_size"],
+        "ubatch_size": fit["ubatch_size"],
+        "fixed_gib": fit["fixed_gib"],
+        "kv_gib": fit["kv_gib"],
+        "needed_gib": fit["needed_gib"],
+        "free_gib": round(free_mib / 1024.0, 2),
+        "spec_type": spec_type,
+        "drafter": drafter_meta,
+        "drafter_dropped": dropped_drafter,
+        "draft_max": config.draft_tokens or default_draft_max,
+        "tuning": tuning,
+        "split": used_second_gpu,
+        "second_gpu": second_card if used_second_gpu else None,
+        "notes": notes,
+        "warnings": warnings,
+        "error": "",
+    }
+
+
+def describe_plan(plan: dict) -> str:
+    """One-line human summary of a plan_fit result for CLI & Settings preview."""
+    if not plan.get("ok"):
+        return plan.get("error") or "Does not fit in current VRAM"
+    ctx = int(plan.get("context") or 0)
+    ctx_k = f"{ctx // 1024}K" if ctx < 1_000_000 else "1M"
+    parts = [
+        f"{ctx_k} ctx",
+        f"{plan.get('kv_label', 'auto')} KV",
+        f"~{plan.get('needed_gib', 0):.1f} GiB VRAM",
+    ]
+    if plan.get("slots", 1) > 1:
+        parts.append(f"{plan['slots']} slots")
+    if plan.get("spec_type") and plan["spec_type"] != "none":
+        parts.append(f"spec: {plan['spec_type']}")
+    if plan.get("split"):
+        parts.append("2-GPU split")
+    return " · ".join(parts)
+
+
+def model_fits_card(
+    model_id: str,
+    card: dict | None,
+    *,
+    host_ram_gib: float = 0.0,
+    use_free: bool = False,
+    library: LocalLibrary | None = None,
+) -> dict:
+    """Fast fit probe used by hardware selection and catalog annotation."""
+    probe_card = None
+    if card:
+        probe_card = dict(card)
+        if not use_free and card.get("mem_total"):
+            # Capacity check uses total VRAM minus ~1 GiB desktop overhead
+            probe_card["mem_free"] = max(0.0, float(card["mem_total"]) - 1024.0)
+    cfg = Config(model=model_id)
+    return plan_fit(cfg, model_id, probe_card, host_ram_gib=host_ram_gib, avail_ram_gib=host_ram_gib, library=library)

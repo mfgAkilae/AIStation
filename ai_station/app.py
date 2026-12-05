@@ -1,0 +1,889 @@
+"""AI Station controller, HTTP API server, live telemetry poller, zero-GPU window launcher, and CLI."""
+
+from __future__ import annotations
+
+import argparse
+import copy
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+import webbrowser
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+from . import (
+    __version__,
+    catalog,
+    clients,
+    gguf_meta,
+    hardware,
+    installer,
+    metrics,
+    mock as mock_mod,
+    provision,
+    settings as settings_mod,
+    setup as setup_mod,
+    supervisor as sup_mod,
+    updater,
+    vram,
+)
+from .config import (
+    ANY_HOST,
+    APP_TITLE,
+    LOCAL_HOST,
+    Config,
+    data_dir,
+    load_config,
+    resolve_backend,
+    resource_path,
+    save_settings,
+)
+
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
+def _http_get_text(url: str, api_key: str = "", timeout: float = 1.5) -> str | None:
+    headers = {"Accept": "*/*"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    try:
+        req = urllib.request.Request(url, headers=headers)
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            if resp.status == 200:
+                return resp.read().decode("utf-8", errors="replace")
+    except Exception:
+        pass
+    return None
+
+
+def _http_get_json(url: str, api_key: str = "", timeout: float = 1.5):
+    text = _http_get_text(url, api_key=api_key, timeout=timeout)
+    if not text:
+        return None
+    try:
+        return json.loads(text)
+    except ValueError:
+        return None
+
+
+def _find_chromium_binary() -> str | None:
+    if os.name == "nt":
+        candidates = [
+            Path(os.environ.get("PROGRAMFILES(X86)", "")) / "Microsoft/Edge/Application/msedge.exe",
+            Path(os.environ.get("PROGRAMFILES", "")) / "Microsoft/Edge/Application/msedge.exe",
+            Path(os.environ.get("PROGRAMFILES", "")) / "Google/Chrome/Application/chrome.exe",
+            Path(os.environ.get("LOCALAPPDATA", "")) / "Google/Chrome/Application/chrome.exe",
+            Path(os.environ.get("PROGRAMFILES", "")) / "BraveSoftware/Brave-Browser/Application/brave.exe",
+        ]
+        for c in candidates:
+            if c.is_file():
+                return str(c)
+        for name in ("msedge.exe", "chrome.exe", "brave.exe"):
+            found = shutil.which(name)
+            if found:
+                return found
+    else:
+        for name in ("chromium", "chromium-browser", "google-chrome", "microsoft-edge", "brave-browser"):
+            found = shutil.which(name)
+            if found:
+                return found
+    return None
+
+
+def launch_dashboard_window(url: str) -> subprocess.Popen | None:
+    """Open the dashboard in a zero-GPU Chromium/Edge --app window (never consumes GPU VRAM)."""
+    browser = _find_chromium_binary()
+    if not browser:
+        webbrowser.open(url)
+        return None
+    profile_dir = data_dir() / "browser-profile"
+    profile_dir.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        browser,
+        f"--app={url}",
+        f"--user-data-dir={profile_dir}",
+        "--window-size=1360,900",
+        "--disable-gpu",
+        "--disable-gpu-compositing",
+        "--disable-extensions",
+        "--no-first-run",
+        "--no-default-browser-check",
+    ]
+    try:
+        return subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=NO_WINDOW)
+    except OSError:
+        webbrowser.open(url)
+        return None
+
+
+class Station:
+    """Coordinates hardware discovery, local library, setup, inference supervisor, and telemetry."""
+
+    def __init__(self, config: Config) -> None:
+        self.config = config
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self.tracker = metrics.Tracker()
+        self.library = config.scan_library()
+        self.setup = setup_mod.SetupManager(config)
+        self.updates = updater.UpdateChecker(enabled=config.check_updates and not config.mock)
+
+        if config.mock:
+            self.gpu_monitor = mock_mod.MockGpuMonitor(
+                match=config.gpu_match, requested_backend=config.backend, library_provider=self.get_library,
+            )
+            self.supervisor = mock_mod.MockSupervisor(config, self.tracker, self.gpu_monitor)
+        else:
+            self.gpu_monitor = hardware.GpuMonitor(
+                match=config.gpu_match, requested_backend=config.backend, library_provider=self.get_library,
+            )
+            self.supervisor = sup_mod.Supervisor(config, on_log_line=self.tracker.ingest_log_line)
+
+        self._catalog_cache: tuple[float, list[dict]] | None = None
+        self.gpu_monitor.discover_now()
+
+        # Resolve initial active model: explicit saved/CLI model, else hardware-ideal default!
+        if config.model:
+            resolved = catalog.resolve_model_id(config.model)
+            if catalog.get_model(resolved, self.library) is not None:
+                self.active_model_id = resolved
+            else:
+                self.active_model_id = self.recommendation()["model_id"]
+        else:
+            self.active_model_id = self.recommendation()["model_id"]
+
+    def get_library(self) -> gguf_meta.LocalLibrary:
+        return self.library
+
+    def rescan_library(self) -> gguf_meta.LocalLibrary:
+        lib = self.config.scan_library()
+        with self._lock:
+            self.library = lib
+            self._catalog_cache = None
+        return lib
+
+    def current_card(self) -> dict | None:
+        card = self.gpu_monitor.latest
+        if card is None:
+            return None
+        # Attach engine NVFP4 KV capability hint for accurate Gemma/Inkling planning
+        out = dict(card)
+        backend = self.effective_backend(out)
+        if backend != "cuda" or os.name != "nt":
+            out["nvfp4"] = False
+        return out
+
+    def effective_backend(self, card: dict | None = None) -> str:
+        c = card if card is not None else self.gpu_monitor.latest
+        return resolve_backend(self.config.backend, c)
+
+    def recommendation(self) -> dict:
+        card = self.current_card()
+        host = self.gpu_monitor.host
+        return hardware.recommend_for_hardware(
+            card,
+            host_ram_gib=float(host.get("ram_total_gib") or 0.0),
+            avail_ram_gib=float(host.get("ram_avail_gib") or 0.0),
+            library=self.library,
+        )
+
+    def planning_cards(self) -> tuple[dict | None, list[dict]]:
+        """GPU readings adjusted for free VRAM before our model loaded (so plans reflect restart capacity)."""
+        rows = hardware.free_without_model(self.gpu_monitor.all_gpus, self.supervisor.free_before)
+        cur = self.current_card()
+        if cur is None:
+            return None, rows
+        adjusted = next((r for r in rows if hardware.gpu_key(r) == hardware.gpu_key(cur)), cur)
+        out = dict(adjusted)
+        out["nvfp4"] = cur.get("nvfp4", True)
+        return out, rows
+
+    def get_catalog(self, force: bool = False) -> list[dict]:
+        now = time.monotonic()
+        with self._lock:
+            if not force and self._catalog_cache and (now - self._catalog_cache[0]) < 8.0:
+                return self._catalog_cache[1]
+        card, _ = self.planning_cards()
+        host = self.gpu_monitor.host
+        rec = self.recommendation()
+        items = provision.build_catalog(
+            self.config, card,
+            host_ram_gib=float(host.get("ram_total_gib") or 0.0),
+            avail_ram_gib=float(host.get("ram_avail_gib") or 0.0),
+            backend=self.effective_backend(card),
+            library=self.library,
+            recommendation=rec,
+        )
+        with self._lock:
+            self._catalog_cache = (now, items)
+        return items
+
+    def invalidate_catalog(self) -> None:
+        with self._lock:
+            self._catalog_cache = None
+
+    def preview_plan(self, overrides: dict | None = None) -> dict:
+        cand = copy.deepcopy(self.config)
+        mid = self.active_model_id
+        if overrides:
+            if overrides.get("model"):
+                mid = catalog.resolve_model_id(str(overrides["model"]))
+            patch = settings_mod.coerce_patch(overrides)
+            for k, v in patch.items():
+                setattr(cand, k, v)
+            cand.validate()
+        card, rows = self.planning_cards()
+        sec = hardware.second_card(rows, card) if cand.second_gpu else None
+        host = self.gpu_monitor.host
+        backend = resolve_backend(cand.backend, card)
+        plan = vram.plan_fit(
+            cand, mid, card,
+            host_ram_gib=float(host.get("ram_total_gib") or 0.0),
+            avail_ram_gib=float(host.get("ram_avail_gib") or 0.0),
+            second_card=sec,
+            library=self.library,
+        )
+        inst = provision.check_installation(cand, mid, backend, library=self.library, plan=plan)
+        return {
+            "ok": bool(plan.get("ok")),
+            "model_id": mid,
+            "backend": backend,
+            "plan": plan,
+            "summary": vram.describe_plan(plan),
+            "install": {
+                "ready": inst["ready"],
+                "engine_ready": inst["engine_ready"],
+                "weights_ready": inst["weights_ready"],
+                "missing_gb": inst.get("missing_gb", 0.0),
+                "reused_from": inst.get("reused_from", []),
+            },
+        }
+
+    def start_model(self, model_id: str | None = None, *, auto_download: bool = False) -> tuple[bool, str]:
+        mid = catalog.resolve_model_id(model_id or self.active_model_id)
+        if catalog.get_model(mid, self.library) is None:
+            return False, f"Unknown model: {mid}"
+        self.active_model_id = mid
+        self.config.model = mid
+        card, rows = self.planning_cards()
+        backend = self.effective_backend(card)
+        host = self.gpu_monitor.host
+        sec = hardware.second_card(rows, card) if self.config.second_gpu else None
+        plan = vram.plan_fit(
+            self.config, mid, card,
+            host_ram_gib=float(host.get("ram_total_gib") or 0.0),
+            avail_ram_gib=float(host.get("ram_avail_gib") or 0.0),
+            second_card=sec, library=self.library,
+        )
+        setup_snap = self.setup.check(mid, backend, library=self.library, plan=plan)
+        if setup_snap["state"] == "needed":
+            if not auto_download:
+                return False, f"Model/engine requires {setup_snap['missing_gb']:.1f} GB download"
+            self.supervisor.stop()
+            return self.setup.start(
+                mid, backend, library=self.library, plan=plan,
+                on_done=lambda ready_mid: self._after_setup_done(ready_mid),
+            )
+        self.tracker.reset()
+        return self.supervisor.start(
+            mid, backend, card,
+            all_gpus=rows,
+            host_ram_gib=float(host.get("ram_total_gib") or 0.0),
+            avail_ram_gib=float(host.get("ram_avail_gib") or 0.0),
+            library=self.library,
+        )
+
+    def _after_setup_done(self, model_id: str) -> None:
+        self.rescan_library()
+        self.invalidate_catalog()
+        self.start_model(model_id, auto_download=False)
+
+    def switch_model(self, model_id: str, *, auto_download: bool = True, persist: bool = True) -> tuple[bool, str]:
+        mid = catalog.resolve_model_id(model_id)
+        if catalog.get_model(mid, self.library) is None:
+            return False, f"Unknown model: {model_id}"
+        self.active_model_id = mid
+        self.config.model = mid
+        self.config.model_explicit = True
+        if persist:
+            try:
+                save_settings({"model": mid})
+            except OSError:
+                pass
+        self.invalidate_catalog()
+        return self.start_model(mid, auto_download=auto_download)
+
+    def switch_gpu(self, match: str) -> dict:
+        self.config.gpu_match = match
+        sel = self.gpu_monitor.set_match(match)
+        try:
+            save_settings({"gpu_match": match})
+        except OSError:
+            pass
+        if not self.config.model_explicit:
+            self.active_model_id = sel["recommended_model"]
+        self.invalidate_catalog()
+        return sel
+
+    def start_background(self, *, auto_start_model: bool = True) -> None:
+        self.gpu_monitor.start()
+        self.updates.check_async()
+        threading.Thread(target=self._poll_metrics_loop, name="metrics-poller", daemon=True).start()
+
+        if auto_start_model and self.config.autostart:
+            if not self.config.mock and self.supervisor.adopt_external():
+                return
+            card = self.current_card()
+            backend = self.effective_backend(card)
+            check = self.setup.check(self.active_model_id, backend, library=self.library)
+            if check["state"] == "done":
+                self.start_model(self.active_model_id, auto_download=False)
+
+    def _poll_metrics_loop(self) -> None:
+        while not self._stop.is_set():
+            if not self.config.mock:
+                snap = self.supervisor.snapshot()
+                if snap["state"] == "running":
+                    base = f"http://{self.config.local_host}:{self.config.api_port}"
+                    key = self.config.api_key
+                    eng = snap["engine"]
+                    gpu = self.gpu_monitor.latest
+                    if eng == "basalt":
+                        prom = _http_get_text(f"{base}/metrics?format=prometheus", api_key=key) or ""
+                        slots = _http_get_json(f"{base}/slots", api_key=key)
+                        status = _http_get_json(f"{base}/v1/status", api_key=key)
+                        if prom or status:
+                            self.tracker.ingest_basalt(prom, slots, status, gpu=gpu)
+                    elif eng == "q27":
+                        prom = _http_get_text(f"{base}/metrics", api_key=key) or ""
+                        ui_state = _http_get_json(f"{base}/ui/state", api_key=key)
+                        if prom or ui_state:
+                            self.tracker.ingest_q27(prom, ui_state, gpu=gpu)
+                    else:
+                        prom = _http_get_text(f"{base}/metrics", api_key=key) or ""
+                        # Respect idle unload: NEVER hit /slots when idle_unload_minutes > 0 unless actively processing!
+                        parsed = metrics.parse_prometheus(prom) if prom else {}
+                        active_reqs = int(parsed.get("llamacpp:requests_processing", 0))
+                        slots = None
+                        if self.config.idle_unload_minutes == 0 or active_reqs > 0:
+                            slots = _http_get_json(f"{base}/slots", api_key=key)
+                        ctx_cap = int((snap.get("plan") or {}).get("context") or 0)
+                        if prom:
+                            self.tracker.ingest_llamacpp(prom, slots, context_cap=ctx_cap, gpu=gpu)
+            self._stop.wait(1.0)
+
+    def shutdown(self, keep_model: bool = False) -> None:
+        self._stop.set()
+        self.setup.cancel()
+        if not keep_model:
+            self.supervisor.stop()
+        self.gpu_monitor.stop()
+
+    def state_payload(self) -> dict:
+        card = self.current_card()
+        rec = self.recommendation()
+        active_spec = catalog.get_model(self.active_model_id, self.library) or {}
+        sup = self.supervisor.snapshot()
+        return {
+            "version": __version__,
+            "app_title": APP_TITLE,
+            "api_url": self.config.api_base_url,
+            "api_host": self.config.bind_host,
+            "api_port": self.config.api_port,
+            "station_port": self.config.station_port,
+            "shared": self.config.shared,
+            "mock": self.config.mock,
+            "api_key_set": bool(self.config.api_key),
+            "host": self.gpu_monitor.host,
+            "gpu": card,
+            "all_gpus": self.gpu_monitor.all_gpus,
+            "gpu_selection": {
+                "auto": (self.gpu_monitor.selection or {}).get("auto", True),
+                "backend": self.effective_backend(card),
+                "reason": (self.gpu_monitor.selection or {}).get("reason", ""),
+                "alternate_free_gpu": (self.gpu_monitor.selection or {}).get("alternate_free_gpu"),
+            },
+            "recommendation": rec,
+            "active_model_id": self.active_model_id,
+            "active_model": active_spec,
+            "families": catalog.FAMILIES,
+            "family_order": list(catalog.FAMILY_ORDER),
+            "server": sup,
+            "setup": self.setup.snapshot(),
+            "metrics": self.tracker.snapshot(),
+            "agents": clients.agent_status(self.config),
+            "update": self.updates.snapshot(),
+            "settings": settings_mod.export_settings(self.config),
+            "library": {
+                "models_count": len(self.library.models),
+                "drafters_count": len(self.library.drafters),
+                "mmprojs_count": len(self.library.mmprojs),
+                "scan_dirs": [str(p) for p in self.config.all_scan_dirs()],
+                "custom_models": list(self.config.custom_models),
+                "models_dir": str(self.config.resolved_models_dir()),
+            },
+        }
+
+
+# =============================================================================
+# HTTP SERVER
+# =============================================================================
+
+def make_http_server(station: Station, on_quit=None) -> ThreadingHTTPServer:
+    dashboard_file = resource_path("dashboard.html")
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args) -> None:
+            del format, args
+
+        def _send_json(self, code: int, payload: dict) -> None:
+            raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _read_json_body(self) -> dict:
+            length = int(self.headers.get("Content-Length") or 0)
+            if length <= 0:
+                return {}
+            if length > 2_000_000:
+                raise ValueError("Request body too large")
+            raw = self.rfile.read(length).decode("utf-8")
+            data = json.loads(raw) if raw.strip() else {}
+            if not isinstance(data, dict):
+                raise ValueError("JSON body must be an object")
+            return data
+
+        def do_GET(self) -> None:
+            path = self.path.split("?", 1)[0]
+            if path in ("/", "/index.html"):
+                if not dashboard_file.is_file():
+                    self._send_json(500, {"error": "dashboard.html not found"})
+                    return
+                body = dashboard_file.read_bytes()
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if path == "/api/ping":
+                self._send_json(200, {"ok": True, "app": "ai-station", "version": __version__})
+                return
+            if path == "/api/state":
+                self._send_json(200, station.state_payload())
+                return
+            if path == "/api/catalog":
+                force = "refresh=1" in self.path
+                self._send_json(200, {
+                    "items": station.get_catalog(force=force),
+                    "recommendation": station.recommendation(),
+                    "families": catalog.FAMILIES,
+                })
+                return
+            self._send_json(404, {"error": f"Unknown endpoint: {path}"})
+
+        def do_POST(self) -> None:
+            path = self.path.split("?", 1)[0]
+            try:
+                body = self._read_json_body()
+            except ValueError as exc:
+                self._send_json(400, {"ok": False, "error": str(exc)})
+                return
+
+            if path == "/api/plan":
+                try:
+                    self._send_json(200, station.preview_plan(body))
+                except ValueError as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                return
+            if path == "/api/start":
+                ok, msg = station.start_model(
+                    body.get("model") or None,
+                    auto_download=bool(body.get("auto_download", False)),
+                )
+                self._send_json(200 if ok else 400, {"ok": ok, "message": msg})
+                return
+            if path == "/api/stop":
+                station.supervisor.stop()
+                self._send_json(200, {"ok": True})
+                return
+            if path == "/api/restart":
+                ok, msg = station.start_model(station.active_model_id, auto_download=False)
+                self._send_json(200 if ok else 400, {"ok": ok, "message": msg})
+                return
+            if path == "/api/switch":
+                mid = str(body.get("model") or "").strip()
+                if not mid:
+                    self._send_json(400, {"ok": False, "error": "Missing 'model'"})
+                    return
+                ok, msg = station.switch_model(mid, auto_download=bool(body.get("auto_download", True)))
+                self._send_json(200 if ok else 400, {"ok": ok, "message": msg, "model_id": station.active_model_id})
+                return
+            if path == "/api/gpu":
+                match = str(body.get("match") or "")
+                sel = station.switch_gpu(match)
+                self._send_json(200, {"ok": True, "selection": sel, "active_model_id": station.active_model_id})
+                return
+            if path == "/api/settings":
+                try:
+                    res = settings_mod.apply_settings(station.config, body, persist=True)
+                except ValueError as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                    return
+                if res["needs_rescan"]:
+                    station.rescan_library()
+                if "model" in res["changed"] and station.config.model:
+                    station.active_model_id = station.config.model
+                if "gpu_match" in res["changed"]:
+                    station.gpu_monitor.set_match(station.config.gpu_match)
+                station.invalidate_catalog()
+                restarted = False
+                if body.get("restart") and res["needs_restart"] and station.supervisor.state in ("running", "starting", "sleeping"):
+                    ok, _ = station.start_model(station.active_model_id, auto_download=False)
+                    restarted = ok
+                elif not res["needs_restart"] and "agents" in res["changed"] and station.supervisor.state == "running":
+                    plan = station.supervisor.plan or {}
+                    clients.sync_agents(
+                        station.config, station.active_model_id, int(plan.get("context") or 131_072),
+                        library=station.library, subagent_ctx=int(plan.get("subagent_context") or 0),
+                    )
+                res["restarted"] = restarted
+                self._send_json(200, res)
+                return
+            if path == "/api/setup/start":
+                mid = str(body.get("model") or station.active_model_id)
+                card = station.current_card()
+                backend = station.effective_backend(card)
+                ok, msg = station.setup.start(
+                    mid, backend,
+                    storage_dir=str(body.get("storage_dir") or ""),
+                    models_dir=str(body.get("models_dir") or ""),
+                    library=station.library,
+                    on_done=lambda ready_mid: station._after_setup_done(ready_mid),
+                )
+                self._send_json(200 if ok else 400, {"ok": ok, "message": msg})
+                return
+            if path == "/api/setup/cancel":
+                station.setup.cancel()
+                self._send_json(200, {"ok": True})
+                return
+            if path == "/api/library/scan":
+                lib = station.rescan_library()
+                self._send_json(200, {"ok": True, "models_count": len(lib.models), "drafters_count": len(lib.drafters)})
+                return
+            if path == "/api/library/add":
+                raw_path = str(body.get("path") or "").strip().strip('"')
+                if not raw_path:
+                    self._send_json(400, {"ok": False, "error": "Provide a file or folder path"})
+                    return
+                p = Path(raw_path).expanduser()
+                if p.is_file() and p.suffix.lower() == ".gguf":
+                    s = str(p.resolve())
+                    if s not in station.config.custom_models:
+                        station.config.custom_models.append(s)
+                        save_settings({"custom_models": station.config.custom_models})
+                    lib = station.rescan_library()
+                    self._send_json(200, {"ok": True, "kind": "file", "path": s, "models_count": len(lib.models)})
+                    return
+                if p.is_dir():
+                    s = str(p.resolve())
+                    if s not in station.config.scan_dirs:
+                        station.config.scan_dirs.append(s)
+                        save_settings({"scan_dirs": station.config.scan_dirs})
+                    lib = station.rescan_library()
+                    self._send_json(200, {"ok": True, "kind": "dir", "path": s, "models_count": len(lib.models)})
+                    return
+                self._send_json(400, {"ok": False, "error": f"Path not found or not a .gguf / folder: {raw_path}"})
+                return
+            if path == "/api/quit":
+                keep = bool(body.get("keep_model", False))
+                self._send_json(200, {"ok": True})
+                if on_quit:
+                    threading.Thread(target=lambda: on_quit(keep), daemon=True).start()
+                return
+
+            self._send_json(404, {"error": f"Unknown endpoint: {path}"})
+
+    class ReuseServer(ThreadingHTTPServer):
+        allow_reuse_address = True
+        daemon_threads = True
+
+    return ReuseServer((LOCAL_HOST, station.config.station_port), Handler)
+
+
+# =============================================================================
+# CLI ENTRYPOINT
+# =============================================================================
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="ai-station",
+        description="AI Station — Unified local AI hub (Qwen4, Qwen3.8, Gemma 4, Inkling 2 Mini & local GGUFs) with hardware-ideal defaults.",
+    )
+    p.add_argument("--config", help="Path to ai-station.json")
+    p.add_argument("--model", "--preset", dest="model", help="Model ID or alias (e.g. qwen4-basalt, qwen38-gittensor, gemma4-31b-q4xl-32g, iq3-dflash2)")
+    p.add_argument("--model-file", help="Run a specific local .gguf file directly")
+    p.add_argument("--gpu", dest="gpu_match", help="Select a specific GPU by name substring or index (e.g. '5090', '3080 Ti', '6800')")
+    p.add_argument("--backend", choices=("auto", "cuda", "vulkan", "rocm"), help="Inference backend for llama.cpp models")
+    p.add_argument("--context", type=int, dest="context_size", help="Context window tokens (0 = auto fit)")
+    p.add_argument("--kv-cache", dest="kv_cache", help="KV cache format (e.g. auto, q8_0/nvfp4, f16/f16, nvfp4/nvfp4)")
+    p.add_argument("--slots", type=int, help="Parallel slots (1-8)")
+    p.add_argument("--main-first", action="store_true", default=None, help="Prioritize main session & expose subagent alias")
+    p.add_argument("--vision", action="store_true", default=None, help="Enable multimodal vision projector")
+    p.add_argument("--no-spec", action="store_true", help="Disable speculative decoding")
+    p.add_argument("--second-gpu", action="store_true", default=None, help="Allow 2-GPU layer split for large Gemma 4 models")
+    p.add_argument("--idle-unload", type=int, dest="idle_unload_minutes", help="Unload llama.cpp weights after N idle minutes")
+    p.add_argument("--qwen4-profile", choices=("coding", "coding-ram", "coding-agents", "throughput"))
+    p.add_argument("--basalt-memory", choices=("auto", "ram", "ssd"))
+    p.add_argument("--basalt-loop", choices=("off", "t2", "t3", "t3_cd"))
+    p.add_argument("--lan", action="store_true", default=None, help="Listen on 0.0.0.0 for LAN access")
+    p.add_argument("--api-host", help="Bind address for API server (default 127.0.0.1)")
+    p.add_argument("--api-port", type=int, help="API server port (default 8003)")
+    p.add_argument("--station-port", type=int, help="Dashboard port (default 8013)")
+    p.add_argument("--api-key", help="Require Bearer API key")
+    p.add_argument("--no-window", action="store_true", help="Do not launch desktop browser window")
+    p.add_argument("--keep", action="store_true", help="Keep inference server running when window closes")
+    p.add_argument("--mock", action="store_true", help="Run with simulated multi-GPU hardware & instant model switching")
+    p.add_argument("--check", action="store_true", help="Inspect hardware, ideal default, sibling reuse, and exit")
+    p.add_argument("--dry-run", action="store_true", help="Print the exact resolved plan & launch command and exit")
+    p.add_argument("--scan", action="store_true", help="Scan all local GGUF folders and print discovered models")
+    p.add_argument("--list-models", "--list-presets", dest="list_models", action="store_true", help="List all models ranked for this machine")
+    p.add_argument("--setup", action="store_true", help="Download missing engine & weights for the selected model and exit")
+    p.add_argument("--uninstall", action="store_true", help="Remove installed AI Station app shortcuts")
+    p.add_argument("--version", action="version", version=f"AI Station {__version__}")
+    return p
+
+
+def _print_check(station: Station) -> int:
+    card = station.current_card()
+    host = station.gpu_monitor.host
+    rec = station.recommendation()
+    items = station.get_catalog(force=True)
+    installed = [i for i in items if i["installed"]]
+    reused = [i for i in installed if i["reused_from"]]
+
+    print(f"=== AI Station {__version__} · Hardware & Asset Check ===")
+    print(f"Host RAM:   {host['ram_total_gib']:.1f} GiB total ({host['ram_avail_gib']:.1f} GiB free) · {host['cpu_cores']} CPU threads")
+    print("GPUs:")
+    for g in station.gpu_monitor.all_gpus:
+        mark = "*" if g.get("selected") else " "
+        tot = (g.get("mem_total") or 0) / 1024.0
+        free = (g.get("mem_free") or 0) / 1024.0
+        bw = " [Blackwell]" if g.get("blackwell") else ""
+        print(f"  {mark} [{g['index']}] {g['name']}{bw} — {tot:.1f} GiB total, {free:.1f} GiB free ({g['backend']}) -> ideal: {g['recommended_model']}")
+    print(f"\nIdeal Default for this machine: {rec['model_id']} ({rec['model_title']})")
+    print(f"  Reason: {rec['reason']}")
+    print("  Best per family:")
+    for fam, mid in rec["family_picks"].items():
+        print(f"    - {fam:8s}: {mid or 'not suited for this GPU'}")
+
+    mid = station.active_model_id
+    preview = station.preview_plan({"model": mid})
+    print(f"\nActive Model: {mid}")
+    print(f"  Plan:       {preview['summary']}")
+    inst = preview["install"]
+    reuse_txt = f" (reused from {', '.join(inst['reused_from'])})" if inst["reused_from"] else ""
+    inst_status = "READY" if inst["ready"] else f"needs {inst['missing_gb']:.1f} GB download"
+    print(f"  Installed:  {inst_status}{reuse_txt}")
+    print(f"\nCatalog: {len(items)} models ({len(catalog.MODELS)} curated + {len(station.library.models)} local GGUFs)")
+    print(f"Ready on disk right now: {len(installed)} models ({len(reused)} reused in-place from sibling stations / local library)")
+    for i in installed[:12]:
+        src = f" [{', '.join(i['reused_from'])}]" if i["reused_from"] else ""
+        print(f"  + {i['id']:28s} ({i['family_label']:9s}) {i['title']}{src}")
+    if len(installed) > 12:
+        print(f"  ... and {len(installed) - 12} more")
+    return 0
+
+
+def _print_list_models(station: Station) -> int:
+    rec = station.recommendation()
+    items = station.get_catalog(force=True)
+    print(f"AI Station Catalog for {rec['gpu_summary']} ({rec['ram_summary']})")
+    print(f"Ideal Default: {rec['model_id']}\n")
+    for fam in catalog.FAMILY_ORDER:
+        fam_items = [i for i in items if i["source_family"] == fam or (fam != "local" and i["family"] == fam and not i["is_local"])]
+        if not fam_items:
+            continue
+        print(f"--- {catalog.FAMILIES[fam]['label']} ({len(fam_items)}) ---")
+        for i in fam_items:
+            tags = []
+            if i["is_default"]:
+                tags.append("IDEAL DEFAULT")
+            elif i["is_family_pick"]:
+                tags.append("FAMILY PICK")
+            if i["ready"]:
+                tags.append("READY")
+            elif i["installed"]:
+                tags.append("WEIGHTS ON DISK")
+            if not i["fits_gpu"]:
+                tags.append("TOO LARGE")
+            tag_s = f" [{', '.join(tags)}]" if tags else ""
+            ctx_k = f"{i['context_fit_gpu'] // 1024}K" if i["context_fit_gpu"] < 1_000_000 else "1M"
+            print(f"  {i['id']:28s} {i['title']:36s} {i['vram_gib']:4.1f}G  {ctx_k:>5s}{tag_s}")
+        print()
+    return 0
+
+
+def _print_dry_run(station: Station) -> int:
+    mid = station.active_model_id
+    card, rows = station.planning_cards()
+    sec = hardware.second_card(rows, card) if station.config.second_gpu else None
+    backend = station.effective_backend(card)
+    host = station.gpu_monitor.host
+    launch = sup_mod.build_launch_spec(
+        station.config, mid, backend, card,
+        second_card=sec,
+        host_ram_gib=float(host.get("ram_total_gib") or 0.0),
+        avail_ram_gib=float(host.get("ram_avail_gib") or 0.0),
+        library=station.library,
+    )
+    print(f"=== Dry-Run: {mid} ===")
+    if launch.get("plan"):
+        print("Plan:", vram.describe_plan(launch["plan"]))
+        for n in launch["plan"].get("notes") or []:
+            print("  Note:", n)
+        for w in launch["plan"].get("warnings") or []:
+            print("  Warning:", w)
+    if not launch.get("ok"):
+        print("Status: NOT READY —", launch.get("error"))
+        return 1
+    print("Engine:", launch["engine_label"])
+    print("API Model ID:", launch["api_model_id"])
+    print("Command:")
+    print(" ", " ".join(f'"{a}"' if " " in a else a for a in launch["cmd"]))
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    if args.uninstall:
+        removed = installer.uninstall_app()
+        print("Removed AI Station installation entries:", ", ".join(removed) if removed else "nothing installed")
+        return 0
+
+    overrides: dict = {}
+    for k in (
+        "model", "gpu_match", "backend", "context_size", "kv_cache", "slots",
+        "main_first", "vision", "second_gpu", "idle_unload_minutes",
+        "qwen4_profile", "basalt_memory", "basalt_loop", "lan", "api_host",
+        "api_port", "station_port", "api_key",
+    ):
+        val = getattr(args, k, None)
+        if val is not None:
+            overrides[k] = val
+    if args.no_spec:
+        overrides["spec_enabled"] = False
+    if args.no_window:
+        overrides["open_window"] = False
+    if args.keep:
+        overrides["close_action"] = "keep"
+    if args.mock:
+        overrides["mock"] = True
+    if args.lan and not args.api_host:
+        overrides["api_host"] = ANY_HOST
+
+    config = load_config(args.config, overrides=overrides)
+
+    if args.model_file:
+        p = Path(args.model_file).expanduser().resolve()
+        if not p.is_file():
+            print(f"Error: model file not found: {p}", file=sys.stderr)
+            return 2
+        if str(p) not in config.custom_models:
+            config.custom_models.append(str(p))
+        meta = gguf_meta.inspect_gguf(p)
+        if meta:
+            config.model = meta["id"]
+            config.model_explicit = True
+
+    station = Station(config)
+
+    if args.scan:
+        lib = station.rescan_library()
+        print(f"Scanned {len(config.all_scan_dirs())} directories:")
+        for d in config.all_scan_dirs():
+            print(f"  - {d}")
+        print(f"\nFound {len(lib.models)} models, {len(lib.drafters)} drafters, {len(lib.mmprojs)} mmprojs:")
+        for m in lib.models:
+            print(f"  {m['id']:32s} {m['gb']:5.1f} GB  [{m['architecture']}]  {m['path']}")
+        return 0
+
+    if args.check:
+        return _print_check(station)
+
+    if args.list_models:
+        return _print_list_models(station)
+
+    if args.dry_run:
+        return _print_dry_run(station)
+
+    if args.setup:
+        mid = station.active_model_id
+        card = station.current_card()
+        backend = station.effective_backend(card)
+        print(f"Provisioning {mid} (backend: {backend}) ...")
+        res = provision.provision_model(
+            config, mid, backend, library=station.library,
+            log_cb=lambda line: print(" ", line),
+        )
+        print("Done:" if res["ready"] else "Incomplete:", res)
+        return 0 if res["ready"] else 1
+
+    # Interactive server mode
+    shutdown_ev = threading.Event()
+    keep_on_exit = {"value": config.close_action == "keep"}
+
+    def request_quit(keep: bool = False) -> None:
+        keep_on_exit["value"] = keep
+        shutdown_ev.set()
+
+    httpd = make_http_server(station, on_quit=request_quit)
+    url = f"http://{LOCAL_HOST}:{config.station_port}"
+
+    def _sig_handler(_signum, _frame) -> None:
+        shutdown_ev.set()
+
+    signal.signal(signal.SIGINT, _sig_handler)
+    if hasattr(signal, "SIGTERM"):
+        signal.signal(signal.SIGTERM, _sig_handler)
+
+    station.start_background(auto_start_model=True)
+    server_thread = threading.Thread(target=httpd.serve_forever, name="http-server", daemon=True)
+    server_thread.start()
+    print(f"AI Station {__version__} dashboard: {url}  (API: {config.api_base_url})")
+
+    win_proc = None
+    if config.open_window:
+        win_proc = launch_dashboard_window(url)
+
+    try:
+        while not shutdown_ev.is_set():
+            if win_proc is not None and win_proc.poll() is not None:
+                if config.close_action == "stop":
+                    break
+                win_proc = None
+            shutdown_ev.wait(0.5)
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        station.shutdown(keep_model=keep_on_exit["value"])
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

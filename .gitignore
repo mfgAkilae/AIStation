@@ -1,0 +1,16 @@
+.build/
+dist/
+build/
+bin/
+engine/
+models/
+logs/
+*.pyc
+__pycache__/
+*.egg-info/
+.pytest_cache/
+ai-station.json
+.venv/
+venv/
+*.part
+*.tmp

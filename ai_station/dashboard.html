@@ -1,0 +1,1409 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>AI Station</title>
+  <style>
+    :root {
+      --bg: #0b1920;
+      --bg2: #0e2029;
+      --panel: #10242e;
+      --panel2: #152e3b;
+      --panel3: #1b3948;
+      --border: #214254;
+      --border2: #2d576e;
+      --text: #e6f2f6;
+      --muted: #8fb0bf;
+      --dim: #638596;
+      --data: #5cc8d6;
+      --good: #45c486;
+      --warn: #e2a93b;
+      --sub: #a78bfa;
+      --bad: #ef6461;
+      --shadow: 0 12px 32px rgba(0, 0, 0, .35);
+      --radius: 12px;
+      --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Cascadia Code", monospace;
+    }
+    html[data-theme="light"] {
+      --bg: #f1f6f8;
+      --bg2: #e6eff3;
+      --panel: #ffffff;
+      --panel2: #f4f9fb;
+      --panel3: #e7f1f5;
+      --border: #cfe0e8;
+      --border2: #b4ceda;
+      --text: #0f2530;
+      --muted: #4b6c7b;
+      --dim: #6e8d9c;
+      --data: #0c8a9b;
+      --good: #188c58;
+      --warn: #b87a0e;
+      --sub: #6d4cd6;
+      --bad: #c93b39;
+      --shadow: 0 8px 24px rgba(15, 37, 48, .08);
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      font: 14px/1.45 var(--font-sans);
+      min-height: 100vh;
+    }
+    button, input, select, textarea { font: inherit; color: inherit; }
+    button { cursor: pointer; }
+    .mono { font-family: var(--font-mono); }
+
+    /* ---- Top Bar ---- */
+    header.topbar {
+      position: sticky; top: 0; z-index: 40;
+      display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
+      padding: 10px 18px;
+      background: color-mix(in srgb, var(--bg2) 92%, transparent);
+      backdrop-filter: blur(10px);
+      border-bottom: 1px solid var(--border);
+    }
+    .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 16px; letter-spacing: -.01em; }
+    .brand svg { width: 28px; height: 28px; flex: none; }
+    .ver { font-size: 11px; color: var(--muted); background: var(--panel2); border: 1px solid var(--border); border-radius: 999px; padding: 1px 7px; font-weight: 600; }
+    .nav-tabs { display: flex; gap: 4px; background: var(--panel); padding: 3px; border-radius: 10px; border: 1px solid var(--border); }
+    .nav-tab {
+      border: 0; background: transparent; color: var(--muted);
+      padding: 6px 13px; border-radius: 7px; font-weight: 600; font-size: 13px; transition: .15s;
+    }
+    .nav-tab:hover { color: var(--text); }
+    .nav-tab.active { background: var(--panel3); color: var(--text); box-shadow: inset 0 0 0 1px var(--border2); }
+
+    .status-pill {
+      display: inline-flex; align-items: center; gap: 8px;
+      padding: 5px 11px; border-radius: 999px;
+      background: var(--panel); border: 1px solid var(--border);
+      font-size: 12.5px; max-width: 340px;
+    }
+    .dot { width: 9px; height: 9px; border-radius: 50%; flex: none; background: var(--dim); }
+    .dot.running { background: var(--good); box-shadow: 0 0 10px var(--good); }
+    .dot.starting { background: var(--warn); animation: pulse 1.2s infinite; }
+    .dot.sleeping { background: var(--sub); }
+    .dot.error { background: var(--bad); }
+    @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: .35; } }
+    .status-model { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+    .spacer { flex: 1; }
+    .top-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .gpu-select {
+      background: var(--panel); border: 1px solid var(--border); border-radius: 8px;
+      padding: 6px 10px; font-size: 12.5px; max-width: 240px;
+    }
+    .btn {
+      display: inline-flex; align-items: center; gap: 6px;
+      border: 1px solid var(--border2); background: var(--panel2); color: var(--text);
+      padding: 6px 12px; border-radius: 8px; font-weight: 600; font-size: 13px; transition: .15s;
+    }
+    .btn:hover { background: var(--panel3); border-color: var(--data); }
+    .btn:disabled { opacity: .45; cursor: not-allowed; }
+    .btn.primary { background: var(--data); color: #05161d; border-color: transparent; }
+    .btn.primary:hover { filter: brightness(1.08); }
+    .btn.good { background: var(--good); color: #051c12; border-color: transparent; }
+    .btn.danger { background: color-mix(in srgb, var(--bad) 18%, var(--panel2)); border-color: color-mix(in srgb, var(--bad) 45%, transparent); color: var(--bad); }
+    .btn.sm { padding: 4px 9px; font-size: 12px; }
+    .btn.icon { padding: 6px 9px; }
+
+    /* ---- Main Container ---- */
+    main { max-width: 1420px; margin: 0 auto; padding: 16px 18px 40px; display: flex; flex-direction: column; gap: 16px; }
+
+    /* ---- Setup / Download Banner ---- */
+    .setup-banner {
+      display: none; flex-direction: column; gap: 8px;
+      padding: 14px 16px; border-radius: var(--radius);
+      background: linear-gradient(135deg, color-mix(in srgb, var(--data) 14%, var(--panel)), var(--panel2));
+      border: 1px solid color-mix(in srgb, var(--data) 45%, var(--border));
+    }
+    .setup-banner.show { display: flex; }
+    .setup-row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+    .progress-track { width: 100%; height: 8px; border-radius: 999px; background: var(--bg); overflow: hidden; border: 1px solid var(--border); }
+    .progress-fill { height: 100%; background: linear-gradient(90deg, var(--data), var(--good)); transition: width .25s ease; }
+
+    /* ---- Hardware Recommendation Hero ---- */
+    .hero-card {
+      background: linear-gradient(135deg, color-mix(in srgb, var(--data) 9%, var(--panel)), var(--panel));
+      border: 1px solid var(--border2); border-radius: var(--radius);
+      padding: 16px 18px; box-shadow: var(--shadow);
+      display: flex; flex-direction: column; gap: 14px;
+    }
+    .hero-top { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
+    .hero-eyebrow {
+      display: inline-flex; align-items: center; gap: 8px; font-size: 11.5px; font-weight: 700;
+      text-transform: uppercase; letter-spacing: .06em; color: var(--data);
+    }
+    .hero-title { margin: 4px 0 4px; font-size: 19px; font-weight: 700; }
+    .hero-reason { margin: 0; color: var(--muted); max-width: 820px; font-size: 13.5px; }
+    .hero-hw-pills { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 8px; }
+    .pill {
+      display: inline-flex; align-items: center; gap: 5px;
+      padding: 3px 9px; border-radius: 999px; font-size: 11.5px; font-weight: 600;
+      background: var(--panel2); border: 1px solid var(--border); color: var(--muted);
+    }
+    .pill.accent { color: var(--data); border-color: color-mix(in srgb, var(--data) 40%, var(--border)); background: color-mix(in srgb, var(--data) 10%, var(--panel)); }
+    .pill.good { color: var(--good); border-color: color-mix(in srgb, var(--good) 40%, var(--border)); background: color-mix(in srgb, var(--good) 10%, var(--panel)); }
+    .pill.warn { color: var(--warn); border-color: color-mix(in srgb, var(--warn) 40%, var(--border)); background: color-mix(in srgb, var(--warn) 10%, var(--panel)); }
+    .pill.sub { color: var(--sub); border-color: color-mix(in srgb, var(--sub) 40%, var(--border)); background: color-mix(in srgb, var(--sub) 10%, var(--panel)); }
+    .pill.bad { color: var(--bad); border-color: color-mix(in srgb, var(--bad) 40%, var(--border)); background: color-mix(in srgb, var(--bad) 10%, var(--panel)); }
+
+    .family-strip { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
+    @media (max-width: 960px) { .family-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+    @media (max-width: 560px) { .family-strip { grid-template-columns: 1fr; } }
+    .fam-card {
+      background: var(--panel2); border: 1px solid var(--border); border-radius: 10px;
+      padding: 10px 12px; display: flex; flex-direction: column; gap: 5px;
+      text-align: left; transition: .15s;
+    }
+    .fam-card:hover:not(:disabled) { border-color: var(--data); transform: translateY(-1px); }
+    .fam-card.is-default { border-color: var(--good); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--good) 35%, transparent); }
+    .fam-card.is-active { border-color: var(--data); background: var(--panel3); }
+    .fam-card:disabled { opacity: .45; cursor: not-allowed; }
+    .fam-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; font-size: 11.5px; font-weight: 700; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; }
+    .fam-model { font-weight: 700; font-size: 13.5px; color: var(--text); }
+    .fam-sub { font-size: 12px; color: var(--muted); }
+
+    /* ---- Panels & Grid ---- */
+    .panel {
+      background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius);
+      padding: 15px 16px;
+    }
+    .panel-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 12px; flex-wrap: wrap; }
+    .panel-title { font-weight: 700; font-size: 14px; display: flex; align-items: center; gap: 8px; }
+    .grid-2 { display: grid; grid-template-columns: 1.55fr 1fr; gap: 14px; }
+    @media (max-width: 980px) { .grid-2 { grid-template-columns: 1fr; } }
+    .kpi-grid { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 10px; }
+    @media (max-width: 1050px) { .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+    .kpi {
+      background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
+      padding: 12px 14px; display: flex; flex-direction: column; gap: 4px;
+    }
+    .kpi-label { font-size: 11.5px; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; font-weight: 600; }
+    .kpi-val { font-size: 20px; font-weight: 700; font-family: var(--font-mono); }
+    .kpi-sub { font-size: 12px; color: var(--dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+    .hero-tps { display: flex; align-items: baseline; gap: 18px; flex-wrap: wrap; margin-bottom: 10px; }
+    .tps-big { font-size: 38px; font-weight: 800; font-family: var(--font-mono); color: var(--data); line-height: 1; }
+    .tps-unit { font-size: 13px; color: var(--muted); margin-left: 4px; font-weight: 600; }
+    .chart-box { width: 100%; height: 170px; background: var(--bg2); border: 1px solid var(--border); border-radius: 9px; overflow: hidden; }
+    .chart-box svg { width: 100%; height: 100%; display: block; }
+
+    /* ---- VRAM Bar ---- */
+    .vram-bar-wrap { display: flex; flex-direction: column; gap: 6px; }
+    .vram-bar { width: 100%; height: 12px; border-radius: 999px; background: var(--bg); border: 1px solid var(--border); overflow: hidden; display: flex; }
+    .vram-seg-model { background: var(--data); height: 100%; transition: width .25s; }
+    .vram-seg-kv { background: var(--sub); height: 100%; transition: width .25s; }
+    .vram-seg-warn { background: var(--bad); height: 100%; }
+    .stat-rows { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-top: 10px; }
+    .stat-mini { background: var(--panel2); border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; }
+    .stat-mini .k { font-size: 11px; color: var(--muted); }
+    .stat-mini .v { font-size: 15px; font-weight: 700; font-family: var(--font-mono); margin-top: 2px; }
+
+    /* ---- Tables & Logs ---- */
+    table.tbl { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+    table.tbl th { text-align: left; color: var(--muted); font-weight: 600; border-bottom: 1px solid var(--border); padding: 6px 8px; font-size: 11.5px; }
+    table.tbl td { padding: 6px 8px; border-bottom: 1px solid color-mix(in srgb, var(--border) 50%, transparent); }
+    .log-box {
+      background: var(--bg); border: 1px solid var(--border); border-radius: 9px;
+      padding: 10px 12px; height: 220px; overflow: auto;
+      font: 12px/1.5 var(--font-mono); color: var(--muted); white-space: pre-wrap; word-break: break-word;
+    }
+
+    /* ---- Model Studio (Master-Detail) ---- */
+    .studio-toolbar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 12px; }
+    .chip-group { display: flex; gap: 5px; flex-wrap: wrap; }
+    .chip {
+      border: 1px solid var(--border); background: var(--panel2); color: var(--muted);
+      padding: 5px 11px; border-radius: 999px; font-size: 12.5px; font-weight: 600; transition: .15s;
+    }
+    .chip:hover { color: var(--text); border-color: var(--border2); }
+    .chip.active { background: color-mix(in srgb, var(--data) 18%, var(--panel2)); color: var(--data); border-color: var(--data); }
+    .search-input {
+      background: var(--bg2); border: 1px solid var(--border); border-radius: 8px;
+      padding: 6px 11px; min-width: 220px; flex: 1; max-width: 340px;
+    }
+    .studio-split { display: grid; grid-template-columns: 1.05fr 1fr; gap: 14px; align-items: start; }
+    @media (max-width: 980px) { .studio-split { grid-template-columns: 1fr; } }
+    .model-list { display: flex; flex-direction: column; gap: 7px; max-height: 680px; overflow-y: auto; padding-right: 4px; }
+    .m-row {
+      display: flex; flex-direction: column; gap: 5px;
+      padding: 11px 13px; border-radius: 10px; text-align: left; width: 100%;
+      background: var(--panel2); border: 1px solid var(--border); transition: .12s;
+    }
+    .m-row:hover { border-color: var(--border2); background: var(--panel3); }
+    .m-row.selected { border-color: var(--data); box-shadow: inset 0 0 0 1px var(--data); background: var(--panel3); }
+    .m-row.too-large { opacity: .62; }
+    .m-row-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+    .m-title { font-weight: 700; font-size: 13.5px; }
+    .m-meta { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 11.5px; color: var(--muted); }
+    .detail-pane {
+      position: sticky; top: 72px;
+      background: var(--panel2); border: 1px solid var(--border2); border-radius: var(--radius);
+      padding: 16px 18px; display: flex; flex-direction: column; gap: 12px;
+    }
+    .detail-section { display: flex; flex-direction: column; gap: 4px; }
+    .detail-label { font-size: 11px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); font-weight: 700; }
+
+    /* ---- Modal (Settings) ---- */
+    .modal-backdrop {
+      position: fixed; inset: 0; z-index: 80;
+      background: rgba(4, 12, 16, .72); backdrop-filter: blur(4px);
+      display: none; align-items: center; justify-content: center; padding: 18px;
+    }
+    .modal-backdrop.open { display: flex; }
+    .modal {
+      width: 100%; max-width: 820px; max-height: 90vh; overflow: hidden;
+      background: var(--panel); border: 1px solid var(--border2); border-radius: 14px;
+      box-shadow: var(--shadow); display: flex; flex-direction: column;
+    }
+    .modal-head { display: flex; align-items: center; justify-content: space-between; padding: 14px 18px; border-bottom: 1px solid var(--border); }
+    .modal-body { padding: 16px 18px; overflow-y: auto; display: flex; flex-direction: column; gap: 14px; }
+    .modal-foot { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 12px 18px; border-top: 1px solid var(--border); background: var(--panel2); flex-wrap: wrap; }
+    .plan-preview {
+      padding: 10px 12px; border-radius: 9px;
+      background: var(--bg2); border: 1px solid var(--border);
+      font-size: 12.5px; display: flex; flex-direction: column; gap: 4px;
+    }
+    .form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+    @media (max-width: 640px) { .form-grid { grid-template-columns: 1fr; } }
+    .field { display: flex; flex-direction: column; gap: 4px; }
+    .field label { font-size: 12px; font-weight: 600; color: var(--muted); }
+    .field input[type="text"], .field input[type="number"], .field input[type="password"], .field select, .field textarea {
+      background: var(--bg2); border: 1px solid var(--border); border-radius: 8px; padding: 7px 10px; width: 100%;
+    }
+    .field.check { flex-direction: row; align-items: center; gap: 8px; padding-top: 18px; }
+    .field.check label { color: var(--text); margin: 0; }
+    .hidden { display: none !important; }
+    .err-banner {
+      padding: 10px 13px; border-radius: 9px;
+      background: color-mix(in srgb, var(--bad) 14%, var(--panel));
+      border: 1px solid color-mix(in srgb, var(--bad) 45%, var(--border));
+      color: var(--text); font-size: 13px;
+    }
+    .toast {
+      position: fixed; right: 18px; bottom: 18px; z-index: 99;
+      padding: 9px 14px; border-radius: 9px;
+      background: var(--panel3); border: 1px solid var(--data);
+      box-shadow: var(--shadow); font-size: 13px; font-weight: 600;
+      opacity: 0; transform: translateY(8px); pointer-events: none; transition: .2s;
+    }
+    .toast.show { opacity: 1; transform: translateY(0); }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <svg viewBox="0 0 36 36" fill="none" aria-hidden="true">
+        <rect x="2" y="2" width="32" height="32" rx="9" fill="#0d2633" stroke="#5cc8d6" stroke-width="1.6"/>
+        <polygon points="18,7 28,13 28,23 18,29 8,23 8,13" fill="none" stroke="#5cc8d6" stroke-width="1.6"/>
+        <circle cx="18" cy="18" r="3.4" fill="#45c486"/>
+        <path d="M18 7v7.5M28 13l-6.8 3.6M28 23l-6.8-3.6M18 29v-7.5M8 23l6.8-3.6M8 13l6.8 3.6" stroke="#5cc8d6" stroke-width="1.2" opacity=".75"/>
+      </svg>
+      <span>AI Station</span>
+      <span class="ver" id="verTag">v1.0.0</span>
+      <span class="pill warn hidden" id="mockTag">MOCK</span>
+    </div>
+
+    <div class="nav-tabs" role="tablist">
+      <button class="nav-tab active" data-view="studio" id="tabStudio">Model Studio</button>
+      <button class="nav-tab" data-view="telemetry" id="tabTelemetry">Live Telemetry</button>
+    </div>
+
+    <div class="status-pill" id="statusPill">
+      <span class="dot" id="statusDot"></span>
+      <span class="status-model" id="statusModel">Checking hardware…</span>
+      <span class="pill" id="statusState" style="padding:1px 7px;font-size:11px">idle</span>
+    </div>
+
+    <div class="spacer"></div>
+
+    <div class="top-actions">
+      <select class="gpu-select" id="gpuSelect" title="Select active GPU"></select>
+      <button class="btn good" id="btnStart">Start</button>
+      <button class="btn danger hidden" id="btnStop">Stop</button>
+      <button class="btn" id="btnSettings">Settings</button>
+      <button class="btn icon" id="btnTheme" title="Toggle light/dark theme">Theme</button>
+      <button class="btn sm" id="btnQuit" title="Stop and exit AI Station">Quit</button>
+    </div>
+  </header>
+
+  <main>
+    <!-- Active Download / Provisioning Banner -->
+    <section class="setup-banner" id="setupBanner">
+      <div class="setup-row">
+        <strong id="setupTitle">Downloading model…</strong>
+        <span class="pill accent" id="setupStep">prepare</span>
+        <span class="mono" id="setupPct">0%</span>
+        <span class="muted" id="setupDetail" style="color:var(--muted);font-size:12.5px"></span>
+        <div class="spacer"></div>
+        <button class="btn sm danger" id="btnCancelSetup">Cancel</button>
+      </div>
+      <div class="progress-track"><div class="progress-fill" id="setupBar" style="width:0%"></div></div>
+    </section>
+
+    <!-- Server Error Banner -->
+    <div class="err-banner hidden" id="errorBanner"></div>
+
+    <!-- Hardware-Ideal Recommendation Hero -->
+    <section class="hero-card" id="heroCard">
+      <div class="hero-top">
+        <div>
+          <div class="hero-eyebrow">
+            <span>Ideal For This Machine</span>
+            <span class="pill accent" id="heroTier">—</span>
+          </div>
+          <h2 class="hero-title" id="heroTitle">Detecting GPU &amp; Host RAM…</h2>
+          <p class="hero-reason" id="heroReason"></p>
+          <div class="hero-hw-pills" id="heroHwPills"></div>
+        </div>
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+          <button class="btn primary" id="btnLoadIdeal">Load Ideal Default</button>
+          <button class="btn" id="btnBrowseAll">Browse All Models</button>
+        </div>
+      </div>
+      <div class="family-strip" id="familyStrip"></div>
+    </section>
+
+    <!-- VIEW 1: MODEL STUDIO -->
+    <section id="viewStudio">
+      <div class="panel">
+        <div class="studio-toolbar">
+          <div class="chip-group" id="familyChips">
+            <button class="chip active" data-fam="all">All Models</button>
+            <button class="chip" data-fam="fits">Fits This GPU</button>
+            <button class="chip" data-fam="qwen4">Qwen4</button>
+            <button class="chip" data-fam="qwen38">Qwen3.8</button>
+            <button class="chip" data-fam="gemma4">Gemma 4</button>
+            <button class="chip" data-fam="inkling">Inkling 2</button>
+            <button class="chip" data-fam="local">Local GGUFs</button>
+          </div>
+          <div class="spacer"></div>
+          <input class="search-input" id="searchInput" type="search" placeholder="Filter by model, quant, fine-tune, cyber…" />
+          <button class="btn sm" id="btnAddLocal">+ Add Local GGUF</button>
+          <button class="btn sm" id="btnRescan">Rescan</button>
+        </div>
+
+        <div class="chip-group" id="catChips" style="margin-bottom:12px">
+          <button class="chip active" data-cat="all">All Categories</button>
+          <button class="chip" data-cat="standard">Standard / Official</button>
+          <button class="chip" data-cat="finetune">Fine-Tunes</button>
+          <button class="chip" data-cat="cybersecurity">Cybersecurity</button>
+          <button class="chip" data-cat="uncensored">Uncensored</button>
+          <button class="chip" data-cat="ready">On Disk / Reused</button>
+        </div>
+
+        <div class="studio-split">
+          <div class="model-list" id="modelList"></div>
+          <div class="detail-pane" id="detailPane">
+            <div style="color:var(--muted)">Select a model on the left to inspect its exact VRAM budget, reused files, and launch plan.</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- VIEW 2: LIVE TELEMETRY -->
+    <section id="viewTelemetry" class="hidden" style="display:flex;flex-direction:column;gap:14px">
+      <div class="kpi-grid">
+        <div class="kpi">
+          <div class="kpi-label">Active Model</div>
+          <div class="kpi-val" id="kpiModel" style="font-size:15px">—</div>
+          <div class="kpi-sub" id="kpiEngine">—</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-label">KV Cache Pool</div>
+          <div class="kpi-val" id="kpiKv">0%</div>
+          <div class="kpi-sub" id="kpiKvSub">0 / 0 tokens</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-label">Speculative Accept</div>
+          <div class="kpi-val" id="kpiAccept">—</div>
+          <div class="kpi-sub" id="kpiSpecSub">—</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-label">Session Tokens</div>
+          <div class="kpi-val" id="kpiTokens">0</div>
+          <div class="kpi-sub" id="kpiReqs">0 requests</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-label">OpenAI API</div>
+          <div class="kpi-val" id="kpiApi" style="font-size:13.5px">—</div>
+          <div class="kpi-sub"><button class="btn sm" id="btnCopyApi" style="padding:2px 7px;font-size:11px;margin-top:2px">Copy URL</button> <button class="btn sm" id="btnCopyCurl" style="padding:2px 7px;font-size:11px;margin-top:2px">Copy curl</button></div>
+        </div>
+      </div>
+
+      <div class="grid-2">
+        <div class="panel">
+          <div class="panel-head">
+            <div class="panel-title">Throughput</div>
+            <div class="chip-group" id="windowChips">
+              <button class="chip active" data-win="300">5m</button>
+              <button class="chip" data-win="900">15m</button>
+              <button class="chip" data-win="1800">30m</button>
+            </div>
+          </div>
+          <div class="hero-tps">
+            <div><span class="tps-big" id="liveGenTps">0.0</span><span class="tps-unit">tok/s decode</span></div>
+            <div><span class="mono" style="font-size:18px;font-weight:700;color:var(--good)" id="livePromptTps">0.0</span><span class="tps-unit">tok/s prefill</span></div>
+            <div><span class="mono" style="font-size:14px;color:var(--muted)">Peak <strong id="peakTps">0.0</strong> tok/s</span></div>
+          </div>
+          <div class="chart-box" id="tpsChart"></div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head">
+            <div class="panel-title" id="gpuPanelTitle">GPU</div>
+            <span class="pill accent" id="gpuBackendPill">—</span>
+          </div>
+          <div class="vram-bar-wrap">
+            <div style="display:flex;justify-content:space-between;font-size:12.5px">
+              <span>VRAM Usage</span>
+              <span class="mono" id="gpuVramText">—</span>
+            </div>
+            <div class="vram-bar"><div class="vram-seg-model" id="gpuVramFill" style="width:0%"></div></div>
+          </div>
+          <div class="stat-rows">
+            <div class="stat-mini"><div class="k">Utilization</div><div class="v" id="gpuUtil">—</div></div>
+            <div class="stat-mini"><div class="k">Power</div><div class="v" id="gpuPower">—</div></div>
+            <div class="stat-mini"><div class="k">Temperature</div><div class="v" id="gpuTemp">—</div></div>
+          </div>
+          <div style="margin-top:12px;font-size:12px;color:var(--muted)" id="planSummaryLine">—</div>
+        </div>
+      </div>
+
+      <div class="grid-2">
+        <div class="panel">
+          <div class="panel-head">
+            <div class="panel-title">Recent Requests &amp; Active Slots</div>
+            <span class="pill" id="slotsBadge">0 running</span>
+          </div>
+          <div style="overflow-x:auto">
+            <table class="tbl">
+              <thead><tr><th>Time</th><th>Prompt</th><th>Prefill</th><th>Output</th><th>Decode</th><th>Accept</th></tr></thead>
+              <tbody id="reqTableBody"><tr><td colspan="6" style="color:var(--dim)">No requests yet.</td></tr></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head">
+            <div class="panel-title">Connected Coding Agents</div>
+            <button class="btn sm" id="btnAgentsSettings">Configure</button>
+          </div>
+          <div id="agentsList" style="display:flex;flex-direction:column;gap:6px"></div>
+        </div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-head">
+          <div class="panel-title">Engine Log</div>
+          <input class="search-input" id="logFilter" type="search" placeholder="Filter log lines…" style="max-width:240px" />
+        </div>
+        <div class="log-box" id="logBox"></div>
+      </div>
+    </section>
+  </main>
+
+  <!-- SETTINGS MODAL -->
+  <div class="modal-backdrop" id="settingsModal">
+    <div class="modal" role="dialog" aria-modal="true" aria-label="AI Station Settings">
+      <div class="modal-head">
+        <div style="display:flex;align-items:center;gap:10px">
+          <strong style="font-size:16px">Settings</strong>
+          <div class="nav-tabs" id="settingsTabs">
+            <button class="nav-tab active" data-stab="tuning">Model &amp; Engine</button>
+            <button class="nav-tab" data-stab="storage">Storage &amp; Local</button>
+            <button class="nav-tab" data-stab="api">API &amp; Agents</button>
+            <button class="nav-tab" data-stab="app">App &amp; Advanced</button>
+          </div>
+        </div>
+        <button class="btn sm" id="btnCloseSettings">Close</button>
+      </div>
+      <div class="modal-body">
+        <div class="plan-preview" id="settingsPlanBox">
+          <strong>Live Start Plan Preview</strong>
+          <span class="mono" id="settingsPlanText">Calculating…</span>
+        </div>
+
+        <!-- Tab: Model & Engine -->
+        <div class="stab-pane" data-stab="tuning">
+          <div class="form-grid">
+            <div class="field">
+              <label for="s_backend">Backend (llama.cpp)</label>
+              <select id="s_backend"><option value="auto">Auto</option><option value="cuda">CUDA</option><option value="vulkan">Vulkan</option><option value="rocm">ROCm</option></select>
+            </div>
+            <div class="field">
+              <label for="s_context_size">Context Window (0 = Auto Fit)</label>
+              <input id="s_context_size" type="number" step="8192" min="0" max="1048576" />
+            </div>
+            <div class="field">
+              <label for="s_kv_cache">KV Cache (Gemma 4 / Inkling)</label>
+              <select id="s_kv_cache"></select>
+            </div>
+            <div class="field">
+              <label for="s_slots">Parallel Slots</label>
+              <input id="s_slots" type="number" min="1" max="8" />
+            </div>
+            <div class="field check"><input id="s_spec_enabled" type="checkbox" /><label for="s_spec_enabled">Speculative Decoding Enabled</label></div>
+            <div class="field check"><input id="s_vision" type="checkbox" /><label for="s_vision">Multimodal Vision Enabled</label></div>
+            <div class="field check"><input id="s_main_first" type="checkbox" /><label for="s_main_first">Main Session First (Subagent Alias)</label></div>
+            <div class="field check"><input id="s_second_gpu" type="checkbox" /><label for="s_second_gpu">Allow 2nd GPU Split (Gemma 4)</label></div>
+            <div class="field">
+              <label for="s_idle_unload_minutes">Idle Unload (minutes, 0 = off)</label>
+              <input id="s_idle_unload_minutes" type="number" min="0" max="1440" />
+            </div>
+            <div class="field">
+              <label for="s_ram_cache_gib">Prompt RAM Cache (GiB)</label>
+              <input id="s_ram_cache_gib" type="number" min="0" max="128" />
+            </div>
+          </div>
+
+          <hr style="border:0;border-top:1px solid var(--border);margin:14px 0" />
+          <div class="detail-label" style="margin-bottom:8px">Qwen4 / Basalt Options</div>
+          <div class="form-grid">
+            <div class="field">
+              <label for="s_basalt_memory">Basalt Expert Placement</label>
+              <select id="s_basalt_memory"><option value="auto">Auto (RAM >= 48 GB else SSD)</option><option value="ram">Host RAM</option><option value="ssd">NVMe SSD</option></select>
+            </div>
+            <div class="field">
+              <label for="s_basalt_loop">Basalt Looped-Qwen4 Depth</label>
+              <select id="s_basalt_loop"><option value="off">Off (T=1 Base Speed)</option><option value="t2">Deep (T=2)</option><option value="t3">Max (T=3)</option><option value="t3_cd">Max + LoopCD (T=3, ω=0.15)</option></select>
+            </div>
+            <div class="field">
+              <label for="s_qwen4_profile">Qwen4 llama.cpp Profile</label>
+              <select id="s_qwen4_profile"><option value="coding">coding (1M mmap)</option><option value="coding-ram">coding-ram (1M RAM)</option><option value="coding-agents">coding-agents (4 slots)</option><option value="throughput">throughput (fast 131K)</option></select>
+            </div>
+          </div>
+
+          <hr style="border:0;border-top:1px solid var(--border);margin:14px 0" />
+          <div class="detail-label" style="margin-bottom:8px">Qwen3.8 (q27) Options</div>
+          <div class="form-grid">
+            <div class="field">
+              <label for="s_q27_spec">q27 Speculative Drafter</label>
+              <select id="s_q27_spec"><option value="dspine">DSpine Block 16 (Default)</option><option value="dflash2">DFlash2 Block 8</option><option value="none">Off</option></select>
+            </div>
+            <div class="field">
+              <label for="s_q27_kv">q27 KV Cache</label>
+              <select id="s_q27_kv"><option value="nvfp4">NVFP4 (262K)</option><option value="fp8">FP8</option></select>
+            </div>
+          </div>
+
+          <hr style="border:0;border-top:1px solid var(--border);margin:14px 0" />
+          <div class="detail-label" style="margin-bottom:8px">Gemma 4 &amp; Inkling 2 Mini Tuning</div>
+          <div class="form-grid">
+            <div class="field">
+              <label for="s_tuning_profile">Gemma 4 Tuning Profile</label>
+              <select id="s_tuning_profile">
+                <option value="auto">Auto (per model)</option>
+                <option value="gemma4-coding">Coding &amp; Agents (canonical 2026-07-09)</option>
+                <option value="gemma4-creative">Creative &amp; Prose (Artemis/Sprinkle)</option>
+                <option value="gemma4-balanced">Google Official Defaults</option>
+                <option value="gemma4-fast">Direct Answers (Thinking Off)</option>
+                <option value="custom">Custom</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="s_reasoning_mode">Gemma 4 Thinking Mode</label>
+              <select id="s_reasoning_mode"><option value="auto">Auto (from profile)</option><option value="on">On</option><option value="off">Off</option></select>
+            </div>
+            <div class="field">
+              <label for="s_chat_template_mode">Gemma 4 Chat Template</label>
+              <select id="s_chat_template_mode"><option value="embedded">Embedded (GGUF)</option><option value="canonical">Canonical 2026-07-09 (Tool Fix)</option></select>
+            </div>
+            <div class="field">
+              <label for="s_reasoning_effort">Inkling 2 Reasoning Effort</label>
+              <select id="s_reasoning_effort">
+                <option value="none">none</option><option value="minimal">minimal</option><option value="low">low</option>
+                <option value="medium">medium</option><option value="high">high</option><option value="xhigh">xhigh</option><option value="max">max</option>
+              </select>
+            </div>
+          </div>
+        </div>
+
+        <!-- Tab: Storage & Local -->
+        <div class="stab-pane hidden" data-stab="storage">
+          <div class="form-grid">
+            <div class="field">
+              <label for="s_storage_dir">AI Station Root Storage Folder</label>
+              <input id="s_storage_dir" type="text" placeholder="Auto (largest local drive)" />
+            </div>
+            <div class="field">
+              <label for="s_models_dir">Models Download Folder</label>
+              <input id="s_models_dir" type="text" placeholder="Auto (<storage>/models)" />
+            </div>
+          </div>
+          <div class="field" style="margin-top:10px">
+            <label for="s_scan_dirs">Read-Only Local Library &amp; Sibling Scan Folders (one per line)</label>
+            <textarea id="s_scan_dirs" rows="5"></textarea>
+          </div>
+          <div class="field" style="margin-top:10px">
+            <label for="s_custom_models">Explicit Local GGUF Files (one per line)</label>
+            <textarea id="s_custom_models" rows="3"></textarea>
+          </div>
+        </div>
+
+        <!-- Tab: API & Agents -->
+        <div class="stab-pane hidden" data-stab="api">
+          <div class="form-grid">
+            <div class="field">
+              <label for="s_api_host">Bind Host</label>
+              <input id="s_api_host" type="text" />
+            </div>
+            <div class="field">
+              <label for="s_api_port">API Port (default 8003)</label>
+              <input id="s_api_port" type="number" min="1" max="65535" />
+            </div>
+            <div class="field">
+              <label for="s_api_key">Optional Bearer API Key</label>
+              <input id="s_api_key" type="password" placeholder="Empty = open on localhost" />
+            </div>
+            <div class="field check"><input id="s_lan" type="checkbox" /><label for="s_lan">Share on LAN (0.0.0.0)</label></div>
+          </div>
+          <div style="margin-top:12px">
+            <div class="detail-label" style="margin-bottom:6px">Opt-In Coding Agents (only selected files are ever touched)</div>
+            <div id="agentCheckboxes" style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px"></div>
+          </div>
+        </div>
+
+        <!-- Tab: App & Advanced -->
+        <div class="stab-pane hidden" data-stab="app">
+          <div class="form-grid">
+            <div class="field check"><input id="s_autostart" type="checkbox" /><label for="s_autostart">Auto-start ready model on launch</label></div>
+            <div class="field check"><input id="s_check_updates" type="checkbox" /><label for="s_check_updates">Check GitHub for updates</label></div>
+            <div class="field">
+              <label for="s_close_action">When Window Closes</label>
+              <select id="s_close_action"><option value="stop">Stop inference server</option><option value="keep">Keep server running</option></select>
+            </div>
+            <div class="field">
+              <label for="s_llama_server_bin">Custom llama-server Path (optional)</label>
+              <input id="s_llama_server_bin" type="text" placeholder="Auto-managed" />
+            </div>
+            <div class="field">
+              <label for="s_extra_args">Extra Engine CLI Args</label>
+              <input id="s_extra_args" type="text" placeholder="Optional flags" />
+            </div>
+            <div class="field">
+              <label for="s_extra_env">Extra Environment Variables</label>
+              <input id="s_extra_env" type="text" placeholder="KEY=VAL KEY2=VAL2" />
+            </div>
+          </div>
+        </div>
+      </div>
+      <div class="modal-foot">
+        <span style="font-size:12px;color:var(--muted)" id="settingsHint">Changes are persisted to ai-station.json</span>
+        <div style="display:flex;gap:8px">
+          <button class="btn" id="btnSaveOnly">Save</button>
+          <button class="btn primary" id="btnSaveRestart">Save &amp; Restart Model</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="toast" id="toast"></div>
+
+  <script>
+  (() => {
+    const $ = (id) => document.getElementById(id);
+    const state = {
+      data: null,
+      catalog: [],
+      selectedModel: "",
+      view: "studio",
+      famFilter: "all",
+      catFilter: "all",
+      search: "",
+      chartWindow: 300,
+      lastCatalogFetch: 0,
+      planTimer: null,
+    };
+
+    // Theme restore
+    const savedTheme = localStorage.getItem("ai-station-theme");
+    if (savedTheme === "light") document.documentElement.dataset.theme = "light";
+
+    function toast(msg) {
+      const el = $("toast");
+      el.textContent = msg;
+      el.classList.add("show");
+      clearTimeout(el._t);
+      el._t = setTimeout(() => el.classList.remove("show"), 2600);
+    }
+
+    function esc(s) {
+      return String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+    }
+
+    function fmtCtx(n) {
+      if (!n) return "—";
+      if (n >= 1000000) return "1M";
+      return Math.round(n / 1024) + "K";
+    }
+
+    async function api(path, opts) {
+      const res = await fetch(path, opts);
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || data.message || `HTTP ${res.status}`);
+      return data;
+    }
+
+    function setView(v) {
+      state.view = v;
+      $("viewStudio").classList.toggle("hidden", v !== "studio");
+      $("viewTelemetry").classList.toggle("hidden", v !== "telemetry");
+      $("tabStudio").classList.toggle("active", v === "studio");
+      $("tabTelemetry").classList.toggle("active", v === "telemetry");
+    }
+
+    $("tabStudio").onclick = () => setView("studio");
+    $("tabTelemetry").onclick = () => setView("telemetry");
+    $("btnBrowseAll").onclick = () => { setView("studio"); $("searchInput").focus(); };
+
+    $("btnTheme").onclick = () => {
+      const next = document.documentElement.dataset.theme === "light" ? "dark" : "light";
+      document.documentElement.dataset.theme = next === "light" ? "light" : "";
+      localStorage.setItem("ai-station-theme", next);
+    };
+
+    // ---- Fetch state & catalog ----
+    async function refreshCatalog(force = false) {
+      try {
+        const res = await api("/api/catalog" + (force ? "?refresh=1" : ""));
+        state.catalog = res.items || [];
+        state.lastCatalogFetch = Date.now();
+        if (!state.selectedModel && state.data) {
+          state.selectedModel = state.data.active_model_id || (res.recommendation && res.recommendation.model_id) || "";
+        }
+        renderStudio();
+        renderFamilyStrip();
+      } catch (e) {
+        console.error(e);
+      }
+    }
+
+    async function pollState() {
+      try {
+        const d = await api("/api/state");
+        const prevSetup = state.data && state.data.setup ? state.data.setup.state : "";
+        state.data = d;
+        if (!state.selectedModel) state.selectedModel = d.active_model_id;
+        renderTopbar(d);
+        renderHero(d);
+        renderSetupBanner(d);
+        renderTelemetry(d);
+        if (!state.catalog.length || (prevSetup === "running" && d.setup.state !== "running")) {
+          refreshCatalog(true);
+        } else {
+          renderFamilyStrip();
+        }
+      } catch (e) {
+        // server might be shutting down
+      }
+    }
+
+    function renderTopbar(d) {
+      $("verTag").textContent = "v" + d.version;
+      $("mockTag").classList.toggle("hidden", !d.mock);
+      const st = d.server.state || "stopped";
+      const dot = $("statusDot");
+      dot.className = "dot " + st;
+      $("statusState").textContent = st;
+      $("statusModel").textContent = (d.active_model && d.active_model.short) || d.active_model_id || "—";
+
+      const running = st === "running" || st === "starting" || st === "sleeping";
+      $("btnStart").classList.toggle("hidden", running);
+      $("btnStop").classList.toggle("hidden", !running);
+
+      // Populate GPU selector only when GPU list changes
+      const sel = $("gpuSelect");
+      const gpus = d.all_gpus || [];
+      const key = gpus.map((g) => `${g.index}:${g.name}:${g.selected}`).join("|");
+      if (sel.dataset.key !== key) {
+        sel.dataset.key = key;
+        const opts = ['<option value="">GPU: Auto (Best)</option>'];
+        for (const g of gpus) {
+          const gib = g.mem_total ? Math.round(g.mem_total / 1024) + "G" : "?";
+          const mark = g.selected ? "● " : "";
+          opts.push(`<option value="${esc(g.name)}" ${g.selected && !d.gpu_selection.auto ? "selected" : ""}>${mark}${esc(g.short_name)} (${gib})</option>`);
+        }
+        sel.innerHTML = opts.join("");
+      }
+
+      const err = $("errorBanner");
+      if (d.server.error) {
+        err.classList.remove("hidden");
+        err.innerHTML = `<strong>Engine Error:</strong> ${esc(d.server.error)}` + (d.server.hint ? `<div style="margin-top:4px;color:var(--warn)">${esc(d.server.hint)}</div>` : "");
+      } else {
+        err.classList.add("hidden");
+      }
+    }
+
+    function renderSetupBanner(d) {
+      const s = d.setup || {};
+      const box = $("setupBanner");
+      if (s.state === "running") {
+        box.classList.add("show");
+        $("setupTitle").textContent = `Provisioning ${s.model_id}…`;
+        $("setupStep").textContent = s.step || "downloading";
+        $("setupPct").textContent = `${(s.progress || 0).toFixed(1)}%`;
+        $("setupDetail").textContent = s.detail || "";
+        $("setupBar").style.width = `${Math.min(100, Math.max(2, s.progress || 0))}%`;
+      } else {
+        box.classList.remove("show");
+      }
+    }
+
+    function renderHero(d) {
+      const rec = d.recommendation || {};
+      $("heroTier").textContent = (rec.tier || "").toUpperCase() + (rec.blackwell ? " · BLACKWELL" : "");
+      $("heroTitle").textContent = `${rec.headline || "Hardware Recommendation"} → ${rec.model_title || rec.model_id}`;
+      $("heroReason").textContent = rec.reason || "";
+      const pills = [];
+      if (d.gpu) {
+        const tot = ((d.gpu.mem_total || 0) / 1024).toFixed(1);
+        const free = ((d.gpu.mem_free || 0) / 1024).toFixed(1);
+        pills.push(`<span class="pill accent">GPU: ${esc(d.gpu.short_name)} (${free}/${tot} GiB free)</span>`);
+      }
+      if (d.host && d.host.ram_total_gib) {
+        pills.push(`<span class="pill">RAM: ${d.host.ram_avail_gib} / ${d.host.ram_total_gib} GiB · ${d.host.cpu_cores} threads</span>`);
+      }
+      pills.push(`<span class="pill">Backend: ${esc((d.gpu_selection.backend || "auto").toUpperCase())}</span>`);
+      const recItem = state.catalog.find((x) => x.id === rec.model_id);
+      if (recItem) {
+        if (recItem.ready) {
+          const src = recItem.reused_from && recItem.reused_from.length ? ` · Reused from ${recItem.reused_from.join(", ")}` : "";
+          pills.push(`<span class="pill good">Ready on disk${esc(src)}</span>`);
+          $("btnLoadIdeal").textContent = d.active_model_id === rec.model_id && d.server.state === "running" ? "Ideal Running" : `Load ${rec.model_short}`;
+        } else {
+          pills.push(`<span class="pill warn">Needs ${recItem.missing_gb} GB download</span>`);
+          $("btnLoadIdeal").textContent = `Download & Load ${rec.model_short}`;
+        }
+      }
+      $("heroHwPills").innerHTML = pills.join("");
+    }
+
+    function renderFamilyStrip() {
+      if (!state.data) return;
+      const rec = state.data.recommendation || {};
+      const picks = rec.family_picks || {};
+      const fams = ["qwen4", "qwen38", "gemma4", "inkling"];
+      const html = fams.map((fid) => {
+        const fmeta = state.data.families[fid] || { short: fid, engine_label: "" };
+        const mid = picks[fid];
+        const item = mid ? state.catalog.find((x) => x.id === mid) : null;
+        if (!mid) {
+          return `<button class="fam-card" disabled>
+            <div class="fam-head"><span>${esc(fmeta.short)}</span><span class="pill">Needs larger GPU</span></div>
+            <div class="fam-model">Not suited for this GPU</div>
+            <div class="fam-sub">${esc(fmeta.engine_label)}</div>
+          </button>`;
+        }
+        const isDef = mid === rec.model_id;
+        const isAct = mid === state.data.active_model_id;
+        const badge = isDef ? '<span class="pill good">IDEAL</span>' : (item && item.ready ? '<span class="pill accent">READY</span>' : '<span class="pill">Best Pick</span>');
+        const sub = item ? `${item.vram_gib} GiB · ${fmtCtx(item.context_fit_gpu)} ctx${item.reused_from && item.reused_from.length ? " · Reused" : ""}` : fmeta.engine_label;
+        return `<button class="fam-card ${isDef ? "is-default" : ""} ${isAct ? "is-active" : ""}" data-pick="${esc(mid)}">
+          <div class="fam-head"><span>${esc(fmeta.short)}</span>${badge}</div>
+          <div class="fam-model">${esc(item ? item.short : mid)}</div>
+          <div class="fam-sub">${esc(sub)}</div>
+        </button>`;
+      }).join("");
+      $("familyStrip").innerHTML = html;
+      $("familyStrip").querySelectorAll("[data-pick]").forEach((btn) => {
+        btn.onclick = () => {
+          state.selectedModel = btn.dataset.pick;
+          setView("studio");
+          renderStudio();
+        };
+      });
+    }
+
+    // ---- Model Studio ----
+    function filteredCatalog() {
+      const q = state.search.trim().toLowerCase();
+      return state.catalog.filter((item) => {
+        if (state.famFilter === "fits" && !item.fits_gpu) return false;
+        else if (state.famFilter === "local" && !item.is_local) return false;
+        else if (!["all", "fits", "local"].includes(state.famFilter) && item.family !== state.famFilter) return false;
+
+        if (state.catFilter === "ready" && !item.installed) return false;
+        else if (state.catFilter === "standard" && !["standard", "official"].includes(item.category)) return false;
+        else if (!["all", "ready", "standard"].includes(state.catFilter) && item.category !== state.catFilter) return false;
+
+        if (q) {
+          const hay = `${item.id} ${item.title} ${item.family_label} ${item.category_label} ${item.quant_badge} ${item.tagline}`.toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        return true;
+      });
+    }
+
+    function renderStudio() {
+      const items = filteredCatalog();
+      const list = $("modelList");
+      if (!items.length) {
+        list.innerHTML = `<div style="padding:18px;color:var(--muted)">No models match this filter.</div>`;
+      } else {
+        list.innerHTML = items.map((m) => {
+          const sel = m.id === state.selectedModel ? "selected" : "";
+          const active = state.data && state.data.active_model_id === m.id;
+          const badges = [];
+          if (m.is_default) badges.push('<span class="pill good">IDEAL</span>');
+          else if (m.is_family_pick) badges.push('<span class="pill accent">BEST IN FAMILY</span>');
+          if (active) badges.push('<span class="pill sub">ACTIVE</span>');
+          if (m.ready) badges.push('<span class="pill good">READY</span>');
+          else if (m.installed) badges.push('<span class="pill accent">ON DISK</span>');
+          if (!m.fits_gpu) badges.push('<span class="pill bad">TOO LARGE</span>');
+          return `<button class="m-row ${sel} ${!m.fits_gpu ? "too-large" : ""}" data-mid="${esc(m.id)}">
+            <div class="m-row-top">
+              <span class="m-title">${esc(m.title)}</span>
+              <span class="mono" style="font-size:12px;color:var(--data)">${m.vram_gib} GiB · ${fmtCtx(m.context_fit_gpu)}</span>
+            </div>
+            <div class="m-meta">
+              <span class="pill">${esc(m.family_label)}</span>
+              <span class="pill">${esc(m.category_label)}</span>
+              ${badges.join("")}
+              ${m.reused_from && m.reused_from.length ? `<span class="pill accent">Reused: ${esc(m.reused_from.join(", "))}</span>` : ""}
+            </div>
+          </button>`;
+        }).join("");
+        list.querySelectorAll(".m-row").forEach((el) => {
+          el.onclick = () => {
+            state.selectedModel = el.dataset.mid;
+            renderStudio();
+          };
+        });
+      }
+      renderDetailPane();
+    }
+
+    function renderDetailPane() {
+      const pane = $("detailPane");
+      const m = state.catalog.find((x) => x.id === state.selectedModel) || state.catalog[0];
+      if (!m) {
+        pane.innerHTML = '<div style="color:var(--muted)">Loading catalog…</div>';
+        return;
+      }
+      const gpuTot = m.gpu_total_gib || 32;
+      const pctModel = Math.min(100, Math.round((Math.max(0, m.vram_gib - m.kv_gib) / gpuTot) * 100));
+      const pctKv = Math.min(100 - pctModel, Math.round((m.kv_gib / gpuTot) * 100));
+      const fileRows = (m.files || []).map((f) => {
+        const st = f.present
+          ? (f.reused_from ? `<span class="pill accent">Reused (${esc(f.reused_from)})</span>` : '<span class="pill good">Installed</span>')
+          : '<span class="pill warn">Download</span>';
+        return `<tr><td class="mono">${esc(f.name)}</td><td>${esc(f.role)}</td><td class="mono">${f.gb} GB</td><td>${st}</td></tr>`;
+      }).join("");
+
+      const actionLabel = m.ready ? "Load Model Now" : (m.missing_gb > 0 ? `Download (${m.missing_gb} GB) & Load` : "Install Engine & Load");
+      const activeRunning = state.data && state.data.active_model_id === m.id && state.data.server.state === "running";
+
+      pane.innerHTML = `
+        <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:10px;flex-wrap:wrap">
+          <div>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:5px">
+              <span class="pill accent">${esc(m.family_label)}</span>
+              <span class="pill">${esc(m.engine_label)}</span>
+              <span class="pill">${esc(m.quant_badge)}</span>
+              ${m.is_default ? '<span class="pill good">IDEAL FOR THIS MACHINE</span>' : ""}
+            </div>
+            <h3 style="margin:0;font-size:18px">${esc(m.title)}</h3>
+          </div>
+          <button class="btn ${activeRunning ? "good" : "primary"}" id="btnLoadSelected" ${!m.fits_gpu ? "disabled" : ""}>
+            ${activeRunning ? "Currently Running" : esc(actionLabel)}
+          </button>
+        </div>
+
+        <p style="margin:0;color:var(--text)">${esc(m.tagline)}</p>
+
+        ${!m.fits_gpu ? `<div class="err-banner">${esc(m.fit_error || "Exceeds selected GPU VRAM or architecture requirements.")}</div>` : ""}
+
+        <div class="vram-bar-wrap">
+          <div style="display:flex;justify-content:space-between;font-size:12px">
+            <span>Estimated VRAM Footprint (${esc(m.kv_label || "auto")} KV · ${fmtCtx(m.context_fit_gpu)} ctx)</span>
+            <span class="mono">${m.vram_gib} / ${gpuTot} GiB</span>
+          </div>
+          <div class="vram-bar">
+            <div class="vram-seg-model" style="width:${pctModel}%"></div>
+            <div class="vram-seg-kv" style="width:${pctKv}%"></div>
+          </div>
+        </div>
+
+        <div class="detail-section"><div class="detail-label">Why Choose</div><div style="font-size:13px;color:var(--muted)">${esc(m.why_choose)}</div></div>
+        <div class="detail-section"><div class="detail-label">Best For</div><div style="font-size:13px;color:var(--muted)">${esc(m.best_for)}</div></div>
+        <div class="detail-section"><div class="detail-label">Tradeoff</div><div style="font-size:13px;color:var(--muted)">${esc(m.tradeoff)}</div></div>
+
+        <div class="detail-section">
+          <div class="detail-label">Files &amp; Sibling Reuse Plan (${m.reused_gb > 0 ? `${m.reused_gb} GB reused in-place` : `${m.total_gb} GB total`})</div>
+          <table class="tbl"><thead><tr><th>File</th><th>Role</th><th>Size</th><th>Status</th></tr></thead><tbody>${fileRows}</tbody></table>
+        </div>
+      `;
+
+      const loadBtn = $("btnLoadSelected");
+      if (loadBtn) {
+        loadBtn.onclick = async () => {
+          try {
+            loadBtn.disabled = true;
+            const res = await api("/api/switch", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ model: m.id, auto_download: true }),
+            });
+            toast(res.message || `Switching to ${m.short}`);
+            setView("telemetry");
+            pollState();
+          } catch (e) {
+            toast("Error: " + e.message);
+            loadBtn.disabled = false;
+          }
+        };
+      }
+    }
+
+    // ---- Live Telemetry ----
+    function renderTelemetry(d) {
+      const m = d.metrics || {};
+      const live = m.live || {};
+      const tot = m.totals || {};
+      const srv = d.server || {};
+
+      $("kpiModel").textContent = (d.active_model && d.active_model.short) || d.active_model_id || "—";
+      $("kpiEngine").textContent = srv.engine_label || (d.active_model && d.families[d.active_model.family]?.engine_label) || "—";
+      $("kpiKv").textContent = `${(live.kv_pct || 0).toFixed(1)}%`;
+      $("kpiKvSub").textContent = `${(live.kv_tokens || 0).toLocaleString()} / ${(live.kv_capacity || 0).toLocaleString()} tok`;
+      $("kpiAccept").textContent = tot.drafted ? `${(tot.accept_pct || 0).toFixed(1)}%` : "—";
+      $("kpiSpecSub").textContent = (srv.plan && srv.plan.spec_type) ? `Spec: ${srv.plan.spec_type}` : "Speculative status";
+      $("kpiTokens").textContent = (tot.gen_tokens || 0).toLocaleString();
+      $("kpiReqs").textContent = `${tot.requests || 0} completed · ${live.running || 0} active`;
+      $("kpiApi").textContent = d.api_url || "—";
+
+      $("liveGenTps").textContent = (live.gen_tps || 0).toFixed(1);
+      $("livePromptTps").textContent = (live.prompt_tps || 0).toFixed(1);
+      $("peakTps").textContent = (tot.peak_gen_tps || 0).toFixed(1);
+
+      if (d.gpu) {
+        const usedG = ((d.gpu.mem_used || 0) / 1024).toFixed(1);
+        const totG = ((d.gpu.mem_total || 0) / 1024).toFixed(1);
+        const pct = d.gpu.mem_total ? Math.min(100, Math.round((d.gpu.mem_used / d.gpu.mem_total) * 100)) : 0;
+        $("gpuPanelTitle").textContent = d.gpu.short_name || d.gpu.name;
+        $("gpuBackendPill").textContent = (d.gpu_selection.backend || "auto").toUpperCase();
+        $("gpuVramText").textContent = `${usedG} / ${totG} GiB (${pct}%)`;
+        $("gpuVramFill").style.width = `${pct}%`;
+        $("gpuUtil").textContent = d.gpu.util != null ? `${Math.round(d.gpu.util)}%` : "—";
+        $("gpuPower").textContent = d.gpu.power != null ? `${Math.round(d.gpu.power)} W` : "—";
+        $("gpuTemp").textContent = d.gpu.temp != null ? `${Math.round(d.gpu.temp)} °C` : "—";
+      }
+      $("planSummaryLine").textContent = srv.plan_text ? `Active plan: ${srv.plan_text}` : "Server stopped — pick a model or click Start.";
+      $("slotsBadge").textContent = `${live.running || 0} running · ${live.waiting || 0} queued`;
+
+      // Chart SVG
+      renderChart(m.history || []);
+
+      // Requests table
+      const reqs = m.requests || [];
+      $("reqTableBody").innerHTML = reqs.length
+        ? reqs.slice(0, 12).map((r) => `<tr>
+            <td class="mono">${esc(r.t || "")}</td>
+            <td class="mono">${(r.prompt_tokens || 0).toLocaleString()}</td>
+            <td class="mono">${r.prompt_tps ? r.prompt_tps + " t/s" : "—"}</td>
+            <td class="mono">${(r.gen_tokens || 0).toLocaleString()}</td>
+            <td class="mono" style="color:var(--data);font-weight:700">${r.gen_tps || 0} t/s</td>
+            <td class="mono">${r.accept_pct != null ? r.accept_pct + "%" : "—"}</td>
+          </tr>`).join("")
+        : '<tr><td colspan="6" style="color:var(--dim)">Waiting for inference traffic…</td></tr>';
+
+      // Agents list
+      const agents = d.agents || [];
+      $("agentsList").innerHTML = agents.map((a) => `
+        <div style="display:flex;justify-content:space-between;align-items:center;padding:7px 10px;border-radius:8px;background:var(--panel2);border:1px solid var(--border)">
+          <div><strong>${esc(a.label)}</strong><div style="font-size:11.5px;color:var(--muted)">${esc(a.note)}</div></div>
+          <span class="pill ${a.enabled ? "good" : ""}">${a.enabled ? "Opted In" : "Off"}</span>
+        </div>`).join("");
+
+      // Log
+      const lf = $("logFilter").value.trim().toLowerCase();
+      const lines = (srv.log || []).filter((l) => !lf || l.toLowerCase().includes(lf));
+      const logBox = $("logBox");
+      const atBottom = logBox.scrollHeight - logBox.scrollTop - logBox.clientHeight < 30;
+      logBox.textContent = lines.join("\n") || "(no engine log output yet)";
+      if (atBottom) logBox.scrollTop = logBox.scrollHeight;
+    }
+
+    function renderChart(history) {
+      const box = $("tpsChart");
+      const now = Date.now() / 1000;
+      const pts = history.filter((p) => !p.t || now - p.t <= state.chartWindow);
+      const w = 680, h = 170, pad = 16;
+      if (pts.length < 2) {
+        box.innerHTML = `<svg viewBox="0 0 ${w} ${h}"><text x="${w / 2}" y="${h / 2}" fill="var(--dim)" text-anchor="middle" font-size="13">Start a model to stream live tok/s telemetry</text></svg>`;
+        return;
+      }
+      const maxY = Math.max(20, ...pts.map((p) => p.gen || 0)) * 1.15;
+      const coords = pts.map((p, i) => {
+        const x = pad + (i / (pts.length - 1)) * (w - pad * 2);
+        const y = h - pad - ((p.gen || 0) / maxY) * (h - pad * 2);
+        return [x.toFixed(1), y.toFixed(1)];
+      });
+      const line = coords.map((c) => c.join(",")).join(" ");
+      const area = `${pad},${h - pad} ${line} ${w - pad},${h - pad}`;
+      box.innerHTML = `<svg viewBox="0 0 ${w} ${h}" preserveAspectRatio="none">
+        <defs><linearGradient id="gFill" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="var(--data)" stop-opacity="0.35"/><stop offset="100%" stop-color="var(--data)" stop-opacity="0.02"/></linearGradient></defs>
+        <line x1="${pad}" y1="${pad}" x2="${w - pad}" y2="${pad}" stroke="var(--border)" stroke-dasharray="3 3"/>
+        <line x1="${pad}" y1="${h / 2}" x2="${w - pad}" y2="${h / 2}" stroke="var(--border)" stroke-dasharray="3 3"/>
+        <polygon points="${area}" fill="url(#gFill)"/>
+        <polyline points="${line}" fill="none" stroke="var(--data)" stroke-width="2.2" stroke-linejoin="round"/>
+        <text x="${w - pad - 4}" y="${pad + 12}" fill="var(--muted)" font-size="11" text-anchor="end" font-family="var(--font-mono)">${Math.round(maxY)} tok/s</text>
+      </svg>`;
+    }
+
+    // ---- Topbar & Studio Event Wiring ----
+    $("gpuSelect").onchange = async (e) => {
+      try {
+        await api("/api/gpu", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ match: e.target.value }),
+        });
+        toast("Switched active GPU & updated hardware recommendation");
+        await pollState();
+        await refreshCatalog(true);
+      } catch (err) { toast("GPU switch failed: " + err.message); }
+    };
+
+    $("btnStart").onclick = async () => {
+      try {
+        const res = await api("/api/start", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ auto_download: true }),
+        });
+        toast(res.message || "Starting model…");
+        setView("telemetry");
+        pollState();
+      } catch (e) { toast("Start failed: " + e.message); }
+    };
+
+    $("btnStop").onclick = async () => {
+      await api("/api/stop", { method: "POST" });
+      toast("Inference server stopped");
+      pollState();
+    };
+
+    $("btnLoadIdeal").onclick = async () => {
+      if (!state.data || !state.data.recommendation) return;
+      const mid = state.data.recommendation.model_id;
+      try {
+        const res = await api("/api/switch", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ model: mid, auto_download: true }),
+        });
+        state.selectedModel = mid;
+        toast(res.message || `Loading ideal default (${mid})…`);
+        setView("telemetry");
+        pollState();
+      } catch (e) { toast("Error: " + e.message); }
+    };
+
+    $("btnCancelSetup").onclick = async () => {
+      await api("/api/setup/cancel", { method: "POST" });
+      toast("Cancelling download…");
+    };
+
+    $("btnQuit").onclick = async () => {
+      if (!confirm("Stop AI Station and exit?")) return;
+      try { await api("/api/quit", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ keep_model: false }) }); } catch (_) {}
+      window.close();
+    };
+
+    $("familyChips").querySelectorAll(".chip").forEach((c) => {
+      c.onclick = () => {
+        state.famFilter = c.dataset.fam;
+        $("familyChips").querySelectorAll(".chip").forEach((x) => x.classList.toggle("active", x === c));
+        renderStudio();
+      };
+    });
+    $("catChips").querySelectorAll(".chip").forEach((c) => {
+      c.onclick = () => {
+        state.catFilter = c.dataset.cat;
+        $("catChips").querySelectorAll(".chip").forEach((x) => x.classList.toggle("active", x === c));
+        renderStudio();
+      };
+    });
+    $("searchInput").oninput = (e) => { state.search = e.target.value; renderStudio(); };
+    $("windowChips").querySelectorAll(".chip").forEach((c) => {
+      c.onclick = () => {
+        state.chartWindow = Number(c.dataset.win) || 300;
+        $("windowChips").querySelectorAll(".chip").forEach((x) => x.classList.toggle("active", x === c));
+        if (state.data) renderChart((state.data.metrics || {}).history || []);
+      };
+    });
+
+    $("btnRescan").onclick = async () => {
+      const r = await api("/api/library/scan", { method: "POST" });
+      toast(`Scanned local library: ${r.models_count} GGUF models found`);
+      refreshCatalog(true);
+    };
+    $("btnAddLocal").onclick = async () => {
+      const path = prompt("Enter full path to a local .gguf model file or folder to scan:");
+      if (!path) return;
+      try {
+        const r = await api("/api/library/add", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ path }),
+        });
+        toast(`Added ${r.kind}: ${r.models_count} local models indexed`);
+        refreshCatalog(true);
+      } catch (e) { toast("Error: " + e.message); }
+    };
+
+    $("btnCopyApi").onclick = () => {
+      if (!state.data) return;
+      navigator.clipboard?.writeText(state.data.api_url);
+      toast("Copied API URL: " + state.data.api_url);
+    };
+    $("btnCopyCurl").onclick = () => {
+      if (!state.data) return;
+      const model = (state.data.active_model && state.data.active_model.api_model_id) || "ai-station";
+      const snippet = `curl ${state.data.api_url}/chat/completions -H "Content-Type: application/json" -d '{"model":"${model}","messages":[{"role":"user","content":"Hello!"}]}'`;
+      navigator.clipboard?.writeText(snippet);
+      toast("Copied curl snippet");
+    };
+
+    // ---- Settings Modal ----
+    function openSettings(tab = "tuning") {
+      if (!state.data || !state.data.settings) return;
+      const v = state.data.settings.values;
+      const ch = state.data.settings.choices;
+      $("s_kv_cache").innerHTML = (ch.kv_cache || []).map((k) => `<option value="${esc(k)}">${esc(k)}</option>`).join("");
+
+      for (const id of [
+        "backend", "context_size", "kv_cache", "slots", "idle_unload_minutes", "ram_cache_gib",
+        "basalt_memory", "basalt_loop", "qwen4_profile", "q27_spec", "q27_kv",
+        "tuning_profile", "reasoning_mode", "chat_template_mode", "reasoning_effort",
+        "storage_dir", "models_dir", "api_host", "api_port", "api_key", "close_action",
+        "llama_server_bin", "extra_args", "extra_env",
+      ]) {
+        const el = $("s_" + id);
+        if (el && v[id] !== undefined) el.value = v[id];
+      }
+      for (const id of ["spec_enabled", "vision", "main_first", "second_gpu", "lan", "autostart", "check_updates"]) {
+        const el = $("s_" + id);
+        if (el) el.checked = Boolean(v[id]);
+      }
+      $("s_scan_dirs").value = (v.scan_dirs || []).join("\n");
+      $("s_custom_models").value = (v.custom_models || []).join("\n");
+
+      const enabledAgents = new Set(v.agents || []);
+      $("agentCheckboxes").innerHTML = (state.data.agents || []).map((a) => `
+        <label style="display:flex;align-items:center;gap:8px;padding:7px 10px;border-radius:8px;background:var(--bg2);border:1px solid var(--border);cursor:pointer">
+          <input type="checkbox" data-agent="${esc(a.id)}" ${enabledAgents.has(a.id) ? "checked" : ""}/>
+          <span><strong>${esc(a.label)}</strong><br/><span style="font-size:11px;color:var(--muted)">${esc(a.note)}</span></span>
+        </label>`).join("");
+
+      switchSettingsTab(tab);
+      $("settingsModal").classList.add("open");
+      updateSettingsPlanPreview();
+    }
+
+    function switchSettingsTab(tab) {
+      $("settingsTabs").querySelectorAll(".nav-tab").forEach((b) => b.classList.toggle("active", b.dataset.stab === tab));
+      document.querySelectorAll(".stab-pane").forEach((p) => p.classList.toggle("hidden", p.dataset.stab !== tab));
+    }
+
+    $("settingsTabs").querySelectorAll(".nav-tab").forEach((b) => { b.onclick = () => switchSettingsTab(b.dataset.stab); });
+    $("btnSettings").onclick = () => openSettings("tuning");
+    $("btnAgentsSettings").onclick = () => openSettings("api");
+    $("btnCloseSettings").onclick = () => $("settingsModal").classList.remove("open");
+
+    function collectSettingsPayload() {
+      const agents = [];
+      $("agentCheckboxes").querySelectorAll("input[data-agent]:checked").forEach((cb) => agents.push(cb.dataset.agent));
+      return {
+        backend: $("s_backend").value,
+        context_size: Number($("s_context_size").value) || 0,
+        kv_cache: $("s_kv_cache").value,
+        slots: Number($("s_slots").value) || 1,
+        spec_enabled: $("s_spec_enabled").checked,
+        vision: $("s_vision").checked,
+        main_first: $("s_main_first").checked,
+        second_gpu: $("s_second_gpu").checked,
+        idle_unload_minutes: Number($("s_idle_unload_minutes").value) || 0,
+        ram_cache_gib: Number($("s_ram_cache_gib").value) || 0,
+        basalt_memory: $("s_basalt_memory").value,
+        basalt_loop: $("s_basalt_loop").value,
+        qwen4_profile: $("s_qwen4_profile").value,
+        q27_spec: $("s_q27_spec").value,
+        q27_kv: $("s_q27_kv").value,
+        tuning_profile: $("s_tuning_profile").value,
+        reasoning_mode: $("s_reasoning_mode").value,
+        chat_template_mode: $("s_chat_template_mode").value,
+        reasoning_effort: $("s_reasoning_effort").value,
+        storage_dir: $("s_storage_dir").value.trim(),
+        models_dir: $("s_models_dir").value.trim(),
+        scan_dirs: $("s_scan_dirs").value.split(/\r?\n/).map((s) => s.trim()).filter(Boolean),
+        custom_models: $("s_custom_models").value.split(/\r?\n/).map((s) => s.trim()).filter(Boolean),
+        api_host: $("s_api_host").value.trim() || "127.0.0.1",
+        api_port: Number($("s_api_port").value) || 8003,
+        api_key: $("s_api_key").value.trim(),
+        lan: $("s_lan").checked,
+        agents,
+        autostart: $("s_autostart").checked,
+        check_updates: $("s_check_updates").checked,
+        close_action: $("s_close_action").value,
+        llama_server_bin: $("s_llama_server_bin").value.trim(),
+        extra_args: $("s_extra_args").value.trim(),
+        extra_env: $("s_extra_env").value.trim(),
+      };
+    }
+
+    async function updateSettingsPlanPreview() {
+      try {
+        const res = await api("/api/plan", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(collectSettingsPayload()),
+        });
+        const warn = (res.plan && res.plan.warnings && res.plan.warnings.length) ? ` · ⚠ ${res.plan.warnings[0]}` : "";
+        $("settingsPlanText").textContent = `${res.model_id}: ${res.summary}${warn}`;
+        $("settingsPlanText").style.color = res.ok ? "var(--good)" : "var(--bad)";
+      } catch (e) {
+        $("settingsPlanText").textContent = "Validation error: " + e.message;
+        $("settingsPlanText").style.color = "var(--bad)";
+      }
+    }
+
+    $("settingsModal").addEventListener("change", () => {
+      clearTimeout(state.planTimer);
+      state.planTimer = setTimeout(updateSettingsPlanPreview, 150);
+    });
+
+    async function saveSettings(restart) {
+      try {
+        const payload = collectSettingsPayload();
+        payload.restart = restart;
+        const res = await api("/api/settings", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+        $("settingsModal").classList.remove("open");
+        toast(res.restarted ? "Settings saved & model restarting…" : "Settings saved");
+        await pollState();
+        await refreshCatalog(true);
+      } catch (e) {
+        toast("Invalid setting: " + e.message);
+      }
+    }
+    $("btnSaveOnly").onclick = () => saveSettings(false);
+    $("btnSaveRestart").onclick = () => saveSettings(true);
+
+    // Boot
+    pollState().then(() => refreshCatalog(true));
+    setInterval(pollState, 1200);
+  })();
+  </script>
+</body>
+</html>
