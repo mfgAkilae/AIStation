@@ -5,19 +5,29 @@ from __future__ import annotations
 import json
 import threading
 import unittest
+import urllib.error
 import urllib.request
+from unittest import mock
 
 from ai_station import app, settings as settings_mod
 from ai_station.config import Config
 from tests.isolation import isolated_env
 
 
-def _req(url: str, body: dict | None = None):
+def _req(url: str, body: dict | None = None, headers: dict | None = None):
     data = json.dumps(body).encode("utf-8") if body is not None else None
-    headers = {"Content-Type": "application/json"} if body is not None else {}
-    req = urllib.request.Request(url, data=data, headers=headers, method="POST" if body is not None else "GET")
-    with urllib.request.urlopen(req, timeout=5) as resp:
-        return resp.status, resp.read().decode("utf-8")
+    req_headers = dict(headers or {})
+    if body is not None:
+        req_headers.setdefault("Content-Type", "application/json")
+    req = urllib.request.Request(url, data=data, headers=req_headers, method="POST" if body is not None else "GET")
+    try:
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            return resp.status, resp.read().decode("utf-8")
+    except urllib.error.HTTPError as exc:
+        try:
+            return exc.code, exc.read().decode("utf-8")
+        finally:
+            exc.close()
 
 
 class AppIntegrationTests(unittest.TestCase):
@@ -92,6 +102,139 @@ class AppIntegrationTests(unittest.TestCase):
                 settings_mod.apply_settings(cfg, {"api_host": "not-an-ip"}, persist=False)
             with self.assertRaises(ValueError):
                 settings_mod.apply_settings(cfg, {"agents": ["unknown-agent"]}, persist=False)
+
+    def test_lifecycle_api_load_unload_busy_guard_and_idempotence(self) -> None:
+        with isolated_env():
+            cfg = Config(mock=True, station_port=0, api_port=8003, open_window=False, scan_dirs=[])
+            station = app.Station(cfg)
+            httpd = app.make_http_server(station)
+            port = httpd.server_address[1]
+            t = threading.Thread(target=httpd.serve_forever, daemon=True)
+            t.start()
+            base = f"http://127.0.0.1:{port}"
+            try:
+                code, ping_raw = _req(f"{base}/api/ping")
+                self.assertEqual(code, 200)
+                ping = json.loads(ping_raw)
+                self.assertEqual(ping["app"], "ai-station")
+                self.assertEqual(ping["lifecycle_version"], 1)
+                self.assertEqual(ping["api_port"], 8003)
+                self.assertFalse(ping["auth_required"])
+
+                # Initially stopped
+                code, st_raw = _req(f"{base}/api/lifecycle/status")
+                self.assertEqual(code, 200)
+                st = json.loads(st_raw)
+                self.assertEqual(st["state"], "stopped")
+                self.assertEqual(st["loaded"], [])
+                self.assertIsNone(st["model_id"])
+                self.assertEqual(st["configured_model_id"], "qwen4-basalt")
+
+                # Unload when already stopped is idempotent
+                code, u0_raw = _req(f"{base}/api/lifecycle/unload", {})
+                self.assertEqual(code, 200)
+                self.assertEqual(json.loads(u0_raw)["status"], "already_unloaded")
+
+                # Load a Gemma 4 model via lifecycle API (blocking)
+                code, l1_raw = _req(f"{base}/api/lifecycle/load", {"model": "gemma4-31b-q4xl-32g", "wait": True})
+                self.assertEqual(code, 200)
+                l1 = json.loads(l1_raw)
+                self.assertEqual(l1["status"], "loaded")
+                self.assertEqual(l1["model_id"], "gemma4-31b-q4xl-32g")
+                self.assertEqual(l1["api_model_id"], "gemma-4")
+
+                # Status reflects running residency
+                code, st2_raw = _req(f"{base}/api/lifecycle/status")
+                st2 = json.loads(st2_raw)
+                self.assertEqual(st2["state"], "running")
+                self.assertEqual(st2["loaded"], ["gemma4-31b-q4xl-32g"])
+                self.assertEqual(st2["api_model_id"], "gemma-4")
+                self.assertEqual(st2["family"], "gemma4")
+                self.assertFalse(st2["busy"])
+
+                # Loading the same model (by preset ID or served api_model_id) is idempotent
+                code, l2_raw = _req(f"{base}/api/lifecycle/load", {"model": "gemma-4", "wait": True})
+                self.assertEqual(code, 200)
+                self.assertEqual(json.loads(l2_raw)["status"], "already_loaded")
+
+                # Active generation blocks non-forced unload with 409
+                station._mock_active_requests = 2
+                code, busy_raw = _req(f"{base}/api/lifecycle/unload", {"force": False})
+                self.assertEqual(code, 409)
+                busy = json.loads(busy_raw)
+                self.assertEqual(busy["error"], "active_generations")
+                self.assertEqual(busy["active_requests"], 2)
+
+                # Once idle, unload stops cleanly
+                station._mock_active_requests = 0
+                code, u1_raw = _req(f"{base}/api/lifecycle/unload", {"force": False})
+                self.assertEqual(code, 200)
+                u1 = json.loads(u1_raw)
+                self.assertEqual(u1["status"], "unloaded")
+                self.assertEqual(u1["unloaded_model_id"], "gemma4-31b-q4xl-32g")
+                self.assertEqual(u1["state"], "stopped")
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+                station.shutdown()
+
+    def test_lan_bind_bearer_auth_and_remote_admin_guard(self) -> None:
+        with isolated_env():
+            secret = "station-secret-12345"
+            cfg = Config(
+                mock=True,
+                lan=True,
+                api_host="0.0.0.0",
+                api_key=secret,
+                station_port=0,
+                api_port=8003,
+                open_window=False,
+                scan_dirs=[],
+            )
+            station = app.Station(cfg)
+            httpd = app.make_http_server(station)
+            self.assertEqual(httpd.server_address[0], "0.0.0.0")
+            port = httpd.server_address[1]
+            t = threading.Thread(target=httpd.serve_forever, daemon=True)
+            t.start()
+            base = f"http://127.0.0.1:{port}"
+            try:
+                # /api/ping is always public and reports auth_required
+                code, ping_raw = _req(f"{base}/api/ping")
+                self.assertEqual(code, 200)
+                self.assertTrue(json.loads(ping_raw)["auth_required"])
+
+                # Wrong Bearer header is rejected even on loopback
+                code, _ = _req(f"{base}/api/lifecycle/status", headers={"Authorization": "Bearer wrong-key"})
+                self.assertEqual(code, 401)
+
+                # Correct Bearer succeeds
+                code, st_raw = _req(f"{base}/api/lifecycle/status", headers={"Authorization": f"Bearer {secret}"})
+                self.assertEqual(code, 200)
+                self.assertTrue(json.loads(st_raw)["ok"])
+
+                # Simulate remote LAN client without Bearer -> 401
+                with mock.patch.object(app, "_is_loopback_ip", return_value=False):
+                    code, _ = _req(f"{base}/api/lifecycle/status")
+                    self.assertEqual(code, 401)
+                    # With Bearer -> 200 and /api/state masks api_key
+                    code, state_raw = _req(f"{base}/api/state", headers={"Authorization": f"Bearer {secret}"})
+                    self.assertEqual(code, 200)
+                    self.assertEqual(json.loads(state_raw)["settings"]["values"]["api_key"], "")
+
+                # Without api_key, remote LAN allows lifecycle unload but blocks host admin (/api/quit)
+                station.config.api_key = ""
+                with mock.patch.object(app, "_is_loopback_ip", return_value=False):
+                    code, _ = _req(f"{base}/api/lifecycle/unload", {})
+                    self.assertEqual(code, 200)
+                    code, _ = _req(f"{base}/api/quit", {})
+                    self.assertEqual(code, 403)
+                    code, _ = _req(f"{base}/api/settings", {"slots": 2})
+                    self.assertEqual(code, 403)
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+                station.shutdown()
 
 
 if __name__ == "__main__":

@@ -58,5 +58,6 @@ python run-station.py --mock
 - **Coding agents are strictly opt-in** (`agents: []` by default) with per-family compatibility flags.
 - **Zero-GPU dashboard window** runs Chromium/Edge with `--disable-gpu --disable-gpu-compositing` so the UI consumes 0 MiB of VRAM.
 - **Non-destructive file safety** with SHA-256 verification and `publish_no_replace`.
+- **LAN Control Plane & VRAM Lifecycle API:** When `--lan` (`"lan": true`) is enabled, both `api_port` (`8003`) and `station_port` (`8013`) bind to `0.0.0.0`. External coordinators (such as CharGen sharing the GPU with ComfyUI) can inspect residency and perform safe blocking unload/load cycles via `GET /api/ping`, `GET /api/lifecycle/status`, `POST /api/lifecycle/unload`, and `POST /api/lifecycle/load`. Setting `api_key` enforces `Authorization: Bearer <key>` on all remote control-plane requests (except `/api/ping`); without a key, remote host-administration routes (`/api/settings`, `/api/quit`, `/api/library/add`, `/api/setup/start`) remain loopback-only.
 
 See [MODELS.md](MODELS.md) for the complete catalog across all 4 families.
