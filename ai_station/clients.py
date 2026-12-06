@@ -1,119 +1,333 @@
 """Opt-in coding agent registration (T3 Code, OpenCode, Pi, DeepSeek Harness, VS Code Copilot).
 
 Strictly opt-in: no agent config file is created or modified unless its ID is in `config.agents`.
-Adapts compat flags automatically to the active model family (e.g. Gemma 4 disables reasoning_effort;
-Qwen4 sets OpenCode 6-hour header timeout).
+Adapts compatibility flags and reasoning levels to the active model family:
+- Qwen 4 (Basalt & llama.cpp GGUFs): off ("none"), low, high, xhigh (default high; no medium/minimal/max),
+  developer role supported, OpenCode 6-hour headerTimeout at 1M context.
+- Qwen 3.8 (q27): off ("none"), low, medium, xhigh (default medium; no high/minimal/max), no developer role.
+- Inkling 2 Mini: all 7 levels (none, minimal, low, medium, high, xhigh, max), no developer role.
+- Gemma 4: boolean thinking only (supportsReasoningEffort=False, no variants/thinkingLevelMap),
+  developer role supported.
+- Local GGUFs: inherits family when detected (qwen4/inkling/gemma4), otherwise inspects GGUF metadata
+  conservatively (never sends unsupported reasoning_effort strings).
+
+Every writer uses atomic replacement with readback verification and keeps a one-time backup before
+the first real change. T3 Code drives OpenCode and Pi, so choosing T3 Code keeps their entries in sync.
 """
 
 from __future__ import annotations
 
+import copy
 import json
 import os
 import re
+import sys
 import tempfile
+from datetime import datetime
 from pathlib import Path
 
 from . import catalog
-from .config import AGENT_IDS, OUTPUT_LIMIT, Config
+from .config import AGENT_IDS, OUTPUT_LIMIT, VALID_REASONING_EFFORTS, Config
 from .engines import qwen4 as qwen4_engine
 
 PROVIDER_ID = "ai-station"
 PROVIDER_NAME = "AI Station"
 ENV_KEY = "AI_STATION_API_KEY"
+DSH_PLUGIN_ID = "llm-pi-ai"
+DSH_PLUGIN_NAME = "@deepseek-ai/dsh-llm-pi-ai"
+
+PLACEHOLDERS = {"EMPTY", "dummy", "not-needed", "lm-studio", "ollama", "local", "local-ai-station"}
+_CREDENTIAL_KEY = re.compile(
+    r"(?:x[-_])?api[_-]?key|password|secret|token|(?:auth|access|refresh|id)[_-]?token|"
+    r"client[_-]?secret|private[_-]?key|authorization|cookies?|set[-_]cookies?",
+    re.I,
+)
+_ALL_BUILTIN_LEVELS = frozenset({"off", "none", "minimal", "low", "medium", "high", "xhigh", "max"})
+
+QWEN4_REASONING_MAP: tuple[tuple[str, str], ...] = (
+    ("off", "none"),
+    ("low", "low"),
+    ("high", "high"),
+    ("xhigh", "xhigh"),
+)
+QWEN38_REASONING_MAP: tuple[tuple[str, str], ...] = (
+    ("off", "none"),
+    ("low", "low"),
+    ("medium", "medium"),
+    ("xhigh", "xhigh"),
+)
+INKLING_REASONING_MAP: tuple[tuple[str, str], ...] = tuple(
+    (level, level) for level in VALID_REASONING_EFFORTS
+)
 
 AGENT_META: dict[str, dict] = {
-    "t3code": {"id": "t3code", "label": "T3 Code", "note": "Local OpenAI-compatible provider in T3 Code"},
+    "t3code": {"id": "t3code", "label": "T3 Code", "note": "via OpenCode & Pi (~/.t3)"},
     "opencode": {"id": "opencode", "label": "OpenCode", "note": "~/.config/opencode/opencode.json"},
     "pi": {"id": "pi", "label": "Pi", "note": "~/.pi/agent/models.json"},
-    "deepseek": {"id": "deepseek", "label": "DeepSeek Harness", "note": "~/.dsh/config.yaml"},
-    "copilot": {"id": "copilot", "label": "GitHub Copilot (VS Code)", "note": "VS Code user settings.json"},
+    "deepseek": {"id": "deepseek", "label": "DeepSeek Harness", "note": "~/.dsh/profiles/desktop/cordis.patch.yml"},
+    "copilot": {"id": "copilot", "label": "GitHub Copilot (VS Code)", "note": "VS Code chatLanguageModels.json"},
 }
 
 
-def _atomic_write_text(path: Path, text: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".", suffix=".tmp")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
-            fh.write(text)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp, path)
-    except Exception:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
+# ---- Paths & atomic I/O ------------------------------------------------------
 
 
-def _read_json(path: Path) -> dict:
-    if not path.is_file():
-        return {}
-    raw = json.loads(path.read_text(encoding="utf-8-sig"))
-    if not isinstance(raw, dict):
-        raise ValueError(f"{path} is not a JSON object")
-    return raw
+def _home() -> Path:
+    return Path(os.environ.get("USERPROFILE") or os.environ.get("HOME") or str(Path.home()))
 
 
-def _write_json_verified(path: Path, data: dict) -> None:
-    payload = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
-    _atomic_write_text(path, payload)
-    # Readback verification
-    json.loads(path.read_text(encoding="utf-8"))
-
-
-def _t3code_path() -> Path:
-    if os.name == "nt":
-        return Path.home() / ".t3" / "userdata" / "providers.json"
-    return Path.home() / ".t3" / "userdata" / "providers.json"
-
-
-def _opencode_path() -> Path:
-    if os.name == "nt":
-        base = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config"))
-    else:
-        base = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config"))
+def opencode_path() -> Path:
+    base = Path(os.environ.get("XDG_CONFIG_HOME") or (_home() / ".config"))
     return base / "opencode" / "opencode.json"
 
 
-def _pi_path() -> Path:
-    return Path.home() / ".pi" / "agent" / "models.json"
+def pi_path() -> Path:
+    agent_dir = os.environ.get("PI_CODING_AGENT_DIR")
+    if agent_dir:
+        return Path(agent_dir) / "models.json"
+    return _home() / ".pi" / "agent" / "models.json"
 
 
-def _deepseek_path() -> Path:
-    return Path.home() / ".dsh" / "config.yaml"
+def t3_home() -> Path:
+    return _home() / ".t3"
 
 
-def _copilot_path() -> Path:
-    if os.name == "nt":
-        appdata = Path(os.environ.get("APPDATA") or (Path.home() / "AppData" / "Roaming"))
-        return appdata / "Code" / "User" / "settings.json"
-    cfg = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config"))
-    return cfg / "Code" / "User" / "settings.json"
+def deepseek_home() -> Path:
+    return Path(os.environ["DSH_HOME"]) if os.environ.get("DSH_HOME") else _home() / ".dsh"
 
 
-def _family_compat(family: str) -> dict:
-    if family == "gemma4":
+def deepseek_path(home: Path | None = None) -> Path:
+    return (home or deepseek_home()) / "profiles" / "desktop" / "cordis.patch.yml"
+
+
+def copilot_dirs() -> list[Path]:
+    if sys.platform == "win32":
+        base = Path(os.environ.get("APPDATA") or (_home() / "AppData" / "Roaming"))
+    elif sys.platform == "darwin":
+        base = _home() / "Library" / "Application Support"
+    else:
+        base = Path(os.environ.get("XDG_CONFIG_HOME") or (_home() / ".config"))
+    return [base / name / "User" for name in ("Code", "Code - Insiders") if (base / name / "User").is_dir()]
+
+
+def has_plaintext_credential(value) -> bool:
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if (
+                _CREDENTIAL_KEY.fullmatch(key)
+                and isinstance(item, str)
+                and item
+                and not item.startswith(("{env:", "{file:"))
+                and item not in PLACEHOLDERS
+            ):
+                return True
+            if has_plaintext_credential(item):
+                return True
+    if isinstance(value, list):
+        return any(has_plaintext_credential(item) for item in value)
+    return False
+
+
+def _load_json(path: Path, root: type = dict):
+    if not path.exists():
+        return root(), ""
+    text = path.read_text(encoding="utf-8-sig")
+    value = json.loads(text) if text.strip() else root()
+    if not isinstance(value, root):
+        raise ValueError(f"{path.name}: root must be a JSON {'object' if root is dict else 'array'}")
+    return value, text
+
+
+def _child(parent: dict, key: str) -> dict:
+    value = parent.get(key)
+    if value is None:
+        value = {}
+        parent[key] = value
+    if not isinstance(value, dict):
+        raise ValueError(f"'{key}' must be a JSON object")
+    return value
+
+
+def _write_text(path: Path, original_text: str, rendered: str) -> str | None:
+    backup = None
+    if original_text:
+        backup_path = path.with_name(f"{path.name}.bak-aistation-{datetime.now():%Y%m%d}")
+        if not backup_path.exists():
+            backup_path.write_text(original_text, encoding="utf-8", newline="")
+            backup = str(backup_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as fh:
+            fh.write(rendered)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    finally:
+        Path(tmp).unlink(missing_ok=True)
+    if path.read_text(encoding="utf-8") != rendered:
+        raise RuntimeError(f"{path.name}: readback does not match written file")
+    return backup
+
+
+def _write_json(path: Path, original_text: str, updated, trailing_newline: bool) -> str | None:
+    rendered = json.dumps(updated, ensure_ascii=False, indent=2) + ("\n" if trailing_newline else "")
+    backup = _write_text(path, original_text, rendered)
+    if json.loads(path.read_text(encoding="utf-8")) != updated:
+        raise RuntimeError(f"{path.name}: readback does not match written JSON")
+    return backup
+
+
+def _key_reference(key_file: Path | None) -> str:
+    return f"{{file:{key_file.as_posix()}}}" if key_file else ""
+
+
+def _write_key_file(key_file: Path, api_key: str) -> None:
+    if not api_key:
+        key_file.unlink(missing_ok=True)
+        return
+    if key_file.is_file() and key_file.read_text(encoding="ascii", errors="replace").strip() == api_key:
+        return
+    key_file.parent.mkdir(parents=True, exist_ok=True)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+    handle = os.open(key_file, flags, 0o600)
+    with os.fdopen(handle, "w", encoding="ascii", newline="") as stream:
+        stream.write(api_key + "\n")
+
+
+# ---- Per-family reasoning & compatibility matrix -----------------------------
+
+
+def family_compat(
+    family: str,
+    *,
+    local_meta: dict | None = None,
+    reasoning_effort: str = "medium",
+) -> dict:
+    """Return exact agent compatibility flags and reasoning levels for a model family."""
+    eff_family = family
+    if eff_family == "local" and isinstance(local_meta, dict):
+        detected = str(local_meta.get("model_family") or "")
+        if detected in ("qwen4", "qwen38", "inkling", "gemma4"):
+            eff_family = detected
+
+    if eff_family == "qwen4":
         return {
-            "supportsDeveloperRole": True,
-            "supportsReasoningEffort": False,
-            "supportsStore": False,
-            "reasoning_levels": [],
-        }
-    if family == "inkling":
-        return {
+            "family": "qwen4",
+            "reasoning": True,
             "supportsDeveloperRole": True,
             "supportsReasoningEffort": True,
             "supportsStore": False,
-            "reasoning_levels": ["none", "minimal", "low", "medium", "high", "xhigh", "max"],
+            "maxTokensField": "max_tokens",
+            "thinkingFormat": "openai",
+            "default_effort": "high",
+            "reasoning_map": QWEN4_REASONING_MAP,
+            "reasoning_levels": [wire for _, wire in QWEN4_REASONING_MAP],
+            "pi_thinking_level_map": {
+                "off": "none",
+                "minimal": None,
+                "low": "low",
+                "medium": None,
+                "high": "high",
+                "xhigh": "xhigh",
+                "max": None,
+            },
         }
+    if eff_family == "qwen38":
+        return {
+            "family": "qwen38",
+            "reasoning": True,
+            "supportsDeveloperRole": False,
+            "supportsReasoningEffort": True,
+            "supportsStore": False,
+            "maxTokensField": "max_tokens",
+            "thinkingFormat": "openai",
+            "default_effort": "medium",
+            "reasoning_map": QWEN38_REASONING_MAP,
+            "reasoning_levels": [wire for _, wire in QWEN38_REASONING_MAP],
+            "pi_thinking_level_map": {
+                "off": "none",
+                "minimal": None,
+                "low": "low",
+                "medium": "medium",
+                "high": None,
+                "xhigh": "xhigh",
+                "max": None,
+            },
+        }
+    if eff_family == "inkling":
+        default_eff = reasoning_effort if reasoning_effort in VALID_REASONING_EFFORTS else "medium"
+        return {
+            "family": "inkling",
+            "reasoning": True,
+            "supportsDeveloperRole": False,
+            "supportsReasoningEffort": True,
+            "supportsStore": False,
+            "maxTokensField": "max_tokens",
+            "thinkingFormat": "openai",
+            "default_effort": default_eff,
+            "reasoning_map": INKLING_REASONING_MAP,
+            "reasoning_levels": list(VALID_REASONING_EFFORTS),
+            "pi_thinking_level_map": {
+                "off": "none",
+                "minimal": "minimal",
+                "low": "low",
+                "medium": "medium",
+                "high": "high",
+                "xhigh": "xhigh",
+                "max": "max",
+            },
+        }
+    if eff_family == "gemma4":
+        return {
+            "family": "gemma4",
+            "reasoning": True,
+            "supportsDeveloperRole": True,
+            "supportsReasoningEffort": False,
+            "supportsStore": False,
+            "maxTokensField": "max_tokens",
+            "thinkingFormat": None,
+            "default_effort": None,
+            "reasoning_map": (),
+            "reasoning_levels": [],
+            "pi_thinking_level_map": None,
+        }
+
+    # Generic local GGUF: inspect template flags conservatively; never guess reasoning_effort strings.
+    has_thinking = bool(
+        isinstance(local_meta, dict)
+        and (local_meta.get("has_enable_thinking") or local_meta.get("has_reasoning_effort"))
+    )
+    has_dev = bool(isinstance(local_meta, dict) and local_meta.get("has_developer_role"))
     return {
-        "supportsDeveloperRole": True,
-        "supportsReasoningEffort": True,
+        "family": "local",
+        "reasoning": has_thinking,
+        "supportsDeveloperRole": has_dev,
+        "supportsReasoningEffort": False,
         "supportsStore": False,
-        "reasoning_levels": ["low", "medium", "high", "xhigh"],
+        "maxTokensField": "max_tokens",
+        "thinkingFormat": None,
+        "default_effort": None,
+        "reasoning_map": (),
+        "reasoning_levels": [],
+        "pi_thinking_level_map": None,
     }
+
+
+# Backwards-compatible alias
+_family_compat = family_compat
+
+
+def _compat_dict(compat: dict) -> dict:
+    out: dict = {
+        "supportsReasoningEffort": compat["supportsReasoningEffort"],
+        "supportsDeveloperRole": compat["supportsDeveloperRole"],
+        "maxTokensField": compat["maxTokensField"],
+        "supportsStore": compat["supportsStore"],
+    }
+    if compat.get("thinkingFormat"):
+        out["thinkingFormat"] = compat["thinkingFormat"]
+    return out
 
 
 def _model_entries(
@@ -123,10 +337,11 @@ def _model_entries(
     family: str,
     title: str,
     vision: bool,
+    library=None,
     subagent_ctx: int = 0,
 ) -> list[dict]:
-    api_id = catalog.model_api_id(model_id)
-    sub_id = catalog.subagent_api_id(model_id)
+    api_id = catalog.model_api_id(model_id, library)
+    sub_id = catalog.subagent_api_id(model_id, library)
     out = [{
         "id": api_id,
         "name": f"{title} (AI Station)",
@@ -147,156 +362,542 @@ def _model_entries(
     return out
 
 
-def _register_opencode(config: Config, entries: list[dict], family: str) -> dict:
-    path = _opencode_path()
-    data = _read_json(path)
-    providers = data.setdefault("provider", {})
-    if not isinstance(providers, dict):
-        return {"id": "opencode", "ok": False, "path": str(path), "error": "Invalid 'provider' block in opencode.json"}
+def _listed(models: list, model_id: str) -> dict | None:
+    return next((item for item in models if isinstance(item, dict) and item.get("id") == model_id), None)
 
+
+def _entry(models: list, model_id: str) -> dict:
+    found = _listed(models, model_id)
+    if found is None:
+        found = {"id": model_id}
+        models.append(found)
+    return found
+
+
+# ---- OpenCode ----------------------------------------------------------------
+
+
+def _opencode_model(entry: dict, m: dict, compat: dict) -> None:
+    entry["name"] = m["name"]
+    entry["reasoning"] = bool(compat["reasoning"])
+    if m["vision"]:
+        entry["attachment"] = True
+    else:
+        entry.pop("attachment", None)
+    entry["modalities"] = {
+        "input": ["text", "image"] if m["vision"] else ["text"],
+        "output": ["text"],
+    }
+
+    if compat["supportsReasoningEffort"] and compat["reasoning_map"]:
+        valid_wire = {wire for _, wire in compat["reasoning_map"]}
+        m_opts = _child(entry, "options")
+        if m_opts.get("reasoningEffort") not in valid_wire:
+            m_opts["reasoningEffort"] = compat["default_effort"]
+
+        existing_variants = entry.get("variants") if isinstance(entry.get("variants"), dict) else {}
+        ordered: dict = {}
+        for label, wire in compat["reasoning_map"]:
+            prev = existing_variants.get(label) if isinstance(existing_variants.get(label), dict) else {}
+            variant = dict(prev)
+            variant["reasoningEffort"] = wire
+            variant.pop("disabled", None)
+            ordered[label] = variant
+        # Preserve genuinely custom user variants while dropping stale built-in levels unsupported by this family.
+        for key, value in existing_variants.items():
+            if key in ordered or key in _ALL_BUILTIN_LEVELS:
+                continue
+            ordered[key] = value
+        entry["variants"] = ordered
+    else:
+        if isinstance(entry.get("options"), dict):
+            entry["options"].pop("reasoningEffort", None)
+            if not entry["options"]:
+                entry.pop("options", None)
+        entry.pop("variants", None)
+
+    limit = _child(entry, "limit")
+    limit["context"] = m["context"]
+    if not isinstance(limit.get("output"), int):
+        limit["output"] = m["output"]
+
+
+def apply_opencode(
+    data: dict,
+    config: Config,
+    entries: list[dict],
+    compat: dict,
+) -> dict:
+    updated = copy.deepcopy(data)
+    providers = _child(updated, "provider")
     existing = providers.get(PROVIDER_ID)
     if isinstance(existing, dict):
         old_url = (existing.get("options") or {}).get("baseURL", "")
-        if old_url and "127.0.0.1" not in old_url and "localhost" not in old_url and str(config.api_port) not in old_url:
-            return {"id": "opencode", "ok": False, "path": str(path), "error": "Existing 'ai-station' provider points to a remote host; left untouched."}
+        if (
+            old_url
+            and "127.0.0.1" not in old_url
+            and "localhost" not in old_url
+            and f":{config.api_port}" not in old_url
+        ):
+            raise ValueError("Existing 'ai-station' provider points to a remote host; left untouched.")
 
-    models_map: dict[str, dict] = {}
+    provider = _child(providers, PROVIDER_ID)
+    provider["npm"] = "@ai-sdk/openai-compatible"
+    provider["name"] = PROVIDER_NAME
+    options = _child(provider, "options")
+    options["baseURL"] = config.api_base_url
+
+    # Migrate legacy typo from v1.0.0/v1.0.1 ("headersTimeout" -> "headerTimeout").
+    q4_timeout_ms = qwen4_engine.CODING_TIMEOUT_SECONDS * 1000
+    if options.get("headersTimeout") == q4_timeout_ms:
+        options.pop("headersTimeout", None)
+    if compat["family"] == "qwen4" and any(m["context"] >= qwen4_engine.NATIVE_CONTEXT for m in entries):
+        options.setdefault("headerTimeout", q4_timeout_ms)
+
+    if config.api_key:
+        options["apiKey"] = _key_reference(config.key_file_path)
+    else:
+        cur_key = options.get("apiKey")
+        if isinstance(cur_key, str) and (cur_key.startswith("{file:") or cur_key == "local-ai-station"):
+            options.pop("apiKey", None)
+
+    models = _child(provider, "models")
     for m in entries:
-        modalities = ["text", "image"] if m["vision"] else ["text"]
-        models_map[m["id"]] = {
-            "name": m["name"],
-            "limit": {"context": m["context"], "output": m["output"]},
-            "modalities": {"input": modalities, "output": ["text"]},
+        _opencode_model(_child(models, m["id"]), m, compat)
+    return updated
+
+
+def _register_opencode(config: Config, entries: list[dict], compat: dict, path: Path | None = None) -> dict:
+    target = path or opencode_path()
+    try:
+        if config.api_key:
+            _write_key_file(config.key_file_path, config.api_key)
+        original, raw = _load_json(target, dict)
+        updated = apply_opencode(original, config, entries, compat)
+        if updated == original and target.exists():
+            return {"id": "opencode", "ok": True, "status": "ok", "path": str(target), "detail": "registered"}
+        if has_plaintext_credential(original):
+            return {
+                "id": "opencode",
+                "ok": False,
+                "status": "error",
+                "path": str(target),
+                "error": "Config holds a plaintext credential; left untouched.",
+            }
+        backup = _write_json(target, raw, updated, trailing_newline=(raw.endswith("\n") if raw else True))
+        detail = "updated" + (f", backup: {Path(backup).name}" if backup else "")
+        return {"id": "opencode", "ok": True, "status": "ok", "path": str(target), "detail": detail, "changed": True}
+    except Exception as exc:
+        return {"id": "opencode", "ok": False, "status": "error", "path": str(target), "error": str(exc)}
+
+
+# ---- Pi ----------------------------------------------------------------------
+
+
+def _pi_model(entry: dict, m: dict, compat: dict) -> None:
+    entry["name"] = m["name"]
+    entry["reasoning"] = bool(compat["reasoning"])
+    if compat["pi_thinking_level_map"] is not None:
+        entry["thinkingLevelMap"] = dict(compat["pi_thinking_level_map"])
+    else:
+        entry.pop("thinkingLevelMap", None)
+    entry["input"] = ["text", "image"] if m["vision"] else ["text"]
+    entry["cost"] = {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0}
+    entry["contextWindow"] = m["context"]
+    entry["maxTokens"] = m["output"]
+    entry["compat"] = _compat_dict(compat)
+
+
+def apply_pi(
+    data: dict,
+    config: Config,
+    entries: list[dict],
+    compat: dict,
+) -> dict:
+    updated = copy.deepcopy(data)
+    updated.setdefault("$schema", "https://pi.dev/schemas/models.schema.json")
+    provider = _child(_child(updated, "providers"), PROVIDER_ID)
+    provider["name"] = PROVIDER_NAME
+    provider["baseUrl"] = config.api_base_url
+    provider["api"] = "openai-completions"
+    if config.api_key:
+        provider["apiKey"] = config.api_key
+    else:
+        cur_key = provider.get("apiKey")
+        if not cur_key or cur_key in ("local-ai-station", f"!{ENV_KEY}"):
+            provider["apiKey"] = "local"
+
+    p_compat = _child(provider, "compat")
+    p_compat["supportsReasoningEffort"] = compat["supportsReasoningEffort"]
+    p_compat["supportsDeveloperRole"] = compat["supportsDeveloperRole"]
+    p_compat["maxTokensField"] = compat["maxTokensField"]
+    p_compat["supportsStore"] = compat["supportsStore"]
+    if compat.get("thinkingFormat"):
+        p_compat["thinkingFormat"] = compat["thinkingFormat"]
+    else:
+        p_compat.pop("thinkingFormat", None)
+
+    models = provider.get("models")
+    if models is None:
+        models = []
+        provider["models"] = models
+    if not isinstance(models, list):
+        raise ValueError("'models' must be a list")
+
+    for m in entries:
+        _pi_model(_entry(models, m["id"]), m, compat)
+    return updated
+
+
+def _register_pi(
+    config: Config,
+    entries: list[dict],
+    compat: dict,
+    *,
+    path: Path | None = None,
+    must_exist: bool = False,
+) -> dict:
+    target = path or pi_path()
+    try:
+        if must_exist and not target.parent.is_dir():
+            return {
+                "id": "pi",
+                "ok": False,
+                "status": "missing",
+                "path": str(target),
+                "error": "Pi is not set up here",
+            }
+        original, raw = _load_json(target, dict)
+        updated = apply_pi(original, config, entries, compat)
+        if updated == original and target.exists():
+            return {"id": "pi", "ok": True, "status": "ok", "path": str(target), "detail": "registered"}
+        backup = _write_json(target, raw, updated, trailing_newline=(raw.endswith("\n") if raw else True))
+        detail = "updated" + (f", backup: {Path(backup).name}" if backup else "")
+        return {"id": "pi", "ok": True, "status": "ok", "path": str(target), "detail": detail, "changed": True}
+    except Exception as exc:
+        return {"id": "pi", "ok": False, "status": "error", "path": str(target), "error": str(exc)}
+
+
+# ---- Copilot in VS Code (chatLanguageModels.json) ----------------------------
+
+
+def _copilot_model(entry: dict, m: dict, compat: dict, base_url: str) -> None:
+    entry["name"] = m["name"]
+    entry["url"] = f"{base_url}/chat/completions"
+    entry["toolCalling"] = True
+    entry["vision"] = m["vision"]
+    entry["contextWindow"] = m["context"]
+    entry["maxOutputTokens"] = m["output"]
+    entry["thinking"] = bool(compat["reasoning"])
+    if compat["supportsReasoningEffort"] and compat["reasoning_levels"]:
+        entry["supportsReasoningEffort"] = list(compat["reasoning_levels"])
+        entry["reasoningEffortFormat"] = "chat-completions"
+    else:
+        entry.pop("supportsReasoningEffort", None)
+        entry.pop("reasoningEffortFormat", None)
+
+
+def apply_copilot(
+    groups: list,
+    config: Config,
+    entries: list[dict],
+    compat: dict,
+) -> list:
+    updated = copy.deepcopy(groups)
+    group = next(
+        (
+            item
+            for item in updated
+            if isinstance(item, dict)
+            and item.get("name") == PROVIDER_NAME
+            and item.get("vendor") == "customendpoint"
+        ),
+        None,
+    )
+    if group is None:
+        group = {"name": PROVIDER_NAME, "vendor": "customendpoint"}
+        updated.append(group)
+    group["apiType"] = "chat-completions"
+    models = group.get("models")
+    if not isinstance(models, list):
+        models = []
+        group["models"] = models
+    for m in entries:
+        _copilot_model(_entry(models, m["id"]), m, compat, config.api_base_url)
+    return updated
+
+
+def _register_copilot(
+    config: Config,
+    entries: list[dict],
+    compat: dict,
+    *,
+    folders: list[Path] | None = None,
+) -> dict:
+    targets = copilot_dirs() if folders is None else folders
+    if not targets:
+        return {
+            "id": "copilot",
+            "ok": False,
+            "status": "missing",
+            "path": "chatLanguageModels.json",
+            "error": "VS Code is not set up here",
         }
+    results = []
+    for folder in targets:
+        target = folder / "chatLanguageModels.json"
+        try:
+            original, raw = _load_json(target, list)
+            updated = apply_copilot(original, config, entries, compat)
+            if updated == original and target.exists():
+                results.append({"ok": True, "status": "ok", "path": str(target), "detail": "registered"})
+            else:
+                backup = _write_json(target, raw, updated, trailing_newline=(raw.endswith("\n") if raw else True))
+                detail = "updated" + (f", backup: {Path(backup).name}" if backup else "")
+                results.append({"ok": True, "status": "ok", "path": str(target), "detail": detail, "changed": True})
+        except Exception as exc:
+            results.append({"ok": False, "status": "error", "path": str(target), "error": str(exc)})
+    worst = next((r for state in ("error", "missing") for r in results if r["status"] == state), results[0])
+    combined = {"id": "copilot", **worst, "path": "; ".join(r["path"] for r in results)}
+    if any(r.get("changed") for r in results):
+        combined["changed"] = True
+    return combined
 
-    options: dict = {
+
+# ---- DeepSeek Harness (cordis.patch.yml + .env, pure stdlib) -----------------
+
+
+def deepseek_provider(config: Config, entries: list[dict], compat: dict) -> dict:
+    provider: dict = {
+        "displayName": PROVIDER_NAME,
+        "api": "openai-completions",
         "baseURL": config.api_base_url,
-        "apiKey": f"{{file:{config.key_file_path}}}" if config.api_key else "local-ai-station",
+        "apiKeyEnv": ENV_KEY,
     }
-    if family == "qwen4":
-        old_opts = existing.get("options") if isinstance(existing, dict) else {}
-        if not isinstance(old_opts, dict) or "headersTimeout" not in old_opts:
-            options["headersTimeout"] = qwen4_engine.CODING_TIMEOUT_SECONDS * 1000
+    if compat["supportsReasoningEffort"] and compat.get("default_effort"):
+        provider["reasoning"] = compat["default_effort"]
+    provider["compat"] = _compat_dict(compat)
 
-    providers[PROVIDER_ID] = {
-        "npm": "@ai-sdk/openai-compatible",
-        "name": PROVIDER_NAME,
-        "options": options,
-        "models": models_map,
-    }
-    _write_json_verified(path, data)
-    return {"id": "opencode", "ok": True, "path": str(path)}
-
-
-def _register_pi(config: Config, entries: list[dict], family: str) -> dict:
-    path = _pi_path()
-    data = _read_json(path)
-    providers = data.setdefault("providers", {})
-    if not isinstance(providers, dict):
-        return {"id": "pi", "ok": False, "path": str(path), "error": "Invalid 'providers' block in models.json"}
-
-    compat = _family_compat(family)
-    models_list = []
+    efforts = dict(compat["reasoning_map"]) if compat["supportsReasoningEffort"] else {}
+    models = []
     for m in entries:
-        models_list.append({
+        row: dict = {
             "id": m["id"],
             "name": m["name"],
-            "reasoning": True,
-            "input": ["text", "image"] if m["vision"] else ["text"],
             "contextWindow": m["context"],
             "maxTokens": m["output"],
-            "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
-            "compat": {
-                "supportsDeveloperRole": compat["supportsDeveloperRole"],
-                "supportsReasoningEffort": compat["supportsReasoningEffort"],
-                "supportsStore": compat["supportsStore"],
-            },
-        })
-
-    providers[PROVIDER_ID] = {
-        "baseUrl": config.api_base_url,
-        "api": "openai-completions",
-        "apiKey": f"!{ENV_KEY}" if config.api_key else "local-ai-station",
-        "models": models_list,
-    }
-    _write_json_verified(path, data)
-    return {"id": "pi", "ok": True, "path": str(path)}
-
-
-def _register_t3code(config: Config, entries: list[dict], family: str) -> dict:
-    path = _t3code_path()
-    data = _read_json(path)
-    providers = data.setdefault("providers", {})
-    if not isinstance(providers, dict):
-        return {"id": "t3code", "ok": False, "path": str(path), "error": "Invalid T3 Code providers.json"}
-    compat = _family_compat(family)
-    providers[PROVIDER_ID] = {
-        "name": PROVIDER_NAME,
-        "kind": "openai-compatible",
-        "baseUrl": config.api_base_url,
-        "apiKeyEnv": ENV_KEY if config.api_key else "",
-        "supportsReasoningEffort": compat["supportsReasoningEffort"],
-        "models": [
-            {"id": m["id"], "name": m["name"], "contextWindow": m["context"], "maxTokens": m["output"]}
-            for m in entries
-        ],
-    }
-    _write_json_verified(path, data)
-    return {"id": "t3code", "ok": True, "path": str(path)}
-
-
-def _register_copilot(config: Config, entries: list[dict], family: str) -> dict:
-    del family
-    path = _copilot_path()
-    data = _read_json(path)
-    custom = data.setdefault("github.copilot.chat.customOAIModels", {})
-    if not isinstance(custom, dict):
-        return {"id": "copilot", "ok": False, "path": str(path), "error": "Unexpected customOAIModels type"}
-    for m in entries:
-        custom[m["id"]] = {
-            "name": m["name"],
-            "url": f"{config.api_base_url}/chat/completions",
-            "toolCalling": True,
-            "vision": m["vision"],
-            "thinking": True,
-            "maxInputTokens": max(8192, m["context"] - m["output"]),
-            "maxOutputTokens": m["output"],
-            "requiresAPIKey": bool(config.api_key),
+            "input": ["text", "image"] if m["vision"] else ["text"],
         }
-    _write_json_verified(path, data)
-    return {"id": "copilot", "ok": True, "path": str(path)}
+        if efforts:
+            row["reasoningEfforts"] = dict(efforts)
+        models.append(row)
+    provider["models"] = models
+    return provider
 
 
-def _register_deepseek(config: Config, entries: list[dict], family: str) -> dict:
-    del family
-    path = _deepseek_path()
-    primary = entries[0]
-    block = (
-        f"# BEGIN AI-STATION\n"
-        f"provider: {PROVIDER_ID}\n"
-        f"base_url: {config.api_base_url}\n"
-        f"model: {primary['id']}\n"
-        f"context_window: {primary['context']}\n"
-        f"# END AI-STATION\n"
-    )
-    existing = path.read_text(encoding="utf-8") if path.is_file() else ""
-    pattern = re.compile(r"# BEGIN AI-STATION\n.*?# END AI-STATION\n?", re.S)
-    if pattern.search(existing):
-        updated = pattern.sub(block, existing)
+def _yaml_scalar(value) -> str:
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (int, float)):
+        return str(value)
+    if isinstance(value, dict) and not value:
+        return "{}"
+    if isinstance(value, list) and not value:
+        return "[]"
+    text = str(value)
+    if re.fullmatch(r"[A-Za-z][A-Za-z0-9_.-]*", text) and text.lower() not in (
+        "true", "false", "null", "yes", "no", "on", "off", "y", "n", "~",
+    ):
+        return text
+    return json.dumps(text, ensure_ascii=False)
+
+
+def _yaml_lines(value, indent: int) -> list[str]:
+    pad = " " * indent
+    lines: list[str] = []
+    if isinstance(value, dict):
+        for key, item in value.items():
+            key_text = _yaml_scalar(key)
+            if isinstance(item, (dict, list)) and item:
+                lines.append(f"{pad}{key_text}:")
+                lines += _yaml_lines(item, indent + 2)
+            else:
+                lines.append(f"{pad}{key_text}: {_yaml_scalar(item)}")
     else:
-        sep = "\n" if existing and not existing.endswith("\n") else ""
-        updated = existing + sep + block
-    _atomic_write_text(path, updated)
-    return {"id": "deepseek", "ok": True, "path": str(path)}
+        for item in value:
+            if isinstance(item, dict) and item:
+                nested = _yaml_lines(item, indent + 2)
+                nested[0] = f"{pad}- {nested[0].lstrip()}"
+                lines += nested
+            else:
+                lines.append(f"{pad}- {_yaml_scalar(item)}")
+    return lines
 
 
-_HANDLERS = {
-    "t3code": _register_t3code,
-    "opencode": _register_opencode,
-    "pi": _register_pi,
-    "deepseek": _register_deepseek,
-    "copilot": _register_copilot,
-}
+_YAML_KEY = re.compile(r"^(?P<lead>\s*(?:-\s+)?)(?P<key>[^\s:#'\"][^:#]*?|\"[^\"]*\"|'[^']*')\s*:(?:\s+(?P<rest>.*))?$")
+
+
+def _meaningful(line: str) -> bool:
+    stripped = line.strip()
+    return bool(stripped) and not stripped.startswith("#")
+
+
+def _indent(line: str) -> int:
+    return len(line) - len(line.lstrip(" "))
+
+
+def _key_at(line: str) -> tuple[int, str, str] | None:
+    match = _YAML_KEY.match(line)
+    if not match:
+        return None
+    rest = (match.group("rest") or "").strip()
+    if rest.startswith("#"):
+        rest = ""
+    return len(match.group("lead")), match.group("key").strip("'\""), rest
+
+
+def _block_end(lines: list[str], start: int, indent: int, stop: int) -> int:
+    end = start + 1
+    for index in range(start + 1, stop):
+        if not _meaningful(lines[index]):
+            continue
+        if _indent(lines[index]) <= indent:
+            break
+        end = index + 1
+    return end
+
+
+def _find_key(lines: list[str], start: int, stop: int, indent: int, key: str) -> int | None:
+    for index in range(start, stop):
+        if _meaningful(lines[index]):
+            found = _key_at(lines[index])
+            if found and found[0] == indent and found[1] == key:
+                return index
+    return None
+
+
+def _child_indent(lines: list[str], line: int, end: int, parent_indent: int) -> int:
+    for index in range(line + 1, end):
+        if _meaningful(lines[index]):
+            return _indent(lines[index])
+    return parent_indent + 2
+
+
+def _open_block(lines: list[str], index: int, indent: int, key: str) -> None:
+    found = _key_at(lines[index])
+    rest = found[2] if found else ""
+    if rest in ("{}", "", "null", "~"):
+        lines[index] = " " * indent + f"{key}:"
+        return
+    raise ValueError(f"'{key}' is written inline; AI Station only edits block style.")
+
+
+def apply_deepseek(text: str, provider: dict) -> str:
+    newline = "\r\n" if "\r\n" in text else "\n"
+    lines = text.splitlines()
+    if [line.strip() for line in lines if _meaningful(line)] == ["[]"]:
+        lines = [line for line in lines if line.strip() != "[]"]
+    items = [index for index, line in enumerate(lines) if re.match(r"-(\s|$)", line)]
+    if any(_meaningful(line) and _indent(line) == 0 and not line.startswith("-") for line in lines):
+        raise ValueError("The patch file is not a list of plugin entries; it is left as it is")
+    entry = None
+    for position, start in enumerate(items):
+        stop = items[position + 1] if position + 1 < len(items) else len(lines)
+        names = {}
+        for index in range(start, stop):
+            found = _key_at(lines[index]) if _meaningful(lines[index]) else None
+            if found and found[0] == 2 and found[1] in ("id", "name"):
+                names[found[1]] = found[2].strip("'\"")
+        if names.get("id") == DSH_PLUGIN_ID or ("id" not in names and names.get("name") == DSH_PLUGIN_NAME):
+            entry = (start, stop)
+
+    block = _yaml_lines({PROVIDER_ID: provider}, 0)
+
+    def placed(indent: int) -> list[str]:
+        return [" " * indent + line for line in block]
+
+    if entry is None:
+        while lines and not lines[-1].strip():
+            lines.pop()
+        lines += [
+            f"- id: {DSH_PLUGIN_ID}",
+            f"  name: {_yaml_scalar(DSH_PLUGIN_NAME)}",
+            "  config:",
+            "    providers:",
+            *placed(6),
+        ]
+        return newline.join(lines) + newline
+    start, stop = entry
+    config_idx = _find_key(lines, start, stop, 2, "config")
+    if config_idx is None:
+        end = _block_end(lines, start, 0, stop)
+        lines[end:end] = ["  config:", "    providers:", *placed(6)]
+        return newline.join(lines) + newline
+    _open_block(lines, config_idx, 2, "config")
+    config_end = _block_end(lines, config_idx, 2, stop)
+    inner = _child_indent(lines, config_idx, config_end, 2)
+    providers = _find_key(lines, config_idx + 1, config_end, inner, "providers")
+    if providers is None:
+        lines[config_end:config_end] = [" " * inner + "providers:", *placed(inner + 2)]
+        return newline.join(lines) + newline
+    _open_block(lines, providers, inner, "providers")
+    providers_end = _block_end(lines, providers, inner, stop)
+    child = _child_indent(lines, providers, providers_end, inner)
+    own = _find_key(lines, providers + 1, providers_end, child, PROVIDER_ID)
+    if own is None:
+        lines[providers_end:providers_end] = placed(child)
+    else:
+        lines[own:_block_end(lines, own, child, stop)] = placed(child)
+    return newline.join(lines) + newline
+
+
+def apply_dotenv(text: str, name: str, value: str) -> str:
+    newline = "\r\n" if "\r\n" in text else "\n"
+    lines = [line for line in text.splitlines() if not re.match(rf"\s*(export\s+)?{re.escape(name)}\s*=", line)]
+    if value:
+        lines.append(f"{name}={value}")
+    return newline.join(lines) + newline if lines else ""
+
+
+def _register_deepseek(
+    config: Config,
+    entries: list[dict],
+    compat: dict,
+    *,
+    home: Path | None = None,
+) -> dict:
+    dsh_home = home or deepseek_home()
+    target = deepseek_path(dsh_home)
+    try:
+        if not target.parent.is_dir():
+            return {
+                "id": "deepseek",
+                "ok": False,
+                "status": "missing",
+                "path": str(target),
+                "error": "DeepSeek Harness is not set up here",
+            }
+        text = target.read_text(encoding="utf-8-sig") if target.exists() else ""
+        updated = apply_deepseek(text, deepseek_provider(config, entries, compat))
+        env_path = dsh_home / ".env"
+        env_text = env_path.read_text(encoding="utf-8-sig") if env_path.exists() else ""
+        env_updated = apply_dotenv(env_text, ENV_KEY, config.api_key or "local")
+        if updated == text and env_updated == env_text:
+            return {"id": "deepseek", "ok": True, "status": "ok", "path": str(target), "detail": "registered"}
+        backup = _write_text(target, text, updated) if updated != text else None
+        if env_updated != env_text:
+            env_path.write_text(env_updated, encoding="utf-8", newline="")
+            if os.name != "nt":
+                os.chmod(env_path, 0o600)
+        detail = "updated" + (f", backup: {Path(backup).name}" if backup else "")
+        return {"id": "deepseek", "ok": True, "status": "ok", "path": str(target), "detail": detail, "changed": True}
+    except Exception as exc:
+        return {"id": "deepseek", "ok": False, "status": "error", "path": str(target), "error": str(exc)}
+
+
+# ---- Orchestration & status --------------------------------------------------
 
 
 def sync_agents(
@@ -306,47 +907,104 @@ def sync_agents(
     *,
     library=None,
     subagent_ctx: int = 0,
+    opencode_file: Path | None = None,
+    pi_file: Path | None = None,
+    t3_dir: Path | None = None,
+    deepseek_dir: Path | None = None,
+    copilot_folders: list[Path] | None = None,
 ) -> list[dict]:
-    """Register the active model only in user-selected coding agents (never touches unselected agents)."""
+    """Register the active model only in user-selected coding agents (never touches unselected agents).
+
+    T3 Code drives OpenCode and Pi, so selecting `t3code` keeps OpenCode (and Pi when installed) synced.
+    """
     if not config.register_clients or not config.agents:
         return []
+
+    chosen = set(config.agents)
     spec = catalog.get_model(model_id, library) or {}
     family = str(spec.get("family") or "gemma4")
     title = str(spec.get("title") or model_id)
+    local_meta = spec.get("local_meta") if isinstance(spec.get("local_meta"), dict) else None
+    compat = family_compat(family, local_meta=local_meta, reasoning_effort=config.reasoning_effort)
     entries = _model_entries(
-        model_id, context,
-        family=family, title=title, vision=config.vision, subagent_ctx=subagent_ctx,
+        model_id,
+        context,
+        family=compat["family"],
+        title=title,
+        vision=config.vision,
+        library=library,
+        subagent_ctx=subagent_ctx,
     )
-    results: list[dict] = []
-    for agent_id in config.agents:
-        if agent_id not in _HANDLERS:
-            continue
-        try:
-            results.append(_HANDLERS[agent_id](config, entries, family))
-        except Exception as exc:
-            results.append({"id": agent_id, "ok": False, "error": str(exc)})
-    return results
+
+    use_opencode = bool(chosen & {"opencode", "t3code"})
+    use_pi = bool(chosen & {"pi", "t3code"})
+
+    oc_res = _register_opencode(config, entries, compat, path=opencode_file) if use_opencode else None
+    pi_res = (
+        _register_pi(config, entries, compat, path=pi_file, must_exist=("pi" not in chosen))
+        if use_pi
+        else None
+    )
+
+    by_id: dict[str, dict] = {}
+    if "t3code" in chosen:
+        t3 = t3_dir or t3_home()
+        if not t3.is_dir():
+            by_id["t3code"] = {
+                "id": "t3code",
+                "ok": False,
+                "status": "missing",
+                "path": str(t3),
+                "error": "T3 Code is not set up here",
+            }
+        else:
+            usable = [
+                label
+                for label, res in (("OpenCode", oc_res), ("Pi", pi_res))
+                if res is not None and res.get("ok")
+            ]
+            by_id["t3code"] = {
+                "id": "t3code",
+                "ok": bool(usable),
+                "status": "ok" if usable else "error",
+                "path": str(t3),
+                "detail": f"through {' and '.join(usable)}" if usable else "needs OpenCode or Pi",
+            }
+    if "opencode" in chosen and oc_res is not None:
+        by_id["opencode"] = oc_res
+    if "pi" in chosen and pi_res is not None:
+        by_id["pi"] = pi_res
+    if "deepseek" in chosen:
+        by_id["deepseek"] = _register_deepseek(config, entries, compat, home=deepseek_dir)
+    if "copilot" in chosen:
+        by_id["copilot"] = _register_copilot(config, entries, compat, folders=copilot_folders)
+
+    return [by_id[aid] for aid in AGENT_IDS if aid in by_id]
 
 
 def agent_status(config: Config) -> list[dict]:
     """Read-only status summary of supported coding agents."""
+    cp_dirs = copilot_dirs()
     paths = {
-        "t3code": _t3code_path(),
-        "opencode": _opencode_path(),
-        "pi": _pi_path(),
-        "deepseek": _deepseek_path(),
-        "copilot": _copilot_path(),
+        "t3code": (t3_home(), t3_home().is_dir()),
+        "opencode": (opencode_path(), opencode_path().is_file() or opencode_path().parent.is_dir()),
+        "pi": (pi_path(), pi_path().is_file() or pi_path().parent.is_dir()),
+        "deepseek": (deepseek_path(), deepseek_path().parent.is_dir()),
+        "copilot": (
+            cp_dirs[0] / "chatLanguageModels.json" if cp_dirs else Path("chatLanguageModels.json"),
+            bool(cp_dirs),
+        ),
     }
     out = []
     for aid in AGENT_IDS:
         meta = AGENT_META[aid]
-        p = paths[aid]
+        p, exists = paths[aid]
         out.append({
             "id": aid,
             "label": meta["label"],
             "note": meta["note"],
             "enabled": aid in config.agents,
-            "config_exists": p.is_file(),
+            "config_exists": exists,
             "path": str(p),
         })
     return out

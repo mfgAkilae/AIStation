@@ -1098,7 +1098,7 @@ def make_http_server(station: Station, on_quit=None) -> ThreadingHTTPServer:
                     restarted = ok
                 elif not res["needs_restart"] and "agents" in res["changed"] and station.supervisor.state == "running":
                     plan = station.supervisor.plan or {}
-                    clients.sync_agents(
+                    station.supervisor.agent_results = clients.sync_agents(
                         station.config, station.active_model_id, int(plan.get("context") or 131_072),
                         library=station.library, subagent_ctx=int(plan.get("subagent_context") or 0),
                     )

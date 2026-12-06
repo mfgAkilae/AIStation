@@ -596,6 +596,7 @@ def inspect_gguf(path: Path | str, *, include_generic: bool = True) -> dict | No
                 "top_k": kv.get("general.sampling.top_k"),
             },
             "has_enable_thinking": "enable_thinking" in tmpl,
+            "has_reasoning_effort": "reasoning_effort" in tmpl,
             "has_developer_role": "developer" in tmpl,
             "has_canonical_tool_fix": (
                 "Published: 2026-07-09" in tmpl

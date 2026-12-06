@@ -11,7 +11,10 @@ from pathlib import Path
 @contextmanager
 def isolated_env():
     """Redirect HOME / USERPROFILE / LOCALAPPDATA / APPDATA / XDG_* to a fresh temporary directory."""
-    keys = ("HOME", "USERPROFILE", "LOCALAPPDATA", "APPDATA", "XDG_CONFIG_HOME", "XDG_DATA_HOME")
+    keys = (
+        "HOME", "USERPROFILE", "LOCALAPPDATA", "APPDATA",
+        "XDG_CONFIG_HOME", "XDG_DATA_HOME", "PI_CODING_AGENT_DIR", "DSH_HOME",
+    )
     old = {k: os.environ.get(k) for k in keys}
     with tempfile.TemporaryDirectory(prefix="ai_station_test_") as tmp:
         root = Path(tmp)
@@ -21,6 +24,8 @@ def isolated_env():
         os.environ["APPDATA"] = str(root / "AppData")
         os.environ["XDG_CONFIG_HOME"] = str(root / "xdg_config")
         os.environ["XDG_DATA_HOME"] = str(root / "xdg_data")
+        os.environ.pop("PI_CODING_AGENT_DIR", None)
+        os.environ.pop("DSH_HOME", None)
         try:
             yield root
         finally:
