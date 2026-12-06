@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import struct
+import sys
 import zlib
 from pathlib import Path
 
@@ -53,7 +54,6 @@ def render_icon(size: int) -> bytearray:
 
     for y in range(size):
         for x in range(size):
-            # Rounded square SDF
             qx = abs(x - cx) - (r_tile - r_corner)
             qy = abs(y - cy) - (r_tile - r_corner)
             sdf = math.hypot(max(qx, 0.0), max(qy, 0.0)) + min(max(qx, qy), 0.0) - r_corner
@@ -61,17 +61,14 @@ def render_icon(size: int) -> bytearray:
             if alpha <= 0.0:
                 continue
 
-            # Petrol gradient tile
             t = y / max(1, size - 1)
             r = int(11 + 10 * t)
             g = int(34 + 14 * t)
             b = int(46 + 16 * t)
 
-            # Outer subtle cyan border
             if -stroke * 0.9 < sdf < 0.5:
                 r, g, b = 92, 200, 214
 
-            # Hexagon edges + spokes
             d_hex = min(_dist_seg(x, y, verts[i][0], verts[i][1], verts[(i + 1) % 6][0], verts[(i + 1) % 6][1]) for i in range(6))
             d_spoke = min(_dist_seg(x, y, cx, cy, vx, vy) for vx, vy in verts)
             d_core = math.hypot(x - cx, y - cy)
@@ -97,14 +94,14 @@ def render_icon(size: int) -> bytearray:
     return buf
 
 
-def build_icons(out_dir: Path) -> tuple[Path, Path]:
-    out_dir.mkdir(parents=True, exist_ok=True)
-    png_256 = _encode_png(256, 256, render_icon(256))
-    png_path = out_dir / "ai-station.png"
-    png_path.write_bytes(png_256)
+def render(size: int = 256) -> bytes:
+    """Return PNG bytes for an icon of `size`x`size` pixels."""
+    return _encode_png(size, size, render_icon(size))
 
+
+def render_ico() -> bytes:
     sizes = (256, 128, 64, 48, 32, 16)
-    images = [_encode_png(s, s, render_icon(s)) for s in sizes]
+    images = [render(s) for s in sizes]
     header = struct.pack("<HHH", 0, 1, len(sizes))
     entries = bytearray()
     offset = 6 + 16 * len(sizes)
@@ -112,11 +109,27 @@ def build_icons(out_dir: Path) -> tuple[Path, Path]:
         w = 0 if s >= 256 else s
         entries.extend(struct.pack("<BBBBHHII", w, w, 0, 0, 1, 32, len(img), offset))
         offset += len(img)
+    return header + bytes(entries) + b"".join(images)
+
+
+def build_icons(out_dir: Path) -> tuple[Path, Path]:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    png_path = out_dir / "ai-station.png"
     ico_path = out_dir / "ai-station.ico"
-    ico_path.write_bytes(header + bytes(entries) + b"".join(images))
+    png_path.write_bytes(render(256))
+    ico_path.write_bytes(render_ico())
     return ico_path, png_path
 
 
 if __name__ == "__main__":
-    ico, png = build_icons(Path(__file__).resolve().parent / "packaging")
-    print(f"Generated {ico} and {png}")
+    if len(sys.argv) > 1:
+        dest = Path(sys.argv[1])
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        if dest.suffix.lower() == ".png":
+            dest.write_bytes(render(256))
+        else:
+            dest.write_bytes(render_ico())
+        print(f"Generated {dest}")
+    else:
+        ico, png = build_icons(Path(__file__).resolve().parent / "packaging")
+        print(f"Generated {ico} and {png}")

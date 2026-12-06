@@ -20,7 +20,22 @@
 | **12 GB GPU** (RTX 3080 Ti / RTX 4070 / RX 6700 XT) | **`gemma4-12b-q4xl-12g`** — Gemma 4 12B UD-Q4_K_XL + MTP Q8 (128K F16 KV) | `q2xl-dflash2-12g`, `gemma4-e4b-q8-12g` |
 | **8–10 GB GPU** | **`gemma4-e4b-q8-12g`** — Gemma 4 E4B Q8_0 + MTP Q8 (131K, ~4.8 GiB VRAM) | Local GGUFs |
 
-## Quick Start
+## Install on Windows
+
+Download **`AI-Station-Setup-1.0.0.exe`** (plus its `.sha256` checksum) from the [latest GitHub Release](https://github.com/mfgAkilae/AIStation/releases/latest) and run it. No Python install or admin rights required — it installs cleanly into `%LOCALAPPDATA%\Programs\AI Station` with Start Menu and Desktop shortcuts and supports verified 1-click self-updates.
+
+## Install on Linux
+
+Download **`AI-Station-1.0.0-x86_64.AppImage`** (plus `.sha256`) from the [latest GitHub Release](https://github.com/mfgAkilae/AIStation/releases/latest):
+
+```bash
+chmod +x AI-Station-1.0.0-x86_64.AppImage
+./AI-Station-1.0.0-x86_64.AppImage
+```
+
+On first run it self-installs into `~/.local/share/ai-station/app` with a `~/.local/bin/ai-station` launcher and desktop menu entry.
+
+## Quick Start (From Source)
 
 ```bash
 # Launch AI Station dashboard & auto-select the ideal model for this machine

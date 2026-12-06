@@ -121,7 +121,7 @@ class SetupManager:
                         f"need ~{needed_gb:.1f} GB, only {free_gb:.1f} GB free."
                     )
 
-                if installer.needs_install():
+                if installer.install_needed():
                     self._log("Installing AI Station application shortcut ...")
                     installer.install_app()
 

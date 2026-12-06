@@ -173,7 +173,7 @@ class Station:
         self.tracker = metrics.Tracker()
         self.library = config.scan_library()
         self.setup = setup_mod.SetupManager(config)
-        self.updates = updater.UpdateChecker(enabled=config.check_updates and not config.mock)
+        self.updates = updater.UpdateChecker(enabled=config.check_updates and not config.mock, config=config)
 
         if config.mock:
             self.gpu_monitor = mock_mod.MockGpuMonitor(
@@ -1037,6 +1037,24 @@ def make_http_server(station: Station, on_quit=None) -> ThreadingHTTPServer:
                     return
                 self._send_json(400, {"ok": False, "error": f"Path not found or not a .gguf / folder: {raw_path}"})
                 return
+            if path == "/api/update/check":
+                station.updates.check_async(manual=True)
+                self._send_json(200, {"ok": True, "update": station.updates.snapshot()})
+                return
+            if path == "/api/update/dismiss":
+                station.updates.dismiss()
+                self._send_json(200, {"ok": True, "update": station.updates.snapshot()})
+                return
+            if path == "/api/update/install":
+                def _on_ready(staged: Path) -> None:
+                    portable = Path(sys.executable).resolve() if (os.name == "nt" and installer.is_portable()) else None
+                    updater.spawn_handoff(staged, os.getpid(), sys.argv[1:], portable_target=portable)
+                    if on_quit:
+                        on_quit(False)
+
+                res = station.updates.start_install(_on_ready)
+                self._send_json(200 if res.get("ok") else 400, res)
+                return
             if path == "/api/quit":
                 keep = bool(body.get("keep_model", False))
                 self._send_json(200, {"ok": True})
@@ -1197,13 +1215,20 @@ def _print_dry_run(station: Station) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    # Self-install Linux AppImage into ~/.local/share/ai-station/app on first run (unless --version/--help/--uninstall)
+    if os.name != "nt" and not any(a in raw_argv for a in ("--version", "-h", "--help", "--uninstall")):
+        installer.linux_handover(raw_argv)
+
     parser = build_parser()
-    args = parser.parse_args(argv)
+    args = parser.parse_args(raw_argv)
 
     if args.uninstall:
-        removed = installer.uninstall_app()
-        print("Removed AI Station installation entries:", ", ".join(removed) if removed else "nothing installed")
+        installer.uninstall_app()
+        print("Removed AI Station installation entries (engines and models kept).")
         return 0
+
+    updater.cleanup_old_updates()
 
     overrides: dict = {}
     for k in (

@@ -345,6 +345,19 @@
       <div class="progress-track"><div class="progress-fill" id="setupBar" style="width:0%"></div></div>
     </section>
 
+    <!-- Verified App Update Banner -->
+    <section class="setup-banner" id="updateBanner">
+      <div class="setup-row">
+        <strong id="updateTitle">Update available</strong>
+        <span class="pill good" id="updateVer">—</span>
+        <span style="color:var(--muted);font-size:12.5px" id="updateDetail"></span>
+        <div class="spacer"></div>
+        <a class="btn sm" id="updateLink" target="_blank" rel="noopener">Release Notes</a>
+        <button class="btn sm primary hidden" id="btnInstallUpdate">Install &amp; Restart</button>
+        <button class="btn sm" id="btnDismissUpdate">Dismiss</button>
+      </div>
+    </section>
+
     <!-- Server Error Banner -->
     <div class="err-banner hidden" id="errorBanner"></div>
 
@@ -792,6 +805,7 @@
         renderTopbar(d);
         renderHero(d);
         renderSetupBanner(d);
+        renderUpdateBanner(d);
         renderTelemetry(d);
         if (!state.catalog.length || (prevSetup === "running" && d.setup.state !== "running")) {
           refreshCatalog(true);
@@ -854,6 +868,35 @@
         box.classList.remove("show");
       }
     }
+
+    function renderUpdateBanner(d) {
+      const u = d.update || {};
+      const rel = u.available;
+      const box = $("updateBanner");
+      if (!rel || u.dismissed) {
+        box.classList.remove("show");
+        return;
+      }
+      box.classList.add("show");
+      $("updateTitle").textContent = `AI Station v${rel.version} available`;
+      $("updateVer").textContent = u.status || "available";
+      $("updateDetail").textContent = u.error || rel.summary || "";
+      $("updateLink").href = rel.url || "https://github.com/mfgAkilae/AIStation/releases";
+      const btn = $("btnInstallUpdate");
+      btn.classList.toggle("hidden", !u.can_self_update);
+      btn.disabled = ["downloading", "verifying", "restarting"].includes(u.status);
+    }
+
+    $("btnInstallUpdate").onclick = async () => {
+      try {
+        await api("/api/update/install", { method: "POST" });
+        toast("Downloading verified update…");
+      } catch (e) { toast("Update failed: " + e.message); }
+    };
+    $("btnDismissUpdate").onclick = async () => {
+      await api("/api/update/dismiss", { method: "POST" });
+      pollState();
+    };
 
     function renderHero(d) {
       const rec = d.recommendation || {};
