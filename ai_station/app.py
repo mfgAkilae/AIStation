@@ -899,6 +899,12 @@ def make_http_server(station: Station, on_quit=None) -> ThreadingHTTPServer:
         def do_POST(self) -> None:
             path = self.path.split("?", 1)[0]
             if not self._authorize("POST", path):
+                try:
+                    length = int(self.headers.get("Content-Length") or 0)
+                    if 0 < length <= 65_536:
+                        self.rfile.read(length)
+                except OSError:
+                    pass
                 return
             try:
                 body = self._read_json_body()
