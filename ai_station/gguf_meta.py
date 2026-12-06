@@ -575,7 +575,7 @@ def inspect_gguf(path: Path | str, *, include_generic: bool = True) -> dict | No
             "id": local_model_id(p),
             "path": resolved,
             "filename": p.name,
-            "folder": str(p.parent),
+            "folder": str(Path(resolved).parent),
             "bytes": st.st_size,
             "gb": round(st.st_size / 1e9, 2),
             "mtime": st.st_mtime,
