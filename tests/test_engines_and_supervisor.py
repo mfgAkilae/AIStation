@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import tempfile
+import threading
 import unittest
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 from ai_station.config import Config
@@ -11,7 +14,7 @@ from ai_station.engines import basalt as basalt_engine
 from ai_station.engines import llamacpp as llamacpp_engine
 from ai_station.engines import q27 as q27_engine
 from ai_station.engines import qwen4 as qwen4_engine
-from ai_station.supervisor import Supervisor
+from ai_station.supervisor import Supervisor, probe_api
 
 
 class EngineCommandTests(unittest.TestCase):
@@ -90,6 +93,48 @@ class EngineCommandTests(unittest.TestCase):
         sup.stop()
         snap = sup.snapshot()
         self.assertEqual(snap["state"], "stopped")
+
+    def test_probe_api_waits_for_basalt_weight_load_completion(self) -> None:
+        state = {"loaded": False, "loading": True}
+
+        class FakeBasaltHandler(BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                del format, args
+
+            def do_GET(self):
+                if self.path == "/health":
+                    body = json.dumps({
+                        "status": "ok",
+                        "service": "basalt",
+                        "loaded": state["loaded"],
+                        "loading": state["loading"],
+                    }).encode("utf-8")
+                elif self.path == "/v1/models":
+                    body = json.dumps({"data": [{"id": "qwen4-35b-a3b-basalt"}]}).encode("utf-8")
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv = HTTPServer(("127.0.0.1", 0), FakeBasaltHandler)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            cfg = Config(api_host="127.0.0.1", api_port=srv.server_address[1])
+            self.assertIsNone(probe_api(cfg, timeout=1.0, require_ready=True))
+            state["loaded"] = True
+            state["loading"] = False
+            res = probe_api(cfg, timeout=1.0, require_ready=True)
+            self.assertIsNotNone(res)
+            self.assertEqual(res["models"], ["qwen4-35b-a3b-basalt"])
+        finally:
+            srv.shutdown()
+            srv.server_close()
 
 
 if __name__ == "__main__":

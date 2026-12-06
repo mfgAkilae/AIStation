@@ -9,7 +9,7 @@ import zipfile
 from pathlib import Path
 
 from ..config import discover_sibling_assets
-from .runtime_download import download_verified
+from .runtime_download import download_verified, set_aside
 
 KEY = "qwen4-basalt"
 ENGINE = "Basalt 0.6.2"
@@ -181,8 +181,8 @@ def install_loop_adapter(models_root: Path, mode: str, progress, cancelled, log)
             os.replace(stage / local_name, target / local_name)
 
 
-def install(prefix: Path, progress, cancelled, log) -> Path:
-    found = find_runtime(prefix)
+def install(prefix: Path, progress, cancelled, log, *, need_loop: bool = False) -> Path:
+    found = find_runtime(prefix, need_loop=need_loop)
     if found is not None:
         return found
     target = prefix / "engine" / BUILD
@@ -206,6 +206,8 @@ def install(prefix: Path, progress, cancelled, log) -> Path:
                 tool.chmod(0o755)
         if cancelled():
             raise InterruptedError("Cancelled")
+        if target.exists() and not _complete(target):
+            set_aside(target)
         try:
             stage.rename(target)
         except OSError:

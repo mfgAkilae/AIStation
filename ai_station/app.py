@@ -333,6 +333,8 @@ class Station:
             second_card=sec, library=self.library,
         )
         setup_snap = self.setup.check(mid, backend, library=self.library, plan=plan)
+        if setup_snap["state"] == "running":
+            return False, "Download already in progress"
         if setup_snap["state"] == "needed":
             if not auto_download:
                 return False, f"Model/engine requires {setup_snap['missing_gb']:.1f} GB download"
@@ -1123,8 +1125,11 @@ def make_http_server(station: Station, on_quit=None) -> ThreadingHTTPServer:
                     station.gpu_monitor.set_match(station.config.gpu_match)
                 station.invalidate_catalog()
                 restarted = False
-                if body.get("restart") and res["needs_restart"] and station.supervisor.state in ("running", "starting", "sleeping"):
-                    ok, _ = station.start_model(station.active_model_id, auto_download=False)
+                restart_msg = ""
+                if body.get("restart") and (
+                    res["needs_restart"] or station.supervisor.state in ("stopped", "error")
+                ):
+                    ok, restart_msg = station.start_model(station.active_model_id, auto_download=True)
                     restarted = ok
                 elif not res["needs_restart"] and "agents" in res["changed"] and station.supervisor.state == "running":
                     plan = station.supervisor.plan or {}
@@ -1132,7 +1137,12 @@ def make_http_server(station: Station, on_quit=None) -> ThreadingHTTPServer:
                         station.config, station.active_model_id, int(plan.get("context") or 131_072),
                         library=station.library, subagent_ctx=int(plan.get("subagent_context") or 0),
                     )
+                elif res["needs_restart"] and station.setup.state != "running":
+                    card = station.current_card()
+                    station.setup.check(station.active_model_id, station.effective_backend(card), library=station.library)
                 res["restarted"] = restarted
+                if restart_msg:
+                    res["message"] = restart_msg
                 self._send_json(200, res)
                 return
             if path == "/api/setup/start":

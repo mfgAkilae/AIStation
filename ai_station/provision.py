@@ -606,7 +606,13 @@ def provision_model(
         need_loop = config.basalt_loop != "off"
         if not basalt_engine.ready(own_work, need_loop=need_loop):
             emit("engine", 0, 1, "Installing Basalt 0.6.2 runtime")
-            basalt_engine.install(own_work, lambda d, t: emit("engine", d, t, "Basalt 0.6.2"), cancelled, log)
+            basalt_engine.install(
+                own_work,
+                lambda d, t: emit("engine", d, t, "Basalt 0.6.2"),
+                cancelled,
+                log,
+                need_loop=need_loop,
+            )
         # Ensure CUDA runtime DLLs exist if not already in sibling QwenStation
         if os.name == "nt" and qwen4_engine.find_executable(own_work) is None:
             emit("engine", 0, 1, "Installing CUDA 13.5 runtime DLLs")
@@ -752,8 +758,9 @@ def build_catalog(
 
     # Cache engine availability per engine type so we don't probe repeatedly
     own_work = config.resolved_work_dir()
+    need_loop = config.basalt_loop != "off"
     engine_ready_map = {
-        "basalt": basalt_engine.ready(own_work),
+        "basalt": basalt_engine.ready(own_work, need_loop=need_loop),
         "llama_qwen4": qwen4_engine.find_executable(own_work) is not None,
         "q27": q27_engine.find_runtime(own_work) is not None,
         "llama_b12910": llamacpp_engine.installed_server(config, backend) is not None,

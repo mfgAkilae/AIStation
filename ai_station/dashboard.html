@@ -987,9 +987,15 @@
       }
 
       const err = $("errorBanner");
+      const setupErr = d.setup && d.setup.state === "failed" && d.setup.error ? d.setup : null;
       if (d.server.error) {
         err.classList.remove("hidden");
         err.innerHTML = `<strong>Engine Error:</strong> ${esc(d.server.error)}` + (d.server.hint ? `<div style="margin-top:4px;color:var(--warn)">${esc(d.server.hint)}</div>` : "");
+      } else if (setupErr) {
+        err.classList.remove("hidden");
+        const detail = setupErr.detail ? ` (${esc(setupErr.detail)})` : "";
+        const lastLog = (setupErr.log && setupErr.log.length) ? `<div style="margin-top:4px;color:var(--warn)">${esc(setupErr.log[setupErr.log.length - 1])}</div>` : "";
+        err.innerHTML = `<strong>Setup Error:</strong> ${esc(setupErr.error)}${detail}${lastLog}`;
       } else {
         err.classList.add("hidden");
       }
@@ -1879,7 +1885,14 @@
           body: JSON.stringify(payload),
         });
         $("settingsModal").classList.remove("open");
-        toast(res.restarted ? "Settings saved & model restarting…" : "Settings saved");
+        if (res.restarted) {
+          toast(res.message === "Started" ? "Settings saved — downloading required files & starting…" : "Settings saved & model starting…");
+          setView("telemetry");
+        } else if (restart && res.message) {
+          toast("Settings saved — " + res.message);
+        } else {
+          toast("Settings saved");
+        }
         await pollState();
         await refreshCatalog(true);
       } catch (e) {

@@ -298,6 +298,41 @@ class AppIntegrationTests(unittest.TestCase):
                 httpd.server_close()
                 station.shutdown()
 
+    def test_settings_save_and_restart_from_stopped_and_clears_failed_setup(self) -> None:
+        with isolated_env():
+            cfg = Config(mock=True, station_port=0, open_window=False, scan_dirs=[])
+            station = app.Station(cfg)
+            httpd = app.make_http_server(station)
+            port = httpd.server_address[1]
+            threading.Thread(target=httpd.serve_forever, daemon=True).start()
+            base = f"http://127.0.0.1:{port}"
+            try:
+                # Stale failed setup is cleared when a model setting changes via Save Only
+                station.setup.state = "failed"
+                station.setup.error = "stale failure"
+                code, raw = _req(f"{base}/api/settings", {"basalt_loop": "t2", "restart": False})
+                self.assertEqual(code, 200)
+                self.assertEqual(station.setup.state, "done")
+                self.assertEqual(station.setup.error, "")
+
+                # Save & Restart while stopped starts the model with auto_download=True
+                with mock.patch.object(station, "start_model", return_value=(True, "Starting")) as start_mock:
+                    code, raw2 = _req(f"{base}/api/settings", {"basalt_loop": "off", "restart": True})
+                    self.assertEqual(code, 200)
+                    payload = json.loads(raw2)
+                    self.assertTrue(payload["restarted"])
+                    self.assertEqual(payload["message"], "Starting")
+                    start_mock.assert_called_once_with(station.active_model_id, auto_download=True)
+
+                # Dashboard HTML includes Setup Error banner rendering
+                code, html = _req(f"{base}/")
+                self.assertEqual(code, 200)
+                self.assertIn("Setup Error:", html)
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+                station.shutdown()
+
 
 if __name__ == "__main__":
     unittest.main()

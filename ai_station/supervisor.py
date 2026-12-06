@@ -90,6 +90,16 @@ def probe_api(config: Config, timeout: float = 1.5, *, require_ready: bool = Fal
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 if resp.status != 200:
                     return None
+                raw_health = resp.read().decode("utf-8", errors="replace")
+                try:
+                    health = json.loads(raw_health) if raw_health.strip() else {}
+                except ValueError:
+                    health = {}
+                if isinstance(health, dict) and (
+                    health.get("loading") is True
+                    or (health.get("service") == "basalt" and health.get("loaded") is False)
+                ):
+                    return None
         except urllib.error.HTTPError as exc:
             if exc.code == 503:
                 return None  # Still loading weights (llama.cpp & Basalt return 503 until ready)
