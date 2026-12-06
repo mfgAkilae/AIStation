@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import sys
 import tempfile
+import time
 import zipfile
 from pathlib import Path
 
@@ -208,10 +209,19 @@ def install(prefix: Path, progress, cancelled, log, *, need_loop: bool = False) 
             raise InterruptedError("Cancelled")
         if target.exists() and not _complete(target):
             set_aside(target)
-        try:
-            stage.rename(target)
-        except OSError:
-            if not _complete(target):
+        for attempt in range(6):
+            try:
+                stage.rename(target)
+                break
+            except PermissionError:
+                if _complete(target):
+                    break
+                if attempt == 5:
+                    raise
+                time.sleep(0.15)
+            except OSError:
+                if _complete(target):
+                    break
                 raise
     return target
 

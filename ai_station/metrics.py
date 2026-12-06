@@ -36,6 +36,32 @@ _DRAFT_TIMING = re.compile(
 )
 
 PAGE_TOKENS = 64
+MAX_DECODE_TPS = 10_000.0
+MAX_PROMPT_TPS = 250_000.0
+MIN_DECODE_SECONDS = 0.002  # Filters llama.cpp 1e-6 s clamp on 1-token / aborted requests
+MIN_PROMPT_SECONDS = 0.001  # Filters sub-ms cached / zero-work prompt clamps
+
+
+def _clamp_tps(val: float | None, limit: float) -> float | None:
+    if val is None or math.isnan(val) or math.isinf(val) or val <= 0 or val > limit:
+        return None
+    return float(val)
+
+
+def _safe_decode_tps(tokens: float, seconds: float) -> float | None:
+    """Compute decode tok/s, ignoring sub-ms clamps (e.g. llama.cpp 1e-6 s for 1-token completions)."""
+    if tokens <= 0 or seconds < MIN_DECODE_SECONDS:
+        return None
+    if tokens <= 1 and seconds < 0.005:
+        return None
+    return _clamp_tps(tokens / seconds, MAX_DECODE_TPS)
+
+
+def _safe_prompt_tps(tokens: float, seconds: float) -> float | None:
+    """Compute prefill tok/s, ignoring sub-ms zero-work clamps."""
+    if tokens <= 0 or seconds < MIN_PROMPT_SECONDS:
+        return None
+    return _clamp_tps(tokens / seconds, MAX_PROMPT_TPS)
 
 
 def parse_prometheus_samples(text: str) -> dict[str, list[tuple[dict[str, str], float]]]:
@@ -569,7 +595,9 @@ class Tracker:
                         if pt > 0:
                             slot_prefill_prog = min(1.0, pf_done / pt)
                     if s_pms and s_pms > 0 and pt > reused:
-                        slot_prefill_tps = max(slot_prefill_tps, (pt - reused) / (s_pms / 1000.0))
+                        pf_rate = _safe_prompt_tps(pt - reused, s_pms / 1000.0)
+                        if pf_rate is not None:
+                            slot_prefill_tps = max(slot_prefill_tps, pf_rate)
                     if s_dlen and s_dlen > 0:
                         live_draft_lens.append(s_dlen)
                 else:
@@ -653,9 +681,9 @@ class Tracker:
         # Session averages & latencies from exact server totals + histograms
         prompt_s = _num(samples, "basalt_prompt_seconds_total") or (float(jtotals.get("prompt_ms") or 0) / 1000.0)
         decode_s = _num(samples, "basalt_decode_seconds_total") or (float(jtotals.get("decode_ms") or 0) / 1000.0)
-        avg_gen_tps = _r(gen_total / decode_s, 1) if decode_s > 0 and gen_total > 0 else None
-        avg_prompt_tps = _r(new_prompt_total / prompt_s, 1) if prompt_s > 0 and new_prompt_total > 0 else (
-            _r(jlive_pf, 1) if jlive_pf > 0 else None
+        avg_gen_tps = _r(_safe_decode_tps(gen_total, decode_s), 1)
+        avg_prompt_tps = _r(_safe_prompt_tps(new_prompt_total, prompt_s), 1) or _r(
+            _clamp_tps(jlive_pf, MAX_PROMPT_TPS), 1
         )
 
         ttft_sum = _num(samples, "basalt_time_to_first_token_seconds_sum")
@@ -720,8 +748,11 @@ class Tracker:
                     new_pt = max(0, pt - reused)
                     out_tok = int(raw.get("output_tokens") or 0)
                     p_ms = float(raw.get("prompt_ms") or 0.0)
-                    pf_tps = _r(new_pt / (p_ms / 1000.0), 0) if p_ms > 0 and new_pt > 0 else None
-                    dec_tps = _r(float(raw["decode_tok_s"]), 1) if raw.get("decode_tok_s") is not None else None
+                    pf_tps = _r(_safe_prompt_tps(new_pt, p_ms / 1000.0), 0)
+                    dec_tps = (
+                        _r(_clamp_tps(float(raw["decode_tok_s"]), MAX_DECODE_TPS), 1)
+                        if raw.get("decode_tok_s") is not None else None
+                    )
                     d_off = int(raw.get("drafts_offered") or 0)
                     d_acc = int(raw.get("drafts_accepted") or 0)
                     d_len = _r(float(raw["draft_len"]), 2) if raw.get("draft_len") is not None else None
@@ -774,7 +805,7 @@ class Tracker:
                     d_e2e = (e2e_sum - m0["e2e_sum"]) / max(1.0, e2e_cnt - m0["e2e_cnt"]) if e2e_cnt > m0["e2e_cnt"] else None
                     d_off = max(0, int(round(drafted - m0["drafted"])))
                     d_acc = max(0, int(round(accepted - m0["accepted"])))
-                    dec_tps = _r(d_out / d_ds, 1) if d_ds > 0 and d_out > 0 else None
+                    dec_tps = _r(_safe_decode_tps(d_out, d_ds), 1)
                     self._requests.append({
                         "id": f"r_{reqs_count:04d}",
                         "t": _fmt_time(now),
@@ -783,7 +814,7 @@ class Tracker:
                         "cached_tokens": d_cached,
                         "new_prompt_tokens": d_new,
                         "cache_hit_pct": _r(100.0 * d_cached / d_pt, 1) if d_pt > 0 else None,
-                        "prompt_tps": _r(d_new / d_ps, 0) if d_ps > 0 and d_new > 0 else None,
+                        "prompt_tps": _r(_safe_prompt_tps(d_new, d_ps), 0),
                         "ttft_s": _r(d_ttft, 2),
                         "gen_tokens": d_out,
                         "gen_tps": dec_tps,
@@ -1104,9 +1135,9 @@ class Tracker:
                     dt = now - self._slot_decode_window[0][0]
                     dn = slot_n_decoded - self._slot_decode_window[0][1]
                     if dt >= 0.4 and dn > 0:
-                        live_gen = dn / dt
+                        live_gen = _clamp_tps(dn / dt, MAX_DECODE_TPS) or 0.0
                     elif self._slot_decode_start is not None and now - self._slot_decode_start >= 0.25:
-                        live_gen = slot_n_decoded / (now - self._slot_decode_start)
+                        live_gen = _clamp_tps(slot_n_decoded / (now - self._slot_decode_start), MAX_DECODE_TPS) or 0.0
                 elif slot_pt_proc > 0:
                     self._slot_prefill_window.append((now, slot_pt_proc))
                     while len(self._slot_prefill_window) > 2 and now - self._slot_prefill_window[0][0] > self.SPEED_WINDOW_SECONDS:
@@ -1114,9 +1145,9 @@ class Tracker:
                     dt_p = now - self._slot_prefill_window[0][0]
                     dn_p = slot_pt_proc - self._slot_prefill_window[0][1]
                     if dt_p >= 0.4 and dn_p > 0:
-                        live_prompt = dn_p / dt_p
+                        live_prompt = _clamp_tps(dn_p / dt_p, MAX_PROMPT_TPS) or 0.0
                     elif self._slot_prefill_start is not None and now - self._slot_prefill_start >= 0.25:
-                        live_prompt = slot_pt_proc / (now - self._slot_prefill_start)
+                        live_prompt = _clamp_tps(slot_pt_proc / (now - self._slot_prefill_start), MAX_PROMPT_TPS) or 0.0
                     if slot_pt_total > 0:
                         prefill_progress = min(1.0, slot_pt_proc / slot_pt_total)
             elif running == 0:
@@ -1133,21 +1164,29 @@ class Tracker:
                     self._saw_live_decode = True
                     activity = "decode"
                 elif d_gen_tick > 0 and d_dec_s_tick > 0:
-                    live_gen = d_gen_tick / d_dec_s_tick
-                    self._saw_live_decode = True
-                    activity = "decode"
-                elif d_gen_tick > 0 and self._last_t > 0 and now - self._last_t >= 0.15:
-                    live_gen = d_gen_tick / (now - self._last_t)
-                    self._saw_live_decode = True
-                    activity = "decode"
+                    rate = _safe_decode_tps(d_gen_tick, d_dec_s_tick)
+                    if rate is not None:
+                        live_gen = rate
+                        self._saw_live_decode = True
+                        activity = "decode"
+                    else:
+                        activity = "prefill"
+                elif d_gen_tick > 0 and d_dec_s_tick == 0 and self._last_t > 0 and now - self._last_t >= 0.15:
+                    rate = _safe_decode_tps(d_gen_tick, now - self._last_t)
+                    if rate is not None:
+                        live_gen = rate
+                        self._saw_live_decode = True
+                        activity = "decode"
+                    else:
+                        activity = "prefill"
                 else:
                     activity = "prefill"
                     if live_prompt <= 0 and d_pf_tick > 0 and d_pf_s_tick > 0:
-                        live_prompt = d_pf_tick / d_pf_s_tick
+                        live_prompt = _safe_prompt_tps(d_pf_tick, d_pf_s_tick) or 0.0
             else:
                 activity = "idle"
                 if self._was_running and not self._saw_live_decode and d_gen_tick > 0 and d_dec_s_tick > 0:
-                    live_gen = d_gen_tick / d_dec_s_tick
+                    live_gen = _safe_decode_tps(d_gen_tick, d_dec_s_tick) or 0.0
                 self._saw_live_decode = False
 
             self._set_activity_locked(activity, now)
@@ -1172,8 +1211,8 @@ class Tracker:
                     self._llama_ttft_sum += d_ps
                     self._llama_ttft_count += 1
                 self._llama_req_seq += 1
-                dec_tps = _r(d_out / d_ds, 1) if d_ds > 0 and d_out > 0 else None
-                pf_tps = _r(d_new / d_ps, 0) if d_ps > 0 and d_new > 0 else None
+                dec_tps = _r(_safe_decode_tps(d_out, d_ds), 1)
+                pf_tps = _r(_safe_prompt_tps(d_new, d_ps), 0)
                 # Avoid duplicate row if ingest_log_line already recorded this exact request < 2s ago
                 recent_dup = bool(
                     self._requests
@@ -1223,15 +1262,11 @@ class Tracker:
             mean_accept = round(1.0 + accepted / drafts, 2) if drafts > 0 else (
                 round(1.0 + (accepted / drafted) * 3.0, 2) if drafted > 0 else 0.0
             )
-            avg_gen = (
-                _r(gen_total / decode_s, 1)
-                if decode_s > 0 and gen_total > 0
-                else (_r(decode_gauge, 1) if decode_gauge > 0 else None)
+            avg_gen = _r(_safe_decode_tps(gen_total, decode_s), 1) or _r(
+                _clamp_tps(decode_gauge, MAX_DECODE_TPS), 1
             )
-            avg_pf = (
-                _r(prompt_new / prompt_s, 1)
-                if prompt_s > 0 and prompt_new > 0
-                else (_r(prompt_gauge, 1) if prompt_gauge > 0 else None)
+            avg_pf = _r(_safe_prompt_tps(prompt_new, prompt_s), 1) or _r(
+                _clamp_tps(prompt_gauge, MAX_PROMPT_TPS), 1
             )
             prefix_hit_pct = _r(100.0 * prompt_cached / prompt_total, 1) if prompt_total > 0 else None
             cache_saved_s = _r(prompt_cached / avg_pf, 1) if prompt_cached > 0 and avg_pf and avg_pf > 0 else None
@@ -1291,7 +1326,7 @@ class Tracker:
                 "e2e_p50_s": None,
                 "e2e_p95_s": None,
                 "tpot_avg_ms": _r(1000.0 / avg_gen, 2) if avg_gen and avg_gen > 0 else None,
-                "decode_busy_s": _r(decode_s, 1) if decode_s > 0 else None,
+                "decode_busy_s": _r(decode_s, 1) if decode_s >= MIN_DECODE_SECONDS else None,
                 "decode_gap_last_ms": None,
                 "decode_gaps_over_bar": 0,
             }
@@ -1457,11 +1492,15 @@ class Tracker:
                     steps = int(rec.get("steps") or 0)
                     d_off = int(rec.get("drafted") or 0)
                     d_acc = int(rec.get("draft_accepted") or 0)
-                    dec_tps = float(rec["decode_tps"]) if rec.get("decode_tps") is not None else (
-                        out_t / dec_s if dec_s > 0 and out_t > 0 else None
+                    dec_tps = (
+                        _clamp_tps(float(rec["decode_tps"]), MAX_DECODE_TPS)
+                        if rec.get("decode_tps") is not None
+                        else _safe_decode_tps(out_t, dec_s)
                     )
-                    pf_tps = float(rec["prefill_tps"]) if rec.get("prefill_tps") is not None else (
-                        comp / pf_s if pf_s > 0 and comp > 0 else None
+                    pf_tps = (
+                        _clamp_tps(float(rec["prefill_tps"]), MAX_PROMPT_TPS)
+                        if rec.get("prefill_tps") is not None
+                        else _safe_prompt_tps(comp, pf_s)
                     )
                     self._requests.append({
                         "id": f"q_{n:04d}",
@@ -1550,8 +1589,8 @@ class Tracker:
             tot_new = max(0, tot_prompt - tot_cached)
             prefix_denom = reusable_total if reusable_total > 0 else float(tot_prompt)
             prefix_hit_pct = _r(100.0 * tot_cached / prefix_denom, 1) if prefix_denom > 0 else None
-            avg_gen = _r(acc["output_tokens"] / acc["decode_sum"], 1) if acc["decode_sum"] > 0 else None
-            avg_pf = _r(acc["computed_tokens"] / acc["prefill_sum"], 1) if acc["prefill_sum"] > 0 and acc["computed_tokens"] > 0 else None
+            avg_gen = _r(_safe_decode_tps(acc["output_tokens"], acc["decode_sum"]), 1)
+            avg_pf = _r(_safe_prompt_tps(acc["computed_tokens"], acc["prefill_sum"]), 1)
             cache_saved_s = _r(tot_cached / avg_pf, 1) if tot_cached > 0 and avg_pf and avg_pf > 0 else None
 
             req_dec_peaks = [float(r["gen_tps"]) for r in self._requests if r.get("gen_tps")]
@@ -1679,20 +1718,27 @@ class Tracker:
         """Parse llama.cpp `slot print_timing` stdout lines into Recent Requests."""
         pm = _PROMPT_TIMING.search(line)
         if pm:
-            toks, tps = int(pm.group(2)), float(pm.group(3))
+            p_ms, toks, tps = float(pm.group(1)), int(pm.group(2)), float(pm.group(3))
+            valid_p_tps = _safe_prompt_tps(toks, p_ms / 1000.0) or (
+                _clamp_tps(tps, MAX_PROMPT_TPS) if p_ms >= MIN_PROMPT_SECONDS * 1000.0 else None
+            )
             with self._lock:
-                self._pending_prompt = (toks, tps)
+                self._pending_prompt = (toks, valid_p_tps or 0.0)
             return
         em = _EVAL_TIMING.search(line)
         if em:
             ms, toks, tps = float(em.group(1)), int(em.group(2)), float(em.group(3))
+            valid_tps = _safe_decode_tps(toks, ms / 1000.0)
+            if valid_tps is None and ms >= MIN_DECODE_SECONDS * 1000.0 and not (toks <= 1 and ms < 5.0):
+                valid_tps = _clamp_tps(tps, MAX_DECODE_TPS)
             ts = time.time() if now is None else now
             with self._lock:
                 p_toks, p_tps = self._pending_prompt or (0, 0.0)
                 self._pending_prompt = None
-                self._totals["last_gen_tps"] = round(tps, 1)
-                if tps > float(self._totals.get("peak_gen_tps") or 0.0):
-                    self._totals["peak_gen_tps"] = round(tps, 1)
+                if valid_tps is not None:
+                    self._totals["last_gen_tps"] = round(valid_tps, 1)
+                    if valid_tps > float(self._totals.get("peak_gen_tps") or 0.0):
+                        self._totals["peak_gen_tps"] = round(valid_tps, 1)
                 if p_tps > 0:
                     self._totals["last_prompt_tps"] = round(p_tps, 1)
                     if p_tps > float(self._totals.get("peak_prompt_tps") or 0.0):
@@ -1708,9 +1754,9 @@ class Tracker:
                     last = self._requests[-1]
                     if p_tps > 0 and not last.get("prompt_tps"):
                         last["prompt_tps"] = round(p_tps, 1)
-                    if not last.get("gen_tps"):
-                        last["gen_tps"] = round(tps, 1)
-                    if not last.get("ms"):
+                    if valid_tps is not None and not last.get("gen_tps"):
+                        last["gen_tps"] = round(valid_tps, 1)
+                    if ms >= MIN_DECODE_SECONDS * 1000.0 and not last.get("ms"):
                         last["ms"] = round(ms, 1)
                     return
                 self._totals["requests"] = int(self._totals.get("requests") or 0) + 1
@@ -1727,10 +1773,10 @@ class Tracker:
                     "prompt_tps": round(p_tps, 1) if p_tps > 0 else None,
                     "ttft_s": _r(p_toks / p_tps, 2) if p_tps > 0 and p_toks > 0 else None,
                     "gen_tokens": toks,
-                    "gen_tps": round(tps, 1),
-                    "tpot_ms": _r(1000.0 / tps, 2) if tps > 0 else None,
-                    "duration_s": _r(ms / 1000.0, 2),
-                    "ms": round(ms, 1),
+                    "gen_tps": round(valid_tps, 1) if valid_tps is not None else None,
+                    "tpot_ms": _r(1000.0 / valid_tps, 2) if valid_tps is not None and valid_tps > 0 else None,
+                    "duration_s": _r(ms / 1000.0, 2) if ms >= MIN_DECODE_SECONDS * 1000.0 else None,
+                    "ms": round(ms, 1) if ms >= MIN_DECODE_SECONDS * 1000.0 else None,
                     "finish": "stop",
                 })
             return

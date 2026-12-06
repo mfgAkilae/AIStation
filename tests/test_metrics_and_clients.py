@@ -351,6 +351,67 @@ basalt_decode_gaps_over_bar_total 0
         self.assertEqual(snap["requests"][0]["gen_tokens"], 500)
         self.assertEqual(snap["requests"][0]["cached_tokens"], 4000)
 
+    def test_llamacpp_filters_sub_ms_1_token_million_tps_artifact(self) -> None:
+        tr = metrics.Tracker()
+        # Tick 1: prompt processing active (1 slot)
+        tr.ingest_llamacpp(
+            "llamacpp:prompt_tokens_total 0\n"
+            "llamacpp:prompt_seconds_total 0\n"
+            "llamacpp:tokens_predicted_total 0\n"
+            "llamacpp:tokens_predicted_seconds_total 0\n"
+            "llamacpp:requests_processing 1\n"
+            "llamacpp:requests_deferred 0\n"
+            "llamacpp:n_tokens_max 8192\n",
+            [{"id": 0, "id_task": 1, "is_processing": True, "n_ctx": 8192, "n_prompt_tokens": 8192, "n_prompt_tokens_processed": 4096, "next_token": [{"n_decoded": 0}]}],
+            now=3000.0,
+        )
+        # Tick 2: request aborts after 1 sampled token -> llama.cpp emits 1e-06 s (1,000,000 tok/s!)
+        tr.ingest_llamacpp(
+            "llamacpp:prompt_tokens_total 8192\n"
+            "llamacpp:prompt_seconds_total 10.0\n"
+            "llamacpp:tokens_predicted_total 1\n"
+            "llamacpp:tokens_predicted_seconds_total 1e-06\n"
+            "llamacpp:predicted_tokens_seconds 1000000\n"
+            "llamacpp:requests_processing 0\n"
+            "llamacpp:requests_deferred 0\n"
+            "llamacpp:n_tokens_max 8192\n",
+            [{"id": 0, "is_processing": False, "n_ctx": 8192, "n_past": 0}],
+            now=3001.0,
+        )
+        # Log line for the same 1-token / 0.001 ms artifact must also be filtered
+        tr.ingest_log_line("prompt eval time = 10000.00 ms / 8192 tokens ( 819.20 tokens per second)", now=3001.1)
+        tr.ingest_log_line("eval time = 0.00 ms / 1 tokens ( 1000000.00 tokens per second)", now=3001.1)
+
+        snap = tr.snapshot()
+        self.assertEqual(snap["live"]["gen_tps"], 0.0)
+        self.assertIsNone(snap["totals"]["avg_gen_tps"])
+        self.assertEqual(snap["totals"]["peak_gen_tps"], 0.0)
+        self.assertEqual(snap["totals"]["last_gen_tps"], 0.0)
+        self.assertIsNone(snap["totals"]["tpot_avg_ms"])
+        self.assertIsNone(snap["totals"]["decode_busy_s"])
+        self.assertEqual(snap["totals"]["avg_prompt_tps"], 819.2)
+        self.assertEqual(len(snap["requests"]), 1)
+        self.assertIsNone(snap["requests"][0]["gen_tps"])
+        self.assertIsNone(snap["requests"][0]["tpot_ms"])
+        self.assertTrue(all(pt["gen"] == 0.0 for pt in snap["history"]))
+
+        # Subsequent real decode request (200 tokens in 2.5s = 80 tok/s) records normally
+        tr.ingest_llamacpp(
+            "llamacpp:prompt_tokens_total 9192\n"
+            "llamacpp:prompt_seconds_total 11.0\n"
+            "llamacpp:tokens_predicted_total 201\n"
+            "llamacpp:tokens_predicted_seconds_total 2.500001\n"
+            "llamacpp:requests_processing 0\n"
+            "llamacpp:requests_deferred 0\n"
+            "llamacpp:n_tokens_max 8192\n",
+            [{"id": 0, "is_processing": False, "n_ctx": 8192, "n_past": 1200}],
+            now=3005.0,
+        )
+        snap2 = tr.snapshot()
+        self.assertAlmostEqual(snap2["totals"]["avg_gen_tps"], 80.4, places=1)
+        self.assertEqual(snap2["totals"]["peak_gen_tps"], 80.0)
+        self.assertEqual(snap2["requests"][0]["gen_tps"], 80.0)
+
     def test_q27_colon_prometheus_and_ui_state_and_hardware_tick(self) -> None:
         tr = metrics.Tracker()
         prom_q27_1 = (
