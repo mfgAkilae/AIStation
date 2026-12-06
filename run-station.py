@@ -1,11 +1,16 @@
 #!/usr/bin/env python3
-"""Entrypoint for AI Station (source checkout & PyInstaller executable)."""
+"""Entrypoint for AI Station (source checkout, PyInstaller executable, and Linux AppImage)."""
 
 from __future__ import annotations
 
 import sys
+from pathlib import Path
 
-from ai_station.app import main
+_ROOT = str(Path(__file__).resolve().parent)
+if _ROOT not in sys.path:
+    sys.path.insert(0, _ROOT)
+
+from ai_station.app import main  # noqa: E402
 
 if __name__ == "__main__":
     raise SystemExit(main(sys.argv[1:]))
