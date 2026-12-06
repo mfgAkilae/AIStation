@@ -28,7 +28,7 @@ from .runtime_download import (
     download_file_resumable,
     extract_archive,
     file_sha256,
-    set_aside,
+    replace_dir_with_retry,
 )
 
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -329,10 +329,9 @@ def install_llama_cpp(
         if os.name != "nt":
             staged_server.chmod(staged_server.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
         relative = staged_server.relative_to(staging)
-        kept = set_aside(target_dir)
+        kept = replace_dir_with_retry(staging, target_dir)
         if kept is not None and progress:
             progress(f"--- Moved incomplete {target_dir.name} aside as {kept.name}")
-        os.replace(staging, target_dir)
     finally:
         shutil.rmtree(staging, ignore_errors=True)
 

@@ -232,6 +232,7 @@ class Tracker:
         # Basalt request ledger (deduplicated by Basalt request id)
         self._basalt_req_ids: set[str] = set()
         self._basalt_prev_reqs: float | None = None
+        self._basalt_prev_gen: float | None = None
         self._basalt_mark: dict | None = None
 
         # Exposed snapshots
@@ -726,6 +727,16 @@ class Tracker:
 
         with self._lock:
             self._engine = "Basalt"
+            if (
+                (self._basalt_prev_reqs is not None and reqs_count < self._basalt_prev_reqs)
+                or (self._basalt_prev_gen is not None and gen_total < self._basalt_prev_gen)
+            ):
+                self._basalt_req_ids.clear()
+                self._basalt_mark = None
+                self._totals["peak_gen_tps"] = 0.0
+                self._totals["peak_prompt_tps"] = 0.0
+            self._basalt_prev_reqs = float(reqs_count)
+            self._basalt_prev_gen = float(gen_total)
             self._set_activity_locked(activity, now)
             self._seqs = seqs
             if new_per_pos:

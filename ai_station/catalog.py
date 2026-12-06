@@ -1301,7 +1301,7 @@ def geometry_for_model(model_id: str, local_meta: dict | None = None) -> ModelGe
         if spec.get("geom") and spec["geom"] in KNOWN_GEOMETRIES:
             return KNOWN_GEOMETRIES[spec["geom"]]
         if spec.get("family") == "inkling":
-            return KNOWN_GEOMETRIES["inkling2"]
+            return KNOWN_GEOMETRIES["inkling2-mini"]
     return KNOWN_GEOMETRIES["31b"]
 
 

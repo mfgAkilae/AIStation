@@ -77,6 +77,33 @@ def set_aside(folder: Path) -> Path | None:
     raise RuntimeError(f"{folder} is in the way and could not be renamed")
 
 
+def replace_dir_with_retry(
+    staging: Path,
+    target: Path,
+    *,
+    is_complete: Callable[[Path], bool] | None = None,
+    retries: int = 8,
+    delay: float = 0.2,
+) -> Path | None:
+    """Move an existing target aside non-destructively and rename `staging` into `target` with Defender-lock retries."""
+    kept: Path | None = None
+    for attempt in range(retries):
+        try:
+            if target.exists() or target.is_symlink():
+                if is_complete and is_complete(target):
+                    return kept
+                kept = set_aside(target)
+            staging.rename(target)
+            return kept
+        except OSError:
+            if is_complete and is_complete(target):
+                return kept
+            if attempt == retries - 1:
+                raise
+            time.sleep(delay)
+    return kept
+
+
 def download_verified(
     url: str,
     archive: Path,
@@ -173,12 +200,18 @@ def download_file_resumable(
     """Resumable HTTP Range download with size + SHA-256 verification and non-destructive publish."""
     dest.parent.mkdir(parents=True, exist_ok=True)
     if reuse and dest.is_file() and (expected_bytes is None or dest.stat().st_size == expected_bytes):
-        size = dest.stat().st_size
-        if on_bytes:
-            on_bytes(size, size)
-        if progress:
-            progress(f"Already present: {dest.name} ({size / 1e9:.2f} GB)")
-        return dest
+        sha_ok = True
+        if expected_sha256:
+            if progress:
+                progress(f"Verifying existing {label or dest.name} (SHA-256)")
+            sha_ok = file_sha256(dest, cancel_event=cancel_event) == expected_sha256.lower()
+        if sha_ok:
+            size = dest.stat().st_size
+            if on_bytes:
+                on_bytes(size, size)
+            if progress:
+                progress(f"Already present: {dest.name} ({size / 1e9:.2f} GB)")
+            return dest
 
     part = dest.with_name(dest.name + ".part")
     name = label or dest.name

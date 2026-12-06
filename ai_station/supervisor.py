@@ -6,12 +6,14 @@ Uses single-owner start cancellation (_start_cancel) so overlapping start/stop/s
 
 from __future__ import annotations
 
+import ctypes
 import json
 import os
 import re
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -20,7 +22,7 @@ from collections import deque
 from pathlib import Path
 
 from . import catalog, clients, hardware, provision, vram
-from .config import Config, resource_path
+from .config import Config, data_dir, resource_path
 from .engines import basalt as basalt_engine
 from .engines import llamacpp as llamacpp_engine
 from .engines import q27 as q27_engine
@@ -255,22 +257,307 @@ def build_launch_spec(
     }
 
 
-def _terminate_process_tree(proc: subprocess.Popen) -> None:
+_ENGINE_CMD_MARKERS = (
+    "basalt_runner.py",
+    "q27_runner.py",
+    "llama-server",
+    "basalt.exe",
+    "/basalt",
+    "\\basalt",
+)
+
+
+class _WinJobObject:
+    """Windows Job Object with KILL_ON_JOB_CLOSE to prevent orphaned engines on crash/Task-Manager kill.
+
+    Calling `release_for_keep()` clears KILL_ON_JOB_CLOSE before closing the handle so intentional
+    `--keep` / `close_action="keep"` exits leave the inference engine running cleanly.
+    """
+
+    def __init__(self) -> None:
+        self._handle: int | None = None
+        if not IS_WINDOWS:
+            return
+        try:
+            import ctypes.wintypes as wt
+
+            class _IoCounters(ctypes.Structure):
+                _fields_ = [
+                    (n, ctypes.c_ulonglong)
+                    for n in (
+                        "ReadOperationCount",
+                        "WriteOperationCount",
+                        "OtherOperationCount",
+                        "ReadTransferCount",
+                        "WriteTransferCount",
+                        "OtherTransferCount",
+                    )
+                ]
+
+            class _BasicLimit(ctypes.Structure):
+                _fields_ = [
+                    ("PerProcessUserTimeLimit", ctypes.c_longlong),
+                    ("PerJobUserTimeLimit", ctypes.c_longlong),
+                    ("LimitFlags", wt.DWORD),
+                    ("MinimumWorkingSetSize", ctypes.c_size_t),
+                    ("MaximumWorkingSetSize", ctypes.c_size_t),
+                    ("ActiveProcessLimit", wt.DWORD),
+                    ("Affinity", ctypes.c_size_t),
+                    ("PriorityClass", wt.DWORD),
+                    ("SchedulingClass", wt.DWORD),
+                ]
+
+            class _ExtLimit(ctypes.Structure):
+                _fields_ = [
+                    ("BasicLimitInformation", _BasicLimit),
+                    ("IoInfo", _IoCounters),
+                    ("ProcessMemoryLimit", ctypes.c_size_t),
+                    ("JobMemoryLimit", ctypes.c_size_t),
+                    ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                    ("PeakJobMemoryUsed", ctypes.c_size_t),
+                ]
+
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.CreateJobObjectW.restype = wt.HANDLE
+            k32.CreateJobObjectW.argtypes = [wt.LPVOID, wt.LPCWSTR]
+            k32.SetInformationJobObject.restype = wt.BOOL
+            k32.SetInformationJobObject.argtypes = [wt.HANDLE, ctypes.c_int, wt.LPVOID, wt.DWORD]
+            k32.AssignProcessToJobObject.restype = wt.BOOL
+            k32.AssignProcessToJobObject.argtypes = [wt.HANDLE, wt.HANDLE]
+            k32.CloseHandle.restype = wt.BOOL
+            k32.CloseHandle.argtypes = [wt.HANDLE]
+
+            handle = k32.CreateJobObjectW(None, None)
+            if not handle:
+                return
+            info = _ExtLimit()
+            info.BasicLimitInformation.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            if not k32.SetInformationJobObject(handle, 9, ctypes.byref(info), ctypes.sizeof(info)):
+                k32.CloseHandle(handle)
+                return
+            self._k32 = k32
+            self._ext_cls = _ExtLimit
+            self._handle = int(handle)
+        except Exception:
+            self._handle = None
+
+    def assign(self, proc: subprocess.Popen) -> bool:
+        if not self._handle or not IS_WINDOWS:
+            return False
+        try:
+            proc_handle = getattr(proc, "_handle", None)
+            if not proc_handle:
+                return False
+            return bool(self._k32.AssignProcessToJobObject(self._handle, int(proc_handle)))
+        except Exception:
+            return False
+
+    def release_for_keep(self) -> None:
+        """Clear KILL_ON_JOB_CLOSE before closing the handle so the engine survives intentional --keep exit."""
+        handle = self._handle
+        self._handle = None
+        if not handle or not IS_WINDOWS:
+            return
+        try:
+            info = self._ext_cls()
+            info.BasicLimitInformation.LimitFlags = 0
+            self._k32.SetInformationJobObject(handle, 9, ctypes.byref(info), ctypes.sizeof(info))
+        except Exception:
+            pass
+        try:
+            self._k32.CloseHandle(handle)
+        except Exception:
+            pass
+
+    def close(self) -> None:
+        handle = self._handle
+        self._handle = None
+        if not handle or not IS_WINDOWS:
+            return
+        try:
+            self._k32.CloseHandle(handle)
+        except Exception:
+            pass
+
+
+def _engine_state_path(config: Config) -> Path:
+    return data_dir() / f"engine-{config.api_port}.json"
+
+
+def _write_engine_state(config: Config, payload: dict) -> None:
+    path = _engine_state_path(config)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, path)
+        finally:
+            Path(tmp).unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _read_engine_state(config: Config) -> dict | None:
+    path = _engine_state_path(config)
+    try:
+        if not path.is_file():
+            return None
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and isinstance(data.get("pid"), int) and data["pid"] > 0:
+            return data
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def _clear_engine_state(config: Config, *, expected_pid: int | None = None) -> None:
+    path = _engine_state_path(config)
+    try:
+        if expected_pid is not None:
+            cur = _read_engine_state(config)
+            if cur is not None and cur.get("pid") != expected_pid:
+                return
+        path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _pid_alive(pid: int) -> bool:
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    if IS_WINDOWS:
+        try:
+            import ctypes.wintypes as wt
+
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.OpenProcess.restype = wt.HANDLE
+            k32.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
+            k32.GetExitCodeProcess.restype = wt.BOOL
+            k32.GetExitCodeProcess.argtypes = [wt.HANDLE, ctypes.POINTER(wt.DWORD)]
+            k32.CloseHandle.restype = wt.BOOL
+            k32.CloseHandle.argtypes = [wt.HANDLE]
+
+            handle = k32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+            if not handle:
+                return False
+            try:
+                code = wt.DWORD(0)
+                if not k32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                    return False
+                return code.value == 259  # STILL_ACTIVE
+            finally:
+                k32.CloseHandle(handle)
+        except Exception:
+            return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _listening_pid_on_port(port: int) -> int | None:
+    """Best-effort lookup of the TCP LISTENING process ID bound to `port`."""
+    if port <= 0:
+        return None
+    if IS_WINDOWS:
+        try:
+            res = subprocess.run(
+                ["netstat", "-ano", "-p", "TCP"],
+                capture_output=True, text=True, timeout=5, creationflags=NO_WINDOW,
+            )
+            if res.returncode != 0:
+                return None
+            suffix = f":{port}"
+            for line in res.stdout.splitlines():
+                parts = line.split()
+                if len(parts) < 5 or parts[0].upper() != "TCP":
+                    continue
+                if parts[3].upper() != "LISTENING":
+                    continue
+                if parts[1].endswith(suffix):
+                    try:
+                        pid = int(parts[4])
+                        if pid > 0:
+                            return pid
+                    except ValueError:
+                        continue
+        except (OSError, subprocess.SubprocessError):
+            return None
+        return None
+    try:
+        res = subprocess.run(["ss", "-lntp", f"sport = :{port}"], capture_output=True, text=True, timeout=5)
+        if res.returncode == 0:
+            m = re.search(r"pid=(\d+)", res.stdout)
+            if m:
+                return int(m.group(1))
+    except (OSError, subprocess.SubprocessError, ValueError):
+        pass
+    return None
+
+
+def _process_cmdline(pid: int) -> str:
+    if not isinstance(pid, int) or pid <= 0:
+        return ""
+    if IS_WINDOWS:
+        try:
+            res = subprocess.run(
+                [
+                    "powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+                    f"(Get-CimInstance Win32_Process -Filter 'ProcessId={pid}').CommandLine",
+                ],
+                capture_output=True, text=True, timeout=6, creationflags=NO_WINDOW,
+            )
+            if res.returncode == 0:
+                return (res.stdout or "").strip()
+        except (OSError, subprocess.SubprocessError):
+            return ""
+        return ""
+    try:
+        raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+        return raw.replace(b"\x00", b" ").decode("utf-8", errors="replace").strip()
+    except OSError:
+        return ""
+
+
+def _is_station_engine_pid(pid: int) -> bool:
+    cmd = _process_cmdline(pid).lower()
+    if not cmd:
+        return False
+    return any(marker in cmd for marker in _ENGINE_CMD_MARKERS)
+
+
+def _terminate_process_tree(proc: subprocess.Popen) -> bool:
+    """Terminate `proc` and its child process tree; returns True only if the process actually exited."""
     if proc.poll() is not None:
-        return
+        return True
     try:
         if IS_WINDOWS:
-            subprocess.run(
+            res = subprocess.run(
                 ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
                 capture_output=True, timeout=10, creationflags=NO_WINDOW,
             )
+            if res.returncode != 0 and proc.poll() is None:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
         else:
             try:
                 os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
             except ProcessLookupError:
-                return
+                return proc.poll() is not None or not _pid_alive(proc.pid)
             try:
                 proc.wait(timeout=5.0)
+                return True
             except subprocess.TimeoutExpired:
                 try:
                     os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
@@ -285,6 +572,44 @@ def _terminate_process_tree(proc: subprocess.Popen) -> None:
         proc.wait(timeout=5.0)
     except Exception:
         pass
+    return proc.poll() is not None
+
+
+def _terminate_pid_tree(pid: int) -> bool:
+    """Terminate an adopted station-owned PID tree; returns True only once the PID is gone."""
+    if not _pid_alive(pid):
+        return True
+    try:
+        if IS_WINDOWS:
+            subprocess.run(
+                ["taskkill", "/PID", str(pid), "/T", "/F"],
+                capture_output=True, timeout=10, creationflags=NO_WINDOW,
+            )
+        else:
+            try:
+                os.killpg(os.getpgid(pid), signal.SIGTERM)
+            except ProcessLookupError:
+                return True
+            except PermissionError:
+                os.kill(pid, signal.SIGTERM)
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline and _pid_alive(pid):
+                time.sleep(0.1)
+            if _pid_alive(pid):
+                try:
+                    os.killpg(os.getpgid(pid), signal.SIGKILL)
+                except ProcessLookupError:
+                    return True
+                except PermissionError:
+                    os.kill(pid, signal.SIGKILL)
+    except Exception:
+        pass
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        if not _pid_alive(pid):
+            return True
+        time.sleep(0.1)
+    return not _pid_alive(pid)
 
 
 class Supervisor:
@@ -296,6 +621,8 @@ class Supervisor:
         self._lock = threading.Lock()
         self._start_cancel = threading.Event()
         self._proc: subprocess.Popen | None = None
+        self._adopted_pid: int | None = None
+        self._job: _WinJobObject | None = None
         self.state: str = "stopped"  # stopped | starting | running | sleeping | stopping | error
         self.model_id: str = ""
         self.api_model_id: str = ""
@@ -347,6 +674,7 @@ class Supervisor:
     def adopt_external(self) -> bool:
         probe = probe_api(self.config, timeout=1.0)
         if not probe:
+            _clear_engine_state(self.config)
             return False
         detected_engine = ""
         detected_label = ""
@@ -374,22 +702,84 @@ class Supervisor:
                         detected_label = "q27 (external)"
             except Exception:
                 pass
+
+        # Recover ownership of a station-spawned engine (from --keep or a previous crash)
+        # so Stop / Switch / Lifecycle Unload remain fully functional instead of deadlocking.
+        saved = _read_engine_state(self.config)
+        adopted_pid: int | None = None
+        if saved and saved.get("port") == self.config.api_port and _pid_alive(int(saved["pid"])):
+            adopted_pid = int(saved["pid"])
+        else:
+            if saved:
+                _clear_engine_state(self.config)
+            listener_pid = _listening_pid_on_port(self.config.api_port)
+            if listener_pid and _pid_alive(listener_pid) and _is_station_engine_pid(listener_pid):
+                adopted_pid = listener_pid
+
         with self._lock:
             if self._proc is not None and self._proc.poll() is None:
                 return False
             self.state = "running"
-            self.external = True
+            self._adopted_pid = adopted_pid
+            self.external = adopted_pid is None
             self.error = ""
             self.hint = ""
-            if detected_engine:
+            if adopted_pid is not None and saved and saved.get("pid") == adopted_pid:
+                self.model_id = str(saved.get("model_id") or self.model_id)
+                self.api_model_id = str(saved.get("api_model_id") or self.api_model_id)
+                self.engine = str(saved.get("engine") or detected_engine or self.engine)
+                base_lbl = str(saved.get("engine_label") or detected_label.replace(" (external)", ""))
+                self.engine_label = f"{base_lbl} (recovered)" if base_lbl and "(recovered)" not in base_lbl else base_lbl
+                self.family = str(saved.get("family") or self.family)
+            elif detected_engine:
                 self.engine = detected_engine
-                self.engine_label = detected_label
+                self.engine_label = (
+                    detected_label.replace(" (external)", " (recovered)")
+                    if adopted_pid is not None
+                    else detected_label
+                )
             models = probe.get("models") or []
-            if models:
+            if models and not self.api_model_id:
                 self.api_model_id = str(models[0])
             self.started_at = self.started_at or time.time()
             self.ready_at = self.ready_at or time.time()
+            if adopted_pid is not None:
+                _write_engine_state(self.config, {
+                    "pid": adopted_pid,
+                    "port": self.config.api_port,
+                    "model_id": self.model_id,
+                    "api_model_id": self.api_model_id,
+                    "engine": self.engine,
+                    "engine_label": self.engine_label.replace(" (recovered)", ""),
+                    "family": self.family,
+                    "started_at": self.started_at,
+                })
         return True
+
+    def poll_adopted(self) -> None:
+        """Detect if a recovered station-owned engine exited on its own."""
+        with self._lock:
+            pid = self._adopted_pid
+            proc = self._proc
+            state = self.state
+        if proc is not None or pid is None or state not in ("running", "sleeping"):
+            return
+        if not _pid_alive(pid):
+            _clear_engine_state(self.config, expected_pid=pid)
+            with self._lock:
+                if self._adopted_pid == pid and self._proc is None:
+                    self._adopted_pid = None
+                    self.free_before = {}
+                    if self.state in ("running", "sleeping"):
+                        self.state = "stopped"
+
+    def prepare_keep_on_exit(self) -> None:
+        """Release the Job Object kill-on-close flag so intentional --keep exits preserve the engine."""
+        with self._lock:
+            job = self._job
+            self._job = None
+        if job is not None:
+            job.release_for_keep()
 
     def start(
         self,
@@ -402,7 +792,16 @@ class Supervisor:
         avail_ram_gib: float = 0.0,
         library: LocalLibrary | None = None,
     ) -> tuple[bool, str]:
-        self.stop()
+        stopped_ok, stop_err = self.stop()
+        if not stopped_ok:
+            return False, stop_err
+
+        if probe_api(self.config, timeout=0.8) is not None:
+            err = f"Port {self.config.api_port} is already occupied by another running server."
+            with self._lock:
+                self.state = "error"
+                self.error = err
+            return False, err
 
         rows = all_gpus or ([card] if card else [])
         free_snap = {hardware.gpu_key(r): float(r["mem_free"]) for r in rows if r.get("mem_free") is not None}
@@ -434,6 +833,7 @@ class Supervisor:
             self.error = ""
             self.hint = ""
             self.external = False
+            self._adopted_pid = None
             self.started_at = time.time()
             self.ready_at = 0.0
             self.free_before = free_snap
@@ -443,6 +843,9 @@ class Supervisor:
             return cancel_ev.is_set() or self._start_cancel is not cancel_ev
 
         def worker() -> None:
+            proc: subprocess.Popen | None = None
+            job: _WinJobObject | None = None
+            t_read: threading.Thread | None = None
             try:
                 write_api_key_file(self.config)
                 self._append_log(f"=== AI Station launching {launch['model_id']} ({launch['engine_label']}) ===")
@@ -466,16 +869,35 @@ class Supervisor:
                     popen_kw["start_new_session"] = True
 
                 proc = subprocess.Popen(launch["cmd"], **popen_kw)
+                job = _WinJobObject()
+                job.assign(proc)
+                stale_after_spawn = False
                 with self._lock:
                     if _stale():
-                        _terminate_process_tree(proc)
-                        return
-                    self._proc = proc
+                        stale_after_spawn = True
+                    else:
+                        self._proc = proc
+                        self._job = job
+                if stale_after_spawn:
+                    _terminate_process_tree(proc)
+                    job.close()
+                    return
+
+                _write_engine_state(self.config, {
+                    "pid": proc.pid,
+                    "port": self.config.api_port,
+                    "model_id": launch["model_id"],
+                    "api_model_id": launch["api_model_id"],
+                    "engine": launch["engine"],
+                    "engine_label": launch["engine_label"],
+                    "family": launch["family"],
+                    "started_at": self.started_at,
+                })
 
                 ready_ev = threading.Event()
 
                 def reader() -> None:
-                    assert proc.stdout is not None
+                    assert proc is not None and proc.stdout is not None
                     for raw_line in proc.stdout:
                         self._append_log(raw_line)
                         if not ready_ev.is_set() and any(m in raw_line for m in _READY_MARKERS):
@@ -490,6 +912,8 @@ class Supervisor:
                 while time.time() < deadline:
                     if _stale():
                         _terminate_process_tree(proc)
+                        job.close()
+                        _clear_engine_state(self.config, expected_pid=proc.pid)
                         return
                     if proc.poll() is not None:
                         break
@@ -500,6 +924,8 @@ class Supervisor:
 
                 if _stale():
                     _terminate_process_tree(proc)
+                    job.close()
+                    _clear_engine_state(self.config, expected_pid=proc.pid)
                     return
 
                 if became_ready:
@@ -518,21 +944,32 @@ class Supervisor:
                     # Monitor until exit
                     rc = proc.wait()
                     t_read.join(timeout=2.0)
+                    _clear_engine_state(self.config, expected_pid=proc.pid)
+                    job.close()
                     with self._lock:
+                        if self._job is job:
+                            self._job = None
                         if _stale() or self.state in ("stopping", "stopped"):
-                            self._proc = None
+                            if self._proc is proc:
+                                self._proc = None
                             return
                         err, hint = self._diagnose(rc, list(self.log))
                         self.state = "error"
                         self.error = err
                         self.hint = hint
-                        self._proc = None
+                        if self._proc is proc:
+                            self._proc = None
+                        self.free_before = {}
                 else:
                     rc = proc.poll()
                     if rc is None:
                         _terminate_process_tree(proc)
                     t_read.join(timeout=2.0)
+                    _clear_engine_state(self.config, expected_pid=proc.pid)
+                    job.close()
                     with self._lock:
+                        if self._job is job:
+                            self._job = None
                         if _stale():
                             return
                         err, hint = self._diagnose(rc, list(self.log))
@@ -541,32 +978,88 @@ class Supervisor:
                         self.state = "error"
                         self.error = err
                         self.hint = hint
-                        self._proc = None
+                        if self._proc is proc:
+                            self._proc = None
+                        self.free_before = {}
             except Exception as exc:
+                if proc is not None:
+                    if proc.poll() is None:
+                        _terminate_process_tree(proc)
+                    if t_read is not None:
+                        t_read.join(timeout=1.0)
+                    if proc.stdout is not None:
+                        try:
+                            proc.stdout.close()
+                        except OSError:
+                            pass
+                    _clear_engine_state(self.config, expected_pid=proc.pid)
+                if job is not None:
+                    job.close()
                 with self._lock:
+                    if self._job is job:
+                        self._job = None
                     if _stale():
                         return
                     self.state = "error"
                     self.error = str(exc)
-                    self._proc = None
+                    if proc is None or self._proc is proc:
+                        self._proc = None
+                    self.free_before = {}
 
         threading.Thread(target=worker, name="supervisor-start", daemon=True).start()
         return True, "Starting"
 
-    def stop(self) -> None:
+    def stop(self) -> tuple[bool, str]:
         with self._lock:
+            if (
+                self._proc is None
+                and self._adopted_pid is None
+                and self.external
+                and self.state in ("running", "sleeping")
+            ):
+                return False, "AI Station adopted an external server and cannot stop it"
             self._start_cancel.set()
             proc = self._proc
-            self._proc = None
+            adopted_pid = self._adopted_pid
+            job = self._job
             if self.state != "stopped":
                 self.state = "stopping"
+
+        terminated = True
         if proc is not None:
-            _terminate_process_tree(proc)
+            terminated = _terminate_process_tree(proc) and terminated
+        if adopted_pid is not None:
+            terminated = _terminate_pid_tree(adopted_pid) and terminated
+        if job is not None:
+            job.close()
+
+        if not terminated:
+            err = "Failed to stop inference engine process (process is still running)."
+            with self._lock:
+                if self._job is job:
+                    self._job = None
+                self.state = "error"
+                self.error = err
+            return False, err
+
+        if proc is not None:
+            _clear_engine_state(self.config, expected_pid=proc.pid)
+        elif adopted_pid is not None:
+            _clear_engine_state(self.config, expected_pid=adopted_pid)
+
         with self._lock:
+            if self._proc is proc:
+                self._proc = None
+            if self._adopted_pid == adopted_pid:
+                self._adopted_pid = None
+            if self._job is job:
+                self._job = None
+            self.free_before = {}
             self.state = "stopped"
             self.external = False
             self.error = ""
             self.hint = ""
+        return True, "Stopped"
 
     def snapshot(self) -> dict:
         with self._lock:

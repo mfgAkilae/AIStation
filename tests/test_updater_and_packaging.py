@@ -63,6 +63,13 @@ class UpdaterAndPackagingTests(unittest.TestCase):
         ico = make_icon.render_ico()
         self.assertTrue(ico.startswith(b"\x00\x00\x01\x00"))
 
+    def test_windows_handoff_script_quotes_args_keeps_backup_and_waits_for_exit(self) -> None:
+        script = updater._WIN_HANDOFF_PS
+        self.assertIn("Quote-WinArg", script)
+        self.assertIn(".bak", script)
+        self.assertIn("Get-Process -Id $oldPid", script)
+        self.assertNotIn("Wait-Process -Id $oldPid -Timeout 25", script)
+
 
 if __name__ == "__main__":
     unittest.main()

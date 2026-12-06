@@ -108,7 +108,17 @@ def install_app() -> Path:
     import winreg
     target = installed_exe()
     target.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(sys.executable, target)
+    if target.is_file():
+        try:
+            shutil.copy2(target, target.with_suffix(".exe.bak"))
+        except OSError:
+            pass
+    tmp = target.with_suffix(".exe.tmp")
+    shutil.copy2(sys.executable, tmp)
+    try:
+        os.replace(tmp, target)
+    finally:
+        tmp.unlink(missing_ok=True)
     _powershell(_SHORTCUTS, AIS_TARGET=str(target), AIS_START_LINK=str(start_menu_link()))
     with winreg.CreateKey(winreg.HKEY_CURRENT_USER, UNINSTALL_KEY) as key:
         for name, value in (

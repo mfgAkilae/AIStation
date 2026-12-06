@@ -13,7 +13,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 
 from ..config import discover_sibling_assets
-from .runtime_download import download_verified
+from .runtime_download import download_verified, replace_dir_with_retry
 
 MODEL_ID_BASE = "qwen4-35b-a3b"
 TITLE = "Qwen4 35B A3B"
@@ -288,11 +288,7 @@ def install_runtime(prefix: Path, progress, cancelled, log) -> Path:
             raise InterruptedError("Cancelled")
         if not (stage / exe).is_file():
             raise RuntimeError(f"{exe} missing from llama.cpp Qwen4 release")
-        try:
-            stage.rename(server.parent)
-        except OSError:
-            if not server.is_file():
-                raise
+        replace_dir_with_retry(stage, server.parent, is_complete=lambda p: (p / exe).is_file())
     return server
 
 

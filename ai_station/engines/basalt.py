@@ -10,7 +10,7 @@ import zipfile
 from pathlib import Path
 
 from ..config import discover_sibling_assets
-from .runtime_download import download_verified, set_aside
+from .runtime_download import download_verified, replace_dir_with_retry
 
 KEY = "qwen4-basalt"
 ENGINE = "Basalt 0.6.2"
@@ -227,22 +227,7 @@ def install(prefix: Path, progress, cancelled, log, *, need_loop: bool = False) 
                 tool.chmod(0o755)
         if cancelled():
             raise InterruptedError("Cancelled")
-        if target.exists() and not _complete(target):
-            set_aside(target)
-        for attempt in range(6):
-            try:
-                stage.rename(target)
-                break
-            except PermissionError:
-                if _complete(target):
-                    break
-                if attempt == 5:
-                    raise
-                time.sleep(0.15)
-            except OSError:
-                if _complete(target):
-                    break
-                raise
+        replace_dir_with_retry(stage, target, is_complete=_complete)
     return target
 
 

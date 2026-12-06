@@ -2406,9 +2406,11 @@
     };
 
     $("btnStop").onclick = async () => {
-      await api("/api/stop", { method: "POST" });
-      toast("Inference server stopped");
-      pollState();
+      try {
+        await api("/api/stop", { method: "POST" });
+        toast("Inference server stopped");
+        pollState();
+      } catch (e) { toast("Stop failed: " + e.message, "bad"); }
     };
 
     $("btnLoadIdeal").onclick = async () => {

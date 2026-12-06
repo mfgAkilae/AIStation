@@ -21,12 +21,14 @@ from .engines.runtime_download import (
     download_file_resumable,
     file_sha256,
     publish_no_replace,
+    set_aside,
 )
 from .gguf_meta import LocalLibrary
 
 # ---- Persistent SHA-256 verification cache ----
 _VERIFIED_LOCK = threading.Lock()
 _VERIFIED_CACHE: dict[str, dict] | None = None
+_VERIFIED_CACHE_PATH: Path | None = None
 _BAD_FILES: dict[str, tuple[int, int]] = {}
 
 
@@ -35,15 +37,25 @@ def _verified_file_path() -> Path:
 
 
 def _load_verified() -> dict[str, dict]:
-    global _VERIFIED_CACHE
+    global _VERIFIED_CACHE, _VERIFIED_CACHE_PATH
     with _VERIFIED_LOCK:
-        if _VERIFIED_CACHE is None:
-            path = _verified_file_path()
+        path = _verified_file_path()
+        if _VERIFIED_CACHE is None or _VERIFIED_CACHE_PATH != path:
+            _BAD_FILES.clear()
             try:
                 raw = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
                 _VERIFIED_CACHE = raw if isinstance(raw, dict) else {}
             except (OSError, ValueError):
                 _VERIFIED_CACHE = {}
+            _VERIFIED_CACHE_PATH = path
+            for key, entry in _VERIFIED_CACHE.items():
+                if (
+                    isinstance(entry, dict)
+                    and entry.get("ok") is False
+                    and isinstance(entry.get("size"), int)
+                    and isinstance(entry.get("mtime_ns"), int)
+                ):
+                    _BAD_FILES[key] = (entry["size"], entry["mtime_ns"])
         return _VERIFIED_CACHE
 
 
@@ -106,6 +118,7 @@ def known_bad(path: Path | str) -> bool:
     sig = _stat_sig(p)
     if sig is None:
         return False
+    _load_verified()
     key = str(p.resolve()).lower()
     return _BAD_FILES.get(key) == sig
 
@@ -542,9 +555,12 @@ def download_gguf_artifact(
     art = catalog.ALL_ARTIFACTS[art_key]
     dest = config.resolved_models_dir() / art["local"]
     dest.parent.mkdir(parents=True, exist_ok=True)
-    if dest.is_file() and dest.stat().st_size == int(art["bytes"]):
-        if verify_artifact_file(dest, art, cancel_event=cancel_event):
+    if dest.is_file():
+        if dest.stat().st_size == int(art["bytes"]) and verify_artifact_file(dest, art, cancel_event=cancel_event):
             return dest
+        kept = set_aside(dest)
+        if kept is not None and log_cb:
+            log_cb(f"Moved unverified or incomplete {dest.name} aside as {kept.name}")
 
     url = f"https://huggingface.co/{art['repo']}/resolve/{art['rev']}/{art['remote']}?download=true"
     expected_sha = (art.get("sha256") or "").lower() or None
@@ -559,9 +575,14 @@ def download_gguf_artifact(
             on_bytes=progress_cb,
             cancel_event=cancel_event,
             label=art["local"],
+            reuse=False,
         )
     except TargetExists:
-        pass
+        if expected_sha and not verify_artifact_file(dest, art, cancel_event=cancel_event):
+            raise RuntimeError(
+                f"{dest.name}: an existing file blocked publish and failed SHA-256 verification"
+            ) from None
+        return dest
     if expected_sha:
         remember_checksum(dest, expected_sha, True)
     return dest
@@ -697,9 +718,9 @@ def provision_model(
         if q27_engine.find_checkpoint_dir(own_models, wp["dir"]) is None:
             dest_dir = own_models / wp["dir"]
             log(f"Downloading {wp['label']} from {wp['repo']}")
-            q27_engine.download_hf_repo(
+            q27_engine.download_repo(
                 wp["repo"], wp["rev"], dest_dir,
-                progress=lambda d, t, fn: emit("model", d, t, fn),
+                progress=lambda d, t, lbl=wp["label"]: emit("model", d, t, lbl),
                 cancelled=cancelled, log=log,
             )
         spec_key = config.q27_spec if config.spec_enabled else "none"
@@ -708,9 +729,9 @@ def provision_model(
             if q27_engine.find_checkpoint_dir(own_models, sp["dir"]) is None:
                 dest_dir = own_models / sp["dir"]
                 log(f"Downloading {sp['label']} drafter from {sp['repo']}")
-                q27_engine.download_hf_repo(
+                q27_engine.download_repo(
                     sp["repo"], sp["rev"], dest_dir,
-                    progress=lambda d, t, fn: emit("drafter", d, t, fn),
+                    progress=lambda d, t, lbl=sp["label"]: emit("drafter", d, t, lbl),
                     cancelled=cancelled, log=log,
                 )
     else:

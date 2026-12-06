@@ -107,6 +107,30 @@ class CatalogAndVramTests(unittest.TestCase):
         self.assertEqual(plan["context"], 1_048_576)
         self.assertGreater(plan["cpu_layers"], 18)
 
+    def test_q27_fit_respects_wddm_margin_and_budget_cap(self) -> None:
+        rtx5090_tight = {
+            "index": 0, "name": "NVIDIA GeForce RTX 5090", "vendor": "nvidia",
+            "mem_total": 32607.0, "mem_free": 18_700.0,  # 18.26 GiB free -> minus 0.6 WDDM = 17.66 < reserve + 32K KV
+        }
+        self.assertIsNone(vram.fit_q27_context(18_700.0, "qwen38-gittensor", card=rtx5090_tight))
+
+    def test_inkling_geometry_lookup_and_calibrated_nvfp4_dflash2_budget(self) -> None:
+        geom = catalog.geometry_for_model("nvfp4-dflash2-32g")
+        self.assertEqual(geom.family, "26.4B Looped MoE")
+        # Target-side DFlash2+FA scratch stays calibrated at 1,000 B/tok for nvfp4/nvfp4 (NOT 8,200 f16!)
+        self.assertEqual(vram.inkling_kv_bytes_per_token("nvfp4", "nvfp4", dflash2=True), 10_600)
+        rtx5090 = {"index": 0, "name": "NVIDIA GeForce RTX 5090", "vendor": "nvidia", "mem_total": 32607.0, "mem_free": 31000.0, "nvfp4": True}
+        plan = vram.plan_fit(Config(model="nvfp4-dflash2-32g", context_size=524_288), "nvfp4-dflash2-32g", rtx5090)
+        self.assertTrue(plan["ok"])
+        self.assertEqual(plan["context"], 524_288)
+
+    def test_plan_fit_without_gpu_fails_honestly(self) -> None:
+        self.assertEqual(vram.gpu_vram_tier(None), "unknown")
+        for mid in ("qwen4-basalt", "qwen4-q4", "qwen38-gittensor", "gemma4-31b-q4xl-32g", "iq3-dflash2"):
+            plan = vram.plan_fit(Config(model=mid), mid, None)
+            self.assertFalse(plan["ok"], mid)
+            self.assertIn("No GPU detected", plan["error"])
+
 
 if __name__ == "__main__":
     unittest.main()

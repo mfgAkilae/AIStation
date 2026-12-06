@@ -148,7 +148,7 @@ def apply_settings(config: Config, raw: dict, *, persist: bool = True) -> dict:
 
     if persist and changed:
         to_save = {k: getattr(config, k) for k in changed}
-        save_settings(to_save)
+        save_settings(to_save, path=config.save_path())
 
     needs_restart = any(k in MODEL_KEYS for k in changed)
     needs_rescan = any(k in STORAGE_KEYS for k in changed)

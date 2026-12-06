@@ -11,10 +11,17 @@ import zipfile
 from pathlib import Path
 from unittest import mock
 
-from ai_station import gguf_meta, provision
+from ai_station import catalog, gguf_meta, provision
 from ai_station.config import Config
 from ai_station.engines import basalt as basalt_engine
-from ai_station.engines.runtime_download import TargetExists, publish_no_replace, set_aside
+from ai_station.engines import q27 as q27_engine
+from ai_station.engines.runtime_download import (
+    TargetExists,
+    download_file_resumable,
+    publish_no_replace,
+    replace_dir_with_retry,
+    set_aside,
+)
 from tests.isolation import isolated_env
 
 
@@ -162,6 +169,121 @@ class GgufAndProvisionTests(unittest.TestCase):
                 self.assertEqual(len(downloaded_urls), 1)
                 self.assertIn(basalt_engine.BUILD, downloaded_urls[0])
                 self.assertEqual(basalt_engine.find_runtime(own, need_loop=True), installed)
+
+    def test_q27_provision_uses_download_repo_and_two_arg_progress(self) -> None:
+        with isolated_env() as root:
+            cfg = Config(storage_dir=str(root), q27_spec="dspine", spec_enabled=True, scan_dirs=[])
+            calls: list[tuple[str, str, Path]] = []
+            progress_events: list[tuple[str, int, int, str]] = []
+
+            def fake_download_repo(repo, rev, target, progress=None, log=None, cancelled=None, **_kw):
+                calls.append((repo, rev, target))
+                if progress:
+                    progress(50, 100)  # real 2-arg signature
+
+            with (
+                mock.patch.object(q27_engine, "find_runtime", return_value=root / "rt"),
+                mock.patch.object(q27_engine, "find_checkpoint_dir", return_value=None),
+                mock.patch.object(q27_engine, "download_repo", side_effect=fake_download_repo),
+                mock.patch.object(provision, "check_installation", return_value={"ready": True}),
+            ):
+                res = provision.provision_model(
+                    cfg, "qwen38-gittensor", "cuda",
+                    progress_cb=lambda step, d, t, detail: progress_events.append((step, d, t, detail)),
+                )
+            self.assertTrue(res["ready"])
+            self.assertEqual(len(calls), 2)  # target + drafter
+            self.assertEqual([e[0] for e in progress_events], ["model", "drafter"])
+
+    def test_corrupt_gguf_is_set_aside_never_reused_or_marked_verified(self) -> None:
+        with isolated_env() as root:
+            cfg = Config(storage_dir=str(root), scan_dirs=[])
+            art_key = "test_corrupt_art"
+            good_bytes = b"valid-gguf-payload"
+            bad_bytes = b"XXXXX-gguf-payload"
+            good_sha = hashlib.sha256(good_bytes).hexdigest()
+            fake_art = {
+                "repo": "example/test",
+                "rev": "main",
+                "remote": "sample.gguf",
+                "local": "sample.gguf",
+                "bytes": len(good_bytes),
+                "sha256": good_sha,
+            }
+            dest = cfg.resolved_models_dir() / "sample.gguf"
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(bad_bytes)
+
+            # 1. Direct download_file_resumable(reuse=True) must NOT reuse a same-size corrupt file
+            with mock.patch("ai_station.engines.runtime_download._stream_to_part") as stream_mock:
+                stream_mock.side_effect = RuntimeError("forced-download-reached")
+                with self.assertRaisesRegex(RuntimeError, "forced-download-reached"):
+                    download_file_resumable(
+                        "https://example.invalid/sample.gguf",
+                        dest,
+                        expected_bytes=len(good_bytes),
+                        expected_sha256=good_sha,
+                        reuse=True,
+                    )
+
+            # 2. download_gguf_artifact sets corrupt file aside (.old) and downloads fresh
+            def fake_dl(url, target_path, *, expected_bytes=None, expected_sha256=None, reuse=True, **_kw):
+                self.assertFalse(reuse)
+                self.assertFalse(target_path.exists())
+                target_path.write_bytes(good_bytes)
+                return target_path
+
+            with (
+                mock.patch.dict(catalog.ALL_ARTIFACTS, {art_key: fake_art}),
+                mock.patch.object(provision, "download_file_resumable", side_effect=fake_dl),
+            ):
+                out = provision.download_gguf_artifact(cfg, art_key)
+            self.assertEqual(out, dest)
+            self.assertEqual(dest.read_bytes(), good_bytes)
+            self.assertTrue((dest.with_name("sample.gguf.old")).is_file())
+            self.assertEqual(provision.checksum_state(dest, good_sha), "ok")
+
+            # 3. TargetExists on a corrupt file must raise and keep it marked bad across restarts
+            bad_dest = cfg.resolved_models_dir() / "race.gguf"
+            bad_art = dict(fake_art, local="race.gguf")
+            with (
+                mock.patch.dict(catalog.ALL_ARTIFACTS, {"test_race": bad_art}),
+                mock.patch.object(provision, "download_file_resumable", side_effect=lambda *_a, **_kw: (bad_dest.write_bytes(bad_bytes), (_ for _ in ()).throw(TargetExists("exists")))[1]),
+            ):
+                with self.assertRaises(RuntimeError):
+                    provision.download_gguf_artifact(cfg, "test_race")
+            self.assertTrue(provision.known_bad(bad_dest))
+            # Simulate process restart: _VERIFIED_CACHE cleared -> known_bad must still reload ok=False from disk
+            provision._VERIFIED_CACHE = None
+            provision._VERIFIED_CACHE_PATH = None
+            self.assertTrue(provision.known_bad(bad_dest))
+
+    def test_replace_dir_with_retry_preserves_old_target_and_retries_permission_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "q27"
+            target.mkdir()
+            (target / "old.txt").write_text("old", encoding="utf-8")
+            staging = root / "q27.new"
+            staging.mkdir()
+            (staging / "new.txt").write_text("new", encoding="utf-8")
+
+            attempts = {"n": 0}
+            orig_rename = Path.rename
+
+            def flaky_rename(self_path: Path, dst: Path):
+                if self_path == staging and attempts["n"] < 2:
+                    attempts["n"] += 1
+                    raise PermissionError("Defender scan lock")
+                return orig_rename(self_path, dst)
+
+            with mock.patch.object(Path, "rename", autospec=True, side_effect=flaky_rename):
+                kept = replace_dir_with_retry(staging, target, retries=5, delay=0.01)
+
+            self.assertEqual(attempts["n"], 2)
+            self.assertIsNotNone(kept)
+            self.assertTrue((kept / "old.txt").is_file())
+            self.assertTrue((target / "new.txt").is_file())
 
 
 if __name__ == "__main__":

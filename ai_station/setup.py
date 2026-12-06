@@ -151,7 +151,7 @@ class SetupManager:
                 if self.config.models_dir:
                     save_patch["models_dir"] = self.config.models_dir
                 try:
-                    save_settings(save_patch)
+                    save_settings(save_patch, path=self.config.save_path())
                 except OSError:
                     pass
 

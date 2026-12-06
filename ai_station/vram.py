@@ -68,6 +68,9 @@ INK_KV_BYTES_PER_TOKEN: dict[tuple[str, str], int] = {
     ("nvfp4", "nvfp4"): 9_600,
     ("iq4_nl", "iq4_nl"): 9_216,
 }
+# Target-side DFlash2 + FlashAttention MMA compute-scratch scaling per token (NOT the ~14-27 MiB
+# local DFlash2 draft KV cache, which stays pinned at F16/F16). Calibrated on RTX 5090 with fused
+# NVFP4/FP8 Blackwell MMA kernels (where nvfp4/nvfp4 @ 262K = 23.1 GiB, @ 524K = 26.7 GiB).
 INK_DFLASH2_KV_BYTES_PER_TOKEN: dict[tuple[str, str], int] = {
     ("f16", "f16"): 8_200,
     ("q8_0", "q8_0"): 6_800,
@@ -107,7 +110,7 @@ def has_fp4(card: dict | None) -> bool:
 
 def gpu_vram_tier(mem_total_mib: float | None) -> str:
     if not mem_total_mib:
-        return "32gb"
+        return "unknown"
     if mem_total_mib >= 28_000:
         return "32gb"
     if mem_total_mib >= 22_000:
@@ -579,7 +582,15 @@ def fit_q27_context(
         return None
     wp = q27_engine.WEIGHT_PROFILES.get(model_id) or q27_engine.WEIGHT_PROFILES["qwen38-gittensor"]
     reserve_gib = float(wp.get("reserve_gib", 17.5))
-    room = free_mib / 1024.0 - reserve_gib
+    free_gib = free_mib / 1024.0
+    if card and card.get("mem_total"):
+        used_gib = max(0.0, (float(card["mem_total"]) - free_mib) / 1024.0)
+        budget_gib = max(0.0, min(free_gib - Q27_WDDM_MARGIN_GIB, Q27_AUTO_BUDGET_CAP_GIB - used_gib))
+    else:
+        budget_gib = max(0.0, free_gib - Q27_WDDM_MARGIN_GIB)
+    room = budget_gib - reserve_gib
+    if room <= 0:
+        return None
     fixed, per_gib = Q27_KV_CALIBRATION.get(kv_type, Q27_KV_CALIBRATION["nvfp4"])
     tokens = (room / Q27_KV_MARGIN - fixed) * per_gib
     context = min(max_context, int(tokens) // Q27_FIT_STEP * Q27_FIT_STEP)
@@ -590,7 +601,7 @@ def fit_q27_context(
         "context": context,
         "kv_gib": round(kv_gib, 2),
         "fixed_gib": round(reserve_gib, 2),
-        "needed_gib": round(reserve_gib + kv_gib, 2),
+        "needed_gib": round(reserve_gib + kv_gib + Q27_WDDM_MARGIN_GIB, 2),
         "kv_k": kv_type,
         "kv_v": kv_type,
         "kv_downgraded": False,
@@ -674,8 +685,30 @@ def plan_fit(
 
     family = spec["family"]
     engine = spec["engine"]
-    free_mib = float(card.get("mem_free") or 0.0) if card else 0.0
-    total_mib = float(card.get("mem_total") or 0.0) if card else 0.0
+    if card is None:
+        return {
+            "ok": False,
+            "model_id": mid,
+            "family": family,
+            "engine": engine,
+            "context": 0,
+            "slots": max(1, int(config.slots)),
+            "kv_k": "",
+            "kv_v": "",
+            "kv_label": "auto",
+            "kv_downgraded": False,
+            "fixed_gib": round(float(spec.get("vram_gib") or 0.0), 1),
+            "kv_gib": 0.0,
+            "needed_gib": round(float(spec.get("vram_gib") or 0.0), 1),
+            "free_gib": 0.0,
+            "spec_type": "none",
+            "split": False,
+            "notes": [],
+            "warnings": ["No GPU detected — cannot verify VRAM or hardware compatibility."],
+            "error": "No GPU detected — check GPU drivers or GPU selection.",
+        }
+    free_mib = float(card.get("mem_free") or 0.0)
+    total_mib = float(card.get("mem_total") or 0.0)
     notes: list[str] = []
     warnings: list[str] = []
 

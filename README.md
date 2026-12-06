@@ -4,7 +4,7 @@
 
 One single-file desktop app and CLI that unifies **Qwen4 35B A3B**, **Qwen3.8 27B**, **Gemma 4**, **Inkling 2 Mini**, and arbitrary **Local GGUFs** across **Basalt**, **q27**, and **llama.cpp** (CUDA / Vulkan / ROCm) — **no Docker, no WSL, no Python install, and no admin rights required**.
 
-**[Download AI Station v1.0.7](https://github.com/mfgAkilae/AIStation/releases/latest)** — single-file Windows `.exe` installer and Linux x86_64 `.AppImage` with verified SHA-256 1-click self-updates.
+**[Download AI Station v1.0.8](https://github.com/mfgAkilae/AIStation/releases/latest)** — single-file Windows `.exe` installer and Linux x86_64 `.AppImage` with verified SHA-256 1-click self-updates.
 
 ---
 
@@ -55,15 +55,15 @@ See [MODELS.md](MODELS.md) for the complete catalog across all families.
 
 ## Install on Windows
 
-Download **`AI-Station-Setup-1.0.7.exe`** (plus its `.sha256` checksum) from the [latest GitHub Release](https://github.com/mfgAkilae/AIStation/releases/latest) and run it. No Python install or admin rights required — it installs cleanly into `%LOCALAPPDATA%\Programs\AI Station` with Start Menu and Desktop shortcuts and supports verified 1-click self-updates.
+Download **`AI-Station-Setup-1.0.8.exe`** (plus its `.sha256` checksum) from the [latest GitHub Release](https://github.com/mfgAkilae/AIStation/releases/latest) and run it. No Python install or admin rights required — it installs cleanly into `%LOCALAPPDATA%\Programs\AI Station` with Start Menu and Desktop shortcuts and supports verified 1-click self-updates.
 
 ## Install on Linux
 
-Download **`AI-Station-1.0.7-x86_64.AppImage`** (plus `.sha256`) from the [latest GitHub Release](https://github.com/mfgAkilae/AIStation/releases/latest):
+Download **`AI-Station-1.0.8-x86_64.AppImage`** (plus `.sha256`) from the [latest GitHub Release](https://github.com/mfgAkilae/AIStation/releases/latest):
 
 ```bash
-chmod +x AI-Station-1.0.7-x86_64.AppImage
-./AI-Station-1.0.7-x86_64.AppImage
+chmod +x AI-Station-1.0.8-x86_64.AppImage
+./AI-Station-1.0.8-x86_64.AppImage
 ```
 
 On first run it self-installs into `~/.local/share/ai-station/app` with a `~/.local/bin/ai-station` launcher and desktop menu entry.

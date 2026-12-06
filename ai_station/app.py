@@ -11,6 +11,7 @@ import logging
 import os
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -89,6 +90,15 @@ def _bearer_token(header: str | None) -> str | None:
     if len(parts) != 2 or parts[0].lower() != "bearer":
         return None
     return parts[1].strip()
+
+
+def _opt_bool(body: dict, key: str, default: bool) -> bool:
+    if key not in body or body[key] is None:
+        return default
+    val = body[key]
+    if not isinstance(val, bool):
+        raise ValueError(f"'{key}' must be a boolean")
+    return val
 
 
 def _http_get_text(url: str, api_key: str = "", timeout: float = 1.5, accept: str = "*/*") -> str | None:
@@ -192,9 +202,11 @@ class Station:
         self._lifecycle_lock = threading.Lock()
         self._switch_lock = threading.Lock()
         self._switching_to: str = ""
+        self._switch_gen: int = 0
         self.window_opened_at: float = 0.0
         self.last_poll: float = 0.0
         self.bye_at: float = 0.0
+        self._wake_grace_until: float = 0.0
         self.browser: subprocess.Popen | None = None
         self.browser_tracked: bool | None = None
         self.gpu_monitor.discover_now()
@@ -246,7 +258,13 @@ class Station:
 
     def planning_cards(self) -> tuple[dict | None, list[dict]]:
         """GPU readings adjusted for free VRAM before our model loaded (so plans reflect restart capacity)."""
-        rows = hardware.free_without_model(self.gpu_monitor.all_gpus, self.supervisor.free_before)
+        sup_state = self.supervisor.state
+        free_before = (
+            self.supervisor.free_before
+            if sup_state in ("starting", "running", "sleeping", "stopping")
+            else {}
+        )
+        rows = hardware.free_without_model(self.gpu_monitor.all_gpus, free_before)
         cur = self.current_card()
         if cur is None:
             return None, rows
@@ -338,11 +356,21 @@ class Station:
         if setup_snap["state"] == "needed":
             if not auto_download:
                 return False, f"Model/engine requires {setup_snap['missing_gb']:.1f} GB download"
-            self.supervisor.stop()
+            stopped_ok, stop_err = self.supervisor.stop()
+            if not stopped_ok:
+                return False, stop_err
             return self.setup.start(
                 mid, backend, library=self.library, plan=plan,
                 on_done=lambda ready_mid: self._after_setup_done(ready_mid),
             )
+        if self.supervisor.state in ("running", "sleeping", "starting"):
+            stopped_ok, stop_err = self.supervisor.stop()
+            if not stopped_ok:
+                return False, stop_err
+            if not self.config.mock:
+                self.gpu_monitor.discover_now(timeout=3.0)
+            card, rows = self.planning_cards()
+            backend = self.effective_backend(card)
         self.tracker.reset()
         return self.supervisor.start(
             mid, backend, card,
@@ -355,7 +383,22 @@ class Station:
     def _after_setup_done(self, model_id: str) -> None:
         self.rescan_library()
         self.invalidate_catalog()
-        self.start_model(model_id, auto_download=False)
+        with self._lifecycle_lock:
+            snap = self.setup.snapshot()
+            if snap["state"] != "done" or snap["model_id"] != model_id:
+                return
+            self.start_model(model_id, auto_download=False)
+
+    def stop_model(self) -> tuple[bool, str, bool]:
+        """Cancel pending switches/downloads and stop the active inference engine."""
+        with self._lifecycle_lock:
+            with self._switch_lock:
+                self._switch_gen += 1
+                self._switching_to = ""
+            self.setup.cancel()
+            ok, msg = self.supervisor.stop()
+            is_ext = bool(self.supervisor.snapshot().get("external"))
+            return ok, msg, is_ext
 
     def open_window(self, url: str) -> None:
         self.window_opened_at = time.time()
@@ -382,10 +425,16 @@ class Station:
     def note_bye(self) -> None:
         self.bye_at = time.time()
 
+    def note_wake(self, grace_seconds: float = 45.0) -> None:
+        """Grant a grace window after OS sleep/hibernate so an open dashboard can resume polling."""
+        self._wake_grace_until = max(self._wake_grace_until, time.time() + grace_seconds)
+
     def window_gone(self) -> bool:
         if not self.window_opened_at:
             return False
         now = time.time()
+        if self._wake_grace_until and now < self._wake_grace_until:
+            return False
         browser_alive = self.browser is not None and self.browser.poll() is None
         if not self.last_poll:
             return (now - self.window_opened_at) > 120.0 and not browser_alive
@@ -416,7 +465,7 @@ class Station:
         self.config.model_explicit = True
         if persist:
             try:
-                save_settings({"model": mid})
+                save_settings({"model": mid}, path=self.config.save_path())
             except OSError:
                 pass
         self.invalidate_catalog()
@@ -424,16 +473,22 @@ class Station:
             return self.start_model(mid, auto_download=auto_download)
 
         with self._switch_lock:
+            self._switch_gen += 1
+            gen = self._switch_gen
             self._switching_to = mid
 
         def _worker() -> None:
             try:
-                self.start_model(mid, auto_download=auto_download)
+                with self._lifecycle_lock:
+                    with self._switch_lock:
+                        if self._switch_gen != gen:
+                            return
+                    self.start_model(mid, auto_download=auto_download)
             except Exception as exc:
                 LOG.exception("Background model switch to %s failed: %s", mid, exc)
             finally:
                 with self._switch_lock:
-                    if self._switching_to == mid:
+                    if self._switch_gen == gen:
                         self._switching_to = ""
 
         threading.Thread(target=_worker, name="model-switch", daemon=True).start()
@@ -443,7 +498,7 @@ class Station:
         self.config.gpu_match = match
         sel = self.gpu_monitor.set_match(match)
         try:
-            save_settings({"gpu_match": match})
+            save_settings({"gpu_match": match}, path=self.config.save_path())
         except OSError:
             pass
         if not self.config.model_explicit:
@@ -468,6 +523,7 @@ class Station:
     def _poll_metrics_loop(self) -> None:
         while not self._stop.is_set():
             if not self.config.mock:
+                self.supervisor.poll_adopted()
                 snap = self.supervisor.snapshot()
                 gpu = self.gpu_monitor.latest
                 host = self.gpu_monitor.host
@@ -518,7 +574,9 @@ class Station:
     def shutdown(self, keep_model: bool = False) -> None:
         self._stop.set()
         self.setup.cancel()
-        if not keep_model:
+        if keep_model:
+            self.supervisor.prepare_keep_on_exit()
+        else:
             self.supervisor.stop()
         self.gpu_monitor.stop()
 
@@ -611,11 +669,18 @@ class Station:
     def lifecycle_status(self) -> dict:
         """Authoritative residency and model-lifecycle snapshot for external coordinators."""
         sup = self.supervisor.snapshot()
+        with self._switch_lock:
+            switching_to = self._switching_to
         state = str(sup.get("state") or "stopped")
+        if switching_to and state == "stopped":
+            state = "starting"
         is_resident = state in ("running", "sleeping")
         is_loading = state == "starting"
-        model_id = (sup.get("model_id") or None) if (is_resident or is_loading) else None
-        api_model_id = (sup.get("api_model_id") or None) if (is_resident or is_loading) else None
+        model_id = (sup.get("model_id") or switching_to or None) if (is_resident or is_loading) else None
+        api_model_id = (
+            sup.get("api_model_id")
+            or (catalog.model_api_id(switching_to, self.library) if switching_to else None)
+        ) if (is_resident or is_loading) else None
         plan = sup.get("plan") if isinstance(sup.get("plan"), dict) else {}
         ctx_raw = plan.get("context")
         context = int(ctx_raw) if isinstance(ctx_raw, int) and not isinstance(ctx_raw, bool) and ctx_raw > 0 else None
@@ -685,12 +750,15 @@ class Station:
         wait_limit = max(1.0, min(float(timeout), 300.0))
         with self._lifecycle_lock:
             sup = self.supervisor.snapshot()
+            with self._switch_lock:
+                switching_to = self._switching_to
+            setup_running = self.setup.snapshot()["state"] == "running"
             state = str(sup.get("state") or "stopped")
-            if state == "starting" and not force:
+            if (state == "starting" or switching_to or setup_running) and not force:
                 return 409, {
                     "ok": False,
                     "error": "model_loading",
-                    "model_id": sup.get("model_id") or None,
+                    "model_id": sup.get("model_id") or switching_to or None,
                     "message": "AI Station is currently loading a model",
                 }
             if state in ("running", "sleeping") and sup.get("external"):
@@ -708,7 +776,12 @@ class Station:
                         "active_requests": active,
                         "message": f"AI Station has {active} active generation(s); wait or pass force=true",
                     }
-            if state == "stopped":
+            with self._switch_lock:
+                self._switch_gen += 1
+                self._switching_to = ""
+            if setup_running:
+                self.setup.cancel()
+            if state == "stopped" and not switching_to and not setup_running:
                 return 200, {
                     "ok": True,
                     "status": "already_unloaded",
@@ -716,9 +789,19 @@ class Station:
                     "unloaded_api_model_id": None,
                     "state": "stopped",
                 }
-            prev_model_id = sup.get("model_id") or None
+            prev_model_id = sup.get("model_id") or switching_to or None
             prev_api_model_id = sup.get("api_model_id") or None
-            self.supervisor.stop()
+            stopped_ok, stop_msg = self.supervisor.stop()
+            if not stopped_ok:
+                cur_sup = self.supervisor.snapshot()
+                code = 409 if cur_sup.get("external") else 500
+                err_key = "external_server" if cur_sup.get("external") else "unload_failed"
+                return code, {
+                    "ok": False,
+                    "error": err_key,
+                    "message": stop_msg,
+                    "state": cur_sup["state"],
+                }
             deadline = time.monotonic() + wait_limit
             while time.monotonic() < deadline:
                 cur_state = self.supervisor.snapshot()["state"]
@@ -756,12 +839,14 @@ class Station:
             except ValueError as exc:
                 return 400, {"ok": False, "error": "unknown_model", "message": str(exc)}
             sup = self.supervisor.snapshot()
+            with self._switch_lock:
+                switching_to = self._switching_to
             state = str(sup.get("state") or "stopped")
-            if state == "starting":
+            if state == "starting" or switching_to:
                 return 409, {
                     "ok": False,
                     "error": "model_loading",
-                    "model_id": sup.get("model_id") or None,
+                    "model_id": sup.get("model_id") or switching_to or None,
                     "message": "AI Station is already loading a model",
                 }
             if state == "running" and sup.get("model_id") == target:
@@ -772,13 +857,13 @@ class Station:
                     "api_model_id": sup.get("api_model_id") or catalog.model_api_id(target, self.library),
                     "state": "running",
                 }
+            if state in ("running", "sleeping") and sup.get("external"):
+                return 409, {
+                    "ok": False,
+                    "error": "external_server",
+                    "message": "AI Station adopted an external server and cannot switch models",
+                }
             if state in ("running", "sleeping") and not force:
-                if sup.get("external"):
-                    return 409, {
-                        "ok": False,
-                        "error": "external_server",
-                        "message": "AI Station adopted an external server and cannot switch models",
-                    }
                 active = self.active_requests_count()
                 if active > 0:
                     return 409, {
@@ -919,6 +1004,10 @@ def make_http_server(station: Station, on_quit=None) -> ThreadingHTTPServer:
                 raise ValueError("JSON body must be an object")
             return data
 
+        def _is_unauth_remote(self) -> bool:
+            client_ip = self.client_address[0] if self.client_address else ""
+            return not _is_loopback_ip(client_ip) and not (station.config.api_key or "")
+
         def _authorize(self, method: str, path: str) -> bool:
             if method == "GET" and path in _PUBLIC_GET_PATHS:
                 return True
@@ -992,10 +1081,12 @@ def make_http_server(station: Station, on_quit=None) -> ThreadingHTTPServer:
                 self._send_json(200, station.lifecycle_status())
                 return
             if path == "/api/state":
-                station.note_poll()
-                payload = station.state_payload()
                 client_ip = self.client_address[0] if self.client_address else ""
-                if not _is_loopback_ip(client_ip):
+                loopback = _is_loopback_ip(client_ip)
+                if loopback:
+                    station.note_poll()
+                payload = station.state_payload()
+                if not loopback:
                     values = (payload.get("settings") or {}).get("values")
                     if isinstance(values, dict) and "api_key" in values:
                         values["api_key"] = ""
@@ -1043,13 +1134,20 @@ def make_http_server(station: Station, on_quit=None) -> ThreadingHTTPServer:
                 self._send_json(400, {"ok": False, "error": str(exc)})
                 return
 
+            unauth_remote = self._is_unauth_remote()
+
             if path == "/api/lifecycle/unload":
                 timeout_raw = body.get("timeout", 60.0)
                 if isinstance(timeout_raw, bool) or not isinstance(timeout_raw, (int, float)):
                     self._send_json(400, {"ok": False, "error": "timeout must be a number"})
                     return
+                try:
+                    force_flag = _opt_bool(body, "force", False)
+                except ValueError as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                    return
                 code, payload = station.lifecycle_unload(
-                    force=bool(body.get("force", False)),
+                    force=force_flag,
                     timeout=float(timeout_raw),
                 )
                 self._send_json(code, payload)
@@ -1059,12 +1157,22 @@ def make_http_server(station: Station, on_quit=None) -> ThreadingHTTPServer:
                 if isinstance(timeout_raw, bool) or not isinstance(timeout_raw, (int, float)):
                     self._send_json(400, {"ok": False, "error": "timeout must be a number"})
                     return
+                try:
+                    wait_flag = _opt_bool(body, "wait", True)
+                    persist_flag = _opt_bool(body, "persist", False)
+                    force_flag = _opt_bool(body, "force", False)
+                except ValueError as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                    return
+                if unauth_remote and persist_flag:
+                    self._send_json(403, {"ok": False, "error": "forbidden", "message": "Persisting settings remotely requires an API key"})
+                    return
                 code, payload = station.lifecycle_load(
                     model=body.get("model") or None,
-                    wait=body.get("wait", True) is not False,
+                    wait=wait_flag,
                     timeout=float(timeout_raw),
-                    persist=bool(body.get("persist", False)),
-                    force=bool(body.get("force", False)),
+                    persist=persist_flag,
+                    force=force_flag,
                 )
                 self._send_json(code, payload)
                 return
@@ -1076,22 +1184,37 @@ def make_http_server(station: Station, on_quit=None) -> ThreadingHTTPServer:
                     self._send_json(400, {"ok": False, "error": str(exc)})
                 return
             if path == "/api/start":
-                ok, msg = station.start_model(
-                    body.get("model") or None,
-                    auto_download=bool(body.get("auto_download", False)),
-                )
+                try:
+                    auto_dl = _opt_bool(body, "auto_download", False)
+                except ValueError as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                    return
+                if unauth_remote and auto_dl:
+                    self._send_json(403, {"ok": False, "error": "forbidden", "message": "Remote downloads require an API key"})
+                    return
+                with station._lifecycle_lock:
+                    ok, msg = station.start_model(
+                        body.get("model") or None,
+                        auto_download=auto_dl,
+                    )
                 self._send_json(200 if ok else 400, {"ok": ok, "message": msg})
                 return
             if path == "/api/stop":
-                station.supervisor.stop()
-                self._send_json(200, {"ok": True})
+                ok, msg, is_ext = station.stop_model()
+                if ok:
+                    self._send_json(200, {"ok": True, "message": msg})
+                else:
+                    code = 409 if is_ext else 500
+                    err_key = "external_server" if is_ext else "stop_failed"
+                    self._send_json(code, {"ok": False, "error": err_key, "message": msg})
                 return
             if path == "/api/metrics/reset":
                 station.tracker.reset()
                 self._send_json(200, {"ok": True})
                 return
             if path == "/api/restart":
-                ok, msg = station.start_model(station.active_model_id, auto_download=False)
+                with station._lifecycle_lock:
+                    ok, msg = station.start_model(station.active_model_id, auto_download=False)
                 self._send_json(200 if ok else 400, {"ok": ok, "message": msg})
                 return
             if path == "/api/switch":
@@ -1099,9 +1222,18 @@ def make_http_server(station: Station, on_quit=None) -> ThreadingHTTPServer:
                 if not mid:
                     self._send_json(400, {"ok": False, "error": "Missing 'model'"})
                     return
+                try:
+                    auto_dl = _opt_bool(body, "auto_download", not unauth_remote)
+                except ValueError as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                    return
+                if unauth_remote and auto_dl:
+                    self._send_json(403, {"ok": False, "error": "forbidden", "message": "Remote downloads require an API key"})
+                    return
                 ok, msg = station.switch_model(
                     mid,
-                    auto_download=bool(body.get("auto_download", True)),
+                    auto_download=auto_dl,
+                    persist=not unauth_remote,
                     async_start=not station.config.mock,
                 )
                 self._send_json(200 if ok else 400, {"ok": ok, "message": msg, "model_id": station.active_model_id})
@@ -1126,10 +1258,16 @@ def make_http_server(station: Station, on_quit=None) -> ThreadingHTTPServer:
                 station.invalidate_catalog()
                 restarted = False
                 restart_msg = ""
-                if body.get("restart") and (
+                try:
+                    restart_flag = _opt_bool(body, "restart", False)
+                except ValueError as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                    return
+                if restart_flag and (
                     res["needs_restart"] or station.supervisor.state in ("stopped", "error")
                 ):
-                    ok, restart_msg = station.start_model(station.active_model_id, auto_download=True)
+                    with station._lifecycle_lock:
+                        ok, restart_msg = station.start_model(station.active_model_id, auto_download=True)
                     restarted = ok
                 elif not res["needs_restart"] and "agents" in res["changed"] and station.supervisor.state == "running":
                     plan = station.supervisor.plan or {}
@@ -1176,7 +1314,7 @@ def make_http_server(station: Station, on_quit=None) -> ThreadingHTTPServer:
                     s = str(p.resolve())
                     if s not in station.config.custom_models:
                         station.config.custom_models.append(s)
-                        save_settings({"custom_models": station.config.custom_models})
+                        save_settings({"custom_models": station.config.custom_models}, path=station.config.save_path())
                     lib = station.rescan_library()
                     self._send_json(200, {"ok": True, "kind": "file", "path": s, "models_count": len(lib.models)})
                     return
@@ -1184,7 +1322,7 @@ def make_http_server(station: Station, on_quit=None) -> ThreadingHTTPServer:
                     s = str(p.resolve())
                     if s not in station.config.scan_dirs:
                         station.config.scan_dirs.append(s)
-                        save_settings({"scan_dirs": station.config.scan_dirs})
+                        save_settings({"scan_dirs": station.config.scan_dirs}, path=station.config.save_path())
                     lib = station.rescan_library()
                     self._send_json(200, {"ok": True, "kind": "dir", "path": s, "models_count": len(lib.models)})
                     return
@@ -1209,7 +1347,11 @@ def make_http_server(station: Station, on_quit=None) -> ThreadingHTTPServer:
                 self._send_json(200 if res.get("ok") else 400, res)
                 return
             if path == "/api/quit":
-                keep = bool(body.get("keep_model", False))
+                try:
+                    keep = _opt_bool(body, "keep_model", False)
+                except ValueError as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                    return
                 self._send_json(200, {"ok": True})
                 if on_quit:
                     threading.Thread(target=lambda: on_quit(keep), daemon=True).start()
@@ -1218,8 +1360,13 @@ def make_http_server(station: Station, on_quit=None) -> ThreadingHTTPServer:
             self._send_json(404, {"error": f"Unknown endpoint: {path}"})
 
     class ReuseServer(ThreadingHTTPServer):
-        allow_reuse_address = True
+        allow_reuse_address = os.name != "nt"
         daemon_threads = True
+
+        def server_bind(self) -> None:
+            if os.name == "nt" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+                self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            super().server_bind()
 
     return ReuseServer((station.config.bind_host, station.config.station_port), Handler)
 
@@ -1405,6 +1552,14 @@ def main(argv: list[str] | None = None) -> int:
     if args.lan and not args.api_host:
         overrides["api_host"] = ANY_HOST
 
+    cli_only = bool(args.scan or args.check or args.list_models or args.dry_run or args.setup)
+    if not cli_only:
+        logging.basicConfig(
+            filename=str(data_dir() / "station.log"),
+            level=logging.INFO,
+            format="%(asctime)s %(levelname)s %(message)s",
+        )
+
     config = load_config(args.config, overrides=overrides)
 
     if args.model_file:
@@ -1453,12 +1608,6 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if res["ready"] else 1
 
     # Interactive server mode
-    logging.basicConfig(
-        filename=str(data_dir() / "station.log"),
-        level=logging.INFO,
-        format="%(asctime)s %(levelname)s %(message)s",
-    )
-
     url = f"http://{LOCAL_HOST}:{config.station_port}"
     # Single-instance check: if AI Station is already running on station_port, just open its dashboard.
     existing_ping = _http_get_json(f"{url}/api/ping", timeout=1.0)
@@ -1500,7 +1649,12 @@ def main(argv: list[str] | None = None) -> int:
         station.open_window(url)
 
     try:
+        last_tick = time.time()
         while not shutdown_ev.is_set():
+            now = time.time()
+            if now - last_tick > 15.0:
+                station.note_wake(45.0)
+            last_tick = now
             if config.open_window and config.close_action == "stop" and station.window_gone():
                 LOG.info("Dashboard window closed; stopping AI Station.")
                 break

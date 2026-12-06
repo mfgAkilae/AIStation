@@ -10,7 +10,7 @@ import urllib.error
 import urllib.request
 from unittest import mock
 
-from ai_station import app, settings as settings_mod
+from ai_station import app, config as config_mod, settings as settings_mod
 from ai_station.config import Config
 from tests.isolation import isolated_env
 
@@ -339,6 +339,193 @@ class AppIntegrationTests(unittest.TestCase):
             finally:
                 httpd.shutdown()
                 httpd.server_close()
+                station.shutdown()
+
+    def test_config_corrupt_recovery_atomic_save_and_explicit_path_persistence(self) -> None:
+        with isolated_env() as root:
+            # 1. Corrupt default ai-station.json recovers gracefully with backup instead of bricking startup
+            default_cfg = config_mod.settings_path()
+            default_cfg.parent.mkdir(parents=True, exist_ok=True)
+            default_cfg.write_text("{corrupt-json", encoding="utf-8")
+            with mock.patch.object(config_mod, "app_dir", return_value=root / "empty_app"):
+                loaded = config_mod.load_config()
+            self.assertEqual(loaded.slots, 1)
+            backups = list(default_cfg.parent.glob("ai-station.json.corrupt-*"))
+            self.assertEqual(len(backups), 1)
+
+            # Explicit --config still raises ValueError on bad JSON
+            bad_explicit = root / "bad.json"
+            bad_explicit.write_text("{bad", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                config_mod.load_config(str(bad_explicit))
+
+            # 2. Explicit --config writes back to the same file (no split-brain with settings_path)
+            custom_cfg = root / "portable" / "ai-station.json"
+            custom_cfg.parent.mkdir(parents=True, exist_ok=True)
+            custom_cfg.write_text(json.dumps({"slots": 2}), encoding="utf-8")
+            cfg = config_mod.load_config(str(custom_cfg))
+            settings_mod.apply_settings(cfg, {"slots": 4}, persist=True)
+            self.assertEqual(json.loads(custom_cfg.read_text(encoding="utf-8"))["slots"], 4)
+            self.assertFalse(default_cfg.exists())
+
+            # 3. Concurrent atomic save_settings writes never corrupt JSON
+            target = root / "concurrent.json"
+            errors: list[Exception] = []
+
+            def _writer(idx: int) -> None:
+                try:
+                    for j in range(10):
+                        config_mod.save_settings({f"k_{idx}": j}, path=target)
+                except Exception as exc:
+                    errors.append(exc)
+
+            threads = [threading.Thread(target=_writer, args=(i,)) for i in range(4)]
+            for th in threads:
+                th.start()
+            for th in threads:
+                th.join()
+            self.assertEqual(errors, [])
+            final = json.loads(target.read_text(encoding="utf-8"))
+            self.assertEqual({final[f"k_{i}"] for i in range(4)}, {9})
+
+    def test_external_stop_409_lifecycle_force_guard_and_strict_booleans(self) -> None:
+        with isolated_env():
+            cfg = Config(mock=True, station_port=0, api_port=8003, open_window=False, scan_dirs=[])
+            station = app.Station(cfg)
+            httpd = app.make_http_server(station)
+            port = httpd.server_address[1]
+            threading.Thread(target=httpd.serve_forever, daemon=True).start()
+            base = f"http://127.0.0.1:{port}"
+            try:
+                # Strict boolean coercion rejects string "false" (fail-closed)
+                for ep, body in (
+                    ("/api/lifecycle/unload", {"force": "false"}),
+                    ("/api/lifecycle/load", {"persist": "false"}),
+                    ("/api/switch", {"model": "qwen4-basalt", "auto_download": "false"}),
+                    ("/api/start", {"auto_download": "false"}),
+                    ("/api/quit", {"keep_model": "false"}),
+                ):
+                    code, _ = _req(f"{base}{ep}", body)
+                    self.assertEqual(code, 400, ep)
+
+                # Unmanaged external server: /api/stop AND lifecycle/load(force=True) both return 409
+                station.supervisor.state = "running"
+                station.supervisor.external = True
+                code, stop_raw = _req(f"{base}/api/stop", {})
+                self.assertEqual(code, 409)
+                self.assertEqual(json.loads(stop_raw)["error"], "external_server")
+                self.assertEqual(station.supervisor.state, "running")
+
+                code, load_raw = _req(f"{base}/api/lifecycle/load", {"model": "gemma4-31b-q4xl-32g", "force": True})
+                self.assertEqual(code, 409)
+                self.assertEqual(json.loads(load_raw)["error"], "external_server")
+            finally:
+                station.supervisor.external = False
+                httpd.shutdown()
+                httpd.server_close()
+                station.shutdown()
+
+    def test_unauth_lan_blocks_remote_downloads_persist_and_poll_keepalive(self) -> None:
+        with isolated_env():
+            cfg = Config(
+                mock=True, lan=True, api_host="0.0.0.0", api_key="",
+                station_port=0, api_port=8003, open_window=False, scan_dirs=[],
+            )
+            station = app.Station(cfg)
+            httpd = app.make_http_server(station)
+            port = httpd.server_address[1]
+            threading.Thread(target=httpd.serve_forever, daemon=True).start()
+            base = f"http://127.0.0.1:{port}"
+            try:
+                with mock.patch.object(app, "_is_loopback_ip", return_value=False):
+                    # Remote /api/state must not bump last_poll
+                    self.assertEqual(station.last_poll, 0.0)
+                    code, _ = _req(f"{base}/api/state")
+                    self.assertEqual(code, 200)
+                    self.assertEqual(station.last_poll, 0.0)
+
+                    # Unauth remote auto_download & persist are rejected with 403
+                    code, _ = _req(f"{base}/api/start", {"auto_download": True})
+                    self.assertEqual(code, 403)
+                    code, _ = _req(f"{base}/api/switch", {"model": "gemma4-31b-q4xl-32g", "auto_download": True})
+                    self.assertEqual(code, 403)
+                    code, _ = _req(f"{base}/api/lifecycle/load", {"model": "gemma4-31b-q4xl-32g", "persist": True})
+                    self.assertEqual(code, 403)
+
+                    # Default remote /api/switch does NOT persist or auto_download
+                    code, _ = _req(f"{base}/api/switch", {"model": "gemma4-31b-q4xl-32g"})
+                    self.assertEqual(code, 200)
+                    self.assertFalse(config_mod.settings_path().exists())
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+                station.shutdown()
+
+    def test_switch_lifecycle_race_guard_sleep_wake_and_planning_cards_no_ratchet(self) -> None:
+        with isolated_env():
+            cfg = Config(mock=True, station_port=0, api_port=8003, open_window=False, scan_dirs=[])
+            station = app.Station(cfg)
+            try:
+                # 1. Active async switch blocks non-forced unload with 409 and cancels cleanly on force=True
+                started = threading.Event()
+                release = threading.Event()
+                calls: list[str] = []
+
+                def fake_start(mid, **_kw):
+                    calls.append(mid)
+                    return True, "Started"
+
+                with station._lifecycle_lock:
+                    # Hold _lifecycle_lock while starting async switch so _worker blocks right before start_model
+                    with mock.patch.object(station, "start_model", side_effect=fake_start):
+                        ok, _ = station.switch_model("gemma4-31b-q4xl-32g", persist=False, async_start=True)
+                        self.assertTrue(ok)
+                        st = station.lifecycle_status()
+                        self.assertEqual(st["state"], "starting")
+                        self.assertEqual(st["loading"], ["gemma4-31b-q4xl-32g"])
+                        # Force-cancel generation while lock held, then release lock -> worker must abort!
+                        with station._switch_lock:
+                            station._switch_gen += 1
+                            station._switching_to = ""
+                time.sleep(0.1)
+                self.assertEqual(calls, [])
+
+                # While _switching_to is active, non-forced unload returns 409 model_loading (never already_unloaded)
+                with station._switch_lock:
+                    station._switching_to = "gemma4-31b-q4xl-32g"
+                code, payload = station.lifecycle_unload(force=False)
+                self.assertEqual(code, 409)
+                self.assertEqual(payload["error"], "model_loading")
+                code2, payload2 = station.lifecycle_unload(force=True)
+                self.assertEqual(code2, 200)
+                self.assertEqual(payload2["status"], "unloaded")
+
+                # 2. Sleep/Wake grace prevents premature shutdown after >150s OS sleep
+                station.window_opened_at = time.time() - 500.0
+                station.browser_tracked = False
+                station.last_poll = time.time() - 200.0
+                self.assertTrue(station.window_gone())
+                station.note_wake(45.0)
+                self.assertFalse(station.window_gone())
+
+                # 3. planning_cards() does NOT ratchet free_before once supervisor is stopped
+                card_key = next(
+                    f"{g['index']}|{g['name']}"
+                    for g in station.gpu_monitor.all_gpus
+                    if g.get("selected")
+                )
+                station.supervisor.free_before = {card_key: 31000.0}
+                station.gpu_monitor.latest["mem_free"] = 18000.0
+                for g in station.gpu_monitor.all_gpus:
+                    if g.get("selected"):
+                        g["mem_free"] = 18000.0
+                station.supervisor.state = "running"
+                card_running, _ = station.planning_cards()
+                self.assertEqual(card_running["mem_free"], 31000.0)
+                station.supervisor.state = "stopped"
+                card_stopped, _ = station.planning_cards()
+                self.assertEqual(card_stopped["mem_free"], 18000.0)
+            finally:
                 station.shutdown()
 
 

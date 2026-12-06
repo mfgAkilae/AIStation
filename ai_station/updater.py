@@ -205,11 +205,26 @@ if ($argsJson) {
   $parsed = $argsJson | ConvertFrom-Json
   if ($parsed -is [System.Array]) { $argList = @($parsed) } elseif ($parsed) { $argList = @([string]$parsed) }
 }
-try { Wait-Process -Id $oldPid -Timeout 25 -ErrorAction SilentlyContinue } catch {}
+function Quote-WinArg([string]$s) {
+  if ($null -eq $s -or $s.Length -eq 0) { return '""' }
+  if ($s -notmatch '[\s"]') { return $s }
+  $escaped = $s -replace '(\\*)"', '$1$1\"'
+  $escaped = $escaped -replace '(\\+)$', '$1$1'
+  return '"' + $escaped + '"'
+}
+$deadline = (Get-Date).AddSeconds(60)
+while ((Get-Date) -lt $deadline) {
+  if (-not (Get-Process -Id $oldPid -ErrorAction SilentlyContinue)) { break }
+  Start-Sleep -Milliseconds 250
+}
 Start-Sleep -Milliseconds 400
 $target = $newExe
 if ($portable) {
-  for ($i = 0; $i -lt 25; $i++) {
+  $backup = $portable + '.bak'
+  if (Test-Path -LiteralPath $portable) {
+    Copy-Item -LiteralPath $portable -Destination $backup -Force -ErrorAction SilentlyContinue
+  }
+  for ($i = 0; $i -lt 30; $i++) {
     try {
       Move-Item -LiteralPath $newExe -Destination $portable -Force
       $target = $portable
@@ -220,7 +235,8 @@ if ($portable) {
   }
 }
 if ($argList.Count -gt 0) {
-  Start-Process -FilePath $target -ArgumentList $argList
+  $joined = ($argList | ForEach-Object { Quote-WinArg ([string]$_) }) -join ' '
+  Start-Process -FilePath $target -ArgumentList $joined
 } else {
   Start-Process -FilePath $target
 }

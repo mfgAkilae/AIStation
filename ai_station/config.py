@@ -4,16 +4,23 @@ from __future__ import annotations
 
 import ipaddress
 import json
+import logging
 import os
 import re
 import shutil
 import string
 import sys
+import tempfile
+import threading
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import installer
 from .gguf_meta import LocalLibrary, scan_local_library
+
+LOG = logging.getLogger("ai-station")
+_SETTINGS_LOCK = threading.Lock()
 
 APP_TITLE = "AI Station"
 CONFIG_NAME = "ai-station.json"
@@ -435,6 +442,9 @@ class Config:
     def resolved_engine_dir(self) -> Path:
         return self.resolved_work_dir() / "engine"
 
+    def save_path(self) -> Path:
+        return Path(self.config_path) if self.config_path else settings_path()
+
     def all_scan_dirs(self) -> list[Path]:
         dirs: list[Path] = []
         seen: set[str] = set()
@@ -634,17 +644,52 @@ def settings_path() -> Path:
     return config_dir() / CONFIG_NAME
 
 
+def _backup_corrupt_config(path: Path) -> Path | None:
+    try:
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        backup = path.with_name(f"{path.name}.corrupt-{stamp}")
+        idx = 1
+        while backup.exists():
+            backup = path.with_name(f"{path.name}.corrupt-{stamp}-{idx}")
+            idx += 1
+        os.replace(path, backup)
+        return backup
+    except OSError:
+        return None
+
+
+def _atomic_write_json(path: Path, payload: dict) -> None:
+    rendered = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(rendered)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, path)
+    finally:
+        Path(tmp).unlink(missing_ok=True)
+
+
 def save_settings(values: dict, path: Path | None = None) -> Path:
     path = path or settings_path()
-    current: dict = {}
-    if path.is_file():
-        with path.open("r", encoding="utf-8-sig") as handle:
-            loaded = json.load(handle)
-        if isinstance(loaded, dict):
-            current = loaded
-    current.update(values)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(current, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    with _SETTINGS_LOCK:
+        current: dict = {}
+        if path.is_file():
+            try:
+                with path.open("r", encoding="utf-8-sig") as handle:
+                    loaded = json.load(handle)
+                if isinstance(loaded, dict):
+                    current = loaded
+                else:
+                    backup = _backup_corrupt_config(path)
+                    LOG.warning("Config %s was not a JSON object; backed up to %s", path, backup)
+            except ValueError as exc:
+                backup = _backup_corrupt_config(path)
+                LOG.warning("Config %s was corrupted (%s); backed up to %s", path, exc, backup)
+        current.update(values)
+        _atomic_write_json(path, current)
     return path
 
 
@@ -655,12 +700,19 @@ def load_config(explicit_path: str | None = None, overrides: dict | None = None)
         path = settings_path()
     file_values: dict = {}
     if path.is_file():
-        with path.open("r", encoding="utf-8-sig") as handle:
-            loaded = json.load(handle)
-        if not isinstance(loaded, dict):
-            raise ValueError(f"{path}: configuration must be a JSON object")
-        file_values = loaded
-        config.config_path = str(path)
+        try:
+            with path.open("r", encoding="utf-8-sig") as handle:
+                loaded = json.load(handle)
+            if not isinstance(loaded, dict):
+                raise ValueError(f"{path}: configuration must be a JSON object")
+            file_values = loaded
+            config.config_path = str(path)
+        except ValueError as exc:
+            if explicit_path:
+                raise
+            backup = _backup_corrupt_config(path)
+            LOG.warning("Ignoring corrupted config %s (%s); backed up to %s", path, exc, backup)
+            config.config_path = str(path)
     elif explicit_path:
         raise FileNotFoundError(explicit_path)
     for key, kind in _FILE_KEYS.items():

@@ -180,6 +180,12 @@ class MockSupervisor:
     def adopt_external(self) -> bool:
         return False
 
+    def poll_adopted(self) -> None:
+        return None
+
+    def prepare_keep_on_exit(self) -> None:
+        return None
+
     def start(
         self, model_id: str, backend: str, card: dict | None, *,
         all_gpus=None, host_ram_gib: float = 128.0, avail_ram_gib: float = 96.0, library=None,
@@ -211,11 +217,15 @@ class MockSupervisor:
         self.gpu_monitor.set_sim_load(True, float(plan.get("needed_gib") or 18.0))
         return True, "Started (mock)"
 
-    def stop(self) -> None:
+    def stop(self) -> tuple[bool, str]:
         with self._lock:
+            if self.external and self.state in ("running", "sleeping"):
+                return False, "AI Station adopted an external server and cannot stop it"
             self.state = "stopped"
+            self.free_before = {}
             self.log.append("[mock] Server stopped")
         self.gpu_monitor.set_sim_load(False, 0.0)
+        return True, "Stopped"
 
     def _sim_loop(self) -> None:
         rng = random.Random(42)
@@ -385,7 +395,7 @@ class MockSupervisor:
                 "plan_text": vram.describe_plan(self.plan) if self.plan else "",
                 "error": self.error,
                 "hint": self.hint,
-                "external": False,
+                "external": self.external,
                 "uptime": uptime,
                 "agents": [],
                 "log": list(self.log),

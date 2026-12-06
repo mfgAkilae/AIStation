@@ -3,18 +3,25 @@
 from __future__ import annotations
 
 import json
+import os
+import subprocess
+import sys
 import tempfile
 import threading
+import time
 import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from unittest import mock
 
+from ai_station import supervisor as sup_mod
 from ai_station.config import Config
 from ai_station.engines import basalt as basalt_engine
 from ai_station.engines import llamacpp as llamacpp_engine
 from ai_station.engines import q27 as q27_engine
 from ai_station.engines import qwen4 as qwen4_engine
 from ai_station.supervisor import Supervisor, probe_api
+from tests.isolation import isolated_env
 
 
 class EngineCommandTests(unittest.TestCase):
@@ -154,6 +161,172 @@ class EngineCommandTests(unittest.TestCase):
         finally:
             srv.shutdown()
             srv.server_close()
+
+    def test_supervisor_stop_refuses_unmanaged_external_and_recovers_owned_pid(self) -> None:
+        with isolated_env():
+            cfg = Config(api_host="127.0.0.1", api_port=18991)
+            sup = Supervisor(cfg)
+
+            # Unmanaged external server: stop() must refuse honestly and NOT lie state="stopped"
+            sup.state = "running"
+            sup.external = True
+            ok, msg = sup.stop()
+            self.assertFalse(ok)
+            self.assertIn("external", msg.lower())
+            self.assertEqual(sup.state, "running")
+            self.assertTrue(sup.external)
+
+            # Station-owned engine surviving via engine-{port}.json: adopt_external recovers PID & stop kills it
+            sup2 = Supervisor(cfg)
+            dummy = subprocess.Popen(
+                [sys.executable, "-c", "import time; time.sleep(30)"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            try:
+                sup_mod._write_engine_state(cfg, {
+                    "pid": dummy.pid,
+                    "port": cfg.api_port,
+                    "model_id": "qwen4-basalt",
+                    "api_model_id": "qwen4-35b-a3b-basalt",
+                    "engine": "basalt",
+                    "engine_label": "Basalt 0.6.2",
+                    "family": "qwen4",
+                    "started_at": time.time(),
+                })
+                with mock.patch.object(sup_mod, "probe_api", return_value={"ok": True, "models": ["qwen4-35b-a3b-basalt"]}):
+                    self.assertTrue(sup2.adopt_external())
+                self.assertEqual(sup2.state, "running")
+                self.assertFalse(sup2.external)
+                self.assertEqual(sup2._adopted_pid, dummy.pid)
+                self.assertEqual(sup2.model_id, "qwen4-basalt")
+
+                ok2, _ = sup2.stop()
+                self.assertTrue(ok2)
+                self.assertEqual(sup2.state, "stopped")
+                self.assertIsNone(sup2._adopted_pid)
+                self.assertFalse(sup_mod._pid_alive(dummy.pid))
+                self.assertFalse(sup_mod._engine_state_path(cfg).exists())
+            finally:
+                if dummy.poll() is None:
+                    dummy.kill()
+                    dummy.wait(timeout=5)
+
+    def test_supervisor_stop_reports_error_when_terminate_fails_and_clears_free_before(self) -> None:
+        with isolated_env():
+            cfg = Config(api_host="127.0.0.1", api_port=18992)
+            sup = Supervisor(cfg)
+
+            class _FakeProc:
+                pid = 999999
+
+                def poll(self):
+                    return None
+
+            sup._proc = _FakeProc()  # type: ignore[assignment]
+            sup.state = "running"
+            sup.free_before = {"0|RTX 5090": 30000.0}
+            with mock.patch.object(sup_mod, "_terminate_process_tree", return_value=False):
+                ok, err = sup.stop()
+            self.assertFalse(ok)
+            self.assertEqual(sup.state, "error")
+            self.assertIn("still running", err.lower())
+            self.assertIsNotNone(sup._proc)
+
+            with mock.patch.object(sup_mod, "_terminate_process_tree", return_value=True):
+                ok2, _ = sup.stop()
+            self.assertTrue(ok2)
+            self.assertEqual(sup.state, "stopped")
+            self.assertEqual(sup.free_before, {})
+
+    def test_supervisor_refuses_start_when_port_occupied_and_cleans_child_on_exception(self) -> None:
+        with isolated_env():
+            cfg = Config(api_host="127.0.0.1", api_port=18993)
+            sup = Supervisor(cfg)
+            card = {"index": 0, "name": "NVIDIA GeForce RTX 5090", "vendor": "nvidia", "mem_total": 32607.0, "mem_free": 30000.0}
+
+            # Occupied port prevents spawning a doomed child
+            with mock.patch.object(sup_mod, "probe_api", return_value={"ok": True, "models": ["existing"]}):
+                ok, msg = sup.start("qwen4-basalt", "cuda", card)
+            self.assertFalse(ok)
+            self.assertIn("occupied", msg.lower())
+            self.assertEqual(sup.state, "error")
+
+            # Exception after Popen must terminate child and clear _proc / free_before
+            sup2 = Supervisor(cfg)
+            spawned_pids: list[int] = []
+            orig_popen = subprocess.Popen
+
+            def _tracking_popen(cmd, **kw):
+                p = orig_popen(cmd, **kw)
+                if cmd and cmd[0] == sys.executable:
+                    spawned_pids.append(p.pid)
+                return p
+
+            fake_launch = {
+                "ok": True,
+                "model_id": "qwen4-basalt",
+                "api_model_id": "qwen4-35b-a3b-basalt",
+                "engine": "basalt",
+                "engine_label": "Basalt 0.6.2",
+                "family": "qwen4",
+                "plan": {"ok": True, "context": 1048576, "kv_label": "NVFP4", "needed_gib": 26.5},
+                "assets": {},
+                "cmd": [sys.executable, "-c", "import time; time.sleep(30)"],
+                "env": dict(os.environ),
+            }
+            calls = {"n": 0}
+
+            def _probe_side_effect(*_a, **_kw):
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    return None  # pre-spawn port check passes
+                raise RuntimeError("injected worker crash")
+
+            with (
+                mock.patch.object(sup_mod, "build_launch_spec", return_value=fake_launch),
+                mock.patch.object(sup_mod, "probe_api", side_effect=_probe_side_effect),
+                mock.patch.object(sup_mod.subprocess, "Popen", side_effect=_tracking_popen),
+            ):
+                ok2, _ = sup2.start("qwen4-basalt", "cuda", card)
+                self.assertTrue(ok2)
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline and sup2.state == "starting":
+                    time.sleep(0.05)
+
+            self.assertEqual(sup2.state, "error")
+            self.assertIn("injected worker crash", sup2.error)
+            self.assertIsNone(sup2._proc)
+            self.assertEqual(sup2.free_before, {})
+            self.assertEqual(len(spawned_pids), 1)
+            self.assertFalse(sup_mod._pid_alive(spawned_pids[0]))
+
+    def test_windows_job_object_kills_on_close_and_releases_for_keep(self) -> None:
+        if os.name != "nt":
+            self.skipTest("Windows-only Job Object behavior")
+        job1 = sup_mod._WinJobObject()
+        p1 = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+        try:
+            self.assertTrue(job1.assign(p1))
+            job1.close()
+            p1.wait(timeout=5)
+            self.assertIsNotNone(p1.poll())
+        finally:
+            if p1.poll() is None:
+                p1.kill()
+                p1.wait(timeout=5)
+
+        job2 = sup_mod._WinJobObject()
+        p2 = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(0.5)"])
+        try:
+            self.assertTrue(job2.assign(p2))
+            job2.release_for_keep()
+            time.sleep(0.1)
+            self.assertIsNone(p2.poll())
+            p2.wait(timeout=5)
+        finally:
+            if p2.poll() is None:
+                p2.kill()
+                p2.wait(timeout=5)
 
 
 if __name__ == "__main__":

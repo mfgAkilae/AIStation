@@ -833,6 +833,33 @@ basalt_decode_gaps_over_bar_total 0
             self.assertFalse(res2[0]["ok"])
             self.assertEqual(oc_file.read_text(encoding="utf-8"), secret_doc)
 
+    def test_basalt_dedup_and_peaks_reset_after_engine_restart(self) -> None:
+        tr = metrics.Tracker()
+        jm1 = {
+            "totals": {"requests": 5, "written": 2000, "prompt": 5000, "reused": 1000},
+            "best": {"decode": {"tok_s": 210.0}, "prefill": {"tok_s": 4000.0}},
+            "requests": [
+                {"id": "req_001", "time": 1700000001.0, "slot": 0, "prompt_tokens": 1000, "reused": 0, "output_tokens": 400, "decode_tok_s": 180.0},
+            ],
+        }
+        tr.ingest_basalt("basalt_generation_tokens_total 2000\n", json_metrics=jm1, now=1000.0)
+        self.assertEqual(len(tr.snapshot()["requests"]), 1)
+        self.assertEqual(tr.snapshot()["totals"]["peak_gen_tps"], 210.0)
+
+        # Simulate external Basalt restart: counters reset and request ID "req_001" is reused
+        jm2 = {
+            "totals": {"requests": 1, "written": 150, "prompt": 600, "reused": 0},
+            "best": {"decode": {"tok_s": 145.0}, "prefill": {"tok_s": 2500.0}},
+            "requests": [
+                {"id": "req_001", "time": 1700000500.0, "slot": 0, "prompt_tokens": 600, "reused": 0, "output_tokens": 150, "decode_tok_s": 145.0},
+            ],
+        }
+        tr.ingest_basalt("basalt_generation_tokens_total 150\n", json_metrics=jm2, now=1010.0)
+        snap = tr.snapshot()
+        self.assertEqual(len(snap["requests"]), 2)
+        self.assertEqual(snap["requests"][0]["gen_tokens"], 150)
+        self.assertEqual(snap["totals"]["peak_gen_tps"], 180.0)  # re-baselined from 210.0 -> max of remaining reqs/best
+
 
 if __name__ == "__main__":
     unittest.main()

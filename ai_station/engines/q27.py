@@ -18,6 +18,7 @@ from typing import Callable
 
 from .. import __version__, installer
 from ..config import discover_sibling_assets, resource_path
+from .runtime_download import replace_dir_with_retry
 
 Q27_VERSION = "0.8.1"
 ENGINE_LABEL = f"q27 {Q27_VERSION}"
@@ -291,9 +292,7 @@ def _extract_windows_q27(archive: Path, dest: Path, cancelled=None) -> None:
             with zf.open(info, "r") as src, target.open("wb") as out:
                 shutil.copyfileobj(src, out)
     (staging / ".engine_version").write_text(f"q27-{Q27_VERSION}\n", encoding="utf-8")
-    if dest.exists():
-        shutil.rmtree(dest, ignore_errors=True)
-    staging.rename(dest)
+    replace_dir_with_retry(staging, dest)
 
 
 def install_runtime(prefix: Path, progress, cancelled, log) -> Path:
