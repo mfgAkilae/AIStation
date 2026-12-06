@@ -128,6 +128,7 @@ ConvertTo-Json -Compress -InputObject @($out)
 _NV_FIELDS = (
     "index", "name", "utilization.gpu", "memory.used", "memory.total",
     "memory.free", "power.draw", "power.limit", "temperature.gpu", "fan.speed",
+    "clocks.gr", "clocks.mem", "pcie.link.gen.current", "pcie.link.width.current",
 )
 
 
@@ -333,12 +334,12 @@ def _number(text) -> float | None:
 
 def parse_nvidia_line(line: str) -> dict | None:
     parts = [part.strip() for part in line.split(",")]
-    if len(parts) != len(_NV_FIELDS):
+    if len(parts) < 10:
         return None
     index = _number(parts[0])
     if index is None:
         return None
-    return {
+    row: dict = {
         "index": int(index),
         "name": parts[1],
         "vendor": "nvidia",
@@ -352,6 +353,21 @@ def parse_nvidia_line(line: str) -> dict | None:
         "fan": _number(parts[9]),
         "source": "nvidia-smi",
     }
+    if len(parts) >= 12:
+        sm = _number(parts[10])
+        mc = _number(parts[11])
+        if sm is not None:
+            row["sm_clock"] = int(round(sm))
+        if mc is not None:
+            row["mem_clock"] = int(round(mc))
+    if len(parts) >= 14:
+        pg = _number(parts[12])
+        pw = _number(parts[13])
+        if pg is not None:
+            row["pcie_gen"] = int(round(pg))
+        if pw is not None:
+            row["pcie_width"] = int(round(pw))
+    return row
 
 
 def _query_nvidia(timeout: float = 5.0) -> list[dict]:

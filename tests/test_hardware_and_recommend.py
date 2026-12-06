@@ -76,6 +76,14 @@ class HardwareRecommendTests(unittest.TestCase):
         nv = hardware.parse_nvidia_line("0, NVIDIA GeForce RTX 5090, 12, 2400, 32607, 30207, 45.2, 575.0, 42, 30")
         self.assertIsNotNone(nv)
         self.assertEqual(nv["mem_total"], 32607.0)
+        nv14 = hardware.parse_nvidia_line(
+            "0, NVIDIA GeForce RTX 5090, 64, 29400, 32607, 3207, 385.5, 575.0, 68, 52, 2610, 14001, 5, 16"
+        )
+        self.assertIsNotNone(nv14)
+        self.assertEqual(nv14["sm_clock"], 2610)
+        self.assertEqual(nv14["mem_clock"], 14001)
+        self.assertEqual(nv14["pcie_gen"], 5)
+        self.assertEqual(nv14["pcie_width"], 16)
         win = hardware.parse_windows_payload({
             "adapters": [{"index": 0, "name": "AMD Radeon RX 6800 XT", "mem_total": 16368, "driver": "24.1"}],
             "counters": [{"luid": "luid_0x0_0x1", "mem_used": 1200, "mem_shared": 100, "util": 9.5}],

@@ -76,6 +76,362 @@ class MetricsAndClientsTests(unittest.TestCase):
         )
         self.assertEqual(tr.snapshot()["totals"]["gen_tokens"], 300)
 
+    def test_basalt_full_json_prometheus_slots_and_zero_spikes(self) -> None:
+        tr = metrics.Tracker()
+        prom_1 = """
+basalt_requests_running 1
+basalt_requests_waiting 0
+basalt_requests_total{finish="stop"} 35
+basalt_requests_total{finish="length"} 1
+basalt_prompt_tokens_total 120000
+basalt_prefix_cache_queries_total 120000
+basalt_prefix_cache_hit_tokens_total 96000
+basalt_generation_tokens_total 4000
+basalt_prompt_seconds_total 6.0
+basalt_decode_seconds_total 25.0
+basalt_decode_tokens_per_second 162.4
+basalt_prefill_tokens_per_second 0
+basalt_draft_tokens_total 2000
+basalt_draft_tokens_accepted_total 1480
+basalt_time_to_first_token_seconds_bucket{le="0.5"} 10
+basalt_time_to_first_token_seconds_bucket{le="1.0"} 26
+basalt_time_to_first_token_seconds_bucket{le="2.0"} 34
+basalt_time_to_first_token_seconds_bucket{le="5.0"} 36
+basalt_time_to_first_token_seconds_bucket{le="+Inf"} 36
+basalt_time_to_first_token_seconds_sum 36.0
+basalt_time_to_first_token_seconds_count 36
+basalt_request_duration_seconds_bucket{le="5.0"} 18
+basalt_request_duration_seconds_bucket{le="15.0"} 32
+basalt_request_duration_seconds_bucket{le="30.0"} 36
+basalt_request_duration_seconds_bucket{le="+Inf"} 36
+basalt_request_duration_seconds_sum 324.0
+basalt_request_duration_seconds_count 36
+basalt_time_per_output_token_seconds_sum 24.8
+basalt_time_per_output_token_seconds_count 4000
+basalt_engine_decode_busy_seconds_total 24.5
+basalt_decode_gap_last_ms{slot="0"} 12.4
+basalt_decode_gaps_over_bar_total 0
+"""
+        jmetrics_1 = {
+            "engine": {
+                "version": "0.6.2",
+                "kv": "nvfp4",
+                "mtp_max": 3,
+                "batch_slots": 2,
+                "max_ctx": 1_048_576,
+                "expert_slots": 1440,
+                "expert_total": 2048,
+                "expert_cache_mib": 14336,
+                "ram_experts_mib": 22528,
+                "pool_workers": 12,
+                "vram_free_mib": 3200,
+                "preemptions": 0,
+            },
+            "live": {"state": "generating", "phase": "thinking", "tok_s": 162.4, "prefill_tok_s_mean": 4000.0},
+            "best": {"decode": {"tok_s": 171.8}, "prefill": {"tok_s": 4420.0}},
+            "totals": {"prompt_ms": 6000, "decode_ms": 25000},
+            "hardware": {
+                "gpus": [
+                    {
+                        "sm_clock": 2610,
+                        "mem_clock": 14001,
+                        "power": 390.0,
+                        "power_limit": 575.0,
+                        "pcie_gen": 5,
+                        "pcie_width": 16,
+                        "pcie_rx_mb": 420.5,
+                        "pcie_tx_mb": 88.2,
+                        "mem_used": 29400 * 1024 * 1024,
+                        "mem_total": 32607 * 1024 * 1024,
+                        "vram_parts": {
+                            "experts": 14 * 1024 ** 3,
+                            "kv": 8 * 1024 ** 3,
+                            "other": 7 * 1024 ** 3,
+                        },
+                    }
+                ],
+                "cpu": 24.0,
+                "ram_used": int(38.4 * 1024 ** 3),
+                "ram_total": 128 * 1024 ** 3,
+                "disk_read_mb": 12.5,
+            },
+            "requests": [
+                {
+                    "id": "req_036",
+                    "time": 1700000100.0,
+                    "slot": 0,
+                    "prompt_tokens": 10000,
+                    "reused": 8000,
+                    "output_tokens": 320,
+                    "prompt_ms": 500.0,
+                    "ttft_s": 0.62,
+                    "decode_tok_s": 164.0,
+                    "duration_s": 2.57,
+                    "drafts_offered": 120,
+                    "drafts_accepted": 90,
+                    "draft_len": 2.75,
+                    "finish": "stop",
+                },
+                {
+                    "id": "req_035",
+                    "time": 1700000050.0,
+                    "slot": 1,
+                    "prompt_tokens": 4000,
+                    "reused": 0,
+                    "output_tokens": 180,
+                    "prompt_ms": 1000.0,
+                    "ttft_s": 1.15,
+                    "decode_tok_s": 155.2,
+                    "duration_s": 2.31,
+                    "drafts_offered": 80,
+                    "drafts_accepted": 56,
+                    "draft_len": 2.40,
+                    "finish": "stop",
+                },
+            ],
+        }
+        slots_1 = [
+            {
+                "id": 0,
+                "state": "decode",
+                "n_ctx": 524288,
+                "ctx_used": 18500,
+                "prompt_tokens": 18000,
+                "reused": 14000,
+                "generated": 500,
+                "max_tokens": 8192,
+                "tok_s": 162.4,
+                "ttft_s": 0.72,
+                "draft_len": 2.74,
+                "drafts_offered": 200,
+                "drafts_accepted": 152,
+                "accept_pos": [0.89, 0.74, 0.56],
+            },
+            {
+                "id": 1,
+                "state": "idle",
+                "n_ctx": 524288,
+                "ctx_used": 64000,
+                "reused": 64000,
+            },
+        ]
+        tr.ingest_basalt(prom_1, slots_1, None, json_metrics=jmetrics_1, now=1000.0)
+
+        # Simulate a HUGE completion counter flush (+15000 tokens in 0.5s!) while server goes idle:
+        # live gen_tps and peak_gen_tps must NOT spike to 30,000 tok/s!
+        prom_2 = prom_1.replace("basalt_requests_running 1", "basalt_requests_running 0").replace(
+            "basalt_generation_tokens_total 4000", "basalt_generation_tokens_total 19000"
+        ).replace("basalt_decode_tokens_per_second 162.4", "basalt_decode_tokens_per_second 0")
+        jmetrics_2 = dict(jmetrics_1, live={"state": "idle", "phase": "", "tok_s": 0.0, "prefill_tok_s_mean": 4000.0})
+        slots_2 = [
+            {"id": 0, "state": "idle", "n_ctx": 524288, "ctx_used": 20000, "reused": 20000},
+            {"id": 1, "state": "idle", "n_ctx": 524288, "ctx_used": 64000, "reused": 64000},
+        ]
+        tr.ingest_basalt(prom_2, slots_2, None, json_metrics=jmetrics_2, now=1000.5)
+        snap = tr.snapshot()
+
+        self.assertEqual(snap["engine"], "Basalt")
+        self.assertEqual(snap["live"]["activity"], "idle")
+        self.assertEqual(snap["live"]["gen_tps"], 0.0)
+        # Zero spike! Peak stays at real Basalt best (171.8), NOT 30,000!
+        self.assertEqual(snap["totals"]["peak_gen_tps"], 171.8)
+        self.assertEqual(snap["totals"]["accept_pct"], 74.0)
+        self.assertEqual(snap["totals"]["prefix_hit_rate_pct"], 80.0)
+        self.assertEqual(snap["totals"]["cache_saved_s"], 24.0)
+        self.assertEqual(snap["totals"]["ttft_avg_s"], 1.0)
+        self.assertEqual(snap["totals"]["ttft_p50_s"], 0.75)
+        self.assertAlmostEqual(snap["totals"]["ttft_p95_s"], 2.3, places=1)
+        self.assertEqual(snap["totals"]["e2e_p50_s"], 5.0)
+        self.assertEqual(snap["totals"]["tpot_avg_ms"], 6.2)
+        self.assertEqual(snap["totals"]["requests"], 36)
+        self.assertEqual(snap["totals"]["finish_reasons"], {"stop": 35, "length": 1})
+        self.assertEqual(snap["per_pos"], [89.0, 74.0, 56.0])
+        # Requests deduplicated across polls and ordered newest-first
+        self.assertEqual([r["id"] for r in snap["requests"]], ["req_036", "req_035"])
+        self.assertEqual(snap["requests"][0]["cache_hit_pct"], 80.0)
+        # KV warm residency preserved when idle
+        self.assertEqual(snap["kv_pool"]["active_tokens"], 0)
+        self.assertEqual(snap["kv_pool"]["cache_tokens"], 84000)
+        # Engine info & Hardware extended telemetry
+        self.assertEqual(snap["engine_info"]["expert_slots"], 1440)
+        self.assertEqual(snap["engine_info"]["kv_dtype"], "NVFP4")
+        self.assertEqual(snap["hardware_ext"]["gpu"]["sm_clock"], 2610)
+        self.assertEqual(snap["hardware_ext"]["gpu"]["vram_parts"]["experts_gib"], 14.0)
+        self.assertEqual(snap["hardware_ext"]["host"]["cpu_pct"], 24.0)
+
+    def test_llamacpp_real_spec_decode_slots_sliding_window_and_log_dedup(self) -> None:
+        tr = metrics.Tracker()
+        base_prom = (
+            "llamacpp:prompt_tokens_total 0\n"
+            "llamacpp:prompt_tokens_cached_total 0\n"
+            "llamacpp:prompt_seconds_total 0\n"
+            "llamacpp:tokens_predicted_total 0\n"
+            "llamacpp:tokens_predicted_seconds_total 0\n"
+            "llamacpp:spec_decode_num_drafts_total 0\n"
+            "llamacpp:spec_decode_num_draft_tokens_total 0\n"
+            "llamacpp:spec_decode_num_accepted_tokens_total 0\n"
+            "llamacpp:requests_processing 1\n"
+            "llamacpp:requests_deferred 0\n"
+            "llamacpp:n_tokens_max 131072\n"
+        )
+        # Tick 1: Prefill in progress on slot 0, warm cache on slot 1
+        tr.ingest_llamacpp(
+            base_prom,
+            [
+                {"id": 0, "id_task": 7, "is_processing": True, "n_ctx": 65536, "n_prompt_tokens": 2000, "n_prompt_tokens_processed": 1000, "n_prompt_tokens_cache": 4000, "next_token": [{"n_decoded": 0}]},
+                {"id": 1, "is_processing": False, "n_ctx": 65536, "n_past": 12000},
+            ],
+            now=2000.0,
+        )
+        # Tick 2: Decode starts (n_decoded = 50)
+        tr.ingest_llamacpp(
+            base_prom,
+            [
+                {"id": 0, "id_task": 7, "is_processing": True, "n_ctx": 65536, "n_prompt_tokens": 2000, "n_prompt_tokens_processed": 2000, "n_prompt_tokens_cache": 4000, "next_token": [{"n_decoded": 50}]},
+                {"id": 1, "is_processing": False, "n_ctx": 65536, "n_past": 12000},
+            ],
+            now=2001.0,
+        )
+        # Tick 3: 1s later, n_decoded = 150 -> exact 100.0 tok/s live!
+        tr.ingest_llamacpp(
+            base_prom,
+            [
+                {"id": 0, "id_task": 7, "is_processing": True, "n_ctx": 65536, "n_prompt_tokens": 2000, "n_prompt_tokens_processed": 2000, "n_prompt_tokens_cache": 4000, "next_token": [{"n_decoded": 150}]},
+                {"id": 1, "is_processing": False, "n_ctx": 65536, "n_past": 12000},
+            ],
+            now=2002.0,
+        )
+        live_snap = tr.snapshot()
+        self.assertEqual(live_snap["live"]["activity"], "decode")
+        self.assertEqual(live_snap["live"]["gen_tps"], 100.0)
+        self.assertEqual(live_snap["kv_pool"]["active_tokens"], 6000)
+        self.assertEqual(live_snap["kv_pool"]["cache_tokens"], 12000)
+
+        # Tick 4: Request completes and dumps all 500 predicted tokens at once (0.5s tick -> old code spiked to 1000 tok/s!)
+        done_prom = (
+            "llamacpp:prompt_tokens_total 2000\n"
+            "llamacpp:prompt_tokens_cached_total 4000\n"
+            "llamacpp:prompt_seconds_total 1.0\n"
+            "llamacpp:tokens_predicted_total 500\n"
+            "llamacpp:tokens_predicted_seconds_total 5.0\n"
+            "llamacpp:spec_decode_num_drafts_total 200\n"
+            "llamacpp:spec_decode_num_draft_tokens_total 600\n"
+            "llamacpp:spec_decode_num_accepted_tokens_total 300\n"
+            'llamacpp:spec_decode_num_accepted_tokens_per_pos_total{position="0"} 170\n'
+            'llamacpp:spec_decode_num_accepted_tokens_per_pos_total{position="1"} 90\n'
+            'llamacpp:spec_decode_num_accepted_tokens_per_pos_total{position="2"} 40\n'
+            'llamacpp:spec_decode_num_accepted_tokens_per_pos_total{position="3"} 0\n'
+            "llamacpp:requests_processing 0\n"
+            "llamacpp:requests_deferred 0\n"
+            "llamacpp:n_tokens_max 131072\n"
+        )
+        tr.ingest_llamacpp(
+            done_prom,
+            [
+                {"id": 0, "is_processing": False, "n_ctx": 65536, "n_past": 6500},
+                {"id": 1, "is_processing": False, "n_ctx": 65536, "n_past": 12000},
+            ],
+            now=2002.5,
+        )
+        # Engine log line arrives right after -> should enrich/not duplicate!
+        tr.ingest_log_line("prompt eval time = 1000.00 ms / 2000 tokens ( 2000.00 tokens per second)", now=2002.6)
+        tr.ingest_log_line("eval time = 5000.00 ms / 500 tokens ( 100.00 tokens per second)", now=2002.6)
+
+        snap = tr.snapshot()
+        self.assertEqual(snap["live"]["gen_tps"], 0.0)
+        self.assertEqual(snap["totals"]["peak_gen_tps"], 100.0)
+        self.assertEqual(snap["totals"]["avg_gen_tps"], 100.0)
+        self.assertEqual(snap["totals"]["avg_prompt_tps"], 2000.0)
+        self.assertEqual(snap["totals"]["accept_pct"], 50.0)
+        self.assertEqual(snap["totals"]["mean_accept"], 2.5)
+        self.assertEqual(snap["totals"]["prefix_hit_rate_pct"], 66.7)
+        self.assertEqual(snap["totals"]["cache_saved_s"], 2.0)
+        self.assertEqual(snap["per_pos"], [85.0, 45.0, 20.0])  # trailing 0% trimmed
+        self.assertEqual(len(snap["requests"]), 1)
+        self.assertEqual(snap["requests"][0]["gen_tokens"], 500)
+        self.assertEqual(snap["requests"][0]["cached_tokens"], 4000)
+
+    def test_q27_colon_prometheus_and_ui_state_and_hardware_tick(self) -> None:
+        tr = metrics.Tracker()
+        prom_q27_1 = (
+            "q27:num_requests_running 1\n"
+            "q27:num_requests_waiting 0\n"
+            "q27:prompt_tokens_total 8000\n"
+            "q27:cached_tokens_total 6000\n"
+            "q27:generation_tokens_total 420\n"
+            "q27:spec_verify_calls_total 100\n"
+            "q27_spec_draft_tokens_total 300\n"
+            "q27_spec_accepted_tokens_total 210\n"
+            "q27:preemptions_total 1\n"
+            'q27:requests_finished_total{reason="stop"} 4\n'
+        )
+        prom_q27_2 = prom_q27_1.replace("q27:generation_tokens_total 420", "q27:generation_tokens_total 550")
+        ui_state_1 = {
+            "tick": {
+                "cache": {"pool_pages": 4096, "free_pages": 3896, "checkpoint_only_pages": 120, "checkpoints": 6, "evicted": 2},
+                "seqs": [{"rid": "req_1", "state": "decode", "role": "agent", "prompt": 8000, "cached": 6000, "fed": 8000, "out": 100, "max_new": 4096}],
+                "target_seqs": 4,
+                "blocked": None,
+            },
+            "log": [
+                {
+                    "kind": "done",
+                    "n": 1,
+                    "t": 1700000010.0,
+                    "rec": {
+                        "prompt_tokens": 4000,
+                        "cached_tokens": 3000,
+                        "computed_tokens": 1000,
+                        "completion_tokens": 200,
+                        "ttft": 0.45,
+                        "prefill_s": 0.40,
+                        "decode_s": 1.50,
+                        "total": 1.95,
+                        "steps": 64,
+                        "drafted": 180,
+                        "draft_accepted": 136,
+                        "reason": "stop",
+                    },
+                },
+            ],
+        }
+        tr.ingest_q27(prom_q27_1, ui_state_1, now=3000.0)
+        ui_state_2 = {
+            "tick": {
+                "cache": {"pool_pages": 4096, "free_pages": 3894, "checkpoint_only_pages": 120, "checkpoints": 6, "evicted": 2},
+                "seqs": [{"rid": "req_1", "state": "decode", "role": "agent", "prompt": 8000, "cached": 6000, "fed": 8000, "out": 230, "max_new": 4096}],
+                "target_seqs": 4,
+            },
+            "log": ui_state_1["log"],
+        }
+        tr.ingest_q27(prom_q27_2, ui_state_2, now=3001.0)
+        snap = tr.snapshot()
+        self.assertEqual(snap["engine"], "q27")
+        self.assertEqual(snap["live"]["gen_tps"], 130.0)
+        self.assertEqual(snap["kv_pool"]["active_tokens"], 82 * 64)
+        self.assertEqual(snap["kv_pool"]["cache_tokens"], 120 * 64)
+        self.assertEqual(snap["kv_pool"]["total"], 4096 * 64)
+        self.assertEqual(snap["kv_pool"]["checkpoints"], 6)
+        self.assertEqual(snap["totals"]["accept_pct"], 70.0)
+        self.assertEqual(snap["totals"]["mean_accept"], round(200 / 64, 2))
+        self.assertEqual(snap["totals"]["prefix_hit_rate_pct"], 75.0)
+        self.assertEqual(snap["totals"]["preemptions"], 1)
+        self.assertEqual(len(snap["requests"]), 1)
+        self.assertEqual(snap["requests"][0]["id"], "q_0001")
+
+        # Hardware tick while stopped keeps GPU/host history alive
+        tr.reset()
+        tr.record_hardware_tick(
+            {"util": 12.0, "temp": 38.0, "power": 42.0, "power_limit": 575.0, "mem_used": 1024.0, "mem_total": 32768.0, "sm_clock": 210, "pcie_gen": 5, "pcie_width": 16},
+            {"ram_total_gib": 128.0, "ram_avail_gib": 100.0},
+            now=4000.0,
+        )
+        hw_snap = tr.snapshot()
+        self.assertEqual(len(hw_snap["history"]), 1)
+        self.assertEqual(hw_snap["history"][0]["util"], 12.0)
+        self.assertEqual(hw_snap["hardware_ext"]["gpu"]["pcie_gen"], 5)
+        self.assertEqual(hw_snap["hardware_ext"]["host"]["ram_used_gib"], 28.0)
+
     def _setup_agent_dirs(self, root: Path) -> tuple[Path, Path, Path, Path, Path]:
         t3_dir = root / ".t3"
         t3_dir.mkdir(parents=True, exist_ok=True)

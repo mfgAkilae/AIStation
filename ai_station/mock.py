@@ -24,6 +24,10 @@ MOCK_GPUS: list[dict] = [
         "power_limit": 575.0,
         "temp": 41.0,
         "fan": 30.0,
+        "sm_clock": 2880,
+        "mem_clock": 13801,
+        "pcie_gen": 5,
+        "pcie_width": 16,
         "source": "mock",
     },
     {
@@ -163,8 +167,14 @@ class MockSupervisor:
         self._stop_sim = threading.Event()
         self._sim_gen = 0.0
         self._sim_prompt = 0.0
+        self._sim_cached = 0.0
+        self._sim_drafts = 0.0
         self._sim_draft = 0.0
         self._sim_acc = 0.0
+        self._sim_decode_s = 0.0
+        self._sim_prompt_s = 0.0
+        self._sim_reqs = 0
+        self._sim_req_log: list[dict] = []
         threading.Thread(target=self._sim_loop, name="mock-sim", daemon=True).start()
 
     def adopt_external(self) -> bool:
@@ -209,38 +219,154 @@ class MockSupervisor:
 
     def _sim_loop(self) -> None:
         rng = random.Random(42)
+        was_burst = False
+        burst_gen = 0
+        burst_prompt = 0
+        burst_cached = 0
         while not self._stop_sim.is_set():
             with self._lock:
                 running = self.state == "running"
                 fam = self.family or "qwen4"
+                eng = self.engine or "basalt"
                 plan = self.plan or {}
             if running:
                 base_tps, base_pp, base_acc = _FAMILY_TPS.get(fam, (120.0, 2500.0, 75.0))
                 burst = (int(time.time()) % 9) < 6
+                ctx_cap = int(plan.get("context") or 262_144)
+                live_tps = 0.0
                 if burst:
-                    step_gen = base_tps * rng.uniform(0.88, 1.12)
+                    if not was_burst:
+                        burst_gen = 0
+                        burst_prompt = int(rng.uniform(24000, 140000))
+                        burst_cached = int(burst_prompt * rng.uniform(0.75, 0.96))
+                        self._sim_prompt += burst_prompt
+                        self._sim_cached += burst_cached
+                        self._sim_prompt_s += max(0.05, (burst_prompt - burst_cached) / base_pp)
+                    live_tps = base_tps * rng.uniform(0.88, 1.14)
+                    step_gen = int(round(live_tps))
+                    burst_gen += step_gen
                     self._sim_gen += step_gen
-                    self._sim_prompt += base_pp * 0.08 if rng.random() < 0.25 else 0.0
+                    self._sim_decode_s += 1.0
+                    d_steps = max(1, int(step_gen / 2.6))
+                    self._sim_drafts += d_steps
                     d_add = step_gen * 1.25
                     self._sim_draft += d_add
                     self._sim_acc += d_add * (base_acc / 100.0)
-                ctx_cap = int(plan.get("context") or 262_144)
-                kv_used = int(ctx_cap * (0.14 + 0.06 * math.sin(time.time() * 0.2)))
-                prom = (
-                    f"llamacpp:tokens_predicted_total {self._sim_gen:.0f}\n"
-                    f"llamacpp:prompt_tokens_total {self._sim_prompt:.0f}\n"
-                    f"llamacpp:speculative_draft_total {self._sim_draft:.0f}\n"
-                    f"llamacpp:speculative_accept_total {self._sim_acc:.0f}\n"
-                    f"llamacpp:requests_processing {1 if burst else 0}\n"
-                    f"llamacpp:kv_cache_tokens {kv_used}\n"
-                    f"llamacpp:n_tokens_max {ctx_cap}\n"
-                )
-                self.tracker.ingest_llamacpp(
-                    prom,
-                    [{"id": 0, "is_processing": burst, "n_ctx": ctx_cap, "n_past": kv_used, "speculative": True}],
-                    context_cap=ctx_cap,
-                    gpu=self.gpu_monitor.latest,
-                )
+                elif was_burst and burst_gen > 0:
+                    self._sim_reqs += 1
+                    self._sim_req_log.insert(0, {
+                        "id": f"r_{self._sim_reqs:04d}",
+                        "slot": 0,
+                        "time": time.time(),
+                        "duration_s": round(burst_gen / base_tps + 0.35, 2),
+                        "finish": "stop",
+                        "prompt_tokens": burst_prompt,
+                        "reused": burst_cached,
+                        "output_tokens": burst_gen,
+                        "prompt_ms": round(max(40.0, (burst_prompt - burst_cached) / base_pp * 1000.0), 1),
+                        "decode_tok_s": round(base_tps * rng.uniform(0.92, 1.12), 1),
+                        "drafts_offered": int(burst_gen * 1.25),
+                        "drafts_accepted": int(burst_gen * 1.25 * base_acc / 100.0),
+                        "ttft_s": round(rng.uniform(0.18, 0.62), 2),
+                        "draft_len": round(rng.uniform(2.3, 3.6), 2),
+                    })
+                    self._sim_req_log = self._sim_req_log[:20]
+                was_burst = burst
+
+                kv_used = int(ctx_cap * (0.14 + 0.04 * math.sin(time.time() * 0.2)))
+                if eng == "basalt":
+                    prom = (
+                        f"basalt_generation_tokens_total {self._sim_gen:.0f}\n"
+                        f"basalt_prompt_tokens_total {self._sim_prompt:.0f}\n"
+                        f"basalt_prefix_cache_hit_tokens_total {self._sim_cached:.0f}\n"
+                        f"basalt_prefix_cache_query_tokens_total {self._sim_prompt:.0f}\n"
+                        f"basalt_draft_tokens_total {self._sim_draft:.0f}\n"
+                        f"basalt_draft_tokens_accepted_total {self._sim_acc:.0f}\n"
+                        f"basalt_requests_running {1 if burst else 0}\n"
+                        f"basalt_requests_waiting 0\n"
+                        f'basalt_requests_finished_total{{finished_reason="stop"}} {self._sim_reqs}\n'
+                        f"basalt_decode_tokens_per_second {live_tps:.1f}\n"
+                        f"basalt_prefill_tokens_per_second {base_pp:.1f}\n"
+                        f"basalt_prompt_seconds_total {self._sim_prompt_s:.3f}\n"
+                        f"basalt_decode_seconds_total {self._sim_decode_s:.3f}\n"
+                        f"basalt_time_to_first_token_seconds_sum {self._sim_reqs * 0.34:.3f}\n"
+                        f"basalt_time_to_first_token_seconds_count {self._sim_reqs}\n"
+                        f"basalt_max_context_tokens {ctx_cap}\n"
+                    )
+                    jmetrics = {
+                        "engine": {
+                            "version": "0.6.2", "kv": "nvfp4", "mtp_max": 8, "batch_slots": 1,
+                            "max_context": ctx_cap, "elastic_kv_ceiling": ctx_cap,
+                            "expert_slots": 10240, "expert_total": 10240,
+                            "expert_cache_mib": 17282, "ram_experts_mib": 17969, "pool_workers": 15,
+                        },
+                        "live": {
+                            "state": "generating" if burst else "idle",
+                            "phase": "thinking" if burst else "",
+                            "tok_s": round(live_tps, 1),
+                            "prefill_tok_s_mean": base_pp,
+                            "slots": {"total": 1, "active": 1 if burst else 0, "queue_depth": 0},
+                        },
+                        "requests": list(self._sim_req_log),
+                        "best": {"decode": {"tok_s": round(base_tps * 1.18, 1)}, "prefill": {"tok_s": round(base_pp * 1.25, 1)}},
+                        "totals": {"requests": self._sim_reqs, "prompt": int(self._sim_prompt), "reused": int(self._sim_cached), "written": int(self._sim_gen)},
+                        "hardware": {
+                            "gpus": [{
+                                "pcie_rx_mb": round(rng.uniform(45.0, 260.0), 1) if burst else 0.0,
+                                "pcie_tx_mb": round(rng.uniform(12.0, 55.0), 1) if burst else 0.0,
+                                "vram_parts": {
+                                    "experts": int(16.9 * 1024 ** 3),
+                                    "kv": int(5.4 * 1024 ** 3),
+                                    "other": int(4.8 * 1024 ** 3),
+                                },
+                            }],
+                            "cpu": round(rng.uniform(18.0, 38.0) if burst else rng.uniform(3.0, 8.0), 1),
+                            "disk_read_mb": 0.0,
+                        },
+                    }
+                    slots = [{
+                        "id": 0, "n_ctx": ctx_cap, "is_processing": burst,
+                        "state": "decoding" if burst else "idle",
+                        "tok_s": round(live_tps, 1), "generated": burst_gen, "max_tokens": 32768,
+                        "prompt_tokens": burst_prompt, "prefill_done": burst_prompt, "reused": burst_cached,
+                        "ctx_used": kv_used, "ttft_s": 0.32, "draft_len": 2.95,
+                        "drafts_offered": int(burst_gen * 1.25), "drafts_accepted": int(burst_gen * 1.25 * base_acc / 100.0),
+                        "accept_pos": [0.84, 0.80, 0.77, 0.74, 0.70, 0.66, 0.61],
+                        "accept_hist": [2.1, 2.4, 2.8, 3.1, 2.7, 2.9, 3.3, 2.95],
+                    }]
+                    self.tracker.ingest_basalt(
+                        prom, slots, json_metrics=jmetrics, gpu=self.gpu_monitor.latest, host=self.gpu_monitor.host,
+                    )
+                else:
+                    prom = (
+                        f"llamacpp:tokens_predicted_total {self._sim_gen:.0f}\n"
+                        f"llamacpp:tokens_predicted_seconds_total {self._sim_decode_s:.3f}\n"
+                        f"llamacpp:prompt_tokens_total {max(0.0, self._sim_prompt - self._sim_cached):.0f}\n"
+                        f"llamacpp:prompt_tokens_cached_total {self._sim_cached:.0f}\n"
+                        f"llamacpp:prompt_seconds_total {self._sim_prompt_s:.3f}\n"
+                        f"llamacpp:spec_decode_num_drafts_total {self._sim_drafts:.0f}\n"
+                        f"llamacpp:spec_decode_num_draft_tokens_total {self._sim_draft:.0f}\n"
+                        f"llamacpp:spec_decode_num_accepted_tokens_total {self._sim_acc:.0f}\n"
+                        f'llamacpp:spec_decode_num_accepted_tokens_per_pos_total{{position="0"}} {self._sim_drafts * 0.88:.0f}\n'
+                        f'llamacpp:spec_decode_num_accepted_tokens_per_pos_total{{position="1"}} {self._sim_drafts * 0.74:.0f}\n'
+                        f'llamacpp:spec_decode_num_accepted_tokens_per_pos_total{{position="2"}} {self._sim_drafts * 0.59:.0f}\n'
+                        f'llamacpp:spec_decode_num_accepted_tokens_per_pos_total{{position="3"}} {self._sim_drafts * 0.44:.0f}\n'
+                        f"llamacpp:requests_processing {1 if burst else 0}\n"
+                        f"llamacpp:kv_cache_tokens {kv_used}\n"
+                        f"llamacpp:n_tokens_max {ctx_cap}\n"
+                    )
+                    self.tracker.ingest_llamacpp(
+                        prom,
+                        [{
+                            "id": 0, "id_task": self._sim_reqs + 1, "is_processing": burst, "n_ctx": ctx_cap,
+                            "n_prompt_tokens": burst_prompt, "n_prompt_tokens_processed": max(0, burst_prompt - burst_cached),
+                            "n_prompt_tokens_cache": burst_cached, "next_token": [{"n_decoded": burst_gen}],
+                            "params": {"n_predict": 32768}, "speculative": True,
+                        }],
+                        context_cap=ctx_cap,
+                        gpu=self.gpu_monitor.latest,
+                        host=self.gpu_monitor.host,
+                    )
                 self.gpu_monitor.set_sim_load(burst, float(plan.get("needed_gib") or 18.0))
             self._stop_sim.wait(1.0)
 

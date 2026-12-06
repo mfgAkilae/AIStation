@@ -77,8 +77,18 @@ class AppIntegrationTests(unittest.TestCase):
                 _, sw_raw = _req(f"{base}/api/switch", {"model": "gemma4-12b-q8-16g"})
                 sw = json.loads(sw_raw)
                 self.assertTrue(sw["ok"])
+                time.sleep(0.35)
                 _, st2_raw = _req(f"{base}/api/state")
-                self.assertEqual(json.loads(st2_raw)["server"]["state"], "running")
+                st2 = json.loads(st2_raw)
+                self.assertEqual(st2["server"]["state"], "running")
+                self.assertIn("kv_pool", st2["metrics"])
+                self.assertIn("hardware_ext", st2["metrics"])
+                self.assertIn("engine_info", st2["metrics"])
+
+                # Reset metrics endpoint clears accumulated telemetry cleanly
+                code, rst_raw = _req(f"{base}/api/metrics/reset", {})
+                self.assertEqual(code, 200)
+                self.assertTrue(json.loads(rst_raw)["ok"])
 
                 # Settings update persists cleanly
                 _, set_raw = _req(f"{base}/api/settings", {"idle_unload_minutes": 10, "reasoning_effort": "high"})

@@ -91,8 +91,8 @@ def _bearer_token(header: str | None) -> str | None:
     return parts[1].strip()
 
 
-def _http_get_text(url: str, api_key: str = "", timeout: float = 1.5) -> str | None:
-    headers = {"Accept": "*/*"}
+def _http_get_text(url: str, api_key: str = "", timeout: float = 1.5, accept: str = "*/*") -> str | None:
+    headers = {"Accept": accept}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
     try:
@@ -106,7 +106,7 @@ def _http_get_text(url: str, api_key: str = "", timeout: float = 1.5) -> str | N
 
 
 def _http_get_json(url: str, api_key: str = "", timeout: float = 1.5):
-    text = _http_get_text(url, api_key=api_key, timeout=timeout)
+    text = _http_get_text(url, api_key=api_key, timeout=timeout, accept="application/json")
     if not text:
         return None
     try:
@@ -467,33 +467,50 @@ class Station:
         while not self._stop.is_set():
             if not self.config.mock:
                 snap = self.supervisor.snapshot()
+                gpu = self.gpu_monitor.latest
+                host = self.gpu_monitor.host
                 if snap["state"] == "running":
                     base = f"http://{self.config.local_host}:{self.config.api_port}"
                     key = self.config.api_key
                     eng = snap["engine"]
-                    gpu = self.gpu_monitor.latest
                     if eng == "basalt":
-                        prom = _http_get_text(f"{base}/metrics?format=prometheus", api_key=key) or ""
+                        jmetrics = _http_get_json(f"{base}/metrics", api_key=key)
+                        prom = _http_get_text(f"{base}/metrics?format=prometheus", api_key=key, accept="text/plain") or ""
                         slots = _http_get_json(f"{base}/slots", api_key=key)
-                        status = _http_get_json(f"{base}/v1/status", api_key=key)
-                        if prom or status:
-                            self.tracker.ingest_basalt(prom, slots, status, gpu=gpu)
+                        if prom or isinstance(jmetrics, dict) or isinstance(slots, list):
+                            self.tracker.ingest_basalt(
+                                prom, slots, json_metrics=jmetrics if isinstance(jmetrics, dict) else None,
+                                gpu=gpu, host=host,
+                            )
                     elif eng == "q27":
-                        prom = _http_get_text(f"{base}/metrics", api_key=key) or ""
+                        prom = _http_get_text(f"{base}/metrics", api_key=key, accept="text/plain") or ""
                         ui_state = _http_get_json(f"{base}/ui/state", api_key=key)
-                        if prom or ui_state:
-                            self.tracker.ingest_q27(prom, ui_state, gpu=gpu)
+                        if prom or isinstance(ui_state, dict):
+                            self.tracker.ingest_q27(prom, ui_state, gpu=gpu, host=host)
                     else:
-                        prom = _http_get_text(f"{base}/metrics", api_key=key) or ""
-                        # Respect idle unload: NEVER hit /slots when idle_unload_minutes > 0 unless actively processing!
-                        parsed = metrics.parse_prometheus(prom) if prom else {}
-                        active_reqs = int(parsed.get("llamacpp:requests_processing", 0))
-                        slots = None
-                        if self.config.idle_unload_minutes == 0 or active_reqs > 0:
+                        prom = _http_get_text(f"{base}/metrics", api_key=key, accept="text/plain") or ""
+                        # Auto-detect adopted Basalt / q27 if engine was unknown
+                        if not eng and prom and "basalt_generation_tokens_total" in prom:
+                            jmetrics = _http_get_json(f"{base}/metrics", api_key=key)
                             slots = _http_get_json(f"{base}/slots", api_key=key)
-                        ctx_cap = int((snap.get("plan") or {}).get("context") or 0)
-                        if prom:
-                            self.tracker.ingest_llamacpp(prom, slots, context_cap=ctx_cap, gpu=gpu)
+                            self.tracker.ingest_basalt(
+                                prom, slots, json_metrics=jmetrics if isinstance(jmetrics, dict) else None,
+                                gpu=gpu, host=host,
+                            )
+                        elif not eng and prom and "q27:" in prom:
+                            ui_state = _http_get_json(f"{base}/ui/state", api_key=key)
+                            self.tracker.ingest_q27(prom, ui_state, gpu=gpu, host=host)
+                        elif prom:
+                            # Respect idle unload: NEVER hit /slots when idle_unload_minutes > 0 unless actively processing!
+                            parsed = metrics.parse_prometheus(prom)
+                            active_reqs = int(parsed.get("llamacpp:requests_processing", 0))
+                            slots = None
+                            if self.config.idle_unload_minutes == 0 or active_reqs > 0:
+                                slots = _http_get_json(f"{base}/slots", api_key=key)
+                            ctx_cap = int((snap.get("plan") or {}).get("context") or 0)
+                            self.tracker.ingest_llamacpp(prom, slots, context_cap=ctx_cap, gpu=gpu, host=host)
+                elif gpu:
+                    self.tracker.record_hardware_tick(gpu=gpu, host=host)
             self._stop.wait(1.0)
 
     def shutdown(self, keep_model: bool = False) -> None:
@@ -514,30 +531,39 @@ class Station:
         key = self.config.api_key
         eng = sup["engine"]
         if eng == "basalt":
-            status = _http_get_json(f"{base}/v1/status", api_key=key, timeout=1.5)
-            if isinstance(status, dict):
-                for field in ("active_requests", "running", "requests_processing"):
-                    val = status.get(field)
-                    if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
-                        return val
-                if status.get("busy") is True:
-                    return 1
-            prom = _http_get_text(f"{base}/metrics?format=prometheus", api_key=key, timeout=1.5) or ""
+            jmetrics = _http_get_json(f"{base}/metrics", api_key=key, timeout=1.5)
+            if isinstance(jmetrics, dict) and isinstance(jmetrics.get("live"), dict):
+                slots_info = jmetrics["live"].get("slots") or {}
+                active = int(slots_info.get("active") or 0)
+                queued = int(jmetrics["live"].get("queued") or slots_info.get("queue_depth") or 0)
+                return max(0, active + queued)
+            prom = _http_get_text(f"{base}/metrics?format=prometheus", api_key=key, timeout=1.5, accept="text/plain") or ""
             if prom:
                 parsed = metrics.parse_prometheus(prom)
-                return max(0, int(parsed.get("basalt_running_requests", 0)) + int(parsed.get("basalt_waiting_requests", 0)))
+                return max(
+                    0,
+                    int(parsed.get("basalt_requests_running", parsed.get("basalt_running_requests", 0)))
+                    + int(parsed.get("basalt_requests_waiting", parsed.get("basalt_waiting_requests", 0))),
+                )
         elif eng == "q27":
             ui_state = _http_get_json(f"{base}/ui/state", api_key=key, timeout=1.5)
             if isinstance(ui_state, dict):
+                tick = ui_state.get("tick") if isinstance(ui_state.get("tick"), dict) else {}
+                if isinstance(tick.get("seqs"), list):
+                    return len(tick["seqs"])
                 running = ui_state.get("running", ui_state.get("active_requests"))
                 waiting = ui_state.get("waiting", 0)
                 if isinstance(running, int) and not isinstance(running, bool) and running >= 0:
                     w = waiting if isinstance(waiting, int) and not isinstance(waiting, bool) and waiting >= 0 else 0
                     return running + w
-            prom = _http_get_text(f"{base}/metrics", api_key=key, timeout=1.5) or ""
+            prom = _http_get_text(f"{base}/metrics", api_key=key, timeout=1.5, accept="text/plain") or ""
             if prom:
                 parsed = metrics.parse_prometheus(prom)
-                return max(0, int(parsed.get("q27_running_requests", 0)) + int(parsed.get("q27_waiting_requests", 0)))
+                return max(
+                    0,
+                    int(parsed.get("q27:num_requests_running", parsed.get("q27_running_requests", 0)))
+                    + int(parsed.get("q27:num_requests_waiting", parsed.get("q27_waiting_requests", 0))),
+                )
         else:
             # Query /metrics (never /slots) so idle-unload timers stay undisturbed.
             prom = _http_get_text(f"{base}/metrics", api_key=key, timeout=1.5) or ""
@@ -1056,6 +1082,10 @@ def make_http_server(station: Station, on_quit=None) -> ThreadingHTTPServer:
                 return
             if path == "/api/stop":
                 station.supervisor.stop()
+                self._send_json(200, {"ok": True})
+                return
+            if path == "/api/metrics/reset":
+                station.tracker.reset()
                 self._send_json(200, {"ok": True})
                 return
             if path == "/api/restart":

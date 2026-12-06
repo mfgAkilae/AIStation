@@ -338,6 +338,32 @@ class Supervisor:
         probe = probe_api(self.config, timeout=1.0)
         if not probe:
             return False
+        detected_engine = ""
+        detected_label = ""
+        base = f"http://{self.config.local_host}:{self.config.api_port}"
+        headers = {"Accept": "application/json"}
+        if self.config.api_key:
+            headers["Authorization"] = f"Bearer {self.config.api_key}"
+        try:
+            with urllib.request.urlopen(urllib.request.Request(f"{base}/props", headers=headers), timeout=1.0) as resp:
+                props = json.loads(resp.read().decode("utf-8", errors="replace"))
+            if isinstance(props, dict) and props.get("basalt"):
+                detected_engine = "basalt"
+                ver = (props.get("basalt") or {}).get("version") or "0.6.2"
+                detected_label = f"Basalt {ver} (external)"
+            elif isinstance(props, dict) and props.get("default_generation_settings"):
+                detected_engine = "llama_gemma"
+                detected_label = "llama.cpp (external)"
+        except Exception:
+            pass
+        if not detected_engine:
+            try:
+                with urllib.request.urlopen(urllib.request.Request(f"{base}/ui/state", headers=headers), timeout=1.0) as resp:
+                    if resp.status == 200:
+                        detected_engine = "q27"
+                        detected_label = "q27 (external)"
+            except Exception:
+                pass
         with self._lock:
             if self._proc is not None and self._proc.poll() is None:
                 return False
@@ -345,6 +371,9 @@ class Supervisor:
             self.external = True
             self.error = ""
             self.hint = ""
+            if detected_engine:
+                self.engine = detected_engine
+                self.engine_label = detected_label
             models = probe.get("models") or []
             if models:
                 self.api_model_id = str(models[0])

@@ -174,34 +174,62 @@
     }
     .panel-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 12px; flex-wrap: wrap; }
     .panel-title { font-weight: 700; font-size: 14px; display: flex; align-items: center; gap: 8px; }
-    .grid-2 { display: grid; grid-template-columns: 1.55fr 1fr; gap: 14px; }
-    @media (max-width: 980px) { .grid-2 { grid-template-columns: 1fr; } }
-    .kpi-grid { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 10px; }
-    @media (max-width: 1050px) { .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+    .grid-2 { display: grid; grid-template-columns: 1.35fr 1fr; gap: 14px; }
+    .grid-2-eq { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+    @media (max-width: 980px) { .grid-2, .grid-2-eq { grid-template-columns: 1fr; } }
+    .kpi-grid { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 10px; }
+    @media (max-width: 1200px) { .kpi-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+    @media (max-width: 680px) { .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
     .kpi {
       background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
-      padding: 12px 14px; display: flex; flex-direction: column; gap: 4px;
+      padding: 11px 13px; display: flex; flex-direction: column; gap: 4px;
     }
-    .kpi-label { font-size: 11.5px; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; font-weight: 600; }
-    .kpi-val { font-size: 20px; font-weight: 700; font-family: var(--font-mono); }
-    .kpi-sub { font-size: 12px; color: var(--dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .kpi-label { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; font-weight: 700; display: flex; justify-content: space-between; align-items: center; gap: 6px; }
+    .kpi-val { font-size: 20px; font-weight: 800; font-family: var(--font-mono); line-height: 1.15; }
+    .kpi-sub { font-size: 11.5px; color: var(--dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
+    .telem-ribbon {
+      display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+      background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
+      padding: 10px 14px;
+    }
     .hero-tps { display: flex; align-items: baseline; gap: 18px; flex-wrap: wrap; margin-bottom: 10px; }
-    .tps-big { font-size: 38px; font-weight: 800; font-family: var(--font-mono); color: var(--data); line-height: 1; }
-    .tps-unit { font-size: 13px; color: var(--muted); margin-left: 4px; font-weight: 600; }
-    .chart-box { width: 100%; height: 170px; background: var(--bg2); border: 1px solid var(--border); border-radius: 9px; overflow: hidden; }
+    .tps-big { font-size: 36px; font-weight: 800; font-family: var(--font-mono); color: var(--data); line-height: 1; }
+    .tps-unit { font-size: 12.5px; color: var(--muted); margin-left: 4px; font-weight: 600; }
+    .chart-box { width: 100%; height: 175px; background: var(--bg2); border: 1px solid var(--border); border-radius: 9px; overflow: hidden; }
+    .chart-box.sm { height: 132px; }
     .chart-box svg { width: 100%; height: 100%; display: block; }
+    .chart-legend { display: flex; gap: 12px; flex-wrap: wrap; font-size: 11.5px; color: var(--muted); margin-top: 7px; }
+    .leg-item { display: inline-flex; align-items: center; gap: 5px; }
+    .leg-dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
 
-    /* ---- VRAM Bar ---- */
+    /* ---- VRAM & KV Bars ---- */
     .vram-bar-wrap { display: flex; flex-direction: column; gap: 6px; }
     .vram-bar { width: 100%; height: 12px; border-radius: 999px; background: var(--bg); border: 1px solid var(--border); overflow: hidden; display: flex; }
+    .vram-bar.thin { height: 7px; }
     .vram-seg-model { background: var(--data); height: 100%; transition: width .25s; }
     .vram-seg-kv { background: var(--sub); height: 100%; transition: width .25s; }
-    .vram-seg-warn { background: var(--bad); height: 100%; }
-    .stat-rows { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-top: 10px; }
-    .stat-mini { background: var(--panel2); border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; }
-    .stat-mini .k { font-size: 11px; color: var(--muted); }
-    .stat-mini .v { font-size: 15px; font-weight: 700; font-family: var(--font-mono); margin-top: 2px; }
+    .vram-seg-good { background: var(--good); height: 100%; transition: width .25s; }
+    .vram-seg-warn { background: var(--warn); height: 100%; transition: width .25s; }
+    .stat-rows { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; margin-top: 10px; }
+    .stat-grid-4 { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
+    @media (max-width: 1180px) { .stat-grid-4 { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+    @media (max-width: 680px) { .stat-grid-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+    .stat-mini { background: var(--panel2); border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; min-width: 0; }
+    .stat-mini .k { font-size: 10.5px; color: var(--muted); text-transform: uppercase; letter-spacing: .03em; font-weight: 600; }
+    .stat-mini .v { font-size: 14.5px; font-weight: 700; font-family: var(--font-mono); margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .stat-mini .s { font-size: 11px; color: var(--dim); margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+    /* ---- Active Slot Cards & Per-Position Draft Bars ---- */
+    .slot-list { display: flex; flex-direction: column; gap: 8px; }
+    .slot-card { background: var(--panel2); border: 1px solid var(--border); border-radius: 9px; padding: 10px 12px; display: flex; flex-direction: column; gap: 6px; }
+    .slot-card.active { border-color: color-mix(in srgb, var(--data) 55%, var(--border)); }
+    .slot-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+    .pos-bars { display: flex; align-items: flex-end; gap: 6px; height: 92px; padding: 8px 6px 2px; background: var(--bg2); border: 1px solid var(--border); border-radius: 9px; }
+    .pos-col { flex: 1; display: flex; flex-direction: column; align-items: center; gap: 4px; height: 100%; justify-content: flex-end; min-width: 0; }
+    .pos-pct { font-size: 10.5px; font-family: var(--font-mono); color: var(--text); font-weight: 700; }
+    .pos-fill { width: 100%; max-width: 34px; border-radius: 4px 4px 2px 2px; background: linear-gradient(180deg, var(--data), var(--good)); transition: height .25s; min-height: 2px; }
+    .pos-lbl { font-size: 10px; color: var(--muted); font-family: var(--font-mono); }
 
     /* ---- Tables & Logs ---- */
     table.tbl { width: 100%; border-collapse: collapse; font-size: 12.5px; }
@@ -420,38 +448,67 @@
 
     <!-- VIEW 2: LIVE TELEMETRY -->
     <section id="viewTelemetry" class="hidden" style="display:flex;flex-direction:column;gap:14px">
+      <!-- Live Activity Ribbon -->
+      <div class="telem-ribbon">
+        <strong id="kpiModel" style="font-size:15px">—</strong>
+        <span class="pill accent" id="kpiEngine">—</span>
+        <span class="pill" id="liveActivityPill">IDLE</span>
+        <span class="mono" style="font-size:12px;color:var(--muted)" id="livePhaseText"></span>
+        <span class="mono" style="font-size:12px;color:var(--dim)" id="uptimeText"></span>
+        <div class="spacer"></div>
+        <span class="mono" style="font-size:12px;color:var(--muted)" id="kpiApi">—</span>
+        <button class="btn sm" id="btnCopyApi">Copy URL</button>
+        <button class="btn sm" id="btnCopyCurl">Copy curl</button>
+        <button class="btn sm" id="btnResetStats">Reset Stats</button>
+      </div>
+
+      <!-- 6 Primary Performance KPIs -->
       <div class="kpi-grid">
         <div class="kpi">
-          <div class="kpi-label">Active Model</div>
-          <div class="kpi-val" id="kpiModel" style="font-size:15px">—</div>
-          <div class="kpi-sub" id="kpiEngine">—</div>
+          <div class="kpi-label"><span>Decode Speed</span><span id="kpiDecMode" style="color:var(--data)">LIVE</span></div>
+          <div class="kpi-val" id="kpiDecode" style="color:var(--data)">0.0 <span style="font-size:12px;font-weight:600;color:var(--muted)">t/s</span></div>
+          <div class="kpi-sub" id="kpiDecodeSub">Avg — · Peak —</div>
         </div>
         <div class="kpi">
-          <div class="kpi-label">KV Cache Pool</div>
-          <div class="kpi-val" id="kpiKv">0%</div>
-          <div class="kpi-sub" id="kpiKvSub">0 / 0 tokens</div>
+          <div class="kpi-label"><span>TTFT &amp; Prefill</span></div>
+          <div class="kpi-val" id="kpiTtft">—</div>
+          <div class="kpi-sub" id="kpiTtftSub">Prefill avg —</div>
         </div>
         <div class="kpi">
-          <div class="kpi-label">Speculative Accept</div>
+          <div class="kpi-label"><span>Prefix Cache Hits</span></div>
+          <div class="kpi-val" id="kpiCacheHit" style="color:var(--good)">—</div>
+          <div class="kpi-sub" id="kpiCacheSub">0 cached · — saved</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-label"><span>Speculative Decode</span></div>
           <div class="kpi-val" id="kpiAccept">—</div>
           <div class="kpi-sub" id="kpiSpecSub">—</div>
         </div>
         <div class="kpi">
-          <div class="kpi-label">Session Tokens</div>
-          <div class="kpi-val" id="kpiTokens">0</div>
-          <div class="kpi-sub" id="kpiReqs">0 requests</div>
+          <div class="kpi-label"><span>KV Cache Pool</span><span id="kpiKvType" class="mono" style="font-size:10px;color:var(--sub)"></span></div>
+          <div class="kpi-val" id="kpiKv">0.0%</div>
+          <div class="vram-bar thin" style="margin:2px 0"><div class="vram-seg-model" id="kvBarActive" style="width:0%"></div><div class="vram-seg-kv" id="kvBarCache" style="width:0%"></div></div>
+          <div class="kpi-sub" id="kpiKvSub">0 / 0 tok</div>
         </div>
         <div class="kpi">
-          <div class="kpi-label">OpenAI API</div>
-          <div class="kpi-val" id="kpiApi" style="font-size:13.5px">—</div>
-          <div class="kpi-sub"><button class="btn sm" id="btnCopyApi" style="padding:2px 7px;font-size:11px;margin-top:2px">Copy URL</button> <button class="btn sm" id="btnCopyCurl" style="padding:2px 7px;font-size:11px;margin-top:2px">Copy curl</button></div>
+          <div class="kpi-label"><span>Session Volume</span></div>
+          <div class="kpi-val" id="kpiTokens">0</div>
+          <div class="kpi-sub" id="kpiReqs">0 reqs · — ms/tok</div>
         </div>
       </div>
 
+      <!-- Row 2: Inference Throughput Chart + GPU & System Telemetry -->
       <div class="grid-2">
         <div class="panel">
           <div class="panel-head">
-            <div class="panel-title">Throughput</div>
+            <div class="panel-title">
+              <span>Inference Telemetry</span>
+              <div class="chip-group" id="metricChips">
+                <button class="chip active" data-metric="gen">Decode tok/s</button>
+                <button class="chip" data-metric="prompt">Prefill tok/s</button>
+                <button class="chip" data-metric="kv">KV Cache %</button>
+              </div>
+            </div>
             <div class="chip-group" id="windowChips">
               <button class="chip active" data-win="300">5m</button>
               <button class="chip" data-win="900">15m</button>
@@ -461,44 +518,122 @@
           <div class="hero-tps">
             <div><span class="tps-big" id="liveGenTps">0.0</span><span class="tps-unit">tok/s decode</span></div>
             <div><span class="mono" style="font-size:18px;font-weight:700;color:var(--good)" id="livePromptTps">0.0</span><span class="tps-unit">tok/s prefill</span></div>
-            <div><span class="mono" style="font-size:14px;color:var(--muted)">Peak <strong id="peakTps">0.0</strong> tok/s</span></div>
+            <div><span class="mono" style="font-size:13px;color:var(--muted)">Avg <strong id="avgGenTps">—</strong> · Peak <strong id="peakTps">0.0</strong> · TPOT <strong id="tpotVal">—</strong></span></div>
           </div>
           <div class="chart-box" id="tpsChart"></div>
+          <div class="chart-legend" id="tpsChartLegend"></div>
         </div>
 
         <div class="panel">
           <div class="panel-head">
-            <div class="panel-title" id="gpuPanelTitle">GPU</div>
-            <span class="pill accent" id="gpuBackendPill">—</span>
+            <div class="panel-title" id="gpuPanelTitle">GPU &amp; System</div>
+            <div style="display:flex;gap:6px;align-items:center">
+              <span class="pill" id="gpuClockPill">—</span>
+              <span class="pill accent" id="gpuBackendPill">—</span>
+            </div>
           </div>
           <div class="vram-bar-wrap">
-            <div style="display:flex;justify-content:space-between;font-size:12.5px">
-              <span>VRAM Usage</span>
+            <div style="display:flex;justify-content:space-between;font-size:12px">
+              <span id="gpuVramLabel">VRAM Usage</span>
               <span class="mono" id="gpuVramText">—</span>
             </div>
-            <div class="vram-bar"><div class="vram-seg-model" id="gpuVramFill" style="width:0%"></div></div>
+            <div class="vram-bar">
+              <div class="vram-seg-model" id="gpuVramFill" style="width:0%"></div>
+              <div class="vram-seg-kv" id="gpuVramKv" style="width:0%"></div>
+              <div class="vram-seg-good" id="gpuVramOther" style="width:0%"></div>
+            </div>
+            <div class="chart-legend" id="vramPartsLegend" style="margin-top:0"></div>
+          </div>
+          <div class="chart-box sm" id="gpuChart" style="margin-top:10px"></div>
+          <div class="chart-legend">
+            <span class="leg-item"><i class="leg-dot" style="background:var(--data)"></i>Util %</span>
+            <span class="leg-item"><i class="leg-dot" style="background:var(--warn)"></i>Power %</span>
+            <span class="leg-item"><i class="leg-dot" style="background:var(--bad)"></i>Temp °C</span>
+            <span class="leg-item"><i class="leg-dot" style="background:var(--sub)"></i>VRAM %</span>
           </div>
           <div class="stat-rows">
-            <div class="stat-mini"><div class="k">Utilization</div><div class="v" id="gpuUtil">—</div></div>
-            <div class="stat-mini"><div class="k">Power</div><div class="v" id="gpuPower">—</div></div>
-            <div class="stat-mini"><div class="k">Temperature</div><div class="v" id="gpuTemp">—</div></div>
+            <div class="stat-mini"><div class="k">GPU Util</div><div class="v" id="gpuUtil">—</div><div class="s" id="gpuUtilSub">—</div></div>
+            <div class="stat-mini"><div class="k">Power</div><div class="v" id="gpuPower">—</div><div class="s" id="gpuPowerSub">—</div></div>
+            <div class="stat-mini"><div class="k">Temp &amp; Fan</div><div class="v" id="gpuTemp">—</div><div class="s" id="gpuFanSub">—</div></div>
+            <div class="stat-mini"><div class="k">Clocks</div><div class="v" id="gpuClocks">—</div><div class="s" id="gpuPcieSub">—</div></div>
+            <div class="stat-mini"><div class="k">Host RAM</div><div class="v" id="hostRamVal">—</div><div class="s" id="hostRamSub">—</div></div>
+            <div class="stat-mini"><div class="k">CPU &amp; I/O</div><div class="v" id="hostCpuVal">—</div><div class="s" id="hostIoSub">—</div></div>
           </div>
-          <div style="margin-top:12px;font-size:12px;color:var(--muted)" id="planSummaryLine">—</div>
+          <div style="margin-top:10px;font-size:11.5px;color:var(--muted)" id="planSummaryLine">—</div>
         </div>
       </div>
 
+      <!-- Row 3: Active Slots & Engine Internals + Speculative Acceptance & Session Statistics -->
+      <div class="grid-2-eq">
+        <div class="panel" style="display:flex;flex-direction:column;gap:12px">
+          <div class="panel-head" style="margin-bottom:0">
+            <div class="panel-title">Active Slots &amp; KV Residency</div>
+            <span class="pill" id="slotsBadge">0 running</span>
+          </div>
+          <div class="slot-list" id="slotList">
+            <div style="color:var(--dim);font-size:12.5px">No active slots yet.</div>
+          </div>
+          <div>
+            <div class="detail-label" style="margin-bottom:6px">Engine Internals</div>
+            <div class="stat-rows" id="engineInternalsGrid" style="margin-top:0"></div>
+          </div>
+        </div>
+
+        <div class="panel" style="display:flex;flex-direction:column;gap:12px">
+          <div class="panel-head" style="margin-bottom:0">
+            <div class="panel-title">Speculative Acceptance &amp; Session Analytics</div>
+            <span class="pill good" id="specRatePill">—</span>
+          </div>
+          <div>
+            <div class="detail-label" style="margin-bottom:6px">Draft Acceptance by Position</div>
+            <div class="pos-bars" id="perPosBars">
+              <div style="margin:auto;color:var(--dim);font-size:12px">Waiting for speculative decode telemetry…</div>
+            </div>
+          </div>
+          <div>
+            <div class="detail-label" style="margin-bottom:6px">Session Performance Breakdown</div>
+            <div class="stat-grid-4" id="sessionStatsGrid"></div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Row 4: Full-Width Recent Requests Table -->
+      <div class="panel">
+        <div class="panel-head">
+          <div class="panel-title">Recent Requests</div>
+          <span class="mono" style="font-size:12px;color:var(--muted)" id="reqSummaryLine">0 requests</span>
+        </div>
+        <div style="overflow-x:auto;max-height:360px;overflow-y:auto">
+          <table class="tbl">
+            <thead>
+              <tr>
+                <th>Time</th>
+                <th>ID / Slot</th>
+                <th>Prompt (New + Cached)</th>
+                <th>Cache %</th>
+                <th>TTFT</th>
+                <th>Prefill</th>
+                <th>Output</th>
+                <th>Decode</th>
+                <th>TPOT</th>
+                <th>Speculative</th>
+                <th>Duration</th>
+                <th>Finish</th>
+              </tr>
+            </thead>
+            <tbody id="reqTableBody"><tr><td colspan="12" style="color:var(--dim)">Waiting for inference traffic…</td></tr></tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- Row 5: Connected Coding Agents & Engine Log -->
       <div class="grid-2">
         <div class="panel">
           <div class="panel-head">
-            <div class="panel-title">Recent Requests &amp; Active Slots</div>
-            <span class="pill" id="slotsBadge">0 running</span>
+            <div class="panel-title">Engine Log</div>
+            <input class="search-input" id="logFilter" type="search" placeholder="Filter log lines…" style="max-width:240px" />
           </div>
-          <div style="overflow-x:auto">
-            <table class="tbl">
-              <thead><tr><th>Time</th><th>Prompt</th><th>Prefill</th><th>Output</th><th>Decode</th><th>Accept</th></tr></thead>
-              <tbody id="reqTableBody"><tr><td colspan="6" style="color:var(--dim)">No requests yet.</td></tr></tbody>
-            </table>
-          </div>
+          <div class="log-box" id="logBox"></div>
         </div>
 
         <div class="panel">
@@ -508,14 +643,6 @@
           </div>
           <div id="agentsList" style="display:flex;flex-direction:column;gap:6px"></div>
         </div>
-      </div>
-
-      <div class="panel">
-        <div class="panel-head">
-          <div class="panel-title">Engine Log</div>
-          <input class="search-input" id="logFilter" type="search" placeholder="Filter log lines…" style="max-width:240px" />
-        </div>
-        <div class="log-box" id="logBox"></div>
       </div>
     </section>
   </main>
@@ -729,6 +856,7 @@
       catFilter: "all",
       search: "",
       chartWindow: 300,
+      chartMetric: "gen",
       lastCatalogFetch: 0,
       planTimer: null,
       pollFailures: 0,
@@ -1117,57 +1245,280 @@
       }
     }
 
+    function fmtTok(n) {
+      if (n == null || isNaN(n)) return "—";
+      const v = Number(n);
+      if (v >= 1_000_000) return (v / 1_000_000).toFixed(2) + "M";
+      if (v >= 10_000) return (v / 1_000).toFixed(1) + "K";
+      return Math.round(v).toLocaleString();
+    }
+
+    function fmtSec(s) {
+      if (s == null || isNaN(s)) return "—";
+      const v = Number(s);
+      if (v >= 3600) return `${Math.floor(v / 3600)}h ${Math.floor((v % 3600) / 60)}m`;
+      if (v >= 60) return `${Math.floor(v / 60)}m ${Math.round(v % 60)}s`;
+      if (v >= 10) return `${v.toFixed(1)}s`;
+      return `${v.toFixed(2)}s`;
+    }
+
     // ---- Live Telemetry ----
     function renderTelemetry(d) {
       const m = d.metrics || {};
       const live = m.live || {};
       const tot = m.totals || {};
+      const kvp = m.kv_pool || {};
+      const engInfo = m.engine_info || {};
+      const hwExt = m.hardware_ext || {};
+      const hwGpu = hwExt.gpu || {};
+      const hwHost = hwExt.host || {};
       const srv = d.server || {};
 
+      // Top Ribbon
       $("kpiModel").textContent = (d.active_model && d.active_model.short) || d.active_model_id || "—";
       $("kpiEngine").textContent = srv.engine_label || (d.active_model && d.families[d.active_model.family]?.engine_label) || "—";
-      $("kpiKv").textContent = `${(live.kv_pct || 0).toFixed(1)}%`;
-      $("kpiKvSub").textContent = `${(live.kv_tokens || 0).toLocaleString()} / ${(live.kv_capacity || 0).toLocaleString()} tok`;
-      $("kpiAccept").textContent = tot.drafted ? `${(tot.accept_pct || 0).toFixed(1)}%` : "—";
-      $("kpiSpecSub").textContent = (srv.plan && srv.plan.spec_type) ? `Spec: ${srv.plan.spec_type}` : "Speculative status";
-      $("kpiTokens").textContent = (tot.gen_tokens || 0).toLocaleString();
-      $("kpiReqs").textContent = `${tot.requests || 0} completed · ${live.running || 0} active`;
       $("kpiApi").textContent = d.api_url || "—";
+      const act = srv.state !== "running" ? (srv.state || "stopped") : (live.activity || "idle");
+      const actPill = $("liveActivityPill");
+      actPill.className = "pill " + (act === "decode" ? "good" : act === "prefill" ? "accent" : act === "starting" ? "warn" : "");
+      let actLabel = act.toUpperCase();
+      if (act === "prefill" && live.prefill_progress != null) actLabel += ` ${Math.round(live.prefill_progress * 100)}%`;
+      actPill.textContent = actLabel;
+      $("livePhaseText").textContent = live.phase ? `· ${live.phase}` : "";
+      $("uptimeText").textContent = srv.uptime ? `Up ${fmtSec(srv.uptime)}` : "";
 
-      $("liveGenTps").textContent = (live.gen_tps || 0).toFixed(1);
-      $("livePromptTps").textContent = (live.prompt_tps || 0).toFixed(1);
-      $("peakTps").textContent = (tot.peak_gen_tps || 0).toFixed(1);
+      // 6 Primary KPI Cards
+      const showLiveDec = (live.gen_tps || 0) > 0.1;
+      const decDisplay = showLiveDec ? live.gen_tps : (tot.avg_gen_tps || tot.last_gen_tps || 0);
+      $("kpiDecMode").textContent = showLiveDec ? "LIVE" : (tot.avg_gen_tps ? "AVG" : "IDLE");
+      $("kpiDecode").innerHTML = `${Number(decDisplay).toFixed(1)} <span style="font-size:12px;font-weight:600;color:var(--muted)">t/s</span>`;
+      $("kpiDecodeSub").textContent = `Avg ${tot.avg_gen_tps != null ? tot.avg_gen_tps.toFixed(1) : "—"} · Peak ${(tot.peak_gen_tps || 0).toFixed(1)} t/s`;
 
-      if (d.gpu) {
-        const usedG = ((d.gpu.mem_used || 0) / 1024).toFixed(1);
-        const totG = ((d.gpu.mem_total || 0) / 1024).toFixed(1);
-        const pct = d.gpu.mem_total ? Math.min(100, Math.round((d.gpu.mem_used / d.gpu.mem_total) * 100)) : 0;
-        $("gpuPanelTitle").textContent = d.gpu.short_name || d.gpu.name;
-        $("gpuBackendPill").textContent = (d.gpu_selection.backend || "auto").toUpperCase();
-        $("gpuVramText").textContent = `${usedG} / ${totG} GiB (${pct}%)`;
-        $("gpuVramFill").style.width = `${pct}%`;
-        $("gpuUtil").textContent = d.gpu.util != null ? `${Math.round(d.gpu.util)}%` : "—";
-        $("gpuPower").textContent = d.gpu.power != null ? `${Math.round(d.gpu.power)} W` : "—";
-        $("gpuTemp").textContent = d.gpu.temp != null ? `${Math.round(d.gpu.temp)} °C` : "—";
+      if ((live.prompt_tps || 0) > 1 && act === "prefill") {
+        $("kpiTtft").textContent = `${Math.round(live.prompt_tps).toLocaleString()} t/s`;
+      } else {
+        $("kpiTtft").textContent = tot.ttft_avg_s != null ? fmtSec(tot.ttft_avg_s) : (tot.avg_prompt_tps ? `${Math.round(tot.avg_prompt_tps).toLocaleString()} t/s` : "—");
       }
+      const ttftBits = [];
+      if (tot.ttft_p50_s != null) ttftBits.push(`P50 ${fmtSec(tot.ttft_p50_s)}`);
+      if (tot.ttft_p95_s != null) ttftBits.push(`P95 ${fmtSec(tot.ttft_p95_s)}`);
+      if (tot.avg_prompt_tps != null) ttftBits.push(`Avg ${Math.round(tot.avg_prompt_tps).toLocaleString()} t/s`);
+      $("kpiTtftSub").textContent = ttftBits.join(" · ") || "Waiting for prefill";
+
+      $("kpiCacheHit").textContent = tot.prefix_hit_rate_pct != null ? `${tot.prefix_hit_rate_pct.toFixed(1)}%` : "—";
+      $("kpiCacheSub").textContent = tot.cached_tokens
+        ? `${fmtTok(tot.cached_tokens)} / ${fmtTok(tot.prompt_tokens)} cached${tot.cache_saved_s ? ` · ~${fmtSec(tot.cache_saved_s)} saved` : ""}`
+        : "No cached prompt tokens yet";
+
+      const meanAcc = tot.mean_accept || live.mean_accept || 0;
+      $("kpiAccept").textContent = tot.drafted ? `${(tot.accept_pct || 0).toFixed(1)}%` : (meanAcc ? `${meanAcc.toFixed(2)}x` : "—");
+      $("kpiSpecSub").textContent = tot.drafted
+        ? `${fmtTok(tot.accepted)}/${fmtTok(tot.drafted)} tok${meanAcc ? ` · ${meanAcc.toFixed(2)} tok/step` : ""}`
+        : ((srv.plan && srv.plan.spec_type) ? `Spec: ${srv.plan.spec_type}` : "Speculative off / idle");
+
+      const kvActPct = kvp.active_pct != null ? kvp.active_pct : (live.kv_active_pct || 0);
+      const kvCachePct = kvp.cache_pct != null ? kvp.cache_pct : (live.kv_cache_pct || 0);
+      $("kpiKvType").textContent = kvp.kv_dtype || (srv.plan && srv.plan.kv_label) || "";
+      $("kpiKv").textContent = `${(live.kv_pct || 0).toFixed(1)}%`;
+      $("kvBarActive").style.width = `${Math.min(100, kvActPct)}%`;
+      $("kvBarCache").style.width = `${Math.min(100 - Math.min(100, kvActPct), kvCachePct)}%`;
+      $("kpiKvSub").textContent = `${fmtTok(kvp.active_tokens || 0)} act · ${fmtTok(kvp.cache_tokens || 0)} warm / ${fmtTok(kvp.total || live.kv_capacity || 0)}`;
+
+      $("kpiTokens").textContent = `${fmtTok(tot.gen_tokens || 0)} out`;
+      const finSummary = Object.entries(tot.finish_reasons || {}).map(([k, v]) => `${v} ${k}`).join(", ");
+      $("kpiReqs").textContent = `${tot.requests || 0} reqs${finSummary ? ` (${finSummary})` : ""}${tot.tpot_avg_ms ? ` · ${tot.tpot_avg_ms} ms/t` : ""}`;
+
+      // Throughput Header
+      $("liveGenTps").textContent = (live.gen_tps || 0).toFixed(1);
+      $("livePromptTps").textContent = Math.round(live.prompt_tps || 0).toLocaleString();
+      $("avgGenTps").textContent = tot.avg_gen_tps != null ? `${tot.avg_gen_tps.toFixed(1)} t/s` : "—";
+      $("peakTps").textContent = `${(tot.peak_gen_tps || 0).toFixed(1)} t/s`;
+      $("tpotVal").textContent = tot.tpot_avg_ms != null ? `${tot.tpot_avg_ms.toFixed(2)} ms` : "—";
+
+      // GPU & System Panel
+      const gpu = d.gpu || {};
+      const memUsedMib = gpu.mem_used != null ? gpu.mem_used : (hwGpu.mem_used_mib || 0);
+      const memTotMib = gpu.mem_total != null ? gpu.mem_total : (hwGpu.mem_total_mib || 0);
+      const usedG = (memUsedMib / 1024).toFixed(1);
+      const totG = (memTotMib / 1024).toFixed(1);
+      const vramPct = memTotMib > 0 ? Math.min(100, Math.round((memUsedMib / memTotMib) * 100)) : 0;
+      $("gpuPanelTitle").textContent = gpu.short_name || gpu.name || "GPU & System";
+      $("gpuBackendPill").textContent = (d.gpu_selection?.backend || "auto").toUpperCase();
+      $("gpuVramText").textContent = memTotMib > 0 ? `${usedG} / ${totG} GiB (${vramPct}%)` : "—";
+
+      const vp = hwGpu.vram_parts;
+      if (vp && memTotMib > 0) {
+        const totGiB = memTotMib / 1024;
+        const pExp = Math.min(100, ((vp.experts_gib || 0) / totGiB) * 100);
+        const pKv = Math.min(100 - pExp, ((vp.kv_gib || 0) / totGiB) * 100);
+        const pOth = Math.min(100 - pExp - pKv, ((vp.other_gib || 0) / totGiB) * 100);
+        $("gpuVramLabel").textContent = "VRAM Breakdown (Experts · KV · Dense)";
+        $("gpuVramFill").style.width = `${pExp.toFixed(1)}%`;
+        $("gpuVramKv").style.width = `${pKv.toFixed(1)}%`;
+        $("gpuVramOther").style.width = `${pOth.toFixed(1)}%`;
+        $("vramPartsLegend").innerHTML = `
+          <span class="leg-item"><i class="leg-dot" style="background:var(--data)"></i>Experts ${vp.experts_gib} GiB</span>
+          <span class="leg-item"><i class="leg-dot" style="background:var(--sub)"></i>KV ${vp.kv_gib} GiB</span>
+          <span class="leg-item"><i class="leg-dot" style="background:var(--good)"></i>Dense/Other ${vp.other_gib} GiB</span>`;
+      } else {
+        $("gpuVramLabel").textContent = "VRAM Usage";
+        $("gpuVramFill").style.width = `${vramPct}%`;
+        $("gpuVramKv").style.width = "0%";
+        $("gpuVramOther").style.width = "0%";
+        $("vramPartsLegend").innerHTML = "";
+      }
+
+      const smClk = hwGpu.sm_clock || gpu.sm_clock;
+      const memClk = hwGpu.mem_clock || gpu.mem_clock;
+      const pcieGen = hwGpu.pcie_gen || gpu.pcie_gen;
+      const pcieW = hwGpu.pcie_width || gpu.pcie_width;
+      $("gpuClockPill").textContent = smClk ? `${smClk} MHz${pcieGen ? ` · PCIe ${pcieGen}x${pcieW || "?"}` : ""}` : (gpu.source || "GPU");
+
+      const utilVal = gpu.util != null ? gpu.util : hwGpu.util;
+      const pwrVal = gpu.power != null ? gpu.power : hwGpu.power;
+      const pwrLim = hwGpu.power_limit || gpu.power_limit;
+      const tempVal = gpu.temp != null ? gpu.temp : hwGpu.temp;
+      const fanVal = gpu.fan;
+      $("gpuUtil").textContent = utilVal != null ? `${Math.round(utilVal)}%` : "—";
+      $("gpuUtilSub").textContent = hwGpu.throttle ? `Throttle: ${hwGpu.throttle}` : "No thermal throttle";
+      $("gpuPower").textContent = pwrVal != null ? `${Math.round(pwrVal)} W` : "—";
+      $("gpuPowerSub").textContent = pwrLim ? `Limit ${Math.round(pwrLim)} W (${pwrVal != null ? Math.round(100 * pwrVal / pwrLim) : 0}%)` : "—";
+      $("gpuTemp").textContent = tempVal != null ? `${Math.round(tempVal)} °C` : "—";
+      $("gpuFanSub").textContent = fanVal != null ? `Fan ${Math.round(fanVal)}%` : "—";
+      $("gpuClocks").textContent = smClk ? `${smClk} MHz` : "—";
+      const pcieIo = hwGpu.pcie_rx_mb != null ? `RX ${hwGpu.pcie_rx_mb.toFixed(0)} / TX ${(hwGpu.pcie_tx_mb || 0).toFixed(0)} MB/s` : (memClk ? `Mem ${memClk} MHz` : "—");
+      $("gpuPcieSub").textContent = pcieIo;
+
+      const ramTot = hwHost.ram_total_gib || (d.host && d.host.ram_total_gib);
+      const ramUsed = hwHost.ram_used_gib != null ? hwHost.ram_used_gib : (ramTot && d.host && d.host.ram_avail_gib != null ? +(ramTot - d.host.ram_avail_gib).toFixed(1) : null);
+      $("hostRamVal").textContent = ramUsed != null && ramTot ? `${ramUsed} / ${ramTot} GiB` : (ramTot ? `${ramTot} GiB` : "—");
+      $("hostRamSub").textContent = ramUsed != null && ramTot ? `${Math.round(100 * ramUsed / ramTot)}% used` : "System RAM";
+      $("hostCpuVal").textContent = hwHost.cpu_pct != null ? `${hwHost.cpu_pct.toFixed(0)}% CPU` : (d.host && d.host.cpu_cores ? `${d.host.cpu_cores} cores` : "—");
+      $("hostIoSub").textContent = hwHost.disk_read_mb != null ? `Disk ${hwHost.disk_read_mb.toFixed(1)} MB/s` : (d.host && d.host.cpu_cores ? `${d.host.cpu_cores} CPU cores` : "—");
       $("planSummaryLine").textContent = srv.plan_text ? `Active plan: ${srv.plan_text}` : "Server stopped — pick a model or click Start.";
+
+      // Charts
+      const hist = m.history || [];
+      renderChart(hist, tot);
+      renderGpuChart(hist, pwrLim || 500);
+
+      // Active Slots & Engine Internals
       $("slotsBadge").textContent = `${live.running || 0} running · ${live.waiting || 0} queued`;
+      const seqs = m.seqs || [];
+      $("slotList").innerHTML = seqs.length
+        ? seqs.map((s) => {
+            const isRun = s.state === "running";
+            const ctxMax = s.n_ctx || kvp.total || 1;
+            const ctxUsed = s.ctx_used || s.n_past || 0;
+            const cached = Math.min(ctxUsed, s.cached || 0);
+            const newTok = Math.max(0, ctxUsed - cached);
+            const pCache = Math.min(100, (cached / ctxMax) * 100);
+            const pNew = Math.min(100 - pCache, (newTok / ctxMax) * 100);
+            const metaBits = [];
+            if (s.tok_s) metaBits.push(`<strong style="color:var(--data)">${s.tok_s} t/s</strong>`);
+            if (s.ttft_s != null) metaBits.push(`TTFT ${fmtSec(s.ttft_s)}`);
+            if (s.out) metaBits.push(`${fmtTok(s.out)}${s.max_new ? "/" + fmtTok(s.max_new) : ""} out`);
+            if (s.draft_len) metaBits.push(`${s.draft_len} tok/step${s.accept_pct != null ? ` (${s.accept_pct}%)` : ""}`);
+            return `<div class="slot-card ${isRun ? "active" : ""}">
+              <div class="slot-head">
+                <div style="display:flex;align-items:center;gap:6px">
+                  <strong class="mono">${esc(s.rid || ("Slot " + ((s.id || 0) + 1)))}</strong>
+                  <span class="pill ${isRun ? "good" : (ctxUsed > 0 ? "sub" : "")}">${esc(s.phase || s.state || "idle")}</span>
+                </div>
+                <div class="mono" style="font-size:12px;color:var(--muted)">${metaBits.join(" · ") || "Idle"}</div>
+              </div>
+              <div class="vram-bar thin">
+                <div class="vram-seg-good" style="width:${pCache.toFixed(1)}%"></div>
+                <div class="vram-seg-model" style="width:${pNew.toFixed(1)}%"></div>
+              </div>
+              <div style="display:flex;justify-content:space-between;font-size:11px;color:var(--dim)" class="mono">
+                <span>Ctx ${fmtTok(ctxUsed)} / ${fmtTok(ctxMax)} (${(100 * ctxUsed / ctxMax).toFixed(1)}%)</span>
+                <span>${cached ? `${fmtTok(cached)} cached + ${fmtTok(newTok)} new` : `${fmtTok(newTok)} tokens`}</span>
+              </div>
+            </div>`;
+          }).join("")
+        : `<div style="color:var(--dim);font-size:12.5px">No active slots — waiting for requests.</div>`;
 
-      // Chart SVG
-      renderChart(m.history || []);
+      // Engine Internals Grid
+      const internals = [];
+      if (engInfo.engine === "Basalt") {
+        internals.push(["Expert Cache (GPU)", `${fmtTok(engInfo.expert_slots || 0)}/${fmtTok(engInfo.expert_total || 0)}`, `${((engInfo.expert_cache_mib || 0) / 1024).toFixed(1)} GiB VRAM`]);
+        internals.push(["Host Experts (RAM)", `${((engInfo.ram_experts_mib || 0) / 1024).toFixed(1)} GiB`, `${engInfo.pool_workers || 0} worker threads`]);
+        internals.push(["Speculative / KV", `MTP-${engInfo.mtp_max || 0} · ${engInfo.kv_dtype || "NVFP4"}`, `${engInfo.batch_slots || 1} slots · ${tot.decode_gap_last_ms != null ? tot.decode_gap_last_ms + "ms gap" : "0 gaps"}`]);
+      } else if (engInfo.engine === "q27") {
+        internals.push(["KV Checkpoints", kvp.checkpoints != null ? String(kvp.checkpoints) : "—", kvp.evicted != null ? `${kvp.evicted} evicted` : "64-tok pages"]);
+        internals.push(["Target Concurrency", engInfo.target_seqs ? `${engInfo.target_seqs} seqs` : "Auto", engInfo.blocked ? `Blocked: ${engInfo.blocked}` : "No contention"]);
+        internals.push(["Decode Busy", tot.decode_busy_s != null ? fmtSec(tot.decode_busy_s) : "—", `${tot.preemptions || 0} preemptions`]);
+      } else {
+        internals.push(["Engine", m.engine || srv.engine || "—", srv.backend ? srv.backend.toUpperCase() : "—"]);
+        internals.push(["Batch Slots", String(engInfo.batch_slots || (srv.plan && srv.plan.slots) || 1), kvp.kv_dtype || (srv.plan && srv.plan.kv_label) || "auto KV"]);
+        internals.push(["Draft Rounds", fmtTok(tot.drafts || 0), tot.mean_accept ? `${tot.mean_accept} tok/round` : "—"]);
+      }
+      $("engineInternalsGrid").innerHTML = internals.map(([k, v, s]) =>
+        `<div class="stat-mini"><div class="k">${esc(k)}</div><div class="v">${esc(v)}</div><div class="s">${esc(s)}</div></div>`
+      ).join("");
 
-      // Requests table
+      // Per-Position Draft Acceptance Bars
+      const perPos = m.per_pos || [];
+      $("specRatePill").textContent = tot.drafted ? `${(tot.accept_pct || 0).toFixed(1)}% · ${meanAcc ? meanAcc.toFixed(2) + " tok/step" : ""}` : "No drafts yet";
+      $("perPosBars").innerHTML = perPos.length
+        ? perPos.map((pct, i) => {
+            const h = Math.max(4, Math.min(100, Number(pct) || 0));
+            return `<div class="pos-col">
+              <div class="pos-pct">${Math.round(pct)}%</div>
+              <div class="pos-fill" style="height:${(h * 0.62).toFixed(0)}px"></div>
+              <div class="pos-lbl">P${i + 1}</div>
+            </div>`;
+          }).join("")
+        : `<div style="margin:auto;color:var(--dim);font-size:12px">Waiting for speculative draft position stats…</div>`;
+
+      // 12-Cell Session Performance Breakdown
+      const sessCells = [
+        ["Requests", fmtTok(tot.requests || 0), finSummary || "no finished reqs"],
+        ["Avg Decode", tot.avg_gen_tps != null ? `${tot.avg_gen_tps.toFixed(1)} t/s` : "—", `Last ${(tot.last_gen_tps || 0).toFixed(1)} t/s`],
+        ["Peak Decode", tot.peak_gen_tps ? `${tot.peak_gen_tps.toFixed(1)} t/s` : "—", "Real request peak"],
+        ["Avg Prefill", tot.avg_prompt_tps != null ? `${Math.round(tot.avg_prompt_tps).toLocaleString()} t/s` : "—", `Peak ${Math.round(tot.peak_prompt_tps || 0).toLocaleString()} t/s`],
+        ["TTFT Avg", fmtSec(tot.ttft_avg_s), tot.ttft_p50_s != null ? `P50 ${fmtSec(tot.ttft_p50_s)} · P95 ${fmtSec(tot.ttft_p95_s)}` : "Time to first token"],
+        ["E2E Latency", fmtSec(tot.e2e_avg_s), tot.e2e_p50_s != null ? `P50 ${fmtSec(tot.e2e_p50_s)} · P95 ${fmtSec(tot.e2e_p95_s)}` : "Full request wall time"],
+        ["TPOT", tot.tpot_avg_ms != null ? `${tot.tpot_avg_ms.toFixed(2)} ms` : "—", "Inter-token latency"],
+        ["Avg Req Size", tot.avg_prompt_tokens != null ? `${fmtTok(tot.avg_prompt_tokens)} → ${fmtTok(tot.avg_gen_tokens || 0)}` : "—", "Prompt → Output tok"],
+        ["Prefix Cache", tot.prefix_hit_rate_pct != null ? `${tot.prefix_hit_rate_pct.toFixed(1)}%` : "—", tot.cache_saved_s ? `~${fmtSec(tot.cache_saved_s)} saved` : "Reused tokens"],
+        ["New vs Cached", `${fmtTok(tot.new_prompt_tokens || 0)}`, `${fmtTok(tot.cached_tokens || 0)} cached`],
+        ["Decode Busy", tot.decode_busy_s != null ? fmtSec(tot.decode_busy_s) : "—", tot.decode_gap_last_ms != null ? `Last gap ${tot.decode_gap_last_ms} ms` : `${tot.decode_gaps_over_bar || 0} stalls`],
+        ["Spec / Preempt", meanAcc ? `${meanAcc.toFixed(2)} tok/step` : "—", `${tot.preemptions || 0} preemptions`],
+      ];
+      $("sessionStatsGrid").innerHTML = sessCells.map(([k, v, s]) =>
+        `<div class="stat-mini"><div class="k">${esc(k)}</div><div class="v">${esc(v)}</div><div class="s">${esc(s)}</div></div>`
+      ).join("");
+
+      // Rich Recent Requests Table
       const reqs = m.requests || [];
+      $("reqSummaryLine").textContent = `${tot.requests || reqs.length} total · showing last ${reqs.length}`;
       $("reqTableBody").innerHTML = reqs.length
-        ? reqs.slice(0, 12).map((r) => `<tr>
-            <td class="mono">${esc(r.t || "")}</td>
-            <td class="mono">${(r.prompt_tokens || 0).toLocaleString()}</td>
-            <td class="mono">${r.prompt_tps ? r.prompt_tps + " t/s" : "—"}</td>
-            <td class="mono">${(r.gen_tokens || 0).toLocaleString()}</td>
-            <td class="mono" style="color:var(--data);font-weight:700">${r.gen_tps || 0} t/s</td>
-            <td class="mono">${r.accept_pct != null ? r.accept_pct + "%" : "—"}</td>
-          </tr>`).join("")
-        : '<tr><td colspan="6" style="color:var(--dim)">Waiting for inference traffic…</td></tr>';
+        ? reqs.map((r) => {
+            const pt = r.prompt_tokens || 0;
+            const cached = r.cached_tokens || 0;
+            const newPt = r.new_prompt_tokens != null ? r.new_prompt_tokens : Math.max(0, pt - cached);
+            const cacheStr = r.cache_hit_pct != null ? `${r.cache_hit_pct.toFixed(1)}%` : "—";
+            const specBits = [];
+            if (r.accept_pct != null) specBits.push(`${r.accept_pct}%`);
+            if (r.draft_len != null) specBits.push(`${r.draft_len}x`);
+            return `<tr>
+              <td class="mono">${esc(r.t || "")}</td>
+              <td class="mono" style="color:var(--muted)">${esc(r.id || "—")} <span style="color:var(--dim)">s${r.slot != null ? r.slot : 0}</span></td>
+              <td class="mono">${fmtTok(pt)} <span style="color:var(--dim);font-size:11px">(${fmtTok(newPt)}+${fmtTok(cached)})</span></td>
+              <td class="mono" style="color:${(r.cache_hit_pct || 0) >= 50 ? "var(--good)" : "var(--muted)"}">${cacheStr}</td>
+              <td class="mono">${r.ttft_s != null ? fmtSec(r.ttft_s) : "—"}</td>
+              <td class="mono">${r.prompt_tps ? Math.round(r.prompt_tps).toLocaleString() + " t/s" : "—"}</td>
+              <td class="mono">${fmtTok(r.gen_tokens || 0)}</td>
+              <td class="mono" style="color:var(--data);font-weight:700">${r.gen_tps != null ? Number(r.gen_tps).toFixed(1) + " t/s" : "—"}</td>
+              <td class="mono" style="color:var(--muted)">${r.tpot_ms != null ? r.tpot_ms.toFixed(1) + " ms" : "—"}</td>
+              <td class="mono">${specBits.join(" · ") || "—"}</td>
+              <td class="mono">${r.duration_s != null ? fmtSec(r.duration_s) : (r.ms ? fmtSec(r.ms / 1000) : "—")}</td>
+              <td><span class="pill ${r.finish === "length" ? "warn" : "good"}" style="padding:1px 7px;font-size:10.5px">${esc(r.finish || "stop")}</span></td>
+            </tr>`;
+          }).join("")
+        : '<tr><td colspan="12" style="color:var(--dim)">Waiting for completed inference requests…</td></tr>';
 
       // Agents list
       const agents = d.agents || [];
@@ -1186,30 +1537,90 @@
       if (atBottom) logBox.scrollTop = logBox.scrollHeight;
     }
 
-    function renderChart(history) {
+    function renderChart(history, totals) {
       const box = $("tpsChart");
+      const leg = $("tpsChartLegend");
       const now = Date.now() / 1000;
       const pts = history.filter((p) => !p.t || now - p.t <= state.chartWindow);
-      const w = 680, h = 170, pad = 16;
+      const w = 680, h = 175, pad = 16;
+      const metric = state.chartMetric || "gen";
+      const cfg = {
+        gen: { key: "gen", unit: "tok/s", color: "var(--data)", minMax: 50, ref: totals && totals.avg_gen_tps, refLbl: "Session avg" },
+        prompt: { key: "prompt", unit: "tok/s", color: "var(--good)", minMax: 500, ref: totals && totals.avg_prompt_tps, refLbl: "Prefill avg" },
+        kv: { key: "kv", unit: "%", color: "var(--sub)", minMax: 100, fixedMax: 100, ref: null, refLbl: "" },
+      }[metric] || { key: "gen", unit: "tok/s", color: "var(--data)", minMax: 50 };
+
       if (pts.length < 2) {
-        box.innerHTML = `<svg viewBox="0 0 ${w} ${h}"><text x="${w / 2}" y="${h / 2}" fill="var(--dim)" text-anchor="middle" font-size="13">Start a model to stream live tok/s telemetry</text></svg>`;
+        box.innerHTML = `<svg viewBox="0 0 ${w} ${h}"><text x="${w / 2}" y="${h / 2}" fill="var(--dim)" text-anchor="middle" font-size="13">Start a model to stream live telemetry</text></svg>`;
+        leg.innerHTML = "";
         return;
       }
-      const maxY = Math.max(20, ...pts.map((p) => p.gen || 0)) * 1.15;
-      const coords = pts.map((p, i) => {
-        const x = pad + (i / (pts.length - 1)) * (w - pad * 2);
-        const y = h - pad - ((p.gen || 0) / maxY) * (h - pad * 2);
+      const vals = pts.map((p) => Number(p[cfg.key] || 0));
+      const nonZero = vals.filter((v) => v > 0.1);
+      const maxVal = Math.max(...vals, 0);
+      const maxY = cfg.fixedMax || (Math.max(cfg.minMax, maxVal) * 1.15);
+      const coords = vals.map((v, i) => {
+        const x = pad + (i / (vals.length - 1)) * (w - pad * 2);
+        const y = h - pad - (Math.min(v, maxY) / maxY) * (h - pad * 2);
         return [x.toFixed(1), y.toFixed(1)];
       });
       const line = coords.map((c) => c.join(",")).join(" ");
       const area = `${pad},${h - pad} ${line} ${w - pad},${h - pad}`;
+      let refLine = "";
+      if (cfg.ref && cfg.ref > 0 && cfg.ref <= maxY) {
+        const ry = (h - pad - (cfg.ref / maxY) * (h - pad * 2)).toFixed(1);
+        refLine = `<line x1="${pad}" y1="${ry}" x2="${w - pad}" y2="${ry}" stroke="var(--good)" stroke-dasharray="4 4" opacity="0.7"/>
+          <text x="${pad + 4}" y="${Math.max(pad + 10, ry - 4)}" fill="var(--good)" font-size="10.5" font-family="var(--font-mono)">${cfg.refLbl}: ${cfg.ref.toFixed(1)} ${cfg.unit}</text>`;
+      }
       box.innerHTML = `<svg viewBox="0 0 ${w} ${h}" preserveAspectRatio="none">
-        <defs><linearGradient id="gFill" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="var(--data)" stop-opacity="0.35"/><stop offset="100%" stop-color="var(--data)" stop-opacity="0.02"/></linearGradient></defs>
+        <defs><linearGradient id="gFill" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="${cfg.color}" stop-opacity="0.34"/><stop offset="100%" stop-color="${cfg.color}" stop-opacity="0.02"/></linearGradient></defs>
         <line x1="${pad}" y1="${pad}" x2="${w - pad}" y2="${pad}" stroke="var(--border)" stroke-dasharray="3 3"/>
         <line x1="${pad}" y1="${h / 2}" x2="${w - pad}" y2="${h / 2}" stroke="var(--border)" stroke-dasharray="3 3"/>
+        <line x1="${pad}" y1="${h - pad}" x2="${w - pad}" y2="${h - pad}" stroke="var(--border)"/>
+        ${refLine}
         <polygon points="${area}" fill="url(#gFill)"/>
-        <polyline points="${line}" fill="none" stroke="var(--data)" stroke-width="2.2" stroke-linejoin="round"/>
-        <text x="${w - pad - 4}" y="${pad + 12}" fill="var(--muted)" font-size="11" text-anchor="end" font-family="var(--font-mono)">${Math.round(maxY)} tok/s</text>
+        <polyline points="${line}" fill="none" stroke="${cfg.color}" stroke-width="2.2" stroke-linejoin="round"/>
+        <text x="${w - pad - 4}" y="${pad + 12}" fill="var(--muted)" font-size="11" text-anchor="end" font-family="var(--font-mono)">${Math.round(maxY)} ${cfg.unit}</text>
+        <text x="${w - pad - 4}" y="${h / 2 - 4}" fill="var(--dim)" font-size="10" text-anchor="end" font-family="var(--font-mono)">${Math.round(maxY / 2)} ${cfg.unit}</text>
+      </svg>`;
+      const avgActive = nonZero.length ? (nonZero.reduce((a, b) => a + b, 0) / nonZero.length) : 0;
+      leg.innerHTML = `
+        <span class="leg-item"><i class="leg-dot" style="background:${cfg.color}"></i>Window max: <strong class="mono">${maxVal.toFixed(1)} ${cfg.unit}</strong></span>
+        <span class="leg-item">Active mean: <strong class="mono">${avgActive.toFixed(1)} ${cfg.unit}</strong></span>
+        <span class="leg-item">Samples: <strong class="mono">${pts.length}</strong></span>`;
+    }
+
+    function renderGpuChart(history, powerLimit) {
+      const box = $("gpuChart");
+      const now = Date.now() / 1000;
+      const pts = history.filter((p) => (!p.t || now - p.t <= state.chartWindow) && (p.util != null || p.temp != null || p.power != null));
+      const w = 520, h = 132, pad = 12;
+      if (pts.length < 2) {
+        box.innerHTML = `<svg viewBox="0 0 ${w} ${h}"><text x="${w / 2}" y="${h / 2}" fill="var(--dim)" text-anchor="middle" font-size="12">Collecting GPU telemetry…</text></svg>`;
+        return;
+      }
+      const mkLine = (getter, color) => {
+        const coords = [];
+        pts.forEach((p, i) => {
+          const v = getter(p);
+          if (v == null || isNaN(v)) return;
+          const x = pad + (i / (pts.length - 1)) * (w - pad * 2);
+          const y = h - pad - (Math.min(100, Math.max(0, v)) / 100) * (h - pad * 2);
+          coords.push(`${x.toFixed(1)},${y.toFixed(1)}`);
+        });
+        return coords.length >= 2 ? `<polyline points="${coords.join(" ")}" fill="none" stroke="${color}" stroke-width="1.8" stroke-linejoin="round"/>` : "";
+      };
+      const pLim = Math.max(100, Number(powerLimit) || 500);
+      box.innerHTML = `<svg viewBox="0 0 ${w} ${h}" preserveAspectRatio="none">
+        <line x1="${pad}" y1="${pad}" x2="${w - pad}" y2="${pad}" stroke="var(--border)" stroke-dasharray="3 3"/>
+        <line x1="${pad}" y1="${h / 2}" x2="${w - pad}" y2="${h / 2}" stroke="var(--border)" stroke-dasharray="3 3"/>
+        <line x1="${pad}" y1="${h - pad}" x2="${w - pad}" y2="${h - pad}" stroke="var(--border)"/>
+        ${mkLine((p) => p.mem_pct, "var(--sub)")}
+        ${mkLine((p) => p.power != null ? (100 * p.power / pLim) : null, "var(--warn)")}
+        ${mkLine((p) => p.temp, "var(--bad)")}
+        ${mkLine((p) => p.util, "var(--data)")}
+        <text x="${w - pad - 3}" y="${pad + 10}" fill="var(--dim)" font-size="10" text-anchor="end" font-family="var(--font-mono)">100% / 100°C</text>
+        <text x="${w - pad - 3}" y="${h / 2 - 3}" fill="var(--dim)" font-size="9.5" text-anchor="end" font-family="var(--font-mono)">50</text>
       </svg>`;
     }
 
@@ -1292,9 +1703,31 @@
       c.onclick = () => {
         state.chartWindow = Number(c.dataset.win) || 300;
         $("windowChips").querySelectorAll(".chip").forEach((x) => x.classList.toggle("active", x === c));
-        if (state.data) renderChart((state.data.metrics || {}).history || []);
+        if (state.data) {
+          const m = state.data.metrics || {};
+          renderChart(m.history || [], m.totals || {});
+          const pLim = (m.hardware_ext?.gpu?.power_limit) || (state.data.gpu?.power_limit) || 500;
+          renderGpuChart(m.history || [], pLim);
+        }
       };
     });
+    $("metricChips").querySelectorAll(".chip").forEach((c) => {
+      c.onclick = () => {
+        state.chartMetric = c.dataset.metric || "gen";
+        $("metricChips").querySelectorAll(".chip").forEach((x) => x.classList.toggle("active", x === c));
+        if (state.data) {
+          const m = state.data.metrics || {};
+          renderChart(m.history || [], m.totals || {});
+        }
+      };
+    });
+    $("btnResetStats").onclick = async () => {
+      try {
+        await api("/api/metrics/reset", { method: "POST" });
+        toast("Session statistics reset");
+        pollState();
+      } catch (e) { toast("Reset failed: " + e.message); }
+    };
 
     $("btnRescan").onclick = async () => {
       const r = await api("/api/library/scan", { method: "POST" });
