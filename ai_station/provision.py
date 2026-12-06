@@ -217,8 +217,8 @@ def resolve_model_assets(
 
     # ---- Basalt (Qwen4 NVFP4) ----
     if engine == "basalt":
-        need_loop = config.basalt_loop != "off"
-        rt = basalt_engine.find_runtime(own_work, need_loop=need_loop)
+        need_pinned = basalt_engine.needs_pinned_build(config)
+        rt = basalt_engine.find_runtime(own_work, need_loop=need_pinned)
         rt_src = _track_reuse(rt)
         mdir = basalt_engine.find_model_dir(own_models)
         pack_path = (mdir / basalt_engine.PACK) if mdir else None
@@ -603,15 +603,15 @@ def provision_model(
 
     # ---- Step 1: Engine runtime ----
     if engine == "basalt":
-        need_loop = config.basalt_loop != "off"
-        if not basalt_engine.ready(own_work, need_loop=need_loop):
+        need_pinned = basalt_engine.needs_pinned_build(config)
+        if not basalt_engine.ready(own_work, need_loop=need_pinned):
             emit("engine", 0, 1, "Installing Basalt 0.6.2 runtime")
             basalt_engine.install(
                 own_work,
                 lambda d, t: emit("engine", d, t, "Basalt 0.6.2"),
                 cancelled,
                 log,
-                need_loop=need_loop,
+                need_loop=need_pinned,
             )
         # Ensure CUDA runtime DLLs exist if not already in sibling QwenStation
         if os.name == "nt" and qwen4_engine.find_executable(own_work) is None:
@@ -758,9 +758,9 @@ def build_catalog(
 
     # Cache engine availability per engine type so we don't probe repeatedly
     own_work = config.resolved_work_dir()
-    need_loop = config.basalt_loop != "off"
+    need_pinned = basalt_engine.needs_pinned_build(config)
     engine_ready_map = {
-        "basalt": basalt_engine.ready(own_work, need_loop=need_loop),
+        "basalt": basalt_engine.ready(own_work, need_loop=need_pinned),
         "llama_qwen4": qwen4_engine.find_executable(own_work) is not None,
         "q27": q27_engine.find_runtime(own_work) is not None,
         "llama_b12910": llamacpp_engine.installed_server(config, backend) is not None,

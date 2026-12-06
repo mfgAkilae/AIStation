@@ -1249,6 +1249,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--qwen4-profile", choices=("coding", "coding-ram", "coding-agents", "throughput"))
     p.add_argument("--basalt-memory", choices=("auto", "ram", "ssd"))
     p.add_argument("--basalt-loop", choices=("off", "t2", "t3", "t3_cd"))
+    p.add_argument("--basalt-kv", choices=("auto", "int8", "nvfp4"))
     p.add_argument("--lan", action="store_true", default=None, help="Listen on 0.0.0.0 for LAN access")
     p.add_argument("--api-host", help="Bind address for API server (default 127.0.0.1)")
     p.add_argument("--api-port", type=int, help="API server port (default 8003)")
@@ -1387,7 +1388,7 @@ def main(argv: list[str] | None = None) -> int:
     for k in (
         "model", "gpu_match", "backend", "context_size", "kv_cache", "slots",
         "main_first", "vision", "second_gpu", "idle_unload_minutes",
-        "qwen4_profile", "basalt_memory", "basalt_loop", "lan", "api_host",
+        "qwen4_profile", "basalt_memory", "basalt_loop", "basalt_kv", "lan", "api_host",
         "api_port", "station_port", "api_key",
     ):
         val = getattr(args, k, None)

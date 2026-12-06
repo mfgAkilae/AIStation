@@ -41,6 +41,7 @@ VALID_REASONING_EFFORTS: tuple[str, ...] = ("none", "minimal", "low", "medium", 
 QWEN4_PROFILES: tuple[str, ...] = ("coding", "coding-ram", "coding-agents", "throughput")
 BASALT_MEMORY_MODES: tuple[str, ...] = ("auto", "ram", "ssd")
 BASALT_LOOP_MODES: tuple[str, ...] = ("off", "t2", "t3", "t3_cd")
+BASALT_KV_MODES: tuple[str, ...] = ("auto", "int8", "nvfp4")
 Q27_SPEC_MODES: tuple[str, ...] = ("dspine", "dflash2", "none")
 Q27_KV_TYPES: tuple[str, ...] = ("nvfp4", "fp8")
 DRAFT_SAMPLING_MODES: tuple[str, ...] = ("probabilistic", "greedy")
@@ -351,6 +352,7 @@ class Config:
     qwen4_profile: str = "coding"
     basalt_memory: str = "auto"
     basalt_loop: str = "off"
+    basalt_kv: str = "auto"
 
     # Qwen3.8 (q27) options
     q27_spec: str = "dspine"
@@ -508,6 +510,8 @@ class Config:
             raise ValueError(f"basalt_memory must be one of {BASALT_MEMORY_MODES}")
         if self.basalt_loop not in BASALT_LOOP_MODES:
             raise ValueError(f"basalt_loop must be one of {BASALT_LOOP_MODES}")
+        if self.basalt_kv not in BASALT_KV_MODES:
+            raise ValueError(f"basalt_kv must be one of {BASALT_KV_MODES}")
         if self.q27_spec not in Q27_SPEC_MODES:
             raise ValueError(f"q27_spec must be one of {Q27_SPEC_MODES}")
         if self.q27_kv not in Q27_KV_TYPES:
@@ -597,6 +601,7 @@ _FILE_KEYS: dict[str, type | tuple[type, ...]] = {
     "qwen4_profile": str,
     "basalt_memory": str,
     "basalt_loop": str,
+    "basalt_kv": str,
     "q27_spec": str,
     "q27_kv": str,
     "tuning_profile": str,

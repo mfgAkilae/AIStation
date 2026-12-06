@@ -713,6 +713,10 @@
               <select id="s_basalt_loop"><option value="off">Off (T=1 Base Speed)</option><option value="t2">Deep (T=2)</option><option value="t3">Max (T=3)</option><option value="t3_cd">Max + LoopCD (T=3, ω=0.15)</option></select>
             </div>
             <div class="field">
+              <label for="s_basalt_kv">Basalt KV Cache</label>
+              <select id="s_basalt_kv"><option value="auto">Auto (INT8 batched >1 slot, NVFP4 solo)</option><option value="int8">INT8 (Batched multi-slot)</option><option value="nvfp4">NVFP4 (Min VRAM · sequential turns)</option></select>
+            </div>
+            <div class="field">
               <label for="s_qwen4_profile">Qwen4 llama.cpp Profile</label>
               <select id="s_qwen4_profile"><option value="coding">coding (1M mmap)</option><option value="coding-ram">coding-ram (1M RAM)</option><option value="coding-agents">coding-agents (4 slots)</option><option value="throughput">throughput (fast 131K)</option></select>
             </div>
@@ -1776,7 +1780,7 @@
 
       for (const id of [
         "backend", "context_size", "kv_cache", "slots", "idle_unload_minutes", "ram_cache_gib",
-        "basalt_memory", "basalt_loop", "qwen4_profile", "q27_spec", "q27_kv",
+        "basalt_memory", "basalt_loop", "basalt_kv", "qwen4_profile", "q27_spec", "q27_kv",
         "tuning_profile", "reasoning_mode", "chat_template_mode", "reasoning_effort",
         "storage_dir", "models_dir", "api_host", "api_port", "api_key", "close_action",
         "llama_server_bin", "extra_args", "extra_env",
@@ -1829,6 +1833,7 @@
         ram_cache_gib: Number($("s_ram_cache_gib").value) || 0,
         basalt_memory: $("s_basalt_memory").value,
         basalt_loop: $("s_basalt_loop").value,
+        basalt_kv: $("s_basalt_kv").value,
         qwen4_profile: $("s_qwen4_profile").value,
         q27_spec: $("s_q27_spec").value,
         q27_kv: $("s_q27_kv").value,

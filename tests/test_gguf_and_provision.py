@@ -133,10 +133,16 @@ class GgufAndProvisionTests(unittest.TestCase):
                 basalt_item_loop = next(i for i in items_loop if i["id"] == "qwen4-basalt")
                 self.assertFalse(basalt_item_loop["engine_ready"])
 
-                cfg_off = Config(storage_dir=str(own), basalt_loop="off", scan_dirs=[])
+                cfg_off = Config(storage_dir=str(own), basalt_loop="off", slots=1, scan_dirs=[])
                 items_off = provision.build_catalog(cfg_off, card, host_ram_gib=64.0, avail_ram_gib=50.0)
                 basalt_item_off = next(i for i in items_off if i["id"] == "qwen4-basalt")
                 self.assertTrue(basalt_item_off["engine_ready"])
+
+                # Multi-slot (slots > 1) requires the pinned station3 build too (fixes turns-mode graph thrashing & batch_rows=12)
+                cfg_multi = Config(storage_dir=str(own), basalt_loop="off", slots=4, scan_dirs=[])
+                items_multi = provision.build_catalog(cfg_multi, card, host_ram_gib=64.0, avail_ram_gib=50.0)
+                basalt_item_multi = next(i for i in items_multi if i["id"] == "qwen4-basalt")
+                self.assertFalse(basalt_item_multi["engine_ready"])
 
                 # Installing with need_loop=True must download BUILD rather than returning station1
                 downloaded_urls: list[str] = []

@@ -89,6 +89,16 @@ class CatalogAndVramTests(unittest.TestCase):
         self.assertEqual(p_ram["basalt_memory_effective"], "ram")
         self.assertEqual(p_ssd["basalt_memory_effective"], "ssd")
         self.assertLess(p_ram["basalt_cache_slots"], 10240)
+        self.assertEqual(p_ram["basalt_kv_effective"], "nvfp4")
+        self.assertEqual(p_ram["kv_label"], "NVFP4 elastic")
+
+        p_multi = vram.plan_fit(Config(model="qwen4-basalt", slots=4, basalt_kv="auto"), "qwen4-basalt", rtx5090, host_ram_gib=64.0)
+        self.assertEqual(p_multi["basalt_kv_effective"], "int8")
+        self.assertEqual(p_multi["kv_label"], "INT8 elastic batched")
+
+        p_nvfp4_multi = vram.plan_fit(Config(model="qwen4-basalt", slots=4, basalt_kv="nvfp4"), "qwen4-basalt", rtx5090, host_ram_gib=64.0)
+        self.assertEqual(p_nvfp4_multi["basalt_kv_effective"], "nvfp4")
+        self.assertEqual(p_nvfp4_multi["kv_label"], "NVFP4 elastic")
 
     def test_qwen4_llamacpp_dynamic_cpu_moe(self) -> None:
         rtx4090 = {"index": 0, "name": "NVIDIA GeForce RTX 4090", "vendor": "nvidia", "mem_total": 24576.0, "mem_free": 22000.0}

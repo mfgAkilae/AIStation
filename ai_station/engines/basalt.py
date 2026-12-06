@@ -14,11 +14,11 @@ from .runtime_download import download_verified, set_aside
 
 KEY = "qwen4-basalt"
 ENGINE = "Basalt 0.6.2"
-BUILD = "basalt-0.6.2-21e0661f-station2"
-RELEASE = "https://github.com/mfgAkilae/QwenStation/releases/download/runtime-basalt-0.6.2-station2"
+BUILD = "basalt-0.6.2-21e0661f-station3"
+RELEASE = "https://github.com/mfgAkilae/QwenStation/releases/download/runtime-basalt-0.6.2-station3"
 ARCHIVE_HASHES = {
-    "windows": "c738c2a246d2137c1ccc64c45af925c5f3891ceaa20b4f986e97b1254b9801cc",
-    "linux": "07d9f7f443ef968163a34bcd515f9de029240dc5ccdbe1b22e561b387704a4fa",
+    "windows": "7025b4d75325cf3964ed10a55fee60081c0b370e67df001492a4a61731daf47e",
+    "linux": "19dbb0fcc673e8f6bffa5796d05e862e665e890999cbbe3ab9cbeea829dca101",
 }
 PACK = "Qwen4-35B-A3B-NVFP4.basalt"
 PACK_SIZE = 45_371_275_429
@@ -28,6 +28,7 @@ PACK_DIR = "Qwen4-35B-A3B-NVFP4-Basalt"
 
 MEMORY_MODES = ("auto", "ram", "ssd")
 LOOP_MODES = ("off", "t2", "t3", "t3_cd")
+KV_MODES = ("auto", "int8", "nvfp4")
 LOOP_REPO = "sliderforthewin/Looped-Qwen4-35B-A3B"
 LOOP_REV = "7b08957d6bf36562a825e3c248285c37f6c361b6"
 LOOP_DIR = "Looped-Qwen4-35B-A3B"
@@ -67,6 +68,25 @@ LOOP_PROFILES = {
     "t3_cd": {"label": "Max + LoopCD (T=3, ω=0.15)", "short": "Recurrent T=3 + LoopCD", "tier": "t3", "omega": 0.15,
               "note": "3 passes + LoopCD-Hidden contrastive extrapolation for strongest reasoning."},
 }
+
+
+def effective_kv(config, slots: int | None = None) -> str:
+    """Resolve effective Basalt --kv dtype.
+
+    Basalt's batched multi-slot attention kernels require INT8 (or resident FP16), whereas NVFP4
+    runs slots sequentially on the solo path. In 'auto' mode, pick INT8 for >1 slot so all active
+    slots batch in one pass, and NVFP4 for single-slot runs to halve KV VRAM footprint.
+    """
+    mode = str(getattr(config, "basalt_kv", "auto") or "auto").strip().lower()
+    if mode in ("int8", "nvfp4"):
+        return mode
+    n_slots = max(1, min(4, int(config.slots if slots is None else slots)))
+    return "int8" if n_slots > 1 else "nvfp4"
+
+
+def needs_pinned_build(config) -> bool:
+    """Return True when the pinned station3 runtime is required (Looped-Qwen4 or multi-slot)."""
+    return getattr(config, "basalt_loop", "off") != "off" or max(1, int(getattr(config, "slots", 1))) > 1
 
 
 def binary(root: Path) -> Path:
@@ -240,12 +260,13 @@ def build_command(
     root = runtime_root.resolve()
     python = root / "python/python.exe" if os.name == "nt" else Path(sys.executable)
     slots = max(1, min(4, int(config.slots)))
+    kv_mode = effective_kv(config, slots)
     args = [
         str(python), "-I", "-B", "-u", str(bootstrap), str(root), config.basalt_memory,
         "--engine-bin", str(binary(root)), "--model", str((model_folder / PACK).resolve()),
         "--alias", model_id, "--host", config.bind_host, "--port", str(config.api_port),
         "--gpu", "0", "--max-running", str(slots), "--max-context", "1048576",
-        "--spec", "0" if not config.spec_enabled else "8", "--kv", "nvfp4",
+        "--spec", "0" if not config.spec_enabled else "8", "--kv", kv_mode,
         "--vision", "dynamic" if config.vision else "off", "--vram-reserve-mib", "1024",
     ]
     loop_mode = getattr(config, "basalt_loop", "off")

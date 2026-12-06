@@ -696,7 +696,11 @@ def plan_fit(
         cache_slots = max(1, min(10240, (int(free_mib) - reserve_mib) * 16 // 27)) if free_mib > reserve_mib else 0
         ok = (not card) or (blackwell and free_mib >= 10_000 and total_mib >= 28_000)
         slots = max(1, min(4, int(config.slots)))
-        notes.append(f"Basalt 0.6.2 NVFP4 · placement: {effective_mem.upper()} · {slots} slot(s) · elastic GPU KV")
+        kv_mode = basalt_engine.effective_kv(config, slots)
+        kv_note = f"{kv_mode.upper()} elastic" + (" batched" if slots > 1 and kv_mode == "int8" else "")
+        notes.append(f"Basalt 0.6.2 NVFP4 · placement: {effective_mem.upper()} · {slots} slot(s) · {kv_note} KV")
+        if slots > 1 and kv_mode == "nvfp4":
+            notes.append("NVFP4 KV runs multi-slot requests sequentially; set Basalt KV to Auto or INT8 for batched multi-slot throughput.")
         if cache_slots and cache_slots < 10240:
             notes.append(f"Physical VRAM cap: --expert-cache {cache_slots} (prevents Windows WDDM spillover)")
         if loop_mode != "off":
@@ -709,9 +713,9 @@ def plan_fit(
             "engine": engine,
             "context": 1_048_576,
             "slots": slots,
-            "kv_k": "nvfp4",
-            "kv_v": "nvfp4",
-            "kv_label": "NVFP4 elastic",
+            "kv_k": kv_mode,
+            "kv_v": kv_mode,
+            "kv_label": kv_note,
             "kv_downgraded": False,
             "fixed_gib": round(min(26.5, max(10.0, free_mib / 1024.0 - 1.0)), 1) if free_mib else 26.5,
             "kv_gib": 0.0,
@@ -721,6 +725,7 @@ def plan_fit(
             "basalt_memory_effective": effective_mem,
             "basalt_cache_slots": cache_slots,
             "basalt_loop": loop_mode,
+            "basalt_kv_effective": kv_mode,
             "split": False,
             "notes": notes,
             "warnings": warnings,

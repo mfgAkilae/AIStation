@@ -66,6 +66,25 @@ class EngineCommandTests(unittest.TestCase):
             self.assertIn("--expert-cache", cmd)
             self.assertIn("--diag-fixed-experts", cmd)
             self.assertEqual(env.get("AI_STATION_BASALT_API_KEY"), "secret12345678")
+            # Auto KV selects int8 for multi-slot batching (>1 slot)
+            kv_idx = cmd.index("--kv")
+            self.assertEqual(cmd[kv_idx + 1], "int8")
+
+            # Auto KV selects nvfp4 for single-slot runs
+            cfg_solo = Config(model="qwen4-basalt", slots=1, basalt_kv="auto")
+            cmd_solo, _ = basalt_engine.build_command(
+                cfg_solo, root / "rt", root / "m", root / "boot.py",
+                model_id="qwen4-35b-a3b-basalt", free_mib=28000.0, gpu_index=0,
+            )
+            self.assertEqual(cmd_solo[cmd_solo.index("--kv") + 1], "nvfp4")
+
+            # Explicit nvfp4 override is honored even with 4 slots
+            cfg_nvfp4 = Config(model="qwen4-basalt", slots=4, basalt_kv="nvfp4")
+            cmd_nvfp4, _ = basalt_engine.build_command(
+                cfg_nvfp4, root / "rt", root / "m", root / "boot.py",
+                model_id="qwen4-35b-a3b-basalt", free_mib=28000.0, gpu_index=0,
+            )
+            self.assertEqual(cmd_nvfp4[cmd_nvfp4.index("--kv") + 1], "nvfp4")
 
     def test_qwen4_llamacpp_command_includes_cpu_moe_and_ple(self) -> None:
         cfg = Config(model="qwen4-nvfp4", qwen4_profile="coding")

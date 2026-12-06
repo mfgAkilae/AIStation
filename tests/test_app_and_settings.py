@@ -324,10 +324,18 @@ class AppIntegrationTests(unittest.TestCase):
                     self.assertEqual(payload["message"], "Starting")
                     start_mock.assert_called_once_with(station.active_model_id, auto_download=True)
 
-                # Dashboard HTML includes Setup Error banner rendering
+                # Dashboard HTML includes Setup Error banner rendering and Basalt KV selector
                 code, html = _req(f"{base}/")
                 self.assertEqual(code, 200)
                 self.assertIn("Setup Error:", html)
+                self.assertIn("s_basalt_kv", html)
+
+                # Basalt KV setting accepts valid modes and rejects invalid ones
+                code, _ = _req(f"{base}/api/settings", {"basalt_kv": "int8", "restart": False})
+                self.assertEqual(code, 200)
+                self.assertEqual(station.config.basalt_kv, "int8")
+                code, _ = _req(f"{base}/api/settings", {"basalt_kv": "invalid_kv", "restart": False})
+                self.assertEqual(code, 400)
             finally:
                 httpd.shutdown()
                 httpd.server_close()
