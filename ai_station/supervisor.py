@@ -455,13 +455,22 @@ def _pid_alive(pid: int) -> bool:
             return False
     try:
         os.kill(pid, 0)
-        return True
     except ProcessLookupError:
         return False
     except PermissionError:
         return True
     except OSError:
         return False
+    try:
+        stat_text = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+        rparen = stat_text.rfind(")")
+        if rparen != -1:
+            fields = stat_text[rparen + 1 :].split()
+            if fields and fields[0] in ("Z", "X", "x"):
+                return False
+    except OSError:
+        pass
+    return True
 
 
 def _listening_pid_on_port(port: int) -> int | None:
@@ -552,7 +561,11 @@ def _terminate_process_tree(proc: subprocess.Popen) -> bool:
                     pass
         else:
             try:
-                os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+                pgid = os.getpgid(proc.pid)
+                if pgid != os.getpgrp():
+                    os.killpg(pgid, signal.SIGTERM)
+                else:
+                    os.kill(proc.pid, signal.SIGTERM)
             except ProcessLookupError:
                 return proc.poll() is not None or not _pid_alive(proc.pid)
             try:
@@ -560,7 +573,11 @@ def _terminate_process_tree(proc: subprocess.Popen) -> bool:
                 return True
             except subprocess.TimeoutExpired:
                 try:
-                    os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                    pgid = os.getpgid(proc.pid)
+                    if pgid != os.getpgrp():
+                        os.killpg(pgid, signal.SIGKILL)
+                    else:
+                        os.kill(proc.pid, signal.SIGKILL)
                 except ProcessLookupError:
                     pass
     except Exception:
@@ -577,6 +594,8 @@ def _terminate_process_tree(proc: subprocess.Popen) -> bool:
 
 def _terminate_pid_tree(pid: int) -> bool:
     """Terminate an adopted station-owned PID tree; returns True only once the PID is gone."""
+    if not isinstance(pid, int) or pid <= 0 or pid == os.getpid():
+        return False
     if not _pid_alive(pid):
         return True
     try:
@@ -587,7 +606,11 @@ def _terminate_pid_tree(pid: int) -> bool:
             )
         else:
             try:
-                os.killpg(os.getpgid(pid), signal.SIGTERM)
+                pgid = os.getpgid(pid)
+                if pgid != os.getpgrp():
+                    os.killpg(pgid, signal.SIGTERM)
+                else:
+                    os.kill(pid, signal.SIGTERM)
             except ProcessLookupError:
                 return True
             except PermissionError:
@@ -597,7 +620,11 @@ def _terminate_pid_tree(pid: int) -> bool:
                 time.sleep(0.1)
             if _pid_alive(pid):
                 try:
-                    os.killpg(os.getpgid(pid), signal.SIGKILL)
+                    pgid = os.getpgid(pid)
+                    if pgid != os.getpgrp():
+                        os.killpg(pgid, signal.SIGKILL)
+                    else:
+                        os.kill(pid, signal.SIGKILL)
                 except ProcessLookupError:
                     return True
                 except PermissionError:

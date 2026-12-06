@@ -178,9 +178,11 @@ class EngineCommandTests(unittest.TestCase):
 
             # Station-owned engine surviving via engine-{port}.json: adopt_external recovers PID & stop kills it
             sup2 = Supervisor(cfg)
+            popen_extra = {"start_new_session": True} if os.name != "nt" else {}
             dummy = subprocess.Popen(
                 [sys.executable, "-c", "import time; time.sleep(30)"],
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                **popen_extra,
             )
             try:
                 sup_mod._write_engine_state(cfg, {
