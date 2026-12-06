@@ -731,6 +731,7 @@
       chartWindow: 300,
       lastCatalogFetch: 0,
       planTimer: null,
+      pollFailures: 0,
     };
 
     // Theme restore
@@ -799,6 +800,7 @@
     async function pollState() {
       try {
         const d = await api("/api/state");
+        state.pollFailures = 0;
         const prevSetup = state.data && state.data.setup ? state.data.setup.state : "";
         state.data = d;
         if (!state.selectedModel) state.selectedModel = d.active_model_id;
@@ -813,9 +815,20 @@
           renderFamilyStrip();
         }
       } catch (e) {
-        // server might be shutting down
+        state.pollFailures += 1;
+        if (state.pollFailures >= 3) {
+          const err = $("errorBanner");
+          err.classList.remove("hidden");
+          err.innerHTML = `<strong>Disconnected from AI Station backend.</strong> Restart AI Station or wait while reconnecting…`;
+          $("statusDot").className = "dot error";
+          $("statusState").textContent = "offline";
+        }
       }
     }
+
+    window.addEventListener("pagehide", () => {
+      try { navigator.sendBeacon("/api/bye", "{}"); } catch (_) {}
+    });
 
     function renderTopbar(d) {
       $("verTag").textContent = "v" + d.version;

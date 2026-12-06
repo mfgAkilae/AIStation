@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
@@ -231,6 +232,57 @@ class AppIntegrationTests(unittest.TestCase):
                     self.assertEqual(code, 403)
                     code, _ = _req(f"{base}/api/settings", {"slots": 2})
                     self.assertEqual(code, 403)
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+                station.shutdown()
+
+    def test_window_gone_survives_fast_exiting_edge_launcher(self) -> None:
+        with isolated_env():
+            cfg = Config(mock=True, station_port=0, open_window=False, scan_dirs=[])
+            station = app.Station(cfg)
+            try:
+                class _ExitedLauncher:
+                    def poll(self):
+                        return 0
+
+                station.window_opened_at = time.time() - 5.0
+                station.browser = _ExitedLauncher()
+                station.browser_tracked = False  # Edge launcher exited immediately after handing off window
+                # Before first poll, must NOT shut down (120s grace)
+                self.assertFalse(station.window_gone())
+
+                # Actively polling dashboard -> must NEVER shut down
+                station.note_poll()
+                self.assertFalse(station.window_gone())
+
+                # Even 20s after last poll without /api/bye, untracked browser waits 150s
+                station.last_poll = time.time() - 20.0
+                self.assertFalse(station.window_gone())
+
+                # After /api/bye beacon and >6s idle -> cleanly detects closed window
+                station.note_bye()
+                self.assertTrue(station.window_gone())
+            finally:
+                station.shutdown()
+
+    def test_bye_endpoint_and_json_500_on_unhandled_error(self) -> None:
+        with isolated_env():
+            cfg = Config(mock=True, station_port=0, open_window=False, scan_dirs=[])
+            station = app.Station(cfg)
+            httpd = app.make_http_server(station)
+            port = httpd.server_address[1]
+            threading.Thread(target=httpd.serve_forever, daemon=True).start()
+            base = f"http://127.0.0.1:{port}"
+            try:
+                code, raw = _req(f"{base}/api/bye", {})
+                self.assertEqual(code, 200)
+                self.assertGreater(station.bye_at, 0.0)
+
+                with mock.patch.object(station, "switch_model", side_effect=RuntimeError("boom")):
+                    code, err_raw = _req(f"{base}/api/switch", {"model": "qwen4-basalt"})
+                    self.assertEqual(code, 500)
+                    self.assertIn("boom", json.loads(err_raw)["error"])
             finally:
                 httpd.shutdown()
                 httpd.server_close()

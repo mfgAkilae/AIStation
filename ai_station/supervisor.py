@@ -78,14 +78,27 @@ def write_api_key_file(config: Config) -> None:
             pass
 
 
-def probe_api(config: Config, timeout: float = 1.5) -> dict | None:
-    """Probe if an OpenAI-compatible server is already answering on config.api_port."""
-    url = f"http://{config.local_host}:{config.api_port}/v1/models"
+def probe_api(config: Config, timeout: float = 1.5, *, require_ready: bool = False) -> dict | None:
+    """Probe if the inference server on config.api_port is up (and optionally finished loading weights)."""
     headers = {"Accept": "application/json"}
     if config.api_key:
         headers["Authorization"] = f"Bearer {config.api_key}"
+    base = f"http://{config.local_host}:{config.api_port}"
+    if require_ready:
+        try:
+            req = urllib.request.Request(f"{base}/health", headers=headers)
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                if resp.status != 200:
+                    return None
+        except urllib.error.HTTPError as exc:
+            if exc.code == 503:
+                return None  # Still loading weights (llama.cpp & Basalt return 503 until ready)
+            if exc.code not in (401, 403, 404):
+                return None
+        except Exception:
+            return None
     try:
-        req = urllib.request.Request(url, headers=headers)
+        req = urllib.request.Request(f"{base}/v1/models", headers=headers)
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             if resp.status == 200:
                 body = json.loads(resp.read().decode("utf-8", errors="replace"))
@@ -432,7 +445,7 @@ class Supervisor:
                 t_read = threading.Thread(target=reader, name="engine-stdout", daemon=True)
                 t_read.start()
 
-                # Wait until server responds on HTTP or process exits
+                # Wait until server reports ready on /health + /v1/models or process exits
                 deadline = time.time() + 600.0
                 became_ready = False
                 while time.time() < deadline:
@@ -441,10 +454,9 @@ class Supervisor:
                         return
                     if proc.poll() is not None:
                         break
-                    if ready_ev.is_set() or probe_api(self.config, timeout=1.0) is not None:
-                        if probe_api(self.config, timeout=1.5) is not None:
-                            became_ready = True
-                            break
+                    if probe_api(self.config, timeout=1.5, require_ready=True) is not None:
+                        became_ready = True
+                        break
                     time.sleep(0.6)
 
                 if _stale():

@@ -7,6 +7,7 @@ import copy
 import hmac
 import ipaddress
 import json
+import logging
 import os
 import shutil
 import signal
@@ -51,6 +52,7 @@ from .config import (
 
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 LIFECYCLE_PROTOCOL_VERSION = 1
+LOG = logging.getLogger("ai-station")
 
 _PUBLIC_GET_PATHS = frozenset({"/", "/index.html", "/api/ping"})
 _REMOTE_UNAUTH_GET_PATHS = frozenset({"/api/ping", "/api/state", "/api/catalog", "/api/lifecycle/status"})
@@ -188,6 +190,13 @@ class Station:
 
         self._catalog_cache: tuple[float, list[dict]] | None = None
         self._lifecycle_lock = threading.Lock()
+        self._switch_lock = threading.Lock()
+        self._switching_to: str = ""
+        self.window_opened_at: float = 0.0
+        self.last_poll: float = 0.0
+        self.bye_at: float = 0.0
+        self.browser: subprocess.Popen | None = None
+        self.browser_tracked: bool | None = None
         self.gpu_monitor.discover_now()
 
         # Resolve initial active model: explicit saved/CLI model, else hardware-ideal default!
@@ -346,7 +355,57 @@ class Station:
         self.invalidate_catalog()
         self.start_model(model_id, auto_download=False)
 
-    def switch_model(self, model_id: str, *, auto_download: bool = True, persist: bool = True) -> tuple[bool, str]:
+    def open_window(self, url: str) -> None:
+        self.window_opened_at = time.time()
+        self.browser = launch_dashboard_window(url)
+        self.browser_tracked = None if self.browser is not None else False
+        if self.browser is not None:
+            threading.Thread(target=self._classify_browser, name="browser-watch", daemon=True).start()
+
+    def _classify_browser(self) -> None:
+        proc = self.browser
+        if proc is None:
+            return
+        try:
+            proc.wait(timeout=8.0)
+            # Edge/Chrome often delegates to an existing browser process and exits its launcher PID
+            # immediately while the dashboard window stays open — track by /api/state heartbeat instead.
+            self.browser_tracked = False
+        except subprocess.TimeoutExpired:
+            self.browser_tracked = True
+
+    def note_poll(self) -> None:
+        self.last_poll = time.time()
+
+    def note_bye(self) -> None:
+        self.bye_at = time.time()
+
+    def window_gone(self) -> bool:
+        if not self.window_opened_at:
+            return False
+        now = time.time()
+        browser_alive = self.browser is not None and self.browser.poll() is None
+        if not self.last_poll:
+            return (now - self.window_opened_at) > 120.0 and not browser_alive
+        idle = now - self.last_poll
+        if idle <= 6.0:
+            return False
+        if self.bye_at >= self.last_poll:
+            return True
+        if self.browser_tracked:
+            return not browser_alive
+        if self.browser_tracked is None:
+            return False
+        return idle > 150.0
+
+    def switch_model(
+        self,
+        model_id: str,
+        *,
+        auto_download: bool = True,
+        persist: bool = True,
+        async_start: bool = False,
+    ) -> tuple[bool, str]:
         mid = catalog.resolve_model_id(model_id)
         if catalog.get_model(mid, self.library) is None:
             return False, f"Unknown model: {model_id}"
@@ -359,7 +418,24 @@ class Station:
             except OSError:
                 pass
         self.invalidate_catalog()
-        return self.start_model(mid, auto_download=auto_download)
+        if not async_start:
+            return self.start_model(mid, auto_download=auto_download)
+
+        with self._switch_lock:
+            self._switching_to = mid
+
+        def _worker() -> None:
+            try:
+                self.start_model(mid, auto_download=auto_download)
+            except Exception as exc:
+                LOG.exception("Background model switch to %s failed: %s", mid, exc)
+            finally:
+                with self._switch_lock:
+                    if self._switching_to == mid:
+                        self._switching_to = ""
+
+        threading.Thread(target=_worker, name="model-switch", daemon=True).start()
+        return True, f"Switching to {mid}..."
 
     def switch_gpu(self, match: str) -> dict:
         self.config.gpu_match = match
@@ -848,6 +924,16 @@ def make_http_server(station: Station, on_quit=None) -> ThreadingHTTPServer:
             return True
 
         def do_GET(self) -> None:
+            try:
+                self._handle_get()
+            except Exception as exc:
+                LOG.exception("Unhandled GET error on %s", self.path)
+                try:
+                    self._send_json(500, {"ok": False, "error": str(exc)})
+                except OSError:
+                    pass
+
+        def _handle_get(self) -> None:
             path = self.path.split("?", 1)[0]
             if not self._authorize("GET", path):
                 return
@@ -878,6 +964,7 @@ def make_http_server(station: Station, on_quit=None) -> ThreadingHTTPServer:
                 self._send_json(200, station.lifecycle_status())
                 return
             if path == "/api/state":
+                station.note_poll()
                 payload = station.state_payload()
                 client_ip = self.client_address[0] if self.client_address else ""
                 if not _is_loopback_ip(client_ip):
@@ -897,7 +984,23 @@ def make_http_server(station: Station, on_quit=None) -> ThreadingHTTPServer:
             self._send_json(404, {"error": f"Unknown endpoint: {path}"})
 
         def do_POST(self) -> None:
+            try:
+                self._handle_post()
+            except Exception as exc:
+                LOG.exception("Unhandled POST error on %s", self.path)
+                try:
+                    self._send_json(500, {"ok": False, "error": str(exc)})
+                except OSError:
+                    pass
+
+        def _handle_post(self) -> None:
             path = self.path.split("?", 1)[0]
+            if path == "/api/bye":
+                client_ip = self.client_address[0] if self.client_address else ""
+                if _is_loopback_ip(client_ip):
+                    station.note_bye()
+                self._send_json(200, {"ok": True})
+                return
             if not self._authorize("POST", path):
                 try:
                     length = int(self.headers.get("Content-Length") or 0)
@@ -964,7 +1067,11 @@ def make_http_server(station: Station, on_quit=None) -> ThreadingHTTPServer:
                 if not mid:
                     self._send_json(400, {"ok": False, "error": "Missing 'model'"})
                     return
-                ok, msg = station.switch_model(mid, auto_download=bool(body.get("auto_download", True)))
+                ok, msg = station.switch_model(
+                    mid,
+                    auto_download=bool(body.get("auto_download", True)),
+                    async_start=not station.config.mock,
+                )
                 self._send_json(200 if ok else 400, {"ok": ok, "message": msg, "model_id": station.active_model_id})
                 return
             if path == "/api/gpu":
@@ -1305,6 +1412,27 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if res["ready"] else 1
 
     # Interactive server mode
+    logging.basicConfig(
+        filename=str(data_dir() / "station.log"),
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(message)s",
+    )
+
+    url = f"http://{LOCAL_HOST}:{config.station_port}"
+    # Single-instance check: if AI Station is already running on station_port, just open its dashboard.
+    existing_ping = _http_get_json(f"{url}/api/ping", timeout=1.0)
+    if isinstance(existing_ping, dict) and existing_ping.get("app") == "ai-station":
+        if config.open_window:
+            launch_dashboard_window(url)
+        return 0
+
+    if not config.mock and installer.install_needed():
+        try:
+            installed = installer.install_app()
+            LOG.info("Installed AI Station to %s", installed)
+        except Exception as exc:
+            LOG.warning("Self-install skipped: %s", exc)
+
     shutdown_ev = threading.Event()
     keep_on_exit = {"value": config.close_action == "keep"}
 
@@ -1313,7 +1441,6 @@ def main(argv: list[str] | None = None) -> int:
         shutdown_ev.set()
 
     httpd = make_http_server(station, on_quit=request_quit)
-    url = f"http://{LOCAL_HOST}:{config.station_port}"
 
     def _sig_handler(_signum, _frame) -> None:
         shutdown_ev.set()
@@ -1328,16 +1455,14 @@ def main(argv: list[str] | None = None) -> int:
     lan_note = f"  (LAN bind: {config.bind_host})" if config.shared else ""
     print(f"AI Station {__version__} dashboard: {url}  (API: {config.api_base_url}){lan_note}")
 
-    win_proc = None
     if config.open_window:
-        win_proc = launch_dashboard_window(url)
+        station.open_window(url)
 
     try:
         while not shutdown_ev.is_set():
-            if win_proc is not None and win_proc.poll() is not None:
-                if config.close_action == "stop":
-                    break
-                win_proc = None
+            if config.open_window and config.close_action == "stop" and station.window_gone():
+                LOG.info("Dashboard window closed; stopping AI Station.")
+                break
             shutdown_ev.wait(0.5)
     finally:
         httpd.shutdown()
