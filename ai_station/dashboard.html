@@ -51,99 +51,138 @@
       color: var(--text);
       font: 14px/1.45 var(--font-sans);
       min-height: 100vh;
+      -webkit-font-smoothing: antialiased;
     }
     button, input, select, textarea { font: inherit; color: inherit; }
     button { cursor: pointer; }
+    :focus-visible { outline: 2px solid var(--data); outline-offset: 2px; }
     .mono { font-family: var(--font-mono); }
+    .spacer { flex: 1; }
+    .hidden { display: none !important; }
 
-    /* ---- Top Bar ---- */
+    /* ---- Top Bar (Simplified, calm 3-zone header) ---- */
     header.topbar {
       position: sticky; top: 0; z-index: 40;
       display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
-      padding: 10px 18px;
+      min-height: 56px;
+      padding: 8px 18px;
       background: color-mix(in srgb, var(--bg2) 92%, transparent);
-      backdrop-filter: blur(10px);
+      backdrop-filter: blur(12px);
       border-bottom: 1px solid var(--border);
     }
-    .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 16px; letter-spacing: -.01em; }
-    .brand svg { width: 28px; height: 28px; flex: none; }
-    .ver { font-size: 11px; color: var(--muted); background: var(--panel2); border: 1px solid var(--border); border-radius: 999px; padding: 1px 7px; font-weight: 600; }
-    .nav-tabs { display: flex; gap: 4px; background: var(--panel); padding: 3px; border-radius: 10px; border: 1px solid var(--border); }
+    .brand { display: flex; align-items: center; gap: 9px; font-weight: 700; font-size: 15px; letter-spacing: -.01em; }
+    .brand svg { width: 26px; height: 26px; flex: none; }
+    .ver { font-size: 11px; color: var(--dim); font-family: var(--font-mono); font-weight: 500; }
+
+    .nav-tabs {
+      display: inline-flex; gap: 2px;
+      background: var(--panel); padding: 3px; border-radius: 9px;
+      border: 1px solid var(--border);
+    }
     .nav-tab {
+      display: inline-flex; align-items: center; gap: 6px;
       border: 0; background: transparent; color: var(--muted);
-      padding: 6px 13px; border-radius: 7px; font-weight: 600; font-size: 13px; transition: .15s;
+      padding: 5px 12px; border-radius: 6px; font-weight: 600; font-size: 13px;
+      transition: background .15s, color .15s;
     }
     .nav-tab:hover { color: var(--text); }
-    .nav-tab.active { background: var(--panel3); color: var(--text); box-shadow: inset 0 0 0 1px var(--border2); }
+    .nav-tab.active {
+      background: var(--panel3); color: var(--text);
+      box-shadow: inset 0 0 0 1px var(--border2);
+    }
+    .tab-live-dot {
+      width: 6px; height: 6px; border-radius: 50%; background: var(--good);
+      box-shadow: 0 0 8px var(--good); display: none;
+    }
+    .tab-live-dot.on { display: inline-block; }
 
-    .status-pill {
+    .status-trigger {
       display: inline-flex; align-items: center; gap: 8px;
-      padding: 5px 11px; border-radius: 999px;
+      padding: 5px 10px 5px 11px; border-radius: 9px;
       background: var(--panel); border: 1px solid var(--border);
       font-size: 12.5px; max-width: 340px;
+      transition: border-color .15s, background .15s;
     }
-    .dot { width: 9px; height: 9px; border-radius: 50%; flex: none; background: var(--dim); }
-    .dot.running { background: var(--good); box-shadow: 0 0 10px var(--good); }
+    .status-trigger:hover { border-color: var(--border2); background: var(--panel2); }
+    .dot { width: 8px; height: 8px; border-radius: 50%; flex: none; background: var(--dim); }
+    .dot.running { background: var(--good); box-shadow: 0 0 8px var(--good); }
     .dot.starting { background: var(--warn); animation: pulse 1.2s infinite; }
     .dot.sleeping { background: var(--sub); }
     .dot.error { background: var(--bad); }
     @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: .35; } }
     .status-model { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .status-state-txt { font-size: 11.5px; color: var(--muted); white-space: nowrap; }
+    .kbd {
+      font: 600 10.5px var(--font-mono); color: var(--dim);
+      background: var(--bg2); border: 1px solid var(--border);
+      border-radius: 5px; padding: 1px 5px; margin-left: 2px; white-space: nowrap;
+    }
 
-    .spacer { flex: 1; }
-    .top-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-    .gpu-select {
-      background: var(--panel); border: 1px solid var(--border); border-radius: 8px;
-      padding: 6px 10px; font-size: 12.5px; max-width: 240px;
-    }
+    .top-actions { display: flex; align-items: center; gap: 6px; }
     .btn {
-      display: inline-flex; align-items: center; gap: 6px;
+      display: inline-flex; align-items: center; justify-content: center; gap: 6px;
       border: 1px solid var(--border2); background: var(--panel2); color: var(--text);
-      padding: 6px 12px; border-radius: 8px; font-weight: 600; font-size: 13px; transition: .15s;
+      padding: 6px 12px; border-radius: 8px; font-weight: 600; font-size: 13px;
+      transition: background .14s, border-color .14s, color .14s, filter .14s;
+      white-space: nowrap;
     }
-    .btn:hover { background: var(--panel3); border-color: var(--data); }
+    .btn:hover:not(:disabled) { background: var(--panel3); border-color: var(--data); }
     .btn:disabled { opacity: .45; cursor: not-allowed; }
     .btn.primary { background: var(--data); color: #05161d; border-color: transparent; }
-    .btn.primary:hover { filter: brightness(1.08); }
+    .btn.primary:hover:not(:disabled) { filter: brightness(1.08); background: var(--data); }
     .btn.good { background: var(--good); color: #051c12; border-color: transparent; }
-    .btn.danger { background: color-mix(in srgb, var(--bad) 18%, var(--panel2)); border-color: color-mix(in srgb, var(--bad) 45%, transparent); color: var(--bad); }
-    .btn.sm { padding: 4px 9px; font-size: 12px; }
-    .btn.icon { padding: 6px 9px; }
+    .btn.good:hover:not(:disabled) { filter: brightness(1.06); background: var(--good); }
+    .btn.danger {
+      background: color-mix(in srgb, var(--bad) 15%, var(--panel2));
+      border-color: color-mix(in srgb, var(--bad) 45%, transparent);
+      color: var(--bad);
+    }
+    .btn.danger:hover:not(:disabled) {
+      background: color-mix(in srgb, var(--bad) 24%, var(--panel2));
+      border-color: var(--bad);
+    }
+    .btn.ghost {
+      background: transparent; border-color: transparent; color: var(--muted);
+    }
+    .btn.ghost:hover:not(:disabled) {
+      background: var(--panel2); border-color: var(--border); color: var(--text);
+    }
+    .btn.sm { padding: 4px 10px; font-size: 12px; border-radius: 7px; }
+    .btn.icon-only { width: 32px; height: 32px; padding: 0; border-radius: 8px; }
+    .btn svg { width: 15px; height: 15px; flex: none; }
 
     /* ---- Main Container ---- */
-    main { max-width: 1420px; margin: 0 auto; padding: 16px 18px 40px; display: flex; flex-direction: column; gap: 16px; }
-
-    /* ---- Setup / Download Banner ---- */
-    .setup-banner {
-      display: none; flex-direction: column; gap: 8px;
-      padding: 14px 16px; border-radius: var(--radius);
-      background: linear-gradient(135deg, color-mix(in srgb, var(--data) 14%, var(--panel)), var(--panel2));
-      border: 1px solid color-mix(in srgb, var(--data) 45%, var(--border));
-    }
-    .setup-banner.show { display: flex; }
-    .setup-row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
-    .progress-track { width: 100%; height: 8px; border-radius: 999px; background: var(--bg); overflow: hidden; border: 1px solid var(--border); }
-    .progress-fill { height: 100%; background: linear-gradient(90deg, var(--data), var(--good)); transition: width .25s ease; }
-
-    /* ---- Hardware Recommendation Hero ---- */
-    .hero-card {
-      background: linear-gradient(135deg, color-mix(in srgb, var(--data) 9%, var(--panel)), var(--panel));
-      border: 1px solid var(--border2); border-radius: var(--radius);
-      padding: 16px 18px; box-shadow: var(--shadow);
+    main {
+      max-width: 1420px; margin: 0 auto;
+      padding: 16px 18px 40px;
       display: flex; flex-direction: column; gap: 14px;
     }
-    .hero-top { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
-    .hero-eyebrow {
-      display: inline-flex; align-items: center; gap: 8px; font-size: 11.5px; font-weight: 700;
-      text-transform: uppercase; letter-spacing: .06em; color: var(--data);
+
+    /* ---- Contextual Banners (only visible when active) ---- */
+    .setup-banner {
+      display: none; flex-direction: column; gap: 8px;
+      padding: 12px 15px; border-radius: var(--radius);
+      background: color-mix(in srgb, var(--data) 10%, var(--panel));
+      border: 1px solid color-mix(in srgb, var(--data) 40%, var(--border));
     }
-    .hero-title { margin: 4px 0 4px; font-size: 19px; font-weight: 700; }
-    .hero-reason { margin: 0; color: var(--muted); max-width: 820px; font-size: 13.5px; }
-    .hero-hw-pills { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 8px; }
+    .setup-banner.show { display: flex; }
+    .setup-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+    .progress-track { width: 100%; height: 7px; border-radius: 999px; background: var(--bg); overflow: hidden; border: 1px solid var(--border); }
+    .progress-fill { height: 100%; background: linear-gradient(90deg, var(--data), var(--good)); transition: width .25s ease; }
+
+    .err-banner {
+      padding: 10px 14px; border-radius: 10px;
+      background: color-mix(in srgb, var(--bad) 12%, var(--panel));
+      border: 1px solid color-mix(in srgb, var(--bad) 45%, var(--border));
+      color: var(--text); font-size: 13px;
+    }
+
+    /* ---- Shared Pills (also used by Telemetry) ---- */
     .pill {
       display: inline-flex; align-items: center; gap: 5px;
-      padding: 3px 9px; border-radius: 999px; font-size: 11.5px; font-weight: 600;
+      padding: 2px 8px; border-radius: 999px; font-size: 11.5px; font-weight: 600;
       background: var(--panel2); border: 1px solid var(--border); color: var(--muted);
+      white-space: nowrap;
     }
     .pill.accent { color: var(--data); border-color: color-mix(in srgb, var(--data) 40%, var(--border)); background: color-mix(in srgb, var(--data) 10%, var(--panel)); }
     .pill.good { color: var(--good); border-color: color-mix(in srgb, var(--good) 40%, var(--border)); background: color-mix(in srgb, var(--good) 10%, var(--panel)); }
@@ -151,23 +190,9 @@
     .pill.sub { color: var(--sub); border-color: color-mix(in srgb, var(--sub) 40%, var(--border)); background: color-mix(in srgb, var(--sub) 10%, var(--panel)); }
     .pill.bad { color: var(--bad); border-color: color-mix(in srgb, var(--bad) 40%, var(--border)); background: color-mix(in srgb, var(--bad) 10%, var(--panel)); }
 
-    .family-strip { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
-    @media (max-width: 960px) { .family-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
-    @media (max-width: 560px) { .family-strip { grid-template-columns: 1fr; } }
-    .fam-card {
-      background: var(--panel2); border: 1px solid var(--border); border-radius: 10px;
-      padding: 10px 12px; display: flex; flex-direction: column; gap: 5px;
-      text-align: left; transition: .15s;
-    }
-    .fam-card:hover:not(:disabled) { border-color: var(--data); transform: translateY(-1px); }
-    .fam-card.is-default { border-color: var(--good); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--good) 35%, transparent); }
-    .fam-card.is-active { border-color: var(--data); background: var(--panel3); }
-    .fam-card:disabled { opacity: .45; cursor: not-allowed; }
-    .fam-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; font-size: 11.5px; font-weight: 700; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; }
-    .fam-model { font-weight: 700; font-size: 13.5px; color: var(--text); }
-    .fam-sub { font-size: 12px; color: var(--muted); }
-
-    /* ---- Panels & Grid ---- */
+    /* =========================================================================
+       LIVE TELEMETRY STYLES (PRESERVED AS-IS)
+       ========================================================================= */
     .panel {
       background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius);
       padding: 15px 16px;
@@ -203,7 +228,6 @@
     .leg-item { display: inline-flex; align-items: center; gap: 5px; }
     .leg-dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
 
-    /* ---- VRAM & KV Bars ---- */
     .vram-bar-wrap { display: flex; flex-direction: column; gap: 6px; }
     .vram-bar { width: 100%; height: 12px; border-radius: 999px; background: var(--bg); border: 1px solid var(--border); overflow: hidden; display: flex; }
     .vram-bar.thin { height: 7px; }
@@ -220,7 +244,6 @@
     .stat-mini .v { font-size: 14.5px; font-weight: 700; font-family: var(--font-mono); margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .stat-mini .s { font-size: 11px; color: var(--dim); margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
-    /* ---- Active Slot Cards & Per-Position Draft Bars ---- */
     .slot-list { display: flex; flex-direction: column; gap: 8px; }
     .slot-card { background: var(--panel2); border: 1px solid var(--border); border-radius: 9px; padding: 10px 12px; display: flex; flex-direction: column; gap: 6px; }
     .slot-card.active { border-color: color-mix(in srgb, var(--data) 55%, var(--border)); }
@@ -231,7 +254,6 @@
     .pos-fill { width: 100%; max-width: 34px; border-radius: 4px 4px 2px 2px; background: linear-gradient(180deg, var(--data), var(--good)); transition: height .25s; min-height: 2px; }
     .pos-lbl { font-size: 10px; color: var(--muted); font-family: var(--font-mono); }
 
-    /* ---- Tables & Logs ---- */
     table.tbl { width: 100%; border-collapse: collapse; font-size: 12.5px; }
     table.tbl th { text-align: left; color: var(--muted); font-weight: 600; border-bottom: 1px solid var(--border); padding: 6px 8px; font-size: 11.5px; }
     table.tbl td { padding: 6px 8px; border-bottom: 1px solid color-mix(in srgb, var(--border) 50%, transparent); }
@@ -240,86 +262,430 @@
       padding: 10px 12px; height: 220px; overflow: auto;
       font: 12px/1.5 var(--font-mono); color: var(--muted); white-space: pre-wrap; word-break: break-word;
     }
-
-    /* ---- Model Studio (Master-Detail) ---- */
-    .studio-toolbar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 12px; }
     .chip-group { display: flex; gap: 5px; flex-wrap: wrap; }
     .chip {
       border: 1px solid var(--border); background: var(--panel2); color: var(--muted);
-      padding: 5px 11px; border-radius: 999px; font-size: 12.5px; font-weight: 600; transition: .15s;
+      padding: 4px 10px; border-radius: 999px; font-size: 12px; font-weight: 600; transition: .15s;
     }
     .chip:hover { color: var(--text); border-color: var(--border2); }
     .chip.active { background: color-mix(in srgb, var(--data) 18%, var(--panel2)); color: var(--data); border-color: var(--data); }
     .search-input {
       background: var(--bg2); border: 1px solid var(--border); border-radius: 8px;
-      padding: 6px 11px; min-width: 220px; flex: 1; max-width: 340px;
+      padding: 6px 11px; min-width: 180px; font-size: 13px;
     }
-    .studio-split { display: grid; grid-template-columns: 1.05fr 1fr; gap: 14px; align-items: start; }
-    @media (max-width: 980px) { .studio-split { grid-template-columns: 1fr; } }
-    .model-list { display: flex; flex-direction: column; gap: 7px; max-height: 680px; overflow-y: auto; padding-right: 4px; }
-    .m-row {
-      display: flex; flex-direction: column; gap: 5px;
-      padding: 11px 13px; border-radius: 10px; text-align: left; width: 100%;
-      background: var(--panel2); border: 1px solid var(--border); transition: .12s;
-    }
-    .m-row:hover { border-color: var(--border2); background: var(--panel3); }
-    .m-row.selected { border-color: var(--data); box-shadow: inset 0 0 0 1px var(--data); background: var(--panel3); }
-    .m-row.too-large { opacity: .62; }
-    .m-row-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-    .m-title { font-weight: 700; font-size: 13.5px; }
-    .m-meta { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 11.5px; color: var(--muted); }
-    .detail-pane {
-      position: sticky; top: 72px;
-      background: var(--panel2); border: 1px solid var(--border2); border-radius: var(--radius);
-      padding: 16px 18px; display: flex; flex-direction: column; gap: 12px;
-    }
-    .detail-section { display: flex; flex-direction: column; gap: 4px; }
+    .search-input:focus { border-color: var(--data); outline: none; }
     .detail-label { font-size: 11px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); font-weight: 700; }
 
-    /* ---- Modal (Settings) ---- */
-    .modal-backdrop {
-      position: fixed; inset: 0; z-index: 80;
-      background: rgba(4, 12, 16, .72); backdrop-filter: blur(4px);
-      display: none; align-items: center; justify-content: center; padding: 18px;
+    /* =========================================================================
+       SIMPLIFIED MODELS WORKSPACE
+       ========================================================================= */
+    .studio-wrap { display: flex; flex-direction: column; gap: 14px; }
+
+    /* Compact Recommendation & Hardware Strip (Models view only) */
+    .rec-strip {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 14px 16px;
+      display: flex; flex-direction: column; gap: 11px;
     }
-    .modal-backdrop.open { display: flex; }
-    .modal {
-      width: 100%; max-width: 820px; max-height: 90vh; overflow: hidden;
-      background: var(--panel); border: 1px solid var(--border2); border-radius: 14px;
-      box-shadow: var(--shadow); display: flex; flex-direction: column;
+    .rec-main {
+      display: flex; align-items: center; justify-content: space-between;
+      gap: 14px; flex-wrap: wrap;
     }
-    .modal-head { display: flex; align-items: center; justify-content: space-between; padding: 14px 18px; border-bottom: 1px solid var(--border); }
-    .modal-body { padding: 16px 18px; overflow-y: auto; display: flex; flex-direction: column; gap: 14px; }
-    .modal-foot { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 12px 18px; border-top: 1px solid var(--border); background: var(--panel2); flex-wrap: wrap; }
-    .plan-preview {
-      padding: 10px 12px; border-radius: 9px;
+    .rec-copy { display: flex; flex-direction: column; gap: 3px; min-width: 0; flex: 1; }
+    .rec-hw-line {
+      display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+      font-size: 12px; color: var(--muted);
+    }
+    .rec-hw-line strong { color: var(--text); font-weight: 600; }
+    .rec-headline {
+      display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap;
+      font-size: 15.5px; font-weight: 700; color: var(--text);
+    }
+    .rec-headline .rec-tag {
+      font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: .05em;
+      color: var(--good);
+    }
+    .rec-reason { font-size: 12.5px; color: var(--muted); margin: 0; max-width: 78ch; }
+    .rec-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+
+    .gpu-inline-select {
+      background: var(--bg2); border: 1px solid var(--border); border-radius: 7px;
+      padding: 3px 8px; font-size: 12px; color: var(--text); max-width: 230px;
+    }
+    .gpu-inline-select:hover { border-color: var(--border2); }
+
+    /* Single-line family quick picks (replaces 4 heavy cards) */
+    .fam-quick-bar {
+      display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+      padding-top: 10px; border-top: 1px solid color-mix(in srgb, var(--border) 65%, transparent);
+    }
+    .fam-quick-lbl { font-size: 11.5px; color: var(--dim); font-weight: 600; margin-right: 2px; }
+    .fam-quick-btn {
+      display: inline-flex; align-items: center; gap: 6px;
+      padding: 4px 10px; border-radius: 7px;
+      border: 1px solid var(--border); background: var(--bg2);
+      font-size: 12px; color: var(--muted);
+      transition: border-color .14s, background .14s, color .14s;
+    }
+    .fam-quick-btn:hover:not(:disabled) { border-color: var(--border2); background: var(--panel2); color: var(--text); }
+    .fam-quick-btn.is-active { border-color: var(--data); color: var(--text); background: color-mix(in srgb, var(--data) 12%, var(--panel2)); }
+    .fam-quick-btn:disabled { opacity: .42; cursor: not-allowed; }
+    .fam-quick-btn b { color: var(--text); font-weight: 600; }
+    .fam-quick-btn .fq-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--dim); }
+    .fam-quick-btn.is-ready .fq-dot { background: var(--good); }
+
+    /* Unified Single-Row Toolbar */
+    .models-shell {
+      background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius);
+      overflow: hidden;
+    }
+    .models-bar {
+      display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+      padding: 11px 14px;
+      border-bottom: 1px solid var(--border);
+      background: var(--panel);
+    }
+    .fam-tabs { display: flex; gap: 2px; flex-wrap: wrap; }
+    .fam-tab {
+      border: 0; background: transparent; color: var(--muted);
+      padding: 5px 10px; border-radius: 7px; font-size: 12.5px; font-weight: 600;
+      transition: background .14s, color .14s;
+    }
+    .fam-tab:hover { color: var(--text); background: var(--panel2); }
+    .fam-tab.active { background: var(--panel3); color: var(--text); }
+
+    .models-controls {
+      margin-left: auto; display: flex; align-items: center; gap: 7px; flex-wrap: wrap;
+    }
+    .filter-select {
+      height: 31px; padding: 0 9px; border-radius: 7px;
       background: var(--bg2); border: 1px solid var(--border);
-      font-size: 12.5px; display: flex; flex-direction: column; gap: 4px;
+      font-size: 12.5px; color: var(--text);
+    }
+    .filter-toggle {
+      height: 31px; padding: 0 10px; border-radius: 7px;
+      border: 1px solid var(--border); background: var(--bg2); color: var(--muted);
+      font-size: 12px; font-weight: 600; transition: .14s;
+    }
+    .filter-toggle:hover { color: var(--text); border-color: var(--border2); }
+    .filter-toggle[aria-pressed="true"] {
+      border-color: var(--data); color: var(--data);
+      background: color-mix(in srgb, var(--data) 14%, var(--bg2));
+    }
+    .models-search {
+      height: 31px; width: 210px; padding: 0 10px; border-radius: 7px;
+      background: var(--bg2); border: 1px solid var(--border); font-size: 12.5px;
+    }
+    .models-search:focus { border-color: var(--data); outline: none; }
+
+    /* Inline Local GGUF Bar (replaces window.prompt) */
+    .local-drawer {
+      display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+      padding: 10px 14px;
+      background: var(--bg2); border-bottom: 1px solid var(--border);
+    }
+    .local-drawer input {
+      flex: 1; min-width: 240px; height: 32px; padding: 0 10px;
+      border-radius: 7px; border: 1px solid var(--border); background: var(--panel);
+      font: 12.5px var(--font-mono);
+    }
+    .local-drawer input:focus { border-color: var(--data); outline: none; }
+
+    /* Clean Master-Detail Split */
+    .studio-split {
+      display: grid; grid-template-columns: minmax(0, 1fr) minmax(360px, 0.96fr);
+      min-height: 520px;
+    }
+    @media (max-width: 980px) { .studio-split { grid-template-columns: 1fr; } }
+
+    .model-list-wrap {
+      border-right: 1px solid var(--border);
+      display: flex; flex-direction: column; min-width: 0;
+    }
+    @media (max-width: 980px) { .model-list-wrap { border-right: 0; border-bottom: 1px solid var(--border); } }
+    .model-list-meta {
+      padding: 7px 14px; font-size: 11.5px; color: var(--dim);
+      border-bottom: 1px solid color-mix(in srgb, var(--border) 60%, transparent);
+      display: flex; justify-content: space-between; align-items: center;
+    }
+    .model-list {
+      display: flex; flex-direction: column;
+      max-height: 620px; overflow-y: auto;
+    }
+    .m-row {
+      display: flex; flex-direction: column; gap: 3px;
+      padding: 11px 14px; text-align: left; width: 100%;
+      background: transparent; border: 0;
+      border-bottom: 1px solid color-mix(in srgb, var(--border) 55%, transparent);
+      border-left: 3px solid transparent;
+      transition: background .12s, border-color .12s;
+    }
+    .m-row:last-child { border-bottom: 0; }
+    .m-row:hover { background: var(--panel2); }
+    .m-row.selected {
+      background: color-mix(in srgb, var(--data) 10%, var(--panel2));
+      border-left-color: var(--data);
+    }
+    .m-row.too-large { opacity: .55; }
+    .m-row-top { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+    .m-title {
+      font-weight: 600; font-size: 13.5px; color: var(--text);
+      white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    }
+    .m-status {
+      display: inline-flex; align-items: center; gap: 5px; flex: none;
+      font-size: 11.5px; font-weight: 600; color: var(--muted); white-space: nowrap;
+    }
+    .m-status.is-running { color: var(--good); }
+    .m-status.is-ready { color: var(--good); }
+    .m-status.is-large { color: var(--bad); }
+    .m-status .sdot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+    .m-sub {
+      display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+      font-size: 12px; color: var(--muted);
+    }
+    .m-sub .m-sep { color: var(--dim); }
+    .m-sub .m-hl { color: var(--data); font-weight: 600; }
+    .m-sub .m-hl.good { color: var(--good); }
+
+    /* Clean Sticky Detail Pane */
+    .detail-pane {
+      padding: 20px 22px;
+      display: flex; flex-direction: column; gap: 16px;
+      min-width: 0; background: var(--panel);
+    }
+    .detail-head { display: flex; flex-direction: column; gap: 5px; }
+    .detail-eyebrow {
+      display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+      font-size: 12px; color: var(--muted);
+    }
+    .detail-title { margin: 0; font-size: 19px; font-weight: 700; letter-spacing: -.01em; line-height: 1.25; }
+    .detail-tagline { margin: 0; font-size: 13.5px; color: var(--muted); line-height: 1.5; }
+    .detail-cta-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+
+    .detail-stats {
+      display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px;
+    }
+    @media (max-width: 560px) { .detail-stats { grid-template-columns: 1fr; } }
+    .detail-stat {
+      background: var(--bg2); border: 1px solid var(--border); border-radius: 9px;
+      padding: 9px 11px;
+    }
+    .detail-stat .k { font-size: 11px; color: var(--dim); font-weight: 600; }
+    .detail-stat .v { font-size: 14px; font-weight: 700; font-family: var(--font-mono); margin-top: 2px; }
+    .detail-stat .s { font-size: 11px; color: var(--muted); margin-top: 1px; }
+
+    .detail-notes { display: flex; flex-direction: column; gap: 10px; }
+    .detail-note-text { font-size: 13px; color: var(--muted); line-height: 1.55; margin: 0; }
+    .pros-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+    @media (max-width: 600px) { .pros-grid { grid-template-columns: 1fr; } }
+    .pros-box {
+      background: var(--bg2); border: 1px solid var(--border); border-radius: 9px;
+      padding: 10px 12px; font-size: 12.5px; color: var(--muted); line-height: 1.48;
+    }
+    .pros-box strong { display: block; font-size: 11px; text-transform: uppercase; letter-spacing: .04em; margin-bottom: 4px; color: var(--text); }
+    .pros-box.good strong { color: var(--good); }
+    .pros-box.warn strong { color: var(--warn); }
+
+    details.disclosure {
+      border: 1px solid var(--border); border-radius: 9px; background: var(--bg2);
+      overflow: hidden;
+    }
+    details.disclosure summary {
+      list-style: none; cursor: pointer; user-select: none;
+      padding: 9px 12px; font-size: 12.5px; font-weight: 600; color: var(--text);
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    }
+    details.disclosure summary::-webkit-details-marker { display: none; }
+    details.disclosure summary::after {
+      content: "▸"; color: var(--dim); font-size: 12px; transition: transform .15s;
+    }
+    details.disclosure[open] summary::after { transform: rotate(90deg); }
+    details.disclosure[open] summary { border-bottom: 1px solid var(--border); }
+    details.disclosure .disc-body { padding: 10px 12px; }
+
+    /* =========================================================================
+       NATIVE <dialog> COMMAND PALETTE (cmdk-style) & SETTINGS DIALOG
+       ========================================================================= */
+    dialog.as-dialog {
+      padding: 0; border: 1px solid var(--border2); border-radius: 14px;
+      background: var(--panel); color: var(--text);
+      box-shadow: 0 24px 64px rgba(0, 0, 0, .55);
+      overflow: hidden;
+    }
+    dialog.as-dialog::backdrop {
+      background: rgba(4, 12, 16, .68); backdrop-filter: blur(4px);
+    }
+
+    /* Command Palette */
+    dialog.cmd-dialog { width: min(580px, calc(100vw - 28px)); max-height: 76vh; }
+    dialog.cmd-dialog[open] { display: flex; flex-direction: column; }
+    .cmd-head {
+      display: flex; align-items: center; gap: 10px;
+      padding: 12px 14px; border-bottom: 1px solid var(--border);
+    }
+    .cmd-head svg { width: 16px; height: 16px; color: var(--muted); flex: none; }
+    .cmd-input {
+      flex: 1; border: 0; background: transparent; color: var(--text);
+      font-size: 14px; outline: none;
+    }
+    .cmd-list {
+      overflow-y: auto; padding: 6px; max-height: 440px;
+      display: flex; flex-direction: column; gap: 2px;
+    }
+    .cmd-group-lbl {
+      padding: 8px 10px 4px; font-size: 11px; font-weight: 700;
+      text-transform: uppercase; letter-spacing: .05em; color: var(--dim);
+    }
+    .cmd-item {
+      display: flex; align-items: center; justify-content: space-between; gap: 10px;
+      width: 100%; text-align: left; border: 0; background: transparent;
+      padding: 8px 10px; border-radius: 8px; color: var(--text); font-size: 13px;
+      transition: background .1s;
+    }
+    .cmd-item:hover, .cmd-item.active { background: var(--panel2); }
+    .cmd-item.active { box-shadow: inset 0 0 0 1px var(--border2); }
+    .cmd-item-sub { font-size: 11.5px; color: var(--muted); }
+    .cmd-foot {
+      display: flex; justify-content: space-between; align-items: center; gap: 10px;
+      padding: 8px 14px; border-top: 1px solid var(--border);
+      background: var(--bg2); font-size: 11.5px; color: var(--dim);
+    }
+
+    /* Settings Dialog (shadcn / Base UI clean sidebar sheet) */
+    dialog.settings-dialog {
+      width: min(880px, calc(100vw - 28px));
+      height: min(740px, calc(100vh - 32px));
+    }
+    dialog.settings-dialog[open] {
+      display: grid; grid-template-rows: auto minmax(0, 1fr) auto;
+    }
+    .dlg-head {
+      display: flex; align-items: center; justify-content: space-between; gap: 12px;
+      padding: 13px 18px; border-bottom: 1px solid var(--border);
+    }
+    .dlg-head h2 { margin: 0; font-size: 16px; font-weight: 700; }
+    .dlg-layout { display: grid; grid-template-columns: 196px minmax(0, 1fr); min-height: 0; }
+    @media (max-width: 720px) { .dlg-layout { grid-template-columns: 1fr; grid-template-rows: auto minmax(0, 1fr); } }
+    .dlg-nav {
+      background: var(--bg2); border-right: 1px solid var(--border);
+      padding: 10px 8px; display: flex; flex-direction: column; gap: 3px;
+    }
+    @media (max-width: 720px) {
+      .dlg-nav { flex-direction: row; border-right: 0; border-bottom: 1px solid var(--border); overflow-x: auto; }
+    }
+    .dlg-nav-btn {
+      display: flex; align-items: center; gap: 8px;
+      border: 0; background: transparent; color: var(--muted);
+      padding: 8px 10px; border-radius: 8px; text-align: left;
+      font-size: 13px; font-weight: 600; white-space: nowrap;
+      transition: background .12s, color .12s;
+    }
+    .dlg-nav-btn:hover { background: var(--panel2); color: var(--text); }
+    .dlg-nav-btn.active {
+      background: var(--panel); color: var(--text);
+      box-shadow: inset 0 0 0 1px var(--border);
+    }
+    .dlg-body {
+      padding: 16px 20px 24px; overflow-y: auto;
+      display: flex; flex-direction: column; gap: 16px; min-width: 0;
+    }
+    .dlg-foot {
+      display: flex; align-items: center; justify-content: space-between; gap: 10px;
+      padding: 11px 18px; border-top: 1px solid var(--border);
+      background: var(--bg2); flex-wrap: wrap;
+    }
+
+    .plan-preview {
+      padding: 9px 12px; border-radius: 9px;
+      background: var(--bg2); border: 1px solid var(--border);
+      font-size: 12px; display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap;
+    }
+    .plan-preview strong { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: .04em; }
+
+    .s-section { display: flex; flex-direction: column; gap: 10px; }
+    .s-section-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+    .s-section-head h3 { margin: 0; font-size: 13.5px; font-weight: 700; }
+    .s-card {
+      background: var(--bg2); border: 1px solid var(--border); border-radius: 10px;
+      padding: 12px 14px; display: flex; flex-direction: column; gap: 12px;
     }
     .form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
-    @media (max-width: 640px) { .form-grid { grid-template-columns: 1fr; } }
-    .field { display: flex; flex-direction: column; gap: 4px; }
+    @media (max-width: 600px) { .form-grid { grid-template-columns: 1fr; } }
+    .field { display: flex; flex-direction: column; gap: 5px; }
     .field label { font-size: 12px; font-weight: 600; color: var(--muted); }
+    .field .help { font-size: 11.5px; color: var(--dim); }
     .field input[type="text"], .field input[type="number"], .field input[type="password"], .field select, .field textarea {
-      background: var(--bg2); border: 1px solid var(--border); border-radius: 8px; padding: 7px 10px; width: 100%;
+      background: var(--panel); border: 1px solid var(--border); border-radius: 8px;
+      padding: 7px 10px; width: 100%; font-size: 13px;
     }
-    .field.check { flex-direction: row; align-items: center; gap: 8px; padding-top: 18px; }
-    .field.check label { color: var(--text); margin: 0; }
-    .hidden { display: none !important; }
-    .err-banner {
-      padding: 10px 13px; border-radius: 9px;
-      background: color-mix(in srgb, var(--bad) 14%, var(--panel));
-      border: 1px solid color-mix(in srgb, var(--bad) 45%, var(--border));
-      color: var(--text); font-size: 13px;
+    .field input:focus, .field select:focus, .field textarea:focus { border-color: var(--data); outline: none; }
+
+    .preset-pills { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; }
+    .preset-pill {
+      height: 27px; padding: 0 9px; border-radius: 6px;
+      border: 1px solid var(--border); background: var(--panel); color: var(--muted);
+      font: 600 11.5px var(--font-mono); transition: .12s;
     }
-    .toast {
+    .preset-pill:hover { color: var(--text); border-color: var(--border2); }
+    .preset-pill[aria-pressed="true"] {
+      border-color: var(--data); color: var(--data);
+      background: color-mix(in srgb, var(--data) 14%, var(--panel));
+    }
+
+    /* Clean Toggle Switch (Base UI / shadcn style) */
+    .switch-row {
+      display: flex; align-items: center; justify-content: space-between; gap: 12px;
+      padding: 2px 0; cursor: pointer;
+    }
+    .switch-row + .switch-row {
+      padding-top: 10px; border-top: 1px solid color-mix(in srgb, var(--border) 60%, transparent);
+    }
+    .switch-copy { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+    .switch-copy strong { font-size: 13px; font-weight: 600; color: var(--text); }
+    .switch-copy span { font-size: 11.5px; color: var(--muted); }
+    .switch {
+      appearance: none; -webkit-appearance: none; flex: none;
+      position: relative; width: 38px; height: 22px; margin: 0;
+      border-radius: 999px; border: 1px solid var(--border2);
+      background: var(--panel); cursor: pointer;
+      transition: background .15s, border-color .15s;
+    }
+    .switch::after {
+      content: ""; position: absolute; top: 2px; left: 2px;
+      width: 16px; height: 16px; border-radius: 50%;
+      background: var(--muted); transition: transform .15s, background .15s;
+    }
+    .switch:checked { background: var(--data); border-color: var(--data); }
+    .switch:checked::after { transform: translateX(16px); background: #05161d; }
+    html[data-theme="light"] .switch:checked::after { background: #fff; }
+
+    .input-row { display: flex; gap: 6px; align-items: center; }
+    .input-row input { flex: 1; min-width: 0; }
+
+    /* Sonner-style Toast Stack */
+    .toast-stack {
       position: fixed; right: 18px; bottom: 18px; z-index: 99;
-      padding: 9px 14px; border-radius: 9px;
-      background: var(--panel3); border: 1px solid var(--data);
-      box-shadow: var(--shadow); font-size: 13px; font-weight: 600;
-      opacity: 0; transform: translateY(8px); pointer-events: none; transition: .2s;
+      display: flex; flex-direction: column; gap: 8px;
+      pointer-events: none; max-width: 380px;
     }
-    .toast.show { opacity: 1; transform: translateY(0); }
+    .toast-item {
+      pointer-events: auto;
+      display: flex; align-items: center; gap: 9px;
+      padding: 10px 14px; border-radius: 10px;
+      background: var(--panel2); border: 1px solid var(--border2);
+      box-shadow: var(--shadow); font-size: 13px; font-weight: 500;
+      animation: toastIn .18s ease forwards;
+    }
+    .toast-item.good { border-color: color-mix(in srgb, var(--good) 55%, var(--border)); }
+    .toast-item.bad { border-color: color-mix(in srgb, var(--bad) 55%, var(--border)); }
+    .toast-dot { width: 7px; height: 7px; border-radius: 50%; flex: none; background: var(--data); }
+    .toast-item.good .toast-dot { background: var(--good); }
+    .toast-item.bad .toast-dot { background: var(--bad); }
+    @keyframes toastIn { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: translateY(0); } }
+    @media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important; } }
   </style>
 </head>
 <body>
@@ -336,37 +702,52 @@
       <span class="pill warn hidden" id="mockTag">MOCK</span>
     </div>
 
-    <div class="nav-tabs" role="tablist">
-      <button class="nav-tab active" data-view="studio" id="tabStudio">Model Studio</button>
-      <button class="nav-tab" data-view="telemetry" id="tabTelemetry">Live Telemetry</button>
+    <div class="nav-tabs" role="tablist" aria-label="Main sections">
+      <button class="nav-tab active" role="tab" aria-selected="true" data-view="studio" id="tabStudio">Models</button>
+      <button class="nav-tab" role="tab" aria-selected="false" data-view="telemetry" id="tabTelemetry">
+        <span class="tab-live-dot" id="tabLiveDot"></span>Telemetry
+      </button>
     </div>
 
-    <div class="status-pill" id="statusPill">
+    <button type="button" class="status-trigger" id="statusPill" title="Quick switch models &amp; actions (Ctrl+K)">
       <span class="dot" id="statusDot"></span>
       <span class="status-model" id="statusModel">Checking hardware…</span>
-      <span class="pill" id="statusState" style="padding:1px 7px;font-size:11px">idle</span>
-    </div>
+      <span class="status-state-txt" id="statusState">idle</span>
+      <span class="kbd">Ctrl K</span>
+    </button>
 
     <div class="spacer"></div>
 
     <div class="top-actions">
-      <select class="gpu-select" id="gpuSelect" title="Select active GPU"></select>
       <button class="btn good" id="btnStart">Start</button>
       <button class="btn danger hidden" id="btnStop">Stop</button>
-      <button class="btn" id="btnSettings">Settings</button>
-      <button class="btn icon" id="btnTheme" title="Toggle light/dark theme">Theme</button>
-      <button class="btn sm" id="btnQuit" title="Stop and exit AI Station">Quit</button>
+      <button class="btn" id="btnSettings">
+        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true">
+          <path d="M2.5 4h11M2.5 8h11M2.5 12h11"/><circle cx="5.5" cy="4" r="1.5" fill="var(--panel2)"/><circle cx="10.5" cy="8" r="1.5" fill="var(--panel2)"/><circle cx="6.5" cy="12" r="1.5" fill="var(--panel2)"/>
+        </svg>
+        Settings
+      </button>
+      <button class="btn ghost icon-only" id="btnTheme" title="Toggle light/dark theme" aria-label="Toggle theme">
+        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="8" cy="8" r="3"/><path d="M8 1.5v1.3M8 13.2v1.3M1.5 8h1.3M13.2 8h1.3M3.4 3.4l.9.9M11.7 11.7l.9.9M12.6 3.4l-.9.9M4.3 11.7l-.9.9"/>
+        </svg>
+      </button>
+      <button class="btn ghost icon-only" id="btnQuit" title="Stop and exit AI Station" aria-label="Quit AI Station">
+        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true">
+          <path d="M8 2v5.5M4.4 4.2a5.5 5.5 0 1 0 7.2 0"/>
+        </svg>
+      </button>
     </div>
   </header>
 
   <main>
     <!-- Active Download / Provisioning Banner -->
-    <section class="setup-banner" id="setupBanner">
+    <section class="setup-banner" id="setupBanner" aria-live="polite">
       <div class="setup-row">
         <strong id="setupTitle">Downloading model…</strong>
         <span class="pill accent" id="setupStep">prepare</span>
         <span class="mono" id="setupPct">0%</span>
-        <span class="muted" id="setupDetail" style="color:var(--muted);font-size:12.5px"></span>
+        <span style="color:var(--muted);font-size:12.5px" id="setupDetail"></span>
         <div class="spacer"></div>
         <button class="btn sm danger" id="btnCancelSetup">Cancel</button>
       </div>
@@ -382,71 +763,90 @@
         <div class="spacer"></div>
         <a class="btn sm" id="updateLink" target="_blank" rel="noopener">Release Notes</a>
         <button class="btn sm primary hidden" id="btnInstallUpdate">Install &amp; Restart</button>
-        <button class="btn sm" id="btnDismissUpdate">Dismiss</button>
+        <button class="btn sm ghost" id="btnDismissUpdate">Dismiss</button>
       </div>
     </section>
 
-    <!-- Server Error Banner -->
-    <div class="err-banner hidden" id="errorBanner"></div>
+    <!-- Server / Setup Error Banner -->
+    <div class="err-banner hidden" id="errorBanner" role="alert"></div>
 
-    <!-- Hardware-Ideal Recommendation Hero -->
-    <section class="hero-card" id="heroCard">
-      <div class="hero-top">
-        <div>
-          <div class="hero-eyebrow">
-            <span>Ideal For This Machine</span>
-            <span class="pill accent" id="heroTier">—</span>
+    <!-- VIEW 1: SIMPLIFIED MODELS WORKSPACE -->
+    <section id="viewStudio" class="studio-wrap">
+      <!-- Compact Hardware & Recommendation Strip (only in Models view) -->
+      <div class="rec-strip" id="heroCard">
+        <div class="rec-main">
+          <div class="rec-copy">
+            <div class="rec-hw-line">
+              <span id="heroHwText">Detecting hardware…</span>
+              <span class="pill accent" id="heroTier" style="font-size:10.5px;padding:1px 7px">—</span>
+              <select class="gpu-inline-select hidden" id="gpuSelect" title="Select active GPU" aria-label="Select active GPU"></select>
+            </div>
+            <div class="rec-headline">
+              <span class="rec-tag">Recommended</span>
+              <span id="heroTitle">Selecting best model for your hardware…</span>
+              <span class="pill hidden" id="heroReadyPill"></span>
+            </div>
+            <p class="rec-reason" id="heroReason"></p>
           </div>
-          <h2 class="hero-title" id="heroTitle">Detecting GPU &amp; Host RAM…</h2>
-          <p class="hero-reason" id="heroReason"></p>
-          <div class="hero-hw-pills" id="heroHwPills"></div>
+          <div class="rec-actions">
+            <button class="btn primary" id="btnLoadIdeal">Load Recommended</button>
+            <button class="btn ghost sm" id="btnInspectIdeal">Details</button>
+          </div>
         </div>
-        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
-          <button class="btn primary" id="btnLoadIdeal">Load Ideal Default</button>
-          <button class="btn" id="btnBrowseAll">Browse All Models</button>
-        </div>
+        <div class="fam-quick-bar" id="familyStrip"></div>
       </div>
-      <div class="family-strip" id="familyStrip"></div>
-    </section>
 
-    <!-- VIEW 1: MODEL STUDIO -->
-    <section id="viewStudio">
-      <div class="panel">
-        <div class="studio-toolbar">
-          <div class="chip-group" id="familyChips">
-            <button class="chip active" data-fam="all">All Models</button>
-            <button class="chip" data-fam="fits">Fits This GPU</button>
-            <button class="chip" data-fam="qwen4">Qwen4</button>
-            <button class="chip" data-fam="qwen38">Qwen3.8</button>
-            <button class="chip" data-fam="gemma4">Gemma 4</button>
-            <button class="chip" data-fam="inkling">Inkling 2</button>
-            <button class="chip" data-fam="local">Local GGUFs</button>
+      <!-- Unified Models Browser & Inspector -->
+      <div class="models-shell">
+        <div class="models-bar">
+          <div class="fam-tabs" id="familyChips" role="tablist" aria-label="Model families">
+            <button class="fam-tab active" data-fam="all">All</button>
+            <button class="fam-tab" data-fam="qwen4">Qwen4</button>
+            <button class="fam-tab" data-fam="qwen38">Qwen3.8</button>
+            <button class="fam-tab" data-fam="gemma4">Gemma 4</button>
+            <button class="fam-tab" data-fam="inkling">Inkling 2</button>
+            <button class="fam-tab" data-fam="local">Local</button>
           </div>
-          <div class="spacer"></div>
-          <input class="search-input" id="searchInput" type="search" placeholder="Filter by model, quant, fine-tune, cyber…" />
-          <button class="btn sm" id="btnAddLocal">+ Add Local GGUF</button>
-          <button class="btn sm" id="btnRescan">Rescan</button>
+
+          <div class="models-controls">
+            <select class="filter-select" id="catSelect" aria-label="Filter by category">
+              <option value="all">All categories</option>
+              <option value="standard">Standard / Official</option>
+              <option value="finetune">Fine-Tunes</option>
+              <option value="cybersecurity">Cybersecurity</option>
+              <option value="uncensored">Uncensored</option>
+            </select>
+            <button type="button" class="filter-toggle" id="toggleFits" aria-pressed="false">Fits GPU</button>
+            <button type="button" class="filter-toggle" id="toggleReady" aria-pressed="false">On Disk</button>
+            <input class="models-search" id="searchInput" type="search" placeholder="Search models…" aria-label="Search models" />
+            <button type="button" class="btn sm" id="btnToggleLocal">+ Local GGUF</button>
+          </div>
         </div>
 
-        <div class="chip-group" id="catChips" style="margin-bottom:12px">
-          <button class="chip active" data-cat="all">All Categories</button>
-          <button class="chip" data-cat="standard">Standard / Official</button>
-          <button class="chip" data-cat="finetune">Fine-Tunes</button>
-          <button class="chip" data-cat="cybersecurity">Cybersecurity</button>
-          <button class="chip" data-cat="uncensored">Uncensored</button>
-          <button class="chip" data-cat="ready">On Disk / Reused</button>
+        <!-- Inline Local GGUF Add / Scan Drawer (no window.prompt) -->
+        <div class="local-drawer hidden" id="localDrawer">
+          <input id="localPathInput" type="text" spellcheck="false" autocomplete="off" placeholder="Path to a local .gguf file or folder to scan (e.g. E:\AI\llm)" aria-label="Local GGUF file or folder path" />
+          <button type="button" class="btn sm primary" id="btnAddLocal">Add</button>
+          <button type="button" class="btn sm" id="btnRescan">Rescan Folders</button>
+          <button type="button" class="btn sm ghost" id="btnCloseLocal" aria-label="Close local library bar">Close</button>
         </div>
 
         <div class="studio-split">
-          <div class="model-list" id="modelList"></div>
+          <div class="model-list-wrap">
+            <div class="model-list-meta">
+              <span id="modelCountText">Loading models…</span>
+              <span class="mono" style="font-size:11px">Click a model to inspect</span>
+            </div>
+            <div class="model-list" id="modelList"></div>
+          </div>
           <div class="detail-pane" id="detailPane">
-            <div style="color:var(--muted)">Select a model on the left to inspect its exact VRAM budget, reused files, and launch plan.</div>
+            <div style="color:var(--muted)">Select a model on the left to inspect its VRAM footprint, files, and launch options.</div>
           </div>
         </div>
       </div>
     </section>
 
-    <!-- VIEW 2: LIVE TELEMETRY -->
+    <!-- VIEW 2: LIVE TELEMETRY (UNTOUCHED — ALL METRICS & CHARTS PRESERVED AS-IS) -->
     <section id="viewTelemetry" class="hidden" style="display:flex;flex-direction:column;gap:14px">
       <!-- Live Activity Ribbon -->
       <div class="telem-ribbon">
@@ -647,206 +1047,342 @@
     </section>
   </main>
 
-  <!-- SETTINGS MODAL -->
-  <div class="modal-backdrop" id="settingsModal">
-    <div class="modal" role="dialog" aria-modal="true" aria-label="AI Station Settings">
-      <div class="modal-head">
-        <div style="display:flex;align-items:center;gap:10px">
-          <strong style="font-size:16px">Settings</strong>
-          <div class="nav-tabs" id="settingsTabs">
-            <button class="nav-tab active" data-stab="tuning">Model &amp; Engine</button>
-            <button class="nav-tab" data-stab="storage">Storage &amp; Local</button>
-            <button class="nav-tab" data-stab="api">API &amp; Agents</button>
-            <button class="nav-tab" data-stab="app">App &amp; Advanced</button>
-          </div>
-        </div>
-        <button class="btn sm" id="btnCloseSettings">Close</button>
-      </div>
-      <div class="modal-body">
+  <!-- COMMAND PALETTE (cmdk-style quick switcher, native accessible <dialog>) -->
+  <dialog class="as-dialog cmd-dialog" id="cmdDialog" aria-label="Quick Switcher">
+    <div class="cmd-head">
+      <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true">
+        <circle cx="7" cy="7" r="4.8"/><path d="M10.7 10.7L14 14"/>
+      </svg>
+      <input class="cmd-input" id="cmdInput" type="text" placeholder="Jump to a model, GPU, or action…" autocomplete="off" spellcheck="false" />
+      <span class="kbd">Esc</span>
+    </div>
+    <div class="cmd-list" id="cmdList" role="listbox"></div>
+    <div class="cmd-foot">
+      <span><span class="kbd">↑↓</span> navigate · <span class="kbd">↵</span> run / inspect</span>
+      <span><span class="kbd">Ctrl K</span> toggle</span>
+    </div>
+  </dialog>
+
+  <!-- SETTINGS DIALOG (native accessible <dialog> with context-aware progressive disclosure) -->
+  <dialog class="as-dialog settings-dialog" id="settingsModal" aria-labelledby="settingsDialogTitle">
+    <div class="dlg-head">
+      <h2 id="settingsDialogTitle">Settings</h2>
+      <button type="button" class="btn ghost icon-only" id="btnCloseSettings" aria-label="Close settings" title="Close (Esc)">
+        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg>
+      </button>
+    </div>
+
+    <div class="dlg-layout">
+      <nav class="dlg-nav" id="settingsTabs" role="tablist" aria-label="Settings categories">
+        <button type="button" class="dlg-nav-btn active" role="tab" data-stab="tuning">Model &amp; Engine</button>
+        <button type="button" class="dlg-nav-btn" role="tab" data-stab="storage">Storage &amp; Local</button>
+        <button type="button" class="dlg-nav-btn" role="tab" data-stab="api">API &amp; Agents</button>
+        <button type="button" class="dlg-nav-btn" role="tab" data-stab="app">App &amp; Advanced</button>
+      </nav>
+
+      <div class="dlg-body">
         <div class="plan-preview" id="settingsPlanBox">
-          <strong>Live Start Plan Preview</strong>
+          <strong>Start Plan</strong>
           <span class="mono" id="settingsPlanText">Calculating…</span>
         </div>
 
-        <!-- Tab: Model & Engine -->
-        <div class="stab-pane" data-stab="tuning">
-          <div class="form-grid">
-            <div class="field">
-              <label for="s_backend">Backend (llama.cpp)</label>
-              <select id="s_backend"><option value="auto">Auto</option><option value="cuda">CUDA</option><option value="vulkan">Vulkan</option><option value="rocm">ROCm</option></select>
+        <!-- TAB 1: MODEL & ENGINE -->
+        <div class="stab-pane s-section" data-stab="tuning">
+          <div class="s-section">
+            <div class="s-section-head">
+              <h3>Essentials</h3>
+              <span class="pill" id="settingsActiveModelBadge">—</span>
             </div>
-            <div class="field">
-              <label for="s_context_size">Context Window (0 = Auto Fit)</label>
-              <input id="s_context_size" type="number" step="8192" min="0" max="1048576" />
-            </div>
-            <div class="field">
-              <label for="s_kv_cache">KV Cache (Gemma 4 / Inkling)</label>
-              <select id="s_kv_cache"></select>
-            </div>
-            <div class="field">
-              <label for="s_slots">Parallel Slots</label>
-              <input id="s_slots" type="number" min="1" max="8" />
-            </div>
-            <div class="field check"><input id="s_spec_enabled" type="checkbox" /><label for="s_spec_enabled">Speculative Decoding Enabled</label></div>
-            <div class="field check"><input id="s_vision" type="checkbox" /><label for="s_vision">Multimodal Vision Enabled</label></div>
-            <div class="field check"><input id="s_main_first" type="checkbox" /><label for="s_main_first">Main Session First (Subagent Alias)</label></div>
-            <div class="field check"><input id="s_second_gpu" type="checkbox" /><label for="s_second_gpu">Allow 2nd GPU Split (Gemma 4)</label></div>
-            <div class="field">
-              <label for="s_idle_unload_minutes">Idle Unload (minutes, 0 = off)</label>
-              <input id="s_idle_unload_minutes" type="number" min="0" max="1440" />
-            </div>
-            <div class="field">
-              <label for="s_ram_cache_gib">Prompt RAM Cache (GiB)</label>
-              <input id="s_ram_cache_gib" type="number" min="0" max="128" />
+            <div class="s-card">
+              <div class="field">
+                <label for="s_context_size">Context Window</label>
+                <div class="preset-pills" id="ctxQuickPills">
+                  <button type="button" class="preset-pill" data-ctx="0">Auto</button>
+                  <button type="button" class="preset-pill" data-ctx="32768">32K</button>
+                  <button type="button" class="preset-pill" data-ctx="65536">64K</button>
+                  <button type="button" class="preset-pill" data-ctx="131072">128K</button>
+                  <button type="button" class="preset-pill" data-ctx="262144">256K</button>
+                  <button type="button" class="preset-pill" data-ctx="524288">512K</button>
+                  <button type="button" class="preset-pill" data-ctx="1048576">1M</button>
+                  <input id="s_context_size" type="number" step="8192" min="0" max="1048576" style="width:116px;padding:4px 8px;height:27px;font-family:var(--font-mono);font-size:12px" title="Exact context tokens (0 = Auto Fit)" />
+                </div>
+                <span class="help">Set to 0 to automatically fit the maximum clean context into free VRAM.</span>
+              </div>
+
+              <div class="form-grid">
+                <div class="field">
+                  <label for="s_slots">Parallel Slots</label>
+                  <div class="preset-pills" id="slotQuickPills">
+                    <button type="button" class="preset-pill" data-slot="1">1</button>
+                    <button type="button" class="preset-pill" data-slot="2">2</button>
+                    <button type="button" class="preset-pill" data-slot="4">4</button>
+                    <button type="button" class="preset-pill" data-slot="8">8</button>
+                    <input id="s_slots" type="number" min="1" max="8" style="width:66px;padding:4px 8px;height:27px;font-family:var(--font-mono);font-size:12px" />
+                  </div>
+                </div>
+                <div class="field">
+                  <label for="s_kv_cache">KV Cache (Gemma 4 / Inkling / Local)</label>
+                  <select id="s_kv_cache"></select>
+                </div>
+              </div>
+
+              <div>
+                <label class="switch-row">
+                  <span class="switch-copy"><strong>Speculative Decoding</strong><span>Enable MTP / DFlash / DSpine drafter when supported.</span></span>
+                  <input class="switch" id="s_spec_enabled" type="checkbox" role="switch" />
+                </label>
+                <label class="switch-row">
+                  <span class="switch-copy"><strong>Multimodal Vision</strong><span>Load matching vision projector (mmproj) for image inputs.</span></span>
+                  <input class="switch" id="s_vision" type="checkbox" role="switch" />
+                </label>
+                <label class="switch-row">
+                  <span class="switch-copy"><strong>Subagent Alias (Main Session First)</strong><span>Expose a shared-VRAM subagent endpoint when using 2+ slots.</span></span>
+                  <input class="switch" id="s_main_first" type="checkbox" role="switch" />
+                </label>
+              </div>
             </div>
           </div>
 
-          <hr style="border:0;border-top:1px solid var(--border);margin:14px 0" />
-          <div class="detail-label" style="margin-bottom:8px">Qwen4 / Basalt Options</div>
-          <div class="form-grid">
-            <div class="field">
-              <label for="s_basalt_memory">Basalt Expert Placement</label>
-              <select id="s_basalt_memory"><option value="auto">Auto (RAM >= 48 GB else SSD)</option><option value="ram">Host RAM</option><option value="ssd">NVMe SSD</option></select>
+          <!-- Context-aware Active Model Family Options -->
+          <div class="s-section" id="activeFamilySlot"></div>
+
+          <!-- Other Model Families (collapsed by default, always accessible) -->
+          <details class="disclosure" id="otherFamiliesDisclosure">
+            <summary id="otherFamiliesSummary">Other model families</summary>
+            <div class="disc-body" style="display:flex;flex-direction:column;gap:14px" id="otherFamiliesSlot"></div>
+          </details>
+
+          <!-- Family option cards (moved cleanly between activeFamilySlot & otherFamiliesSlot) -->
+          <div class="hidden" id="familyGroupsPool">
+            <div class="s-section" data-fam-group="qwen4">
+              <div class="s-section-head"><h3>Qwen4 &amp; Basalt Options</h3></div>
+              <div class="s-card">
+                <div class="form-grid">
+                  <div class="field">
+                    <label for="s_basalt_memory">Basalt Expert Placement</label>
+                    <select id="s_basalt_memory"><option value="auto">Auto (RAM >= 48 GB else SSD)</option><option value="ram">Host RAM</option><option value="ssd">NVMe SSD</option></select>
+                  </div>
+                  <div class="field">
+                    <label for="s_basalt_loop">Basalt Looped-Qwen4 Depth</label>
+                    <select id="s_basalt_loop"><option value="off">Off (T=1 Base Speed)</option><option value="t2">Deep (T=2)</option><option value="t3">Max (T=3)</option><option value="t3_cd">Max + LoopCD (T=3, ω=0.15)</option></select>
+                  </div>
+                  <div class="field">
+                    <label for="s_basalt_kv">Basalt KV Cache</label>
+                    <select id="s_basalt_kv"><option value="auto">Auto (INT8 batched >1 slot, NVFP4 solo)</option><option value="int8">INT8 (Batched multi-slot)</option><option value="nvfp4">NVFP4 (Min VRAM · sequential turns)</option></select>
+                  </div>
+                  <div class="field">
+                    <label for="s_qwen4_profile">Qwen4 llama.cpp Profile</label>
+                    <select id="s_qwen4_profile"><option value="coding">coding (1M mmap)</option><option value="coding-ram">coding-ram (1M RAM)</option><option value="coding-agents">coding-agents (4 slots)</option><option value="throughput">throughput (fast 131K)</option></select>
+                  </div>
+                </div>
+              </div>
             </div>
-            <div class="field">
-              <label for="s_basalt_loop">Basalt Looped-Qwen4 Depth</label>
-              <select id="s_basalt_loop"><option value="off">Off (T=1 Base Speed)</option><option value="t2">Deep (T=2)</option><option value="t3">Max (T=3)</option><option value="t3_cd">Max + LoopCD (T=3, ω=0.15)</option></select>
+
+            <div class="s-section" data-fam-group="qwen38">
+              <div class="s-section-head"><h3>Qwen3.8 (q27) Options</h3></div>
+              <div class="s-card">
+                <div class="form-grid">
+                  <div class="field">
+                    <label for="s_q27_spec">q27 Speculative Drafter</label>
+                    <select id="s_q27_spec"><option value="dspine">DSpine Block 16 (Default)</option><option value="dflash2">DFlash2 Block 8</option><option value="none">Off</option></select>
+                  </div>
+                  <div class="field">
+                    <label for="s_q27_kv">q27 KV Cache</label>
+                    <select id="s_q27_kv"><option value="nvfp4">NVFP4 (262K)</option><option value="fp8">FP8</option></select>
+                  </div>
+                </div>
+              </div>
             </div>
-            <div class="field">
-              <label for="s_basalt_kv">Basalt KV Cache</label>
-              <select id="s_basalt_kv"><option value="auto">Auto (INT8 batched >1 slot, NVFP4 solo)</option><option value="int8">INT8 (Batched multi-slot)</option><option value="nvfp4">NVFP4 (Min VRAM · sequential turns)</option></select>
+
+            <div class="s-section" data-fam-group="gemma4">
+              <div class="s-section-head"><h3>Gemma 4 Tuning</h3></div>
+              <div class="s-card">
+                <div class="form-grid">
+                  <div class="field">
+                    <label for="s_tuning_profile">Tuning Profile</label>
+                    <select id="s_tuning_profile">
+                      <option value="auto">Auto (per model)</option>
+                      <option value="gemma4-coding">Coding &amp; Agents (canonical 2026-07-09)</option>
+                      <option value="gemma4-creative">Creative &amp; Prose (Artemis/Sprinkle)</option>
+                      <option value="gemma4-balanced">Google Official Defaults</option>
+                      <option value="gemma4-fast">Direct Answers (Thinking Off)</option>
+                      <option value="custom">Custom</option>
+                    </select>
+                  </div>
+                  <div class="field">
+                    <label for="s_reasoning_mode">Thinking Mode</label>
+                    <select id="s_reasoning_mode"><option value="auto">Auto (from profile)</option><option value="on">On</option><option value="off">Off</option></select>
+                  </div>
+                  <div class="field">
+                    <label for="s_chat_template_mode">Chat Template</label>
+                    <select id="s_chat_template_mode"><option value="embedded">Embedded (GGUF)</option><option value="canonical">Canonical 2026-07-09 (Tool Fix)</option></select>
+                  </div>
+                </div>
+              </div>
             </div>
-            <div class="field">
-              <label for="s_qwen4_profile">Qwen4 llama.cpp Profile</label>
-              <select id="s_qwen4_profile"><option value="coding">coding (1M mmap)</option><option value="coding-ram">coding-ram (1M RAM)</option><option value="coding-agents">coding-agents (4 slots)</option><option value="throughput">throughput (fast 131K)</option></select>
+
+            <div class="s-section" data-fam-group="inkling">
+              <div class="s-section-head"><h3>Inkling 2 Mini Tuning</h3></div>
+              <div class="s-card">
+                <div class="field">
+                  <label for="s_reasoning_effort">Reasoning Effort</label>
+                  <select id="s_reasoning_effort">
+                    <option value="none">none</option><option value="minimal">minimal</option><option value="low">low</option>
+                    <option value="medium">medium</option><option value="high">high</option><option value="xhigh">xhigh</option><option value="max">max</option>
+                  </select>
+                </div>
+              </div>
             </div>
           </div>
 
-          <hr style="border:0;border-top:1px solid var(--border);margin:14px 0" />
-          <div class="detail-label" style="margin-bottom:8px">Qwen3.8 (q27) Options</div>
-          <div class="form-grid">
-            <div class="field">
-              <label for="s_q27_spec">q27 Speculative Drafter</label>
-              <select id="s_q27_spec"><option value="dspine">DSpine Block 16 (Default)</option><option value="dflash2">DFlash2 Block 8</option><option value="none">Off</option></select>
+          <!-- Hardware & Memory (collapsed by default) -->
+          <details class="disclosure">
+            <summary>Hardware, GPU &amp; Memory Tuning</summary>
+            <div class="disc-body" style="display:flex;flex-direction:column;gap:12px">
+              <div class="form-grid">
+                <div class="field">
+                  <label for="s_backend">Backend (llama.cpp)</label>
+                  <select id="s_backend"><option value="auto">Auto</option><option value="cuda">CUDA</option><option value="vulkan">Vulkan</option><option value="rocm">ROCm</option></select>
+                </div>
+                <div class="field">
+                  <label for="s_idle_unload_minutes">Idle Unload (minutes, 0 = off)</label>
+                  <input id="s_idle_unload_minutes" type="number" min="0" max="1440" />
+                </div>
+                <div class="field">
+                  <label for="s_ram_cache_gib">Prompt RAM Cache (GiB)</label>
+                  <input id="s_ram_cache_gib" type="number" min="0" max="128" />
+                </div>
+              </div>
+              <label class="switch-row">
+                <span class="switch-copy"><strong>Allow 2nd GPU Split (Gemma 4)</strong><span>Split large Gemma 4 weights across a second discrete GPU when needed.</span></span>
+                <input class="switch" id="s_second_gpu" type="checkbox" role="switch" />
+              </label>
             </div>
-            <div class="field">
-              <label for="s_q27_kv">q27 KV Cache</label>
-              <select id="s_q27_kv"><option value="nvfp4">NVFP4 (262K)</option><option value="fp8">FP8</option></select>
-            </div>
-          </div>
+          </details>
+        </div>
 
-          <hr style="border:0;border-top:1px solid var(--border);margin:14px 0" />
-          <div class="detail-label" style="margin-bottom:8px">Gemma 4 &amp; Inkling 2 Mini Tuning</div>
-          <div class="form-grid">
-            <div class="field">
-              <label for="s_tuning_profile">Gemma 4 Tuning Profile</label>
-              <select id="s_tuning_profile">
-                <option value="auto">Auto (per model)</option>
-                <option value="gemma4-coding">Coding &amp; Agents (canonical 2026-07-09)</option>
-                <option value="gemma4-creative">Creative &amp; Prose (Artemis/Sprinkle)</option>
-                <option value="gemma4-balanced">Google Official Defaults</option>
-                <option value="gemma4-fast">Direct Answers (Thinking Off)</option>
-                <option value="custom">Custom</option>
-              </select>
+        <!-- TAB 2: STORAGE & LOCAL -->
+        <div class="stab-pane s-section hidden" data-stab="storage">
+          <div class="s-section-head"><h3>Storage &amp; Local Library</h3></div>
+          <div class="s-card">
+            <div class="form-grid">
+              <div class="field">
+                <label for="s_storage_dir">AI Station Root Storage Folder</label>
+                <input id="s_storage_dir" type="text" placeholder="Auto (largest local drive)" />
+              </div>
+              <div class="field">
+                <label for="s_models_dir">Models Download Folder</label>
+                <input id="s_models_dir" type="text" placeholder="Auto (<storage>/models)" />
+              </div>
             </div>
             <div class="field">
-              <label for="s_reasoning_mode">Gemma 4 Thinking Mode</label>
-              <select id="s_reasoning_mode"><option value="auto">Auto (from profile)</option><option value="on">On</option><option value="off">Off</option></select>
+              <label for="s_scan_dirs">Read-Only Local Library &amp; Sibling Scan Folders</label>
+              <textarea id="s_scan_dirs" rows="4" placeholder="One folder path per line"></textarea>
+              <span class="help">Scanned read-only with zero file copying. Existing assets are reused in place.</span>
             </div>
             <div class="field">
-              <label for="s_chat_template_mode">Gemma 4 Chat Template</label>
-              <select id="s_chat_template_mode"><option value="embedded">Embedded (GGUF)</option><option value="canonical">Canonical 2026-07-09 (Tool Fix)</option></select>
-            </div>
-            <div class="field">
-              <label for="s_reasoning_effort">Inkling 2 Reasoning Effort</label>
-              <select id="s_reasoning_effort">
-                <option value="none">none</option><option value="minimal">minimal</option><option value="low">low</option>
-                <option value="medium">medium</option><option value="high">high</option><option value="xhigh">xhigh</option><option value="max">max</option>
-              </select>
+              <label for="s_custom_models">Explicit Local GGUF Files</label>
+              <textarea id="s_custom_models" rows="3" placeholder="One .gguf file path per line"></textarea>
             </div>
           </div>
         </div>
 
-        <!-- Tab: Storage & Local -->
-        <div class="stab-pane hidden" data-stab="storage">
-          <div class="form-grid">
-            <div class="field">
-              <label for="s_storage_dir">AI Station Root Storage Folder</label>
-              <input id="s_storage_dir" type="text" placeholder="Auto (largest local drive)" />
-            </div>
-            <div class="field">
-              <label for="s_models_dir">Models Download Folder</label>
-              <input id="s_models_dir" type="text" placeholder="Auto (<storage>/models)" />
+        <!-- TAB 3: API & AGENTS -->
+        <div class="stab-pane s-section hidden" data-stab="api">
+          <div class="s-section">
+            <div class="s-section-head"><h3>OpenAI API &amp; Network</h3></div>
+            <div class="s-card">
+              <label class="switch-row">
+                <span class="switch-copy"><strong>Share on LAN (0.0.0.0)</strong><span>Allow other devices on your network to reach the API and dashboard.</span></span>
+                <input class="switch" id="s_lan" type="checkbox" role="switch" />
+              </label>
+              <div class="form-grid">
+                <div class="field">
+                  <label for="s_api_host">Bind Host</label>
+                  <input id="s_api_host" type="text" />
+                </div>
+                <div class="field">
+                  <label for="s_api_port">API Port (default 8003)</label>
+                  <input id="s_api_port" type="number" min="1" max="65535" />
+                </div>
+              </div>
+              <div class="field">
+                <label for="s_api_key">Optional Bearer API Key</label>
+                <div class="input-row">
+                  <input id="s_api_key" type="password" placeholder="Empty = open on localhost" autocomplete="off" />
+                  <button type="button" class="btn sm" id="btnToggleKeyVis">Show</button>
+                  <button type="button" class="btn sm" id="btnGenKey">Generate</button>
+                </div>
+              </div>
             </div>
           </div>
-          <div class="field" style="margin-top:10px">
-            <label for="s_scan_dirs">Read-Only Local Library &amp; Sibling Scan Folders (one per line)</label>
-            <textarea id="s_scan_dirs" rows="5"></textarea>
-          </div>
-          <div class="field" style="margin-top:10px">
-            <label for="s_custom_models">Explicit Local GGUF Files (one per line)</label>
-            <textarea id="s_custom_models" rows="3"></textarea>
+
+          <div class="s-section">
+            <div class="s-section-head"><h3>Coding Agents (Opt-In)</h3></div>
+            <div class="s-card" id="agentCheckboxes"></div>
           </div>
         </div>
 
-        <!-- Tab: API & Agents -->
-        <div class="stab-pane hidden" data-stab="api">
-          <div class="form-grid">
-            <div class="field">
-              <label for="s_api_host">Bind Host</label>
-              <input id="s_api_host" type="text" />
+        <!-- TAB 4: APP & ADVANCED -->
+        <div class="stab-pane s-section hidden" data-stab="app">
+          <div class="s-section">
+            <div class="s-section-head"><h3>Application</h3></div>
+            <div class="s-card">
+              <label class="switch-row">
+                <span class="switch-copy"><strong>Auto-start ready model on launch</strong><span>Starts your configured model immediately when AI Station opens.</span></span>
+                <input class="switch" id="s_autostart" type="checkbox" role="switch" />
+              </label>
+              <label class="switch-row">
+                <span class="switch-copy"><strong>Check GitHub for updates</strong><span>Checks releases automatically and verifies installers with SHA-256.</span></span>
+                <input class="switch" id="s_check_updates" type="checkbox" role="switch" />
+              </label>
+              <div class="form-grid">
+                <div class="field">
+                  <label for="s_close_action">When Window Closes</label>
+                  <select id="s_close_action"><option value="stop">Stop inference server</option><option value="keep">Keep server running</option></select>
+                </div>
+                <div class="field" style="justify-content:flex-end">
+                  <label>Release Check</label>
+                  <button type="button" class="btn sm" id="btnCheckUpdates" style="width:fit-content">Check for Updates Now</button>
+                </div>
+              </div>
             </div>
-            <div class="field">
-              <label for="s_api_port">API Port (default 8003)</label>
-              <input id="s_api_port" type="number" min="1" max="65535" />
-            </div>
-            <div class="field">
-              <label for="s_api_key">Optional Bearer API Key</label>
-              <input id="s_api_key" type="password" placeholder="Empty = open on localhost" />
-            </div>
-            <div class="field check"><input id="s_lan" type="checkbox" /><label for="s_lan">Share on LAN (0.0.0.0)</label></div>
           </div>
-          <div style="margin-top:12px">
-            <div class="detail-label" style="margin-bottom:6px">Opt-In Coding Agents (only selected files are ever touched)</div>
-            <div id="agentCheckboxes" style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px"></div>
-          </div>
-        </div>
 
-        <!-- Tab: App & Advanced -->
-        <div class="stab-pane hidden" data-stab="app">
-          <div class="form-grid">
-            <div class="field check"><input id="s_autostart" type="checkbox" /><label for="s_autostart">Auto-start ready model on launch</label></div>
-            <div class="field check"><input id="s_check_updates" type="checkbox" /><label for="s_check_updates">Check GitHub for updates</label></div>
-            <div class="field">
-              <label for="s_close_action">When Window Closes</label>
-              <select id="s_close_action"><option value="stop">Stop inference server</option><option value="keep">Keep server running</option></select>
+          <details class="disclosure">
+            <summary>Advanced Engine Overrides</summary>
+            <div class="disc-body" style="display:flex;flex-direction:column;gap:12px">
+              <div class="field">
+                <label for="s_llama_server_bin">Custom llama-server Path (optional)</label>
+                <input id="s_llama_server_bin" type="text" placeholder="Auto-managed" />
+              </div>
+              <div class="form-grid">
+                <div class="field">
+                  <label for="s_extra_args">Extra Engine CLI Args</label>
+                  <input id="s_extra_args" type="text" placeholder="Optional flags" />
+                </div>
+                <div class="field">
+                  <label for="s_extra_env">Extra Environment Variables</label>
+                  <input id="s_extra_env" type="text" placeholder="KEY=VAL KEY2=VAL2" />
+                </div>
+              </div>
             </div>
-            <div class="field">
-              <label for="s_llama_server_bin">Custom llama-server Path (optional)</label>
-              <input id="s_llama_server_bin" type="text" placeholder="Auto-managed" />
-            </div>
-            <div class="field">
-              <label for="s_extra_args">Extra Engine CLI Args</label>
-              <input id="s_extra_args" type="text" placeholder="Optional flags" />
-            </div>
-            <div class="field">
-              <label for="s_extra_env">Extra Environment Variables</label>
-              <input id="s_extra_env" type="text" placeholder="KEY=VAL KEY2=VAL2" />
-            </div>
-          </div>
-        </div>
-      </div>
-      <div class="modal-foot">
-        <span style="font-size:12px;color:var(--muted)" id="settingsHint">Changes are persisted to ai-station.json</span>
-        <div style="display:flex;gap:8px">
-          <button class="btn" id="btnSaveOnly">Save</button>
-          <button class="btn primary" id="btnSaveRestart">Save &amp; Restart Model</button>
+          </details>
         </div>
       </div>
     </div>
-  </div>
 
-  <div class="toast" id="toast"></div>
+    <div class="dlg-foot">
+      <span style="font-size:12px;color:var(--muted)" id="settingsHint">Changes are saved to ai-station.json</span>
+      <div style="display:flex;gap:8px;align-items:center">
+        <button type="button" class="btn ghost" id="btnCancelSettings">Cancel</button>
+        <button type="button" class="btn" id="btnSaveOnly">Save</button>
+        <button type="button" class="btn primary" id="btnSaveRestart">Save &amp; Restart Model</button>
+      </div>
+    </div>
+  </dialog>
+
+  <div class="toast-stack" id="toastStack" aria-live="polite"></div>
 
   <script>
   (() => {
@@ -858,24 +1394,35 @@
       view: "studio",
       famFilter: "all",
       catFilter: "all",
+      onlyFits: false,
+      onlyReady: false,
       search: "",
       chartWindow: 300,
       chartMetric: "gen",
       lastCatalogFetch: 0,
       planTimer: null,
       pollFailures: 0,
+      settingsModelId: "",
+      cmdIndex: 0,
+      cmdItems: [],
     };
 
     // Theme restore
     const savedTheme = localStorage.getItem("ai-station-theme");
     if (savedTheme === "light") document.documentElement.dataset.theme = "light";
 
-    function toast(msg) {
-      const el = $("toast");
-      el.textContent = msg;
-      el.classList.add("show");
-      clearTimeout(el._t);
-      el._t = setTimeout(() => el.classList.remove("show"), 2600);
+    function toast(msg, tone = "info") {
+      const stack = $("toastStack");
+      const item = document.createElement("div");
+      item.className = `toast-item ${tone}`;
+      item.innerHTML = `<span class="toast-dot"></span><span>${esc(msg)}</span>`;
+      stack.appendChild(item);
+      while (stack.children.length > 4) stack.removeChild(stack.firstChild);
+      setTimeout(() => {
+        item.style.opacity = "0";
+        item.style.transition = "opacity .2s";
+        setTimeout(() => item.remove(), 220);
+      }, 2800);
     }
 
     function esc(s) {
@@ -900,12 +1447,13 @@
       $("viewStudio").classList.toggle("hidden", v !== "studio");
       $("viewTelemetry").classList.toggle("hidden", v !== "telemetry");
       $("tabStudio").classList.toggle("active", v === "studio");
+      $("tabStudio").setAttribute("aria-selected", String(v === "studio"));
       $("tabTelemetry").classList.toggle("active", v === "telemetry");
+      $("tabTelemetry").setAttribute("aria-selected", String(v === "telemetry"));
     }
 
     $("tabStudio").onclick = () => setView("studio");
     $("tabTelemetry").onclick = () => setView("telemetry");
-    $("btnBrowseAll").onclick = () => { setView("studio"); $("searchInput").focus(); };
 
     $("btnTheme").onclick = () => {
       const next = document.documentElement.dataset.theme === "light" ? "dark" : "light";
@@ -924,6 +1472,7 @@
         }
         renderStudio();
         renderFamilyStrip();
+        if (state.data) renderHero(state.data);
       } catch (e) {
         console.error(e);
       }
@@ -934,6 +1483,8 @@
         const d = await api("/api/state");
         state.pollFailures = 0;
         const prevSetup = state.data && state.data.setup ? state.data.setup.state : "";
+        const prevSrvState = state.data && state.data.server ? state.data.server.state : "";
+        const prevActive = state.data ? state.data.active_model_id : "";
         state.data = d;
         if (!state.selectedModel) state.selectedModel = d.active_model_id;
         renderTopbar(d);
@@ -945,6 +1496,9 @@
           refreshCatalog(true);
         } else {
           renderFamilyStrip();
+          if (prevSrvState !== (d.server && d.server.state) || prevActive !== d.active_model_id) {
+            renderStudio();
+          }
         }
       } catch (e) {
         state.pollFailures += 1;
@@ -966,19 +1520,20 @@
       $("verTag").textContent = "v" + d.version;
       $("mockTag").classList.toggle("hidden", !d.mock);
       const st = d.server.state || "stopped";
-      const dot = $("statusDot");
-      dot.className = "dot " + st;
+      $("statusDot").className = "dot " + st;
       $("statusState").textContent = st;
       $("statusModel").textContent = (d.active_model && d.active_model.short) || d.active_model_id || "—";
 
       const running = st === "running" || st === "starting" || st === "sleeping";
       $("btnStart").classList.toggle("hidden", running);
       $("btnStop").classList.toggle("hidden", !running);
+      $("tabLiveDot").classList.toggle("on", st === "running" || st === "starting");
 
-      // Populate GPU selector only when GPU list changes
+      // GPU selector (shown inline in Models strip only when 2+ GPUs exist)
       const sel = $("gpuSelect");
       const gpus = d.all_gpus || [];
-      const key = gpus.map((g) => `${g.index}:${g.name}:${g.selected}`).join("|");
+      sel.classList.toggle("hidden", gpus.length <= 1);
+      const key = `${d.gpu_selection?.auto ? "1" : "0"}|` + gpus.map((g) => `${g.index}:${g.name}:${g.selected}`).join("|");
       if (sel.dataset.key !== key) {
         sel.dataset.key = key;
         const opts = ['<option value="">GPU: Auto (Best)</option>'];
@@ -1042,7 +1597,7 @@
       try {
         await api("/api/update/install", { method: "POST" });
         toast("Downloading verified update…");
-      } catch (e) { toast("Update failed: " + e.message); }
+      } catch (e) { toast("Update failed: " + e.message, "bad"); }
     };
     $("btnDismissUpdate").onclick = async () => {
       await api("/api/update/dismiss", { method: "POST" });
@@ -1051,31 +1606,44 @@
 
     function renderHero(d) {
       const rec = d.recommendation || {};
-      $("heroTier").textContent = (rec.tier || "").toUpperCase() + (rec.blackwell ? " · BLACKWELL" : "");
-      $("heroTitle").textContent = `${rec.headline || "Hardware Recommendation"} → ${rec.model_title || rec.model_id}`;
+      const tierTxt = [(rec.tier || "").toUpperCase(), rec.blackwell ? "Blackwell" : ""].filter(Boolean).join(" · ");
+      $("heroTier").textContent = tierTxt || "AUTO";
+      $("heroTitle").textContent = rec.model_title || rec.model_id || "Detecting…";
       $("heroReason").textContent = rec.reason || "";
-      const pills = [];
+
+      const hwParts = [];
       if (d.gpu) {
         const tot = ((d.gpu.mem_total || 0) / 1024).toFixed(1);
         const free = ((d.gpu.mem_free || 0) / 1024).toFixed(1);
-        pills.push(`<span class="pill accent">GPU: ${esc(d.gpu.short_name)} (${free}/${tot} GiB free)</span>`);
+        hwParts.push(`<strong>${esc(d.gpu.short_name)}</strong> (${free}/${tot} GiB free)`);
       }
       if (d.host && d.host.ram_total_gib) {
-        pills.push(`<span class="pill">RAM: ${d.host.ram_avail_gib} / ${d.host.ram_total_gib} GiB · ${d.host.cpu_cores} threads</span>`);
+        hwParts.push(`${d.host.ram_avail_gib}/${d.host.ram_total_gib} GiB RAM · ${d.host.cpu_cores} threads`);
       }
-      pills.push(`<span class="pill">Backend: ${esc((d.gpu_selection.backend || "auto").toUpperCase())}</span>`);
+      hwParts.push((d.gpu_selection?.backend || "auto").toUpperCase());
+      $("heroHwText").innerHTML = hwParts.join(" · ");
+
       const recItem = state.catalog.find((x) => x.id === rec.model_id);
+      const readyPill = $("heroReadyPill");
+      const btnLoad = $("btnLoadIdeal");
       if (recItem) {
+        readyPill.classList.remove("hidden");
+        const runningIdeal = d.active_model_id === rec.model_id && d.server.state === "running";
         if (recItem.ready) {
-          const src = recItem.reused_from && recItem.reused_from.length ? ` · Reused from ${recItem.reused_from.join(", ")}` : "";
-          pills.push(`<span class="pill good">Ready on disk${esc(src)}</span>`);
-          $("btnLoadIdeal").textContent = d.active_model_id === rec.model_id && d.server.state === "running" ? "Ideal Running" : `Load ${rec.model_short}`;
+          const src = recItem.reused_from && recItem.reused_from.length ? ` · reused from ${recItem.reused_from.join(", ")}` : "";
+          readyPill.className = "pill good";
+          readyPill.textContent = `Ready${src}`;
+          btnLoad.textContent = runningIdeal ? "Running" : `Load ${rec.model_short}`;
+          btnLoad.className = runningIdeal ? "btn good" : "btn primary";
         } else {
-          pills.push(`<span class="pill warn">Needs ${recItem.missing_gb} GB download</span>`);
-          $("btnLoadIdeal").textContent = `Download & Load ${rec.model_short}`;
+          readyPill.className = "pill warn";
+          readyPill.textContent = `${recItem.missing_gb} GB download`;
+          btnLoad.textContent = `Download & Load ${rec.model_short}`;
+          btnLoad.className = "btn primary";
         }
+      } else {
+        readyPill.classList.add("hidden");
       }
-      $("heroHwPills").innerHTML = pills.join("");
     }
 
     function renderFamilyStrip() {
@@ -1083,33 +1651,28 @@
       const rec = state.data.recommendation || {};
       const picks = rec.family_picks || {};
       const fams = ["qwen4", "qwen38", "gemma4", "inkling"];
-      const html = fams.map((fid) => {
+      const html = `<span class="fam-quick-lbl">Top picks:</span>` + fams.map((fid) => {
         const fmeta = state.data.families[fid] || { short: fid, engine_label: "" };
         const mid = picks[fid];
         const item = mid ? state.catalog.find((x) => x.id === mid) : null;
         if (!mid) {
-          return `<button class="fam-card" disabled>
-            <div class="fam-head"><span>${esc(fmeta.short)}</span><span class="pill">Needs larger GPU</span></div>
-            <div class="fam-model">Not suited for this GPU</div>
-            <div class="fam-sub">${esc(fmeta.engine_label)}</div>
+          return `<button type="button" class="fam-quick-btn" disabled title="Needs larger GPU">
+            <span>${esc(fmeta.short)}</span><span>—</span>
           </button>`;
         }
-        const isDef = mid === rec.model_id;
-        const isAct = mid === state.data.active_model_id;
-        const badge = isDef ? '<span class="pill good">IDEAL</span>' : (item && item.ready ? '<span class="pill accent">READY</span>' : '<span class="pill">Best Pick</span>');
-        const sub = item ? `${item.vram_gib} GiB · ${fmtCtx(item.context_fit_gpu)} ctx${item.reused_from && item.reused_from.length ? " · Reused" : ""}` : fmeta.engine_label;
-        return `<button class="fam-card ${isDef ? "is-default" : ""} ${isAct ? "is-active" : ""}" data-pick="${esc(mid)}">
-          <div class="fam-head"><span>${esc(fmeta.short)}</span>${badge}</div>
-          <div class="fam-model">${esc(item ? item.short : mid)}</div>
-          <div class="fam-sub">${esc(sub)}</div>
+        const isAct = mid === state.selectedModel;
+        const isReady = !!(item && item.ready);
+        const title = item ? `${item.title} (${item.vram_gib} GiB · ${fmtCtx(item.context_fit_gpu)} ctx)` : mid;
+        return `<button type="button" class="fam-quick-btn ${isAct ? "is-active" : ""} ${isReady ? "is-ready" : ""}" data-pick="${esc(mid)}" title="${esc(title)}">
+          <span class="fq-dot"></span><span>${esc(fmeta.short)}:</span><b>${esc(item ? item.short : mid)}</b>
         </button>`;
       }).join("");
       $("familyStrip").innerHTML = html;
       $("familyStrip").querySelectorAll("[data-pick]").forEach((btn) => {
         btn.onclick = () => {
           state.selectedModel = btn.dataset.pick;
-          setView("studio");
           renderStudio();
+          renderFamilyStrip();
         };
       });
     }
@@ -1118,13 +1681,14 @@
     function filteredCatalog() {
       const q = state.search.trim().toLowerCase();
       return state.catalog.filter((item) => {
-        if (state.famFilter === "fits" && !item.fits_gpu) return false;
-        else if (state.famFilter === "local" && !item.is_local) return false;
-        else if (!["all", "fits", "local"].includes(state.famFilter) && item.family !== state.famFilter) return false;
+        if (state.famFilter === "local" && !item.is_local) return false;
+        else if (state.famFilter !== "all" && state.famFilter !== "local" && item.family !== state.famFilter) return false;
 
-        if (state.catFilter === "ready" && !item.installed) return false;
-        else if (state.catFilter === "standard" && !["standard", "official"].includes(item.category)) return false;
-        else if (!["all", "ready", "standard"].includes(state.catFilter) && item.category !== state.catFilter) return false;
+        if (state.onlyFits && !item.fits_gpu) return false;
+        if (state.onlyReady && !item.installed) return false;
+
+        if (state.catFilter === "standard" && !["standard", "official"].includes(item.category)) return false;
+        else if (state.catFilter !== "all" && state.catFilter !== "standard" && item.category !== state.catFilter) return false;
 
         if (q) {
           const hay = `${item.id} ${item.title} ${item.family_label} ${item.category_label} ${item.quant_badge} ${item.tagline}`.toLowerCase();
@@ -1136,37 +1700,49 @@
 
     function renderStudio() {
       const items = filteredCatalog();
+      const total = state.catalog.length;
+      $("modelCountText").textContent = items.length === total
+        ? `${total} models`
+        : `${items.length} of ${total} models`;
+
       const list = $("modelList");
       if (!items.length) {
-        list.innerHTML = `<div style="padding:18px;color:var(--muted)">No models match this filter.</div>`;
+        list.innerHTML = `<div style="padding:24px 16px;color:var(--muted);font-size:13px">No models match the current filters.</div>`;
       } else {
         list.innerHTML = items.map((m) => {
           const sel = m.id === state.selectedModel ? "selected" : "";
           const active = state.data && state.data.active_model_id === m.id;
-          const badges = [];
-          if (m.is_default) badges.push('<span class="pill good">IDEAL</span>');
-          else if (m.is_family_pick) badges.push('<span class="pill accent">BEST IN FAMILY</span>');
-          if (active) badges.push('<span class="pill sub">ACTIVE</span>');
-          if (m.ready) badges.push('<span class="pill good">READY</span>');
-          else if (m.installed) badges.push('<span class="pill accent">ON DISK</span>');
-          if (!m.fits_gpu) badges.push('<span class="pill bad">TOO LARGE</span>');
-          return `<button class="m-row ${sel} ${!m.fits_gpu ? "too-large" : ""}" data-mid="${esc(m.id)}">
+          const running = active && state.data.server.state === "running";
+          let statusHtml = `<span class="m-status">${m.missing_gb > 0 ? `${m.missing_gb} GB` : "Setup"}</span>`;
+          if (running) statusHtml = `<span class="m-status is-running"><span class="sdot"></span>Running</span>`;
+          else if (active) statusHtml = `<span class="m-status"><span class="sdot" style="background:var(--data)"></span>Selected</span>`;
+          else if (!m.fits_gpu) statusHtml = `<span class="m-status is-large">Too large</span>`;
+          else if (m.ready) statusHtml = `<span class="m-status is-ready"><span class="sdot"></span>Ready</span>`;
+          else if (m.installed) statusHtml = `<span class="m-status"><span class="sdot" style="background:var(--data)"></span>On disk</span>`;
+
+          const meta = [
+            esc(m.family_label),
+            esc(m.category_label),
+            `<span class="mono">${m.vram_gib} GiB</span>`,
+            `<span class="mono">${fmtCtx(m.context_fit_gpu)}</span>`,
+          ];
+          if (m.is_default) meta.push(`<span class="m-hl good">Recommended</span>`);
+          else if (m.is_family_pick) meta.push(`<span class="m-hl">Top pick</span>`);
+          if (m.reused_from && m.reused_from.length) meta.push(`<span>Reused</span>`);
+
+          return `<button type="button" class="m-row ${sel} ${!m.fits_gpu ? "too-large" : ""}" data-mid="${esc(m.id)}">
             <div class="m-row-top">
               <span class="m-title">${esc(m.title)}</span>
-              <span class="mono" style="font-size:12px;color:var(--data)">${m.vram_gib} GiB · ${fmtCtx(m.context_fit_gpu)}</span>
+              ${statusHtml}
             </div>
-            <div class="m-meta">
-              <span class="pill">${esc(m.family_label)}</span>
-              <span class="pill">${esc(m.category_label)}</span>
-              ${badges.join("")}
-              ${m.reused_from && m.reused_from.length ? `<span class="pill accent">Reused: ${esc(m.reused_from.join(", "))}</span>` : ""}
-            </div>
+            <div class="m-sub">${meta.join('<span class="m-sep">·</span>')}</div>
           </button>`;
         }).join("");
         list.querySelectorAll(".m-row").forEach((el) => {
           el.onclick = () => {
             state.selectedModel = el.dataset.mid;
             renderStudio();
+            renderFamilyStrip();
           };
         });
       }
@@ -1190,71 +1766,113 @@
         return `<tr><td class="mono">${esc(f.name)}</td><td>${esc(f.role)}</td><td class="mono">${f.gb} GB</td><td>${st}</td></tr>`;
       }).join("");
 
-      const actionLabel = m.ready ? "Load Model Now" : (m.missing_gb > 0 ? `Download (${m.missing_gb} GB) & Load` : "Install Engine & Load");
+      const actionLabel = m.ready ? "Load Model" : (m.missing_gb > 0 ? `Download (${m.missing_gb} GB) & Load` : "Install Engine & Load");
       const activeRunning = state.data && state.data.active_model_id === m.id && state.data.server.state === "running";
+      const storageLabel = m.ready
+        ? (m.reused_gb > 0 ? "Ready · Reused" : "Ready on disk")
+        : (m.missing_gb > 0 ? `${m.missing_gb} GB to download` : "Engine setup needed");
+      const storageSub = m.reused_from && m.reused_from.length
+        ? `From ${m.reused_from.join(", ")}`
+        : `${m.total_gb} GB total`;
 
       pane.innerHTML = `
-        <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:10px;flex-wrap:wrap">
-          <div>
-            <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:5px">
-              <span class="pill accent">${esc(m.family_label)}</span>
-              <span class="pill">${esc(m.engine_label)}</span>
-              <span class="pill">${esc(m.quant_badge)}</span>
-              ${m.is_default ? '<span class="pill good">IDEAL FOR THIS MACHINE</span>' : ""}
-            </div>
-            <h3 style="margin:0;font-size:18px">${esc(m.title)}</h3>
+        <div class="detail-head">
+          <div class="detail-eyebrow">
+            <span>${esc(m.family_label)} · ${esc(m.engine_label)} · <span class="mono">${esc(m.quant_badge)}</span></span>
+            ${m.is_default ? '<span class="pill good">Recommended</span>' : ""}
+            ${activeRunning ? '<span class="pill accent">Running</span>' : ""}
           </div>
-          <button class="btn ${activeRunning ? "good" : "primary"}" id="btnLoadSelected" ${!m.fits_gpu ? "disabled" : ""}>
-            ${activeRunning ? "Currently Running" : esc(actionLabel)}
-          </button>
+          <h3 class="detail-title">${esc(m.title)}</h3>
+          <p class="detail-tagline">${esc(m.tagline)}</p>
         </div>
 
-        <p style="margin:0;color:var(--text)">${esc(m.tagline)}</p>
+        <div class="detail-cta-row">
+          <button type="button" class="btn ${activeRunning ? "good" : "primary"}" id="btnLoadSelected" ${!m.fits_gpu ? "disabled" : ""}>
+            ${activeRunning ? "Currently Running" : esc(actionLabel)}
+          </button>
+          <button type="button" class="btn" id="btnTuneSelected">Tune Settings…</button>
+        </div>
 
         ${!m.fits_gpu ? `<div class="err-banner">${esc(m.fit_error || "Exceeds selected GPU VRAM or architecture requirements.")}</div>` : ""}
 
-        <div class="vram-bar-wrap">
-          <div style="display:flex;justify-content:space-between;font-size:12px">
-            <span>Estimated VRAM Footprint (${esc(m.kv_label || "auto")} KV · ${fmtCtx(m.context_fit_gpu)} ctx)</span>
-            <span class="mono">${m.vram_gib} / ${gpuTot} GiB</span>
+        <div class="detail-stats">
+          <div class="detail-stat">
+            <div class="k">VRAM Footprint</div>
+            <div class="v">${m.vram_gib} / ${gpuTot} GiB</div>
+            <div class="s">${esc(m.kv_label || "auto")} KV</div>
           </div>
+          <div class="detail-stat">
+            <div class="k">Context on GPU</div>
+            <div class="v">${fmtCtx(m.context_fit_gpu)}</div>
+            <div class="s">KV ~${m.kv_gib} GiB</div>
+          </div>
+          <div class="detail-stat">
+            <div class="k">Storage</div>
+            <div class="v" style="font-size:13px">${esc(storageLabel)}</div>
+            <div class="s">${esc(storageSub)}</div>
+          </div>
+        </div>
+
+        <div class="vram-bar-wrap">
           <div class="vram-bar">
             <div class="vram-seg-model" style="width:${pctModel}%"></div>
             <div class="vram-seg-kv" style="width:${pctKv}%"></div>
           </div>
+          <div class="chart-legend" style="margin-top:0">
+            <span class="leg-item"><i class="leg-dot" style="background:var(--data)"></i>Weights &amp; runtime (${Math.max(0, m.vram_gib - m.kv_gib).toFixed(1)} GiB)</span>
+            <span class="leg-item"><i class="leg-dot" style="background:var(--sub)"></i>KV cache (${m.kv_gib} GiB)</span>
+          </div>
         </div>
 
-        <div class="detail-section"><div class="detail-label">Why Choose</div><div style="font-size:13px;color:var(--muted)">${esc(m.why_choose)}</div></div>
-        <div class="detail-section"><div class="detail-label">Best For</div><div style="font-size:13px;color:var(--muted)">${esc(m.best_for)}</div></div>
-        <div class="detail-section"><div class="detail-label">Tradeoff</div><div style="font-size:13px;color:var(--muted)">${esc(m.tradeoff)}</div></div>
-
-        <div class="detail-section">
-          <div class="detail-label">Files &amp; Sibling Reuse Plan (${m.reused_gb > 0 ? `${m.reused_gb} GB reused in-place` : `${m.total_gb} GB total`})</div>
-          <table class="tbl"><thead><tr><th>File</th><th>Role</th><th>Size</th><th>Status</th></tr></thead><tbody>${fileRows}</tbody></table>
+        <div class="detail-notes">
+          <p class="detail-note-text">${esc(m.why_choose)}</p>
+          <div class="pros-grid">
+            <div class="pros-box good"><strong>Best For</strong>${esc(m.best_for)}</div>
+            <div class="pros-box warn"><strong>Trade-Off</strong>${esc(m.tradeoff)}</div>
+          </div>
         </div>
+
+        <details class="disclosure"${!m.ready ? " open" : ""}>
+          <summary>Files &amp; reuse plan (${(m.files || []).length} files · ${m.reused_gb > 0 ? `${m.reused_gb} GB reused` : `${m.total_gb} GB`})</summary>
+          <div class="disc-body" style="padding:4px 10px 8px;overflow-x:auto">
+            <table class="tbl"><thead><tr><th>File</th><th>Role</th><th>Size</th><th>Status</th></tr></thead><tbody>${fileRows}</tbody></table>
+          </div>
+        </details>
       `;
 
       const loadBtn = $("btnLoadSelected");
       if (loadBtn) {
-        loadBtn.onclick = async () => {
-          try {
-            loadBtn.disabled = true;
-            const res = await api("/api/switch", {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ model: m.id, auto_download: true }),
-            });
-            toast(res.message || `Switching to ${m.short}`);
-            setView("telemetry");
-            pollState();
-          } catch (e) {
-            toast("Error: " + e.message);
-            loadBtn.disabled = false;
-          }
+        loadBtn.onclick = () => {
+          if (activeRunning) { setView("telemetry"); return; }
+          switchAndLoadModel(m, loadBtn);
         };
+      }
+      const tuneBtn = $("btnTuneSelected");
+      if (tuneBtn) {
+        tuneBtn.onclick = () => openSettings("tuning", m.id);
       }
     }
 
+    async function switchAndLoadModel(m, btn) {
+      try {
+        if (btn) btn.disabled = true;
+        const res = await api("/api/switch", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ model: m.id, auto_download: true }),
+        });
+        toast(res.message || `Switching to ${m.short}`, "good");
+        setView("telemetry");
+        pollState();
+      } catch (e) {
+        toast("Error: " + e.message, "bad");
+        if (btn) btn.disabled = false;
+      }
+    }
+
+    // =========================================================================
+    // LIVE TELEMETRY RENDERING (PRESERVED AS-IS)
+    // =========================================================================
     function fmtTok(n) {
       if (n == null || isNaN(n)) return "—";
       const v = Number(n);
@@ -1272,7 +1890,6 @@
       return `${v.toFixed(2)}s`;
     }
 
-    // ---- Live Telemetry ----
     function renderTelemetry(d) {
       const m = d.metrics || {};
       const live = m.live || {};
@@ -1634,19 +2251,146 @@
       </svg>`;
     }
 
+    // ---- Command Palette (Ctrl+K / ⌘K) ----
+    const cmdDialog = $("cmdDialog");
+    function buildCmdItems(q) {
+      const term = (q || "").trim().toLowerCase();
+      const d = state.data;
+      const st = d?.server?.state || "stopped";
+      const running = st === "running" || st === "starting" || st === "sleeping";
+      const groups = [];
+
+      const actions = [
+        { label: running ? "Stop active model" : "Start active model", sub: d?.active_model?.short || "", run: () => (running ? $("btnStop").click() : $("btnStart").click()) },
+        { label: "Switch to Models", sub: "Browse & load models", run: () => setView("studio") },
+        { label: "Switch to Telemetry", sub: "Live metrics & charts", run: () => setView("telemetry") },
+        { label: "Open Settings", sub: "Engine, storage, API & agents", run: () => openSettings("tuning") },
+        { label: "Add local GGUF or scan folder", sub: "Open local library bar", run: () => { setView("studio"); $("localDrawer").classList.remove("hidden"); $("localPathInput").focus(); } },
+        { label: "Rescan local GGUF folders", sub: "Refresh local library", run: () => $("btnRescan").click() },
+        { label: "Reset session statistics", sub: "Clear telemetry counters", run: () => $("btnResetStats").click() },
+        { label: "Toggle light / dark theme", sub: "Switch interface theme", run: () => $("btnTheme").click() },
+      ];
+      if (d?.recommendation?.model_id) {
+        actions.unshift({
+          label: `Load recommended: ${d.recommendation.model_short || d.recommendation.model_id}`,
+          sub: d.recommendation.model_title || "",
+          run: () => $("btnLoadIdeal").click(),
+        });
+      }
+      const matchActions = actions.filter((a) => !term || `${a.label} ${a.sub}`.toLowerCase().includes(term));
+      if (matchActions.length) groups.push({ title: "Actions", items: matchActions });
+
+      const gpus = d?.all_gpus || [];
+      if (gpus.length > 1) {
+        const gpuActs = [
+          { label: "GPU: Auto (Best)", sub: "Let AI Station choose", run: () => switchGpu("") },
+          ...gpus.map((g) => ({
+            label: `GPU: ${g.short_name || g.name}`,
+            sub: `${Math.round((g.mem_total || 0) / 1024)} GiB${g.selected ? " · active" : ""}`,
+            run: () => switchGpu(g.name),
+          })),
+        ].filter((a) => !term || `${a.label} ${a.sub}`.toLowerCase().includes(term));
+        if (gpuActs.length) groups.push({ title: "GPUs", items: gpuActs });
+      }
+
+      const models = state.catalog
+        .filter((m) => !term || `${m.id} ${m.title} ${m.family_label} ${m.category_label} ${m.quant_badge}`.toLowerCase().includes(term))
+        .slice(0, 16)
+        .map((m) => ({
+          label: m.title,
+          sub: `${m.family_label} · ${m.vram_gib} GiB · ${fmtCtx(m.context_fit_gpu)} · ${m.ready ? "Ready" : (m.fits_gpu ? `${m.missing_gb} GB` : "Too large")}`,
+          run: () => {
+            state.selectedModel = m.id;
+            setView("studio");
+            renderStudio();
+            renderFamilyStrip();
+          },
+        }));
+      if (models.length) groups.push({ title: "Models", items: models });
+      return groups;
+    }
+
+    function renderCmdList() {
+      const groups = buildCmdItems($("cmdInput").value);
+      const flat = [];
+      let html = "";
+      for (const g of groups) {
+        html += `<div class="cmd-group-lbl">${esc(g.title)}</div>`;
+        for (const item of g.items) {
+          const idx = flat.length;
+          flat.push(item);
+          html += `<button type="button" class="cmd-item${idx === state.cmdIndex ? " active" : ""}" role="option" data-cidx="${idx}">
+            <span>${esc(item.label)}</span>
+            <span class="cmd-item-sub">${esc(item.sub)}</span>
+          </button>`;
+        }
+      }
+      state.cmdItems = flat;
+      if (state.cmdIndex >= flat.length) state.cmdIndex = Math.max(0, flat.length - 1);
+      $("cmdList").innerHTML = html || `<div style="padding:18px;text-align:center;color:var(--muted);font-size:13px">No matching models or actions.</div>`;
+      $("cmdList").querySelectorAll("[data-cidx]").forEach((btn) => {
+        btn.onclick = () => runCmdItem(Number(btn.dataset.cidx));
+      });
+    }
+
+    function runCmdItem(idx) {
+      const item = state.cmdItems[idx];
+      if (!item) return;
+      cmdDialog.close();
+      item.run();
+    }
+
+    function openCmdPalette() {
+      $("cmdInput").value = "";
+      state.cmdIndex = 0;
+      renderCmdList();
+      if (!cmdDialog.open) cmdDialog.showModal();
+      $("cmdInput").focus();
+    }
+
+    $("statusPill").onclick = openCmdPalette;
+    $("cmdInput").oninput = () => { state.cmdIndex = 0; renderCmdList(); };
+    $("cmdInput").onkeydown = (e) => {
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        if (state.cmdItems.length) state.cmdIndex = (state.cmdIndex + 1) % state.cmdItems.length;
+        renderCmdList();
+        $("cmdList").querySelector(".cmd-item.active")?.scrollIntoView({ block: "nearest" });
+      } else if (e.key === "ArrowUp") {
+        e.preventDefault();
+        if (state.cmdItems.length) state.cmdIndex = (state.cmdIndex - 1 + state.cmdItems.length) % state.cmdItems.length;
+        renderCmdList();
+        $("cmdList").querySelector(".cmd-item.active")?.scrollIntoView({ block: "nearest" });
+      } else if (e.key === "Enter") {
+        e.preventDefault();
+        runCmdItem(state.cmdIndex);
+      }
+    };
+    cmdDialog.addEventListener("click", (e) => { if (e.target === cmdDialog) cmdDialog.close(); });
+
+    document.addEventListener("keydown", (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+        if (settingsModal.open) return;
+        e.preventDefault();
+        if (cmdDialog.open) cmdDialog.close();
+        else openCmdPalette();
+      }
+    });
+
     // ---- Topbar & Studio Event Wiring ----
-    $("gpuSelect").onchange = async (e) => {
+    async function switchGpu(match) {
       try {
         await api("/api/gpu", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ match: e.target.value }),
+          body: JSON.stringify({ match }),
         });
-        toast("Switched active GPU & updated hardware recommendation");
+        toast("Switched active GPU & updated recommendation", "good");
         await pollState();
         await refreshCatalog(true);
-      } catch (err) { toast("GPU switch failed: " + err.message); }
-    };
+      } catch (err) { toast("GPU switch failed: " + err.message, "bad"); }
+    }
+    $("gpuSelect").onchange = (e) => switchGpu(e.target.value);
 
     $("btnStart").onclick = async () => {
       try {
@@ -1655,10 +2399,10 @@
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ auto_download: true }),
         });
-        toast(res.message || "Starting model…");
+        toast(res.message || "Starting model…", "good");
         setView("telemetry");
         pollState();
-      } catch (e) { toast("Start failed: " + e.message); }
+      } catch (e) { toast("Start failed: " + e.message, "bad"); }
     };
 
     $("btnStop").onclick = async () => {
@@ -1670,6 +2414,10 @@
     $("btnLoadIdeal").onclick = async () => {
       if (!state.data || !state.data.recommendation) return;
       const mid = state.data.recommendation.model_id;
+      if (state.data.active_model_id === mid && state.data.server.state === "running") {
+        setView("telemetry");
+        return;
+      }
       try {
         const res = await api("/api/switch", {
           method: "POST",
@@ -1677,10 +2425,18 @@
           body: JSON.stringify({ model: mid, auto_download: true }),
         });
         state.selectedModel = mid;
-        toast(res.message || `Loading ideal default (${mid})…`);
+        toast(res.message || `Loading recommended model (${mid})…`, "good");
         setView("telemetry");
         pollState();
-      } catch (e) { toast("Error: " + e.message); }
+      } catch (e) { toast("Error: " + e.message, "bad"); }
+    };
+
+    $("btnInspectIdeal").onclick = () => {
+      if (!state.data || !state.data.recommendation) return;
+      state.selectedModel = state.data.recommendation.model_id;
+      renderStudio();
+      renderFamilyStrip();
+      $("detailPane").scrollIntoView({ behavior: "smooth", block: "nearest" });
     };
 
     $("btnCancelSetup").onclick = async () => {
@@ -1694,21 +2450,59 @@
       window.close();
     };
 
-    $("familyChips").querySelectorAll(".chip").forEach((c) => {
+    $("familyChips").querySelectorAll(".fam-tab").forEach((c) => {
       c.onclick = () => {
         state.famFilter = c.dataset.fam;
-        $("familyChips").querySelectorAll(".chip").forEach((x) => x.classList.toggle("active", x === c));
+        $("familyChips").querySelectorAll(".fam-tab").forEach((x) => x.classList.toggle("active", x === c));
         renderStudio();
       };
     });
-    $("catChips").querySelectorAll(".chip").forEach((c) => {
-      c.onclick = () => {
-        state.catFilter = c.dataset.cat;
-        $("catChips").querySelectorAll(".chip").forEach((x) => x.classList.toggle("active", x === c));
-        renderStudio();
-      };
-    });
+    $("catSelect").onchange = (e) => { state.catFilter = e.target.value; renderStudio(); };
+    $("toggleFits").onclick = () => {
+      state.onlyFits = !state.onlyFits;
+      $("toggleFits").setAttribute("aria-pressed", String(state.onlyFits));
+      renderStudio();
+    };
+    $("toggleReady").onclick = () => {
+      state.onlyReady = !state.onlyReady;
+      $("toggleReady").setAttribute("aria-pressed", String(state.onlyReady));
+      renderStudio();
+    };
     $("searchInput").oninput = (e) => { state.search = e.target.value; renderStudio(); };
+
+    // Inline local GGUF drawer
+    $("btnToggleLocal").onclick = () => {
+      const box = $("localDrawer");
+      const opening = box.classList.contains("hidden");
+      box.classList.toggle("hidden");
+      if (opening) $("localPathInput").focus();
+    };
+    $("btnCloseLocal").onclick = () => $("localDrawer").classList.add("hidden");
+
+    async function addLocalPath() {
+      const path = $("localPathInput").value.trim();
+      if (!path) { toast("Enter a .gguf file or folder path first", "bad"); return; }
+      try {
+        const r = await api("/api/library/add", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ path }),
+        });
+        $("localPathInput").value = "";
+        toast(`Added ${r.kind}: ${r.models_count} local models indexed`, "good");
+        refreshCatalog(true);
+      } catch (e) { toast("Error: " + e.message, "bad"); }
+    }
+    $("btnAddLocal").onclick = addLocalPath;
+    $("localPathInput").onkeydown = (e) => { if (e.key === "Enter") { e.preventDefault(); addLocalPath(); } };
+
+    $("btnRescan").onclick = async () => {
+      const r = await api("/api/library/scan", { method: "POST" });
+      toast(`Scanned local library: ${r.models_count} GGUF models found`, "good");
+      refreshCatalog(true);
+    };
+
+    // Telemetry controls
     $("windowChips").querySelectorAll(".chip").forEach((c) => {
       c.onclick = () => {
         state.chartWindow = Number(c.dataset.win) || 300;
@@ -1736,43 +2530,58 @@
         await api("/api/metrics/reset", { method: "POST" });
         toast("Session statistics reset");
         pollState();
-      } catch (e) { toast("Reset failed: " + e.message); }
-    };
-
-    $("btnRescan").onclick = async () => {
-      const r = await api("/api/library/scan", { method: "POST" });
-      toast(`Scanned local library: ${r.models_count} GGUF models found`);
-      refreshCatalog(true);
-    };
-    $("btnAddLocal").onclick = async () => {
-      const path = prompt("Enter full path to a local .gguf model file or folder to scan:");
-      if (!path) return;
-      try {
-        const r = await api("/api/library/add", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ path }),
-        });
-        toast(`Added ${r.kind}: ${r.models_count} local models indexed`);
-        refreshCatalog(true);
-      } catch (e) { toast("Error: " + e.message); }
+      } catch (e) { toast("Reset failed: " + e.message, "bad"); }
     };
 
     $("btnCopyApi").onclick = () => {
       if (!state.data) return;
       navigator.clipboard?.writeText(state.data.api_url);
-      toast("Copied API URL: " + state.data.api_url);
+      toast("Copied API URL: " + state.data.api_url, "good");
     };
     $("btnCopyCurl").onclick = () => {
       if (!state.data) return;
       const model = (state.data.active_model && state.data.active_model.api_model_id) || "ai-station";
       const snippet = `curl ${state.data.api_url}/chat/completions -H "Content-Type: application/json" -d '{"model":"${model}","messages":[{"role":"user","content":"Hello!"}]}'`;
       navigator.clipboard?.writeText(snippet);
-      toast("Copied curl snippet");
+      toast("Copied curl snippet", "good");
     };
 
-    // ---- Settings Modal ----
-    function openSettings(tab = "tuning") {
+    // ---- Context-Aware Settings Dialog ----
+    const settingsModal = $("settingsModal");
+    const FAMILY_LABELS = { qwen4: "Qwen4 / Basalt", qwen38: "Qwen3.8 (q27)", gemma4: "Gemma 4", inkling: "Inkling 2" };
+
+    function arrangeFamilySettings(family) {
+      const activeSlot = $("activeFamilySlot");
+      const otherSlot = $("otherFamiliesSlot");
+      const allGroups = [...document.querySelectorAll("[data-fam-group]")];
+      const otherNames = [];
+      for (const el of allGroups) {
+        const fam = el.dataset.famGroup;
+        if (fam === family) {
+          activeSlot.appendChild(el);
+        } else {
+          otherSlot.appendChild(el);
+          otherNames.push(FAMILY_LABELS[fam] || fam);
+        }
+      }
+      activeSlot.classList.toggle("hidden", !activeSlot.children.length);
+      $("otherFamiliesSummary").textContent = otherNames.length
+        ? `Other model families (${otherNames.join(", ")})`
+        : "Model family options";
+    }
+
+    function syncQuickPills() {
+      const ctxVal = String(Number($("s_context_size").value) || 0);
+      $("ctxQuickPills").querySelectorAll("[data-ctx]").forEach((b) => {
+        b.setAttribute("aria-pressed", String(b.dataset.ctx === ctxVal));
+      });
+      const slotVal = String(Number($("s_slots").value) || 1);
+      $("slotQuickPills").querySelectorAll("[data-slot]").forEach((b) => {
+        b.setAttribute("aria-pressed", String(b.dataset.slot === slotVal));
+      });
+    }
+
+    function openSettings(tab = "tuning", focusModelId = "") {
       if (!state.data || !state.data.settings) return;
       const v = state.data.settings.values;
       const ch = state.data.settings.choices;
@@ -1794,28 +2603,89 @@
       }
       $("s_scan_dirs").value = (v.scan_dirs || []).join("\n");
       $("s_custom_models").value = (v.custom_models || []).join("\n");
+      $("s_api_key").type = "password";
+      $("btnToggleKeyVis").textContent = "Show";
+
+      const targetId = focusModelId || state.data.active_model_id || "";
+      state.settingsModelId = targetId;
+      const targetModel = state.catalog.find((m) => m.id === targetId) || state.data.active_model || {};
+      const fam = targetModel.family || "qwen4";
+      $("settingsActiveModelBadge").textContent = targetModel.short || targetId || "Default";
+      arrangeFamilySettings(fam);
+      $("otherFamiliesDisclosure").open = false;
 
       const enabledAgents = new Set(v.agents || []);
       $("agentCheckboxes").innerHTML = (state.data.agents || []).map((a) => `
-        <label style="display:flex;align-items:center;gap:8px;padding:7px 10px;border-radius:8px;background:var(--bg2);border:1px solid var(--border);cursor:pointer">
-          <input type="checkbox" data-agent="${esc(a.id)}" ${enabledAgents.has(a.id) ? "checked" : ""}/>
-          <span><strong>${esc(a.label)}</strong><br/><span style="font-size:11px;color:var(--muted)">${esc(a.note)}</span></span>
+        <label class="switch-row">
+          <span class="switch-copy"><strong>${esc(a.label)}</strong><span>${esc(a.note)}</span></span>
+          <input class="switch" type="checkbox" role="switch" data-agent="${esc(a.id)}" ${enabledAgents.has(a.id) ? "checked" : ""}/>
         </label>`).join("");
 
+      syncQuickPills();
       switchSettingsTab(tab);
-      $("settingsModal").classList.add("open");
+      if (!settingsModal.open) settingsModal.showModal();
       updateSettingsPlanPreview();
     }
 
     function switchSettingsTab(tab) {
-      $("settingsTabs").querySelectorAll(".nav-tab").forEach((b) => b.classList.toggle("active", b.dataset.stab === tab));
+      $("settingsTabs").querySelectorAll(".dlg-nav-btn").forEach((b) => {
+        const on = b.dataset.stab === tab;
+        b.classList.toggle("active", on);
+        b.setAttribute("aria-selected", String(on));
+      });
       document.querySelectorAll(".stab-pane").forEach((p) => p.classList.toggle("hidden", p.dataset.stab !== tab));
     }
 
-    $("settingsTabs").querySelectorAll(".nav-tab").forEach((b) => { b.onclick = () => switchSettingsTab(b.dataset.stab); });
+    $("settingsTabs").querySelectorAll(".dlg-nav-btn").forEach((b) => { b.onclick = () => switchSettingsTab(b.dataset.stab); });
     $("btnSettings").onclick = () => openSettings("tuning");
     $("btnAgentsSettings").onclick = () => openSettings("api");
-    $("btnCloseSettings").onclick = () => $("settingsModal").classList.remove("open");
+    $("btnCloseSettings").onclick = () => settingsModal.close();
+    $("btnCancelSettings").onclick = () => settingsModal.close();
+    settingsModal.addEventListener("click", (e) => { if (e.target === settingsModal) settingsModal.close(); });
+
+    $("ctxQuickPills").addEventListener("click", (e) => {
+      const b = e.target.closest("[data-ctx]");
+      if (!b) return;
+      $("s_context_size").value = b.dataset.ctx;
+      syncQuickPills();
+      schedulePlanPreview();
+    });
+    $("slotQuickPills").addEventListener("click", (e) => {
+      const b = e.target.closest("[data-slot]");
+      if (!b) return;
+      $("s_slots").value = b.dataset.slot;
+      syncQuickPills();
+      schedulePlanPreview();
+    });
+    $("s_context_size").addEventListener("input", () => { syncQuickPills(); schedulePlanPreview(); });
+    $("s_slots").addEventListener("input", () => { syncQuickPills(); schedulePlanPreview(); });
+
+    $("s_lan").addEventListener("change", () => {
+      const host = $("s_api_host").value.trim();
+      if ($("s_lan").checked && (!host || host === "127.0.0.1")) $("s_api_host").value = "0.0.0.0";
+      else if (!$("s_lan").checked && host === "0.0.0.0") $("s_api_host").value = "127.0.0.1";
+    });
+    $("btnToggleKeyVis").onclick = () => {
+      const inp = $("s_api_key");
+      const showing = inp.type === "text";
+      inp.type = showing ? "password" : "text";
+      $("btnToggleKeyVis").textContent = showing ? "Show" : "Hide";
+    };
+    $("btnGenKey").onclick = () => {
+      const bytes = crypto.getRandomValues(new Uint8Array(24));
+      const key = "ais-" + btoa(String.fromCharCode(...bytes)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+      $("s_api_key").value = key;
+      $("s_api_key").type = "text";
+      $("btnToggleKeyVis").textContent = "Hide";
+      toast("Generated API key — save to apply");
+    };
+    $("btnCheckUpdates").onclick = async () => {
+      try {
+        await api("/api/update/check", { method: "POST" });
+        toast("Checking GitHub Releases…");
+        setTimeout(pollState, 1500);
+      } catch (e) { toast("Update check failed: " + e.message, "bad"); }
+    };
 
     function collectSettingsPayload() {
       const agents = [];
@@ -1861,10 +2731,12 @@
 
     async function updateSettingsPlanPreview() {
       try {
+        const body = collectSettingsPayload();
+        if (state.settingsModelId) body.model = state.settingsModelId;
         const res = await api("/api/plan", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(collectSettingsPayload()),
+          body: JSON.stringify(body),
         });
         const warn = (res.plan && res.plan.warnings && res.plan.warnings.length) ? ` · ⚠ ${res.plan.warnings[0]}` : "";
         $("settingsPlanText").textContent = `${res.model_id}: ${res.summary}${warn}`;
@@ -1875,10 +2747,11 @@
       }
     }
 
-    $("settingsModal").addEventListener("change", () => {
+    function schedulePlanPreview() {
       clearTimeout(state.planTimer);
       state.planTimer = setTimeout(updateSettingsPlanPreview, 150);
-    });
+    }
+    settingsModal.addEventListener("change", schedulePlanPreview);
 
     async function saveSettings(restart) {
       try {
@@ -1889,19 +2762,19 @@
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(payload),
         });
-        $("settingsModal").classList.remove("open");
+        settingsModal.close();
         if (res.restarted) {
-          toast(res.message === "Started" ? "Settings saved — downloading required files & starting…" : "Settings saved & model starting…");
+          toast(res.message === "Started" ? "Settings saved — downloading required files & starting…" : "Settings saved & model starting…", "good");
           setView("telemetry");
         } else if (restart && res.message) {
-          toast("Settings saved — " + res.message);
+          toast("Settings saved — " + res.message, "good");
         } else {
-          toast("Settings saved");
+          toast("Settings saved", "good");
         }
         await pollState();
         await refreshCatalog(true);
       } catch (e) {
-        toast("Invalid setting: " + e.message);
+        toast("Invalid setting: " + e.message, "bad");
       }
     }
     $("btnSaveOnly").onclick = () => saveSettings(false);
