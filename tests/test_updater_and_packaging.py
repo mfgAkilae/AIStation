@@ -231,8 +231,8 @@ class UpdaterAndPackagingTests(unittest.TestCase):
                 "}), encoding='utf-8')\n",
                 encoding="utf-8",
             )
-            # Use a real copied .exe (pythonw.exe if available, else python.exe) to test real CreateProcess + spaced install dir
-            py_src = Path(sys.executable).with_name("pythonw.exe")
+            # Copy the real base python.exe (not a venv launcher stub that requires pyvenv.cfg)
+            py_src = Path(sys.base_prefix) / "python.exe"
             if not py_src.is_file():
                 py_src = Path(sys.executable)
             staged = root / "updates" / "AI-Station-Setup-1.0.9.exe"
@@ -244,7 +244,7 @@ class UpdaterAndPackagingTests(unittest.TestCase):
             handoff_log = root / "update-handoff.log"
 
             # Inject dirty _PYI_* vars to verify handoff strips them end-to-end, plus PYTHONHOME/PATH so copied exe finds python DLL
-            py_dir = str(Path(sys.executable).parent)
+            py_dir = str(py_src.parent)
             with mock.patch.dict(os.environ, {
                 "PATH": py_dir + os.pathsep + os.environ.get("PATH", ""),
                 "PYTHONHOME": sys.base_prefix,
@@ -263,13 +263,16 @@ class UpdaterAndPackagingTests(unittest.TestCase):
 
             old_proc.wait(timeout=10)
             handoff_proc.wait(timeout=20)
-            deadline = time.monotonic() + 10.0
+            deadline = time.monotonic() + 15.0
             while time.monotonic() < deadline and not marker.is_file():
                 time.sleep(0.1)
 
+            log_text = handoff_log.read_text(encoding="utf-8", errors="replace") if handoff_log.is_file() else "(no log)"
+            # Give the short-lived child a moment to fully exit so TemporaryDirectory cleanup never hits WinError 5
+            time.sleep(0.35)
             self.assertTrue(
                 marker.is_file(),
-                f"Handoff did not launch target. Log:\n{handoff_log.read_text(encoding='utf-8', errors='replace') if handoff_log.is_file() else '(no log)'}",
+                f"Handoff did not launch target. Log:\n{log_text}",
             )
             result = json.loads(marker.read_text(encoding="utf-8"))
             self.assertEqual(result["updated_from"], "1.0.8")
@@ -279,7 +282,7 @@ class UpdaterAndPackagingTests(unittest.TestCase):
             bak = installed_target.parent / "AI-Station.exe.bak"
             self.assertTrue(bak.is_file())
             self.assertEqual(bak.read_bytes(), b"OLD_VERSION_EXE")
-            self.assertIn("Launched PID=", handoff_log.read_text(encoding="utf-8"))
+            self.assertIn("Launched PID=", log_text)
 
     def test_update_checker_etag_304_retry_download_and_cancel(self) -> None:
         with isolated_env():

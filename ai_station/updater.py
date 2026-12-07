@@ -265,8 +265,8 @@ def _powershell_exe() -> str:
     if found:
         return found
     sysroot = os.environ.get("SystemRoot") or r"C:\Windows"
-    cand = Path(sysroot) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
-    return str(cand) if cand.is_file() else "powershell.exe"
+    cand = os.path.join(sysroot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
+    return cand if os.path.isfile(cand) else "powershell.exe"
 
 
 def _win_process_image_path(pid: int) -> str | None:
