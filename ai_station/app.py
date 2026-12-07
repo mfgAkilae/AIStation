@@ -569,6 +569,7 @@ class Station:
                             self.tracker.ingest_llamacpp(prom, slots, context_cap=ctx_cap, gpu=gpu, host=host)
                 elif gpu:
                     self.tracker.record_hardware_tick(gpu=gpu, host=host)
+            self.updates.maybe_check_periodic()
             self._stop.wait(1.0)
 
     def shutdown(self, keep_model: bool = False) -> None:
@@ -1255,6 +1256,10 @@ def make_http_server(station: Station, on_quit=None) -> ThreadingHTTPServer:
                     station.active_model_id = station.config.model
                 if "gpu_match" in res["changed"]:
                     station.gpu_monitor.set_match(station.config.gpu_match)
+                if "check_updates" in res["changed"]:
+                    station.updates.enabled = bool(station.config.check_updates and not station.config.mock)
+                    if station.updates.enabled:
+                        station.updates.check_async()
                 station.invalidate_catalog()
                 restarted = False
                 restart_msg = ""
@@ -1336,10 +1341,33 @@ def make_http_server(station: Station, on_quit=None) -> ThreadingHTTPServer:
                 station.updates.dismiss()
                 self._send_json(200, {"ok": True, "update": station.updates.snapshot()})
                 return
+            if path == "/api/update/cancel":
+                station.updates.cancel()
+                self._send_json(200, {"ok": True, "update": station.updates.snapshot()})
+                return
             if path == "/api/update/install":
                 def _on_ready(staged: Path) -> None:
-                    portable = Path(sys.executable).resolve() if (os.name == "nt" and installer.is_portable()) else None
-                    updater.spawn_handoff(staged, os.getpid(), sys.argv[1:], portable_target=portable)
+                    is_win_frozen = os.name == "nt" and bool(getattr(sys, "frozen", False))
+                    portable = Path(sys.executable).resolve() if (is_win_frozen and installer.is_portable()) else None
+                    install_target = installer.installed_exe() if (is_win_frozen and not installer.is_portable()) else None
+                    parent_pid = updater.parent_bootloader_pid()
+                    LOG.info(
+                        "Handing off update to %s (pid=%s, parent_pid=%s, install_target=%s, portable=%s)",
+                        staged, os.getpid(), parent_pid, install_target, portable,
+                    )
+                    updater.spawn_handoff(
+                        staged,
+                        os.getpid(),
+                        sys.argv[1:],
+                        portable_target=portable,
+                        install_target=install_target,
+                        old_parent_pid=parent_pid,
+                        station_port=station.config.station_port,
+                        old_version=__version__,
+                        handoff_log=data_dir() / "update-handoff.log",
+                    )
+                    # Let the dashboard poller observe status="restarting" before tearing down HTTP.
+                    time.sleep(0.05 if station.config.mock else 1.6)
                     if on_quit:
                         on_quit(False)
 
@@ -1529,8 +1557,6 @@ def main(argv: list[str] | None = None) -> int:
         print("Removed AI Station installation entries (engines and models kept).")
         return 0
 
-    updater.cleanup_old_updates()
-
     overrides: dict = {}
     for k in (
         "model", "gpu_match", "backend", "context_size", "kv_cache", "slots",
@@ -1609,19 +1635,39 @@ def main(argv: list[str] | None = None) -> int:
 
     # Interactive server mode
     url = f"http://{LOCAL_HOST}:{config.station_port}"
+    updated_from = os.environ.pop("AIS_UPDATED_FROM", "").strip()
     # Single-instance check: if AI Station is already running on station_port, just open its dashboard.
     existing_ping = _http_get_json(f"{url}/api/ping", timeout=1.0)
+    if updated_from and isinstance(existing_ping, dict) and existing_ping.get("app") == "ai-station":
+        if str(existing_ping.get("version") or "") == updated_from and updated_from != __version__:
+            LOG.info("Waiting for previous AI Station v%s on port %s to finish exiting...", updated_from, config.station_port)
+            wait_end = time.monotonic() + 20.0
+            while time.monotonic() < wait_end:
+                time.sleep(0.3)
+                existing_ping = _http_get_json(f"{url}/api/ping", timeout=0.8)
+                if not (isinstance(existing_ping, dict) and existing_ping.get("app") == "ai-station"):
+                    break
     if isinstance(existing_ping, dict) and existing_ping.get("app") == "ai-station":
         if config.open_window:
             launch_dashboard_window(url)
         return 0
 
-    if not config.mock and installer.install_needed():
-        try:
-            installed = installer.install_app()
-            LOG.info("Installed AI Station to %s", installed)
-        except Exception as exc:
-            LOG.warning("Self-install skipped: %s", exc)
+    # Clean up old staged installers only after confirming we are the primary instance.
+    updater.cleanup_old_updates()
+
+    if not config.mock:
+        if installer.install_needed():
+            try:
+                installed = installer.install_app()
+                LOG.info("Installed AI Station to %s", installed)
+            except Exception as exc:
+                LOG.warning("Self-install skipped: %s", exc)
+        elif installer.registration_needed():
+            try:
+                registered = installer.register_app(installer.installed_exe())
+                LOG.info("Updated AI Station registration (%s) for %s", __version__, registered)
+            except Exception as exc:
+                LOG.warning("Registration refresh skipped: %s", exc)
 
     shutdown_ev = threading.Event()
     keep_on_exit = {"value": config.close_action == "keep"}
@@ -1630,7 +1676,16 @@ def main(argv: list[str] | None = None) -> int:
         keep_on_exit["value"] = keep
         shutdown_ev.set()
 
-    httpd = make_http_server(station, on_quit=request_quit)
+    httpd = None
+    bind_deadline = time.monotonic() + (10.0 if updated_from else 0.0)
+    while True:
+        try:
+            httpd = make_http_server(station, on_quit=request_quit)
+            break
+        except OSError:
+            if time.monotonic() >= bind_deadline:
+                raise
+            time.sleep(0.25)
 
     def _sig_handler(_signum, _frame) -> None:
         shutdown_ev.set()
@@ -1646,7 +1701,22 @@ def main(argv: list[str] | None = None) -> int:
     print(f"AI Station {__version__} dashboard: {url}  (API: {config.api_base_url}){lan_note}")
 
     if config.open_window:
-        station.open_window(url)
+        reconnected = False
+        if updated_from:
+            # Give an already-open dashboard window a moment to reconnect and reload in-place
+            # so auto-update does not pop up a duplicate browser window.
+            reconnect_end = time.monotonic() + 3.0
+            while time.monotonic() < reconnect_end:
+                if station.last_poll > 0.0:
+                    reconnected = True
+                    break
+                time.sleep(0.15)
+        if reconnected:
+            station.window_opened_at = time.time()
+            station.browser_tracked = False
+            LOG.info("Existing dashboard window reconnected after update (%s -> %s).", updated_from, __version__)
+        else:
+            station.open_window(url)
 
     try:
         last_tick = time.time()
@@ -1655,7 +1725,12 @@ def main(argv: list[str] | None = None) -> int:
             if now - last_tick > 15.0:
                 station.note_wake(45.0)
             last_tick = now
-            if config.open_window and config.close_action == "stop" and station.window_gone():
+            if (
+                config.open_window
+                and config.close_action == "stop"
+                and not station.updates.is_busy()
+                and station.window_gone()
+            ):
                 LOG.info("Dashboard window closed; stopping AI Station.")
                 break
             shutdown_ev.wait(0.5)

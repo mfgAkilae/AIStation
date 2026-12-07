@@ -2,19 +2,25 @@
 
 Checks mfgAkilae/AIStation releases using only the Python standard library, verifies every download
 against its matching `.sha256` release asset, and hands off execution to the updated `.exe` or
-`.AppImage` after this process exits.
+`.AppImage` after this process (and on Windows, its PyInstaller bootloader parent) exits.
 """
 
 from __future__ import annotations
 
+import base64
+import ctypes
 import hashlib
+import http.client
 import json
+import logging
 import os
 import re
+import shutil
 import subprocess
 import sys
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -22,6 +28,8 @@ from typing import Callable
 
 from . import __version__, installer
 from .config import Config, data_dir
+
+LOG = logging.getLogger("ai-station")
 
 REPO = "mfgAkilae/AIStation"
 RELEASES_API = f"https://api.github.com/repos/{REPO}/releases?per_page=20"
@@ -37,7 +45,35 @@ _ALLOWED_HOSTS = {
     "github-releases.githubusercontent.com",
 }
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-DETACHED_PROCESS = getattr(subprocess, "DETACHED_PROCESS", 0)
+NEW_PROCESS_GROUP = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+
+_CHECK_INTERVAL_SECONDS = 6 * 3600.0
+_RETRY_FAILED_CHECK_BASE = 180.0
+_RETRY_FAILED_CHECK_MAX = 900.0
+_DOWNLOAD_ATTEMPTS = 3
+
+_PYI_ENV_KEYS = frozenset({
+    "_MEIPASS",
+    "_MEIPASS2",
+    "_PYI_APPLICATION_HOME_DIR",
+    "_PYI_ARCHIVE_FILE",
+    "_PYI_PARENT_PROCESS_LEVEL",
+    "_PYI_SPLASH_IPC",
+    "TCL_LIBRARY",
+    "TK_LIBRARY",
+})
+_HANDOFF_ENV_KEYS = frozenset({
+    "AIS_OLD_PID",
+    "AIS_OLD_PPID",
+    "AIS_NEW_EXE",
+    "AIS_NEW_APP",
+    "AIS_PORTABLE_EXE",
+    "AIS_INSTALLED_EXE",
+    "AIS_ARGS_JSON",
+    "AIS_STATION_PORT",
+    "AIS_HANDOFF_LOG",
+    "AIS_UPDATED_FROM",
+})
 
 
 def parse_version(text: str) -> tuple[int, int, int, int, int] | None:
@@ -109,13 +145,19 @@ def pick_release(
     platform_name: str | None = None,
 ) -> dict | None:
     plat = platform_name or ("windows" if os.name == "nt" else "linux")
+    cur_parsed = parse_version(current_version)
+    allow_prerelease = cur_parsed is not None and cur_parsed[3] == 0
     best: tuple[tuple[int, int, int, int, int], dict] | None = None
     for rel in releases:
         if not isinstance(rel, dict) or rel.get("draft"):
             continue
+        if rel.get("prerelease") and not allow_prerelease:
+            continue
         tag = str(rel.get("tag_name") or "").strip()
         parsed = parse_version(tag)
         if parsed is None or not is_newer(tag, current_version):
+            continue
+        if parsed[3] == 0 and not allow_prerelease:
             continue
         version = tag.lstrip("v")
         wanted = expected_asset_name(version, plat)
@@ -184,7 +226,15 @@ def _http_open(url: str, headers: dict[str, str] | None = None, timeout: int = 3
     _validate_url(url)
     hdrs = {"User-Agent": USER_AGENT, **(headers or {})}
     req = urllib.request.Request(url, headers=hdrs)
-    return urllib.request.urlopen(req, timeout=timeout)
+    resp = urllib.request.urlopen(req, timeout=timeout)
+    try:
+        final_url = resp.geturl()
+        if final_url:
+            _validate_url(final_url)
+    except Exception:
+        resp.close()
+        raise
+    return resp
 
 
 def _sha256_file(path: Path) -> str:
@@ -195,16 +245,155 @@ def _sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _replace_with_retry(src: Path, dst: Path, attempts: int = 20, delay: float = 0.25) -> None:
+    last_exc: OSError | None = None
+    for idx in range(max(1, attempts)):
+        try:
+            os.replace(src, dst)
+            return
+        except OSError as exc:
+            last_exc = exc
+            if idx + 1 >= attempts:
+                break
+            time.sleep(delay)
+    if last_exc is not None:
+        raise last_exc
+
+
+def _powershell_exe() -> str:
+    found = shutil.which("powershell.exe")
+    if found:
+        return found
+    sysroot = os.environ.get("SystemRoot") or r"C:\Windows"
+    cand = Path(sysroot) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+    return str(cand) if cand.is_file() else "powershell.exe"
+
+
+def _win_process_image_path(pid: int) -> str | None:
+    if os.name != "nt" or pid <= 0:
+        return None
+    try:
+        import ctypes.wintypes as wt
+
+        process_query_limited = 0x1000
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
+        k32.OpenProcess.restype = wt.HANDLE
+        k32.QueryFullProcessImageNameW.argtypes = [wt.HANDLE, wt.DWORD, wt.LPWSTR, ctypes.POINTER(wt.DWORD)]
+        k32.QueryFullProcessImageNameW.restype = wt.BOOL
+        k32.CloseHandle.argtypes = [wt.HANDLE]
+        k32.CloseHandle.restype = wt.BOOL
+
+        handle = k32.OpenProcess(process_query_limited, False, int(pid))
+        if not handle:
+            return None
+        try:
+            size = wt.DWORD(32768)
+            buf = ctypes.create_unicode_buffer(size.value)
+            if not k32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
+                return None
+            return buf.value
+        finally:
+            k32.CloseHandle(handle)
+    except Exception:
+        return None
+
+
+def parent_bootloader_pid() -> int | None:
+    """Return the PyInstaller --onefile parent bootloader PID on Windows if it wraps this process."""
+    if os.name != "nt" or not getattr(sys, "frozen", False) or not getattr(sys, "_MEIPASS", None):
+        return None
+    ppid = os.getppid()
+    if ppid <= 0 or ppid == os.getpid():
+        return None
+    parent_img = _win_process_image_path(ppid)
+    if not parent_img:
+        return None
+    try:
+        same = os.path.normcase(os.path.realpath(parent_img)) == os.path.normcase(os.path.realpath(sys.executable))
+    except OSError:
+        same = False
+    return ppid if same else None
+
+
+def clean_handoff_env(base_env: dict[str, str] | None = None, *, is_windows: bool | None = None) -> dict[str, str]:
+    """Build a child environment stripped of PyInstaller / AppImage / stale handoff variables.
+
+    PyInstaller 6.x sets _PYI_APPLICATION_HOME_DIR, _PYI_ARCHIVE_FILE, and _PYI_PARENT_PROCESS_LEVEL
+    in the unpacked child process. If inherited across an in-place exe replacement, the restarted
+    PyInstaller bootloader tries to load python from the deleted _MEI* folder and crashes.
+    """
+    win = (os.name == "nt") if is_windows is None else is_windows
+    raw = os.environ if base_env is None else base_env
+    cleaned: dict[str, str] = {}
+    image_vars = set(installer.IMAGE_VARIABLES)
+    for k, v in raw.items():
+        ku = k.upper() if win else k
+        if (
+            k in _PYI_ENV_KEYS
+            or ku in _PYI_ENV_KEYS
+            or k in _HANDOFF_ENV_KEYS
+            or ku in _HANDOFF_ENV_KEYS
+            or ku.startswith("_PYI_")
+            or ku.startswith("_MEIPASS")
+            or ku.startswith("PYINSTALLER_")
+        ):
+            continue
+        if not win and k in image_vars:
+            continue
+        cleaned[k] = v
+
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        try:
+            mei_norm = os.path.normcase(os.path.normpath(str(meipass)))
+        except OSError:
+            mei_norm = str(meipass)
+        for path_key in list(cleaned.keys()):
+            if (path_key.upper() == "PATH") if win else (path_key == "PATH"):
+                parts = cleaned[path_key].split(os.pathsep)
+                kept = [
+                    p for p in parts
+                    if p and os.path.normcase(os.path.normpath(p)) != mei_norm
+                ]
+                cleaned[path_key] = os.pathsep.join(kept)
+    return cleaned
+
+
 _WIN_HANDOFF_PS = r"""
-$oldPid = [int]$env:AIS_OLD_PID
+$ProgressPreference = 'SilentlyContinue'
+$ErrorActionPreference = 'Continue'
+$oldPid = 0
+if ($env:AIS_OLD_PID) { [void][int]::TryParse($env:AIS_OLD_PID, [ref]$oldPid) }
+$oldPpid = 0
+if ($env:AIS_OLD_PPID) { [void][int]::TryParse($env:AIS_OLD_PPID, [ref]$oldPpid) }
+$stationPort = 0
+if ($env:AIS_STATION_PORT) { [void][int]::TryParse($env:AIS_STATION_PORT, [ref]$stationPort) }
 $newExe = $env:AIS_NEW_EXE
 $portable = $env:AIS_PORTABLE_EXE
+$installTarget = $env:AIS_INSTALLED_EXE
 $argsJson = $env:AIS_ARGS_JSON
-$argList = @()
-if ($argsJson) {
-  $parsed = $argsJson | ConvertFrom-Json
-  if ($parsed -is [System.Array]) { $argList = @($parsed) } elseif ($parsed) { $argList = @([string]$parsed) }
+$logPath = $env:AIS_HANDOFF_LOG
+$updatedFrom = $env:AIS_UPDATED_FROM
+
+function Write-Log([string]$msg) {
+  if (-not $logPath) { return }
+  try {
+    $line = "$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss.fff') $msg"
+    Add-Content -LiteralPath $logPath -Value $line -Encoding UTF8 -ErrorAction SilentlyContinue
+  } catch {}
 }
+
+if ($logPath) {
+  try {
+    $logDir = Split-Path -Parent $logPath
+    if ($logDir -and -not (Test-Path -LiteralPath $logDir)) {
+      New-Item -ItemType Directory -Path $logDir -Force | Out-Null
+    }
+    Set-Content -LiteralPath $logPath -Value "$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss.fff') Handoff started (oldPid=$oldPid, oldPpid=$oldPpid, port=$stationPort, from=$updatedFrom)" -Encoding UTF8 -ErrorAction SilentlyContinue
+  } catch {}
+}
+
 function Quote-WinArg([string]$s) {
   if ($null -eq $s -or $s.Length -eq 0) { return '""' }
   if ($s -notmatch '[\s"]') { return $s }
@@ -212,44 +401,148 @@ function Quote-WinArg([string]$s) {
   $escaped = $escaped -replace '(\\+)$', '$1$1'
   return '"' + $escaped + '"'
 }
-$deadline = (Get-Date).AddSeconds(60)
-while ((Get-Date) -lt $deadline) {
-  if (-not (Get-Process -Id $oldPid -ErrorAction SilentlyContinue)) { break }
-  Start-Sleep -Milliseconds 250
-}
-Start-Sleep -Milliseconds 400
-$target = $newExe
-if ($portable) {
-  $backup = $portable + '.bak'
-  if (Test-Path -LiteralPath $portable) {
-    Copy-Item -LiteralPath $portable -Destination $backup -Force -ErrorAction SilentlyContinue
+
+function Test-LocalPortOpen([int]$port) {
+  if ($port -le 0) { return $false }
+  $client = $null
+  try {
+    $client = New-Object System.Net.Sockets.TcpClient
+    $iar = $client.BeginConnect('127.0.0.1', $port, $null, $null)
+    if ($iar.AsyncWaitHandle.WaitOne(200, $false)) {
+      $client.EndConnect($iar)
+      return $true
+    }
+    return $false
+  } catch {
+    return $false
+  } finally {
+    if ($client) { try { $client.Close() } catch {} }
   }
-  for ($i = 0; $i -lt 30; $i++) {
+}
+
+function Replace-ExeWithRetry([string]$src, [string]$dst) {
+  $dstDir = Split-Path -Parent $dst
+  if ($dstDir -and -not (Test-Path -LiteralPath $dstDir)) {
+    New-Item -ItemType Directory -Path $dstDir -Force | Out-Null
+  }
+  $backup = $dst + '.bak'
+  if (Test-Path -LiteralPath $dst) {
+    Copy-Item -LiteralPath $dst -Destination $backup -Force -ErrorAction SilentlyContinue
+  }
+  $tmp = $dst + '.tmp'
+  $lastErr = ''
+  try {
+    Copy-Item -LiteralPath $src -Destination $tmp -Force -ErrorAction Stop
+  } catch {
+    Write-Log "Failed to stage $tmp from ${src}: $($_.Exception.Message)"
+    Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+    return $false
+  }
+  for ($i = 0; $i -lt 60; $i++) {
     try {
-      Move-Item -LiteralPath $newExe -Destination $portable -Force
-      $target = $portable
-      break
+      Move-Item -LiteralPath $tmp -Destination $dst -Force -ErrorAction Stop
+      Write-Log "Replaced $dst (attempt $($i + 1))"
+      return $true
     } catch {
+      $lastErr = $_.Exception.Message
       Start-Sleep -Milliseconds 250
     }
   }
+  Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+  Write-Log "Failed to replace $dst after 60 attempts: $lastErr"
+  return $false
 }
-if ($argList.Count -gt 0) {
-  $joined = ($argList | ForEach-Object { Quote-WinArg ([string]$_) }) -join ' '
-  Start-Process -FilePath $target -ArgumentList $joined
-} else {
-  Start-Process -FilePath $target
+
+try {
+  $argList = @()
+  if ($argsJson) {
+    $parsed = $argsJson | ConvertFrom-Json
+    if ($parsed -is [System.Array]) { $argList = @($parsed) } elseif ($parsed) { $argList = @([string]$parsed) }
+  }
+
+  $deadline = (Get-Date).AddSeconds(90)
+  while ((Get-Date) -lt $deadline) {
+    $childAlive = ($oldPid -gt 0) -and [bool](Get-Process -Id $oldPid -ErrorAction SilentlyContinue)
+    $parentAlive = ($oldPpid -gt 0 -and $oldPpid -ne $oldPid) -and [bool](Get-Process -Id $oldPpid -ErrorAction SilentlyContinue)
+    if (-not $childAlive -and -not $parentAlive) { break }
+    Start-Sleep -Milliseconds 250
+  }
+  Write-Log "Process wait finished"
+
+  if ($stationPort -gt 0) {
+    $portDeadline = (Get-Date).AddSeconds(15)
+    while ((Get-Date) -lt $portDeadline) {
+      if (-not (Test-LocalPortOpen $stationPort)) { break }
+      Start-Sleep -Milliseconds 200
+    }
+    Write-Log "Port $stationPort wait finished"
+  }
+
+  Start-Sleep -Milliseconds 300
+
+  $target = $newExe
+  if ($portable) {
+    if (Replace-ExeWithRetry $newExe $portable) {
+      $target = $portable
+      Remove-Item -LiteralPath $newExe -Force -ErrorAction SilentlyContinue
+    }
+  } elseif ($installTarget) {
+    if (Replace-ExeWithRetry $newExe $installTarget) {
+      $target = $installTarget
+    }
+  }
+
+  foreach ($varName in @('AIS_OLD_PID','AIS_OLD_PPID','AIS_NEW_EXE','AIS_PORTABLE_EXE','AIS_INSTALLED_EXE','AIS_ARGS_JSON','AIS_STATION_PORT','AIS_HANDOFF_LOG')) {
+    Remove-Item -Path ("Env:" + $varName) -ErrorAction SilentlyContinue
+  }
+  Get-ChildItem Env: | Where-Object { $_.Name -like '_PYI_*' -or $_.Name -like '_MEIPASS*' -or $_.Name -like 'PYINSTALLER_*' } | ForEach-Object {
+    Remove-Item -Path ("Env:" + $_.Name) -ErrorAction SilentlyContinue
+  }
+  if ($updatedFrom) {
+    $env:AIS_UPDATED_FROM = $updatedFrom
+  } else {
+    Remove-Item -Path 'Env:AIS_UPDATED_FROM' -ErrorAction SilentlyContinue
+  }
+
+  $workDir = Split-Path -Parent $target
+  Write-Log "Launching $target (cwd=$workDir, args=$($argList.Count))"
+  if ($argList.Count -gt 0) {
+    $joined = ($argList | ForEach-Object { Quote-WinArg ([string]$_) }) -join ' '
+    $proc = Start-Process -FilePath $target -ArgumentList $joined -WorkingDirectory $workDir -PassThru
+  } else {
+    $proc = Start-Process -FilePath $target -WorkingDirectory $workDir -PassThru
+  }
+  Write-Log "Launched PID=$($proc.Id)"
+} catch {
+  Write-Log ("FATAL: " + $_.Exception.Message)
+  exit 1
 }
 """
 
 _LINUX_HANDOFF_SH = """
+log() {
+  if [ -n "$AIS_HANDOFF_LOG" ]; then
+    printf '%s %s\\n' "$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null || echo '-')" "$1" >> "$AIS_HANDOFF_LOG" 2>/dev/null || true
+  fi
+}
+if [ -n "$AIS_HANDOFF_LOG" ]; then
+  mkdir -p "$(dirname "$AIS_HANDOFF_LOG")" 2>/dev/null || true
+  : > "$AIS_HANDOFF_LOG" 2>/dev/null || true
+fi
+log "Handoff started (old_pid=$AIS_OLD_PID, from=$AIS_UPDATED_FROM, new=$AIS_NEW_APP)"
 i=0
-while kill -0 "$AIS_OLD_PID" 2>/dev/null && [ "$i" -lt 125 ]; do
+while [ -n "$AIS_OLD_PID" ] && kill -0 "$AIS_OLD_PID" 2>/dev/null && [ "$i" -lt 450 ]; do
   sleep 0.2
   i=$((i + 1))
 done
-sleep 0.2
-exec "$AIS_NEW_APP" "$@"
+sleep 0.3
+log "Launching $AIS_NEW_APP"
+NEW_APP="$AIS_NEW_APP"
+unset AIS_OLD_PID AIS_NEW_APP AIS_HANDOFF_LOG AIS_STATION_PORT
+exec "$NEW_APP" "$@" >/dev/null 2>&1
+rc=$?
+log "exec failed with code $rc"
+exit "$rc"
 """
 
 
@@ -258,38 +551,60 @@ def spawn_handoff(
     old_pid: int,
     relaunch_args: list[str] | None = None,
     portable_target: Path | None = None,
-) -> None:
+    *,
+    install_target: Path | None = None,
+    old_parent_pid: int | None = None,
+    station_port: int | None = None,
+    old_version: str = __version__,
+    handoff_log: Path | None = None,
+) -> subprocess.Popen:
     args = list(relaunch_args or [])
+    log_path = handoff_log or (data_dir() / "update-handoff.log")
     if os.name == "nt":
-        env = {
-            **os.environ,
+        env = clean_handoff_env(is_windows=True)
+        env.update({
             "AIS_OLD_PID": str(old_pid),
+            "AIS_OLD_PPID": str(old_parent_pid) if old_parent_pid else "",
             "AIS_NEW_EXE": str(staged_path),
             "AIS_PORTABLE_EXE": str(portable_target) if portable_target else "",
+            "AIS_INSTALLED_EXE": str(install_target) if (install_target and not portable_target) else "",
             "AIS_ARGS_JSON": json.dumps(args) if args else "",
-        }
-        subprocess.Popen(
-            ["powershell.exe", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", _WIN_HANDOFF_PS],
+            "AIS_STATION_PORT": str(station_port) if station_port else "",
+            "AIS_HANDOFF_LOG": str(log_path),
+            "AIS_UPDATED_FROM": str(old_version or ""),
+        })
+        encoded = base64.b64encode(_WIN_HANDOFF_PS.encode("utf-16le")).decode("ascii")
+        # IMPORTANT: Never combine DETACHED_PROCESS with powershell.exe 5.1!
+        # PowerShell 5.1 exits 0 without executing -Command/-EncodedCommand when DETACHED_PROCESS is set.
+        # CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP keeps PowerShell completely hidden and alive across exit.
+        return subprocess.Popen(
+            [_powershell_exe(), "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-EncodedCommand", encoded],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
-            creationflags=NO_WINDOW | DETACHED_PROCESS,
+            creationflags=NO_WINDOW | NEW_PROCESS_GROUP,
+            close_fds=True,
             env=env,
         )
-        return
 
     staged_path.chmod(0o755)
-    env = {**os.environ, "AIS_OLD_PID": str(old_pid), "AIS_NEW_APP": str(staged_path)}
-    for var in installer.IMAGE_VARIABLES:
-        env.pop(var, None)
+    env = clean_handoff_env(is_windows=False)
+    env.update({
+        "AIS_OLD_PID": str(old_pid),
+        "AIS_NEW_APP": str(staged_path),
+        "AIS_STATION_PORT": str(station_port) if station_port else "",
+        "AIS_HANDOFF_LOG": str(log_path),
+        "AIS_UPDATED_FROM": str(old_version or ""),
+    })
     if not os.path.exists("/dev/fuse") or not os.access("/dev/fuse", os.R_OK | os.W_OK):
         env["APPIMAGE_EXTRACT_AND_RUN"] = "1"
-    subprocess.Popen(
+    return subprocess.Popen(
         ["/bin/sh", "-c", _LINUX_HANDOFF_SH, "ai-station-update", *args],
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
         start_new_session=True,
+        close_fds=True,
         env=env,
     )
 
@@ -319,6 +634,14 @@ class UpdateChecker:
         self.checked_at: float | None = None
         self.error: str = ""
         self._cancelled = False
+        self._etag: str = ""
+        self._last_check_mono: float = 0.0
+        self._last_success_mono: float = 0.0
+        self._failed_checks: int = 0
+
+    def is_busy(self) -> bool:
+        with self._lock:
+            return self.status in ("downloading", "verifying", "restarting")
 
     def dismiss(self) -> None:
         with self._lock:
@@ -332,6 +655,27 @@ class UpdateChecker:
         with self._lock:
             if self.status in ("downloading", "verifying"):
                 self._cancelled = True
+
+    def maybe_check_periodic(self) -> bool:
+        """Periodically re-check GitHub Releases (or retry a failed startup check) without burning rate limits."""
+        if not self.enabled or (self.config and self.config.mock):
+            return False
+        now = time.monotonic()
+        with self._lock:
+            if self.status in ("checking", "downloading", "verifying", "restarting"):
+                return False
+            if self._last_check_mono <= 0.0:
+                return False
+            if self._last_success_mono <= 0.0:
+                interval = min(
+                    _RETRY_FAILED_CHECK_MAX,
+                    _RETRY_FAILED_CHECK_BASE * (2 ** max(0, min(self._failed_checks - 1, 3))),
+                )
+            else:
+                interval = _CHECK_INTERVAL_SECONDS
+            if (now - self._last_check_mono) < interval:
+                return False
+        return self.check_async(manual=False)
 
     def check_async(self, manual: bool = False) -> bool:
         if not self.enabled and not manual:
@@ -347,27 +691,56 @@ class UpdateChecker:
         return True
 
     def check_sync(self, manual: bool = False) -> dict:
+        now_mono = time.monotonic()
+        with self._lock:
+            etag = "" if manual else self._etag
         try:
             if self.config and self.config.mock:
                 rel = None
+                new_etag = ""
+                not_modified = False
             else:
-                with _http_open(self.api_url, {"Accept": "application/vnd.github+json"}, timeout=20) as resp:
-                    payload = json.loads(resp.read().decode("utf-8", "replace"))
-                if not isinstance(payload, list):
-                    raise ValueError("Unexpected GitHub releases response")
-                rel = pick_release(payload, current_version=self.current_version)
+                headers = {"Accept": "application/vnd.github+json"}
+                if etag:
+                    headers["If-None-Match"] = etag
+                not_modified = False
+                new_etag = etag
+                rel = None
+                try:
+                    with _http_open(self.api_url, headers, timeout=20) as resp:
+                        new_etag = str(resp.headers.get("ETag") or etag)
+                        payload = json.loads(resp.read().decode("utf-8", "replace"))
+                    if not isinstance(payload, list):
+                        raise ValueError("Unexpected GitHub releases response")
+                    rel = pick_release(payload, current_version=self.current_version)
+                except urllib.error.HTTPError as exc:
+                    if exc.code == 304:
+                        not_modified = True
+                    elif exc.code == 403 and exc.headers and exc.headers.get("X-RateLimit-Remaining") == "0":
+                        raise RuntimeError("GitHub API rate limit reached; try again later.") from exc
+                    else:
+                        raise
             with self._lock:
                 self.checked_at = round(time.time(), 1)
+                self._last_check_mono = now_mono
+                self._last_success_mono = now_mono
+                self._failed_checks = 0
+                self._etag = new_etag
                 self.error = ""
-                if rel is not None:
+                if not_modified:
+                    self.status = "available" if self.release else "up_to_date"
+                elif rel is not None:
                     self.release = rel
                     self.status = "available"
                 else:
                     self.release = None
                     self.status = "up_to_date"
         except Exception as exc:
+            LOG.warning("Update check failed (manual=%s): %s", manual, exc)
             with self._lock:
                 self.checked_at = round(time.time(), 1)
+                self._last_check_mono = now_mono
+                self._failed_checks += 1
                 if manual:
                     self.error = f"Could not check GitHub for updates: {exc}"
                     self.status = "error"
@@ -391,10 +764,72 @@ class UpdateChecker:
         threading.Thread(target=self._run_install, args=(rel, on_ready), name="update-install", daemon=True).start()
         return {"ok": True, "version": rel["version"]}
 
+    def _check_cancelled(self) -> None:
+        with self._lock:
+            if self._cancelled:
+                raise InterruptedError("Update cancelled")
+
+    def _fetch_text_with_retry(self, url: str, timeout: int = 30) -> str:
+        last_exc: Exception | None = None
+        for attempt in range(1, _DOWNLOAD_ATTEMPTS + 1):
+            self._check_cancelled()
+            try:
+                with _http_open(url, timeout=timeout) as resp:
+                    return resp.read().decode("utf-8", "replace")
+            except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as exc:
+                last_exc = exc
+                if attempt >= _DOWNLOAD_ATTEMPTS:
+                    break
+                time.sleep(float(attempt))
+        if last_exc is not None:
+            raise last_exc
+        raise RuntimeError(f"Failed to fetch {url}")
+
+    def _download_with_retry(self, url: str, part: Path, expected_size: int) -> None:
+        last_exc: Exception | None = None
+        for attempt in range(1, _DOWNLOAD_ATTEMPTS + 1):
+            self._check_cancelled()
+            part.unlink(missing_ok=True)
+            try:
+                with _http_open(url, timeout=120) as resp, part.open("wb") as out:
+                    cl_header = resp.headers.get("Content-Length")
+                    cl_bytes = int(cl_header) if (cl_header and str(cl_header).isdigit()) else 0
+                    total = cl_bytes or expected_size
+                    done = 0
+                    last = 0.0
+                    while True:
+                        self._check_cancelled()
+                        chunk = resp.read(_CHUNK_BYTES)
+                        if not chunk:
+                            break
+                        out.write(chunk)
+                        done += len(chunk)
+                        now = time.monotonic()
+                        if now - last >= 0.2 or (total and done >= total):
+                            last = now
+                            with self._lock:
+                                self.progress = [done, max(total, done)]
+                    if cl_bytes > 0 and done < cl_bytes:
+                        raise http.client.IncompleteRead(b"", cl_bytes - done)
+                return
+            except InterruptedError:
+                part.unlink(missing_ok=True)
+                raise
+            except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as exc:
+                last_exc = exc
+                part.unlink(missing_ok=True)
+                if attempt >= _DOWNLOAD_ATTEMPTS:
+                    break
+                LOG.warning("Update download attempt %d/%d failed: %s", attempt, _DOWNLOAD_ATTEMPTS, exc)
+                time.sleep(float(attempt))
+        if last_exc is not None:
+            raise last_exc
+
     def _run_install(self, rel: dict, on_ready: Callable[[Path], None]) -> None:
+        part: Path | None = None
         try:
-            with _http_open(rel["sha256_url"], timeout=30) as resp:
-                sha_text = resp.read().decode("utf-8", "replace")
+            LOG.info("Starting verified update to v%s (%s)", rel["version"], rel["asset_name"])
+            sha_text = self._fetch_text_with_retry(rel["sha256_url"], timeout=30)
             expected_sha = parse_sha256_file(sha_text, rel["asset_name"])
             if not expected_sha:
                 raise RuntimeError(f"Release checksum file {rel['asset_name']}.sha256 did not contain a valid SHA-256.")
@@ -402,29 +837,13 @@ class UpdateChecker:
             dest = updates_dir() / rel["asset_name"]
             if dest.is_file() and _sha256_file(dest) == expected_sha:
                 size = dest.stat().st_size
+                LOG.info("Reusing already verified staged update %s", dest)
                 with self._lock:
                     self.progress = [size, size]
             else:
                 part = dest.with_name(dest.name + ".part")
-                part.unlink(missing_ok=True)
-                with _http_open(rel["asset_url"], timeout=120) as resp, part.open("wb") as out:
-                    total = int(resp.headers.get("Content-Length") or rel.get("asset_size") or 0)
-                    done = 0
-                    last = 0.0
-                    while True:
-                        with self._lock:
-                            if self._cancelled:
-                                raise InterruptedError("Update cancelled")
-                        chunk = resp.read(_CHUNK_BYTES)
-                        if not chunk:
-                            break
-                        out.write(chunk)
-                        done += len(chunk)
-                        now = time.monotonic()
-                        if now - last >= 0.25 or (total and done >= total):
-                            last = now
-                            with self._lock:
-                                self.progress = [done, max(total, done)]
+                self._download_with_retry(rel["asset_url"], part, int(rel.get("asset_size") or 0))
+                self._check_cancelled()
                 with self._lock:
                     self.status = "verifying"
                 actual_sha = _sha256_file(part)
@@ -434,17 +853,26 @@ class UpdateChecker:
                         f"SHA-256 verification failed for {rel['asset_name']}: "
                         f"expected {expected_sha[:12]}, got {actual_sha[:12]}"
                     )
-                os.replace(part, dest)
+                _replace_with_retry(part, dest)
+                part = None
+                LOG.info("Verified update SHA-256 (%s...) -> %s", actual_sha[:12], dest)
 
+            self._check_cancelled()
             with self._lock:
                 self.status = "restarting"
             on_ready(dest)
         except InterruptedError:
+            LOG.info("Update download cancelled by user.")
+            if part is not None:
+                part.unlink(missing_ok=True)
             with self._lock:
                 self.status = "available"
                 self.progress = None
                 self.error = ""
         except Exception as exc:
+            LOG.error("Auto-update failed: %s", exc)
+            if part is not None:
+                part.unlink(missing_ok=True)
             with self._lock:
                 self.status = "error"
                 self.progress = None

@@ -755,7 +755,7 @@
     </section>
 
     <!-- Verified App Update Banner -->
-    <section class="setup-banner" id="updateBanner">
+    <section class="setup-banner" id="updateBanner" aria-live="polite">
       <div class="setup-row">
         <strong id="updateTitle">Update available</strong>
         <span class="pill good" id="updateVer">—</span>
@@ -763,8 +763,10 @@
         <div class="spacer"></div>
         <a class="btn sm" id="updateLink" target="_blank" rel="noopener">Release Notes</a>
         <button class="btn sm primary hidden" id="btnInstallUpdate">Install &amp; Restart</button>
+        <button class="btn sm danger hidden" id="btnCancelUpdate">Cancel</button>
         <button class="btn sm ghost" id="btnDismissUpdate">Dismiss</button>
       </div>
+      <div class="progress-track hidden" id="updateProgressTrack"><div class="progress-fill" id="updateBar" style="width:0%"></div></div>
     </section>
 
     <!-- Server / Setup Error Banner -->
@@ -1344,6 +1346,7 @@
                 <div class="field" style="justify-content:flex-end">
                   <label>Release Check</label>
                   <button type="button" class="btn sm" id="btnCheckUpdates" style="width:fit-content">Check for Updates Now</button>
+                  <span id="updateCheckNote" style="font-size:12px;color:var(--muted);margin-top:4px"></span>
                 </div>
               </div>
             </div>
@@ -1405,6 +1408,12 @@
       settingsModelId: "",
       cmdIndex: 0,
       cmdItems: [],
+      loadedVersion: "",
+      suppressBye: false,
+      updateRestarting: false,
+      updateRestartTarget: "",
+      updateRestartSince: 0,
+      manualUpdateCheck: false,
     };
 
     // Theme restore
@@ -1481,7 +1490,35 @@
     async function pollState() {
       try {
         const d = await api("/api/state");
+        const hadDisconnect = state.pollFailures >= 2;
         state.pollFailures = 0;
+        if (!state.loadedVersion && d.version) {
+          state.loadedVersion = d.version;
+        } else if (state.loadedVersion && d.version && d.version !== state.loadedVersion) {
+          state.suppressBye = true;
+          state.updateRestarting = false;
+          window.location.reload();
+          return;
+        }
+        const upd = d.update || {};
+        if (upd.status === "restarting") {
+          state.updateRestarting = true;
+          state.updateRestartTarget = (upd.available && upd.available.version) || state.updateRestartTarget;
+          if (!state.updateRestartSince) state.updateRestartSince = Date.now();
+        } else if (state.updateRestarting && (hadDisconnect || upd.status === "error")) {
+          state.updateRestarting = false;
+          state.updateRestartSince = 0;
+        }
+        if (state.manualUpdateCheck && upd.status && upd.status !== "checking") {
+          state.manualUpdateCheck = false;
+          if (upd.status === "available" && upd.available) {
+            toast(`Update v${upd.available.version} available`, "good");
+          } else if (upd.status === "up_to_date") {
+            toast(`AI Station is up to date (v${d.version})`, "good");
+          } else if (upd.status === "error") {
+            toast(upd.error || "Update check failed", "bad");
+          }
+        }
         const prevSetup = state.data && state.data.setup ? state.data.setup.state : "";
         const prevSrvState = state.data && state.data.server ? state.data.server.state : "";
         const prevActive = state.data ? state.data.active_model_id : "";
@@ -1502,6 +1539,35 @@
         }
       } catch (e) {
         state.pollFailures += 1;
+        if (state.updateRestarting) {
+          const elapsedSec = Math.max(0, Math.round((Date.now() - (state.updateRestartSince || Date.now())) / 1000));
+          if (elapsedSec < 120) {
+            const box = $("updateBanner");
+            box.classList.add("show");
+            const verTxt = state.updateRestartTarget ? `v${state.updateRestartTarget}` : "new version";
+            $("updateTitle").textContent = `Restarting AI Station into ${verTxt}…`;
+            $("updateVer").className = "pill accent";
+            $("updateVer").textContent = "restarting";
+            $("updateDetail").textContent = `Waiting for updated backend to come online (${elapsedSec}s)…`;
+            $("updateProgressTrack").classList.remove("hidden");
+            $("updateBar").style.width = "100%";
+            $("btnInstallUpdate").disabled = true;
+            $("btnCancelUpdate").classList.add("hidden");
+            $("btnDismissUpdate").classList.add("hidden");
+            $("errorBanner").classList.add("hidden");
+            $("statusDot").className = "dot starting";
+            $("statusState").textContent = "updating";
+            return;
+          }
+          state.updateRestarting = false;
+          state.updateRestartSince = 0;
+          const err = $("errorBanner");
+          err.classList.remove("hidden");
+          err.innerHTML = `<strong>Update restart timed out.</strong> Reopen AI Station or inspect <code>update-handoff.log</code>.`;
+          $("statusDot").className = "dot error";
+          $("statusState").textContent = "offline";
+          return;
+        }
         if (state.pollFailures >= 3) {
           const err = $("errorBanner");
           err.classList.remove("hidden");
@@ -1513,6 +1579,7 @@
     }
 
     window.addEventListener("pagehide", () => {
+      if (state.suppressBye) return;
       try { navigator.sendBeacon("/api/bye", "{}"); } catch (_) {}
     });
 
@@ -1579,25 +1646,114 @@
       const u = d.update || {};
       const rel = u.available;
       const box = $("updateBanner");
+      const checkBtn = $("btnCheckUpdates");
+      const checkNote = $("updateCheckNote");
+      if (checkBtn) {
+        checkBtn.disabled = u.status === "checking" || ["downloading", "verifying", "restarting"].includes(u.status);
+        checkBtn.textContent = u.status === "checking" ? "Checking…" : "Check for Updates Now";
+      }
+      if (checkNote) {
+        const checkedStr = u.checked_at ? new Date(u.checked_at * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : "";
+        if (u.status === "checking") {
+          checkNote.style.color = "var(--muted)";
+          checkNote.textContent = "Checking GitHub Releases…";
+        } else if (u.status === "error" && u.error) {
+          checkNote.style.color = "var(--bad)";
+          checkNote.textContent = u.error;
+        } else if (rel) {
+          checkNote.style.color = "var(--good)";
+          checkNote.textContent = `v${rel.version} available` + (checkedStr ? ` · checked ${checkedStr}` : "");
+        } else if (u.status === "up_to_date") {
+          checkNote.style.color = "var(--muted)";
+          checkNote.textContent = `Up to date (v${d.version})` + (checkedStr ? ` · checked ${checkedStr}` : "");
+        } else {
+          checkNote.style.color = "var(--muted)";
+          checkNote.textContent = checkedStr ? `Last checked ${checkedStr}` : "";
+        }
+      }
+
       if (!rel || u.dismissed) {
         box.classList.remove("show");
         return;
       }
       box.classList.add("show");
-      $("updateTitle").textContent = `AI Station v${rel.version} available`;
-      $("updateVer").textContent = u.status || "available";
-      $("updateDetail").textContent = u.error || rel.summary || "";
+      const st = u.status || "available";
+      const busy = ["downloading", "verifying", "restarting"].includes(st);
+      const prog = Array.isArray(u.progress) && u.progress.length === 2 ? u.progress : null;
+      const doneBytes = prog ? Number(prog[0] || 0) : 0;
+      const totalBytes = prog ? Number(prog[1] || 0) : 0;
+      const pct = totalBytes > 0 ? Math.min(100, Math.round((doneBytes * 100) / totalBytes)) : 0;
+
+      $("updateTitle").textContent = st === "restarting"
+        ? `Restarting into AI Station v${rel.version}…`
+        : `AI Station v${rel.version} available`;
+
+      const pill = $("updateVer");
+      if (st === "error") {
+        pill.className = "pill bad";
+        pill.textContent = "failed";
+      } else if (st === "downloading") {
+        pill.className = "pill accent";
+        pill.textContent = totalBytes > 0 ? `downloading ${pct}%` : "downloading";
+      } else if (st === "verifying") {
+        pill.className = "pill accent";
+        pill.textContent = "verifying";
+      } else if (st === "restarting") {
+        pill.className = "pill accent";
+        pill.textContent = "restarting";
+      } else {
+        pill.className = "pill good";
+        pill.textContent = `v${rel.version}`;
+      }
+
+      let detail = u.error || rel.summary || "";
+      if (st === "downloading") {
+        const doneMb = (doneBytes / 1048576).toFixed(1);
+        detail = totalBytes > 0
+          ? `${doneMb} / ${(totalBytes / 1048576).toFixed(1)} MB — downloading verified installer…`
+          : `${doneMb} MB downloaded…`;
+      } else if (st === "verifying") {
+        detail = "Verifying SHA-256 release checksum…";
+      } else if (st === "restarting") {
+        detail = `Applying v${rel.version} and restarting AI Station…`;
+      }
+      $("updateDetail").textContent = detail;
       $("updateLink").href = rel.url || "https://github.com/mfgAkilae/AIStation/releases";
+
+      const track = $("updateProgressTrack");
+      const bar = $("updateBar");
+      track.classList.toggle("hidden", !busy);
+      if (busy) {
+        bar.style.width = st === "downloading" ? `${Math.max(3, pct)}%` : "100%";
+      }
+
       const btn = $("btnInstallUpdate");
       btn.classList.toggle("hidden", !u.can_self_update);
-      btn.disabled = ["downloading", "verifying", "restarting"].includes(u.status);
+      btn.disabled = busy;
+      if (st === "downloading") btn.textContent = "Downloading…";
+      else if (st === "verifying") btn.textContent = "Verifying…";
+      else if (st === "restarting") btn.textContent = "Restarting…";
+      else if (st === "error") btn.textContent = "Retry Install";
+      else btn.textContent = "Install & Restart";
+
+      $("btnCancelUpdate").classList.toggle("hidden", !["downloading", "verifying"].includes(st));
+      $("btnDismissUpdate").classList.toggle("hidden", busy);
     }
 
     $("btnInstallUpdate").onclick = async () => {
       try {
-        await api("/api/update/install", { method: "POST" });
+        const res = await api("/api/update/install", { method: "POST" });
+        if (res && res.version) state.updateRestartTarget = res.version;
         toast("Downloading verified update…");
+        pollState();
       } catch (e) { toast("Update failed: " + e.message, "bad"); }
+    };
+    $("btnCancelUpdate").onclick = async () => {
+      try {
+        await api("/api/update/cancel", { method: "POST" });
+        toast("Cancelling update download…");
+        pollState();
+      } catch (e) { toast("Cancel failed: " + e.message, "bad"); }
     };
     $("btnDismissUpdate").onclick = async () => {
       await api("/api/update/dismiss", { method: "POST" });
@@ -2683,10 +2839,15 @@
     };
     $("btnCheckUpdates").onclick = async () => {
       try {
+        state.manualUpdateCheck = true;
         await api("/api/update/check", { method: "POST" });
         toast("Checking GitHub Releases…");
-        setTimeout(pollState, 1500);
-      } catch (e) { toast("Update check failed: " + e.message, "bad"); }
+        pollState();
+        setTimeout(pollState, 1200);
+      } catch (e) {
+        state.manualUpdateCheck = false;
+        toast("Update check failed: " + e.message, "bad");
+      }
     };
 
     function collectSettingsPayload() {

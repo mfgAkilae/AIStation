@@ -10,6 +10,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 from . import __version__
@@ -18,6 +19,7 @@ APP_NAME = "AI Station"
 EXE_NAME = "AI-Station.exe"
 UNINSTALL_KEY = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\AIStation"
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+NEW_PROCESS_GROUP = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
 IS_WINDOWS = os.name == "nt"
 
 START_FILE = "AppRun"
@@ -74,10 +76,23 @@ def install_needed() -> bool:
     return installed_version() != __version__ or not installed_exe().is_file()
 
 
+def registration_needed() -> bool:
+    """True when running from the installed exe after an in-place update whose registry version lags behind."""
+    if os.name != "nt" or not getattr(sys, "frozen", False) or is_portable():
+        return False
+    if not is_installed():
+        return False
+    return installed_version() != __version__ or not start_menu_link().is_file()
+
+
 _SHORTCUTS = r"""
 $shell = New-Object -ComObject WScript.Shell
 $links = @($env:AIS_START_LINK, (Join-Path ([Environment]::GetFolderPath('Desktop')) 'AI Station.lnk'))
 foreach ($link in $links) {
+  $dir = Split-Path -Parent $link
+  if ($dir -and -not (Test-Path -LiteralPath $dir)) {
+    New-Item -ItemType Directory -Path $dir -Force | Out-Null
+  }
   $shortcut = $shell.CreateShortcut($link)
   $shortcut.TargetPath = $env:AIS_TARGET
   $shortcut.WorkingDirectory = Split-Path $env:AIS_TARGET
@@ -93,9 +108,18 @@ exit 0
 """
 
 
+def _powershell_exe() -> str:
+    found = shutil.which("powershell.exe")
+    if found:
+        return found
+    sysroot = os.environ.get("SystemRoot") or r"C:\Windows"
+    cand = Path(sysroot) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+    return str(cand) if cand.is_file() else "powershell.exe"
+
+
 def _powershell(script: str, **env: str) -> None:
     result = subprocess.run(
-        ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
+        [_powershell_exe(), "-NoProfile", "-NonInteractive", "-Command", script],
         capture_output=True, text=True, timeout=60, creationflags=NO_WINDOW,
         env={**os.environ, **env},
     )
@@ -103,9 +127,46 @@ def _powershell(script: str, **env: str) -> None:
         raise OSError(result.stderr.strip() or f"PowerShell exit code {result.returncode}")
 
 
+def _replace_with_retry(src: Path, dst: Path, attempts: int = 40, delay: float = 0.25) -> None:
+    """Atomically replace dst with src, retrying transient Windows Defender / bootloader file locks."""
+    last_exc: OSError | None = None
+    for idx in range(max(1, attempts)):
+        try:
+            os.replace(src, dst)
+            return
+        except OSError as exc:
+            last_exc = exc
+            if idx + 1 >= attempts:
+                break
+            time.sleep(delay)
+    if last_exc is not None:
+        raise last_exc
+
+
+def register_app(target: Path | None = None) -> Path:
+    """Create/refresh Windows shortcuts and Add/Remove Programs uninstall registry entry."""
+    import winreg
+    exe = target or installed_exe()
+    _powershell(_SHORTCUTS, AIS_TARGET=str(exe), AIS_START_LINK=str(start_menu_link()))
+    with winreg.CreateKey(winreg.HKEY_CURRENT_USER, UNINSTALL_KEY) as key:
+        for name, value in (
+            ("DisplayName", APP_NAME),
+            ("DisplayVersion", __version__),
+            ("Publisher", "mfgAkilae"),
+            ("InstallLocation", str(exe.parent)),
+            ("DisplayIcon", str(exe)),
+            ("UninstallString", f'"{exe}" --uninstall'),
+        ):
+            winreg.SetValueEx(key, name, 0, winreg.REG_SZ, value)
+        winreg.SetValueEx(key, "NoModify", 0, winreg.REG_DWORD, 1)
+        winreg.SetValueEx(key, "NoRepair", 0, winreg.REG_DWORD, 1)
+        size_kb = max(1, exe.stat().st_size // 1024) if exe.is_file() else 1
+        winreg.SetValueEx(key, "EstimatedSize", 0, winreg.REG_DWORD, size_kb)
+    return exe
+
+
 def install_app() -> Path:
     """Copy the running Windows exe to the install folder and register shortcuts + uninstall entry."""
-    import winreg
     target = installed_exe()
     target.parent.mkdir(parents=True, exist_ok=True)
     if target.is_file():
@@ -116,24 +177,10 @@ def install_app() -> Path:
     tmp = target.with_suffix(".exe.tmp")
     shutil.copy2(sys.executable, tmp)
     try:
-        os.replace(tmp, target)
+        _replace_with_retry(tmp, target)
     finally:
         tmp.unlink(missing_ok=True)
-    _powershell(_SHORTCUTS, AIS_TARGET=str(target), AIS_START_LINK=str(start_menu_link()))
-    with winreg.CreateKey(winreg.HKEY_CURRENT_USER, UNINSTALL_KEY) as key:
-        for name, value in (
-            ("DisplayName", APP_NAME),
-            ("DisplayVersion", __version__),
-            ("Publisher", "mfgAkilae"),
-            ("InstallLocation", str(target.parent)),
-            ("DisplayIcon", str(target)),
-            ("UninstallString", f'"{target}" --uninstall'),
-        ):
-            winreg.SetValueEx(key, name, 0, winreg.REG_SZ, value)
-        winreg.SetValueEx(key, "NoModify", 0, winreg.REG_DWORD, 1)
-        winreg.SetValueEx(key, "NoRepair", 0, winreg.REG_DWORD, 1)
-        winreg.SetValueEx(key, "EstimatedSize", 0, winreg.REG_DWORD, max(1, target.stat().st_size // 1024))
-    return target
+    return register_app(target)
 
 
 def linux_paths() -> dict[str, Path]:
@@ -199,11 +246,28 @@ def install_linux_app(source: Path) -> Path:
     paths = linux_paths()
     app = paths["app"]
     staging = app.with_name(app.name + ".new")
+    backup = app.with_name(app.name + ".bak")
     shutil.rmtree(staging, ignore_errors=True)
+    shutil.rmtree(backup, ignore_errors=True)
     app.parent.mkdir(parents=True, exist_ok=True)
     shutil.copytree(source, staging, symlinks=True)
-    shutil.rmtree(app, ignore_errors=True)
-    staging.rename(app)
+    moved_old = False
+    try:
+        if app.exists():
+            app.rename(backup)
+            moved_old = True
+        staging.rename(app)
+    except Exception:
+        if moved_old and backup.exists() and not app.exists():
+            try:
+                backup.rename(app)
+            except OSError:
+                pass
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
+    else:
+        if moved_old:
+            shutil.rmtree(backup, ignore_errors=True)
     start = app / START_FILE
     for path in (paths["launcher"], paths["desktop"], paths["icon"]):
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -257,6 +321,6 @@ def uninstall_app() -> None:
         subprocess.Popen(
             f'cmd.exe /c "ping -n 6 127.0.0.1 >nul & rmdir /s /q "{folder}""',
             cwd=os.environ.get("SystemRoot") or None,
-            creationflags=NO_WINDOW | getattr(subprocess, "DETACHED_PROCESS", 0),
+            creationflags=NO_WINDOW | NEW_PROCESS_GROUP,
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )

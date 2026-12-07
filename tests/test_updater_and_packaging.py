@@ -1,11 +1,50 @@
-"""Tests for the verified GitHub Releases updater and icon/packaging helpers."""
+"""Tests for the verified GitHub Releases updater, handoff reliability, and installer/packaging helpers."""
 
 from __future__ import annotations
 
+import hashlib
+import io
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
 import unittest
+import urllib.error
+import urllib.request
+from pathlib import Path
+from unittest import mock
 
 import make_icon
-from ai_station import updater
+from ai_station import app, installer, updater
+from ai_station.config import Config
+from tests.isolation import isolated_env
+
+
+class _FakeResponse:
+    def __init__(self, data: bytes, *, url: str = "https://objects.githubusercontent.com/test", headers: dict | None = None):
+        self._buf = io.BytesIO(data)
+        self._url = url
+        self.headers = headers or {"Content-Length": str(len(data))}
+
+    def read(self, n: int = -1) -> bytes:
+        return self._buf.read(n)
+
+    def geturl(self) -> str:
+        return self._url
+
+    def close(self) -> None:
+        self._buf.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        self.close()
+        return False
 
 
 class UpdaterAndPackagingTests(unittest.TestCase):
@@ -24,11 +63,31 @@ class UpdaterAndPackagingTests(unittest.TestCase):
         text = f"{digest}  AI-Station-Setup-1.1.0.exe\n"
         self.assertEqual(updater.parse_sha256_file(text, "AI-Station-Setup-1.1.0.exe"), digest)
 
-    def test_pick_release_requires_binary_and_sha256_and_https(self) -> None:
+    def test_pick_release_requires_binary_sha256_https_and_skips_prereleases_on_stable(self) -> None:
         releases = [
+            {
+                "tag_name": "v1.2.0-rc.1",
+                "name": "AI Station v1.2.0-rc.1",
+                "prerelease": True,
+                "html_url": "https://github.com/mfgAkilae/AIStation/releases/tag/v1.2.0-rc.1",
+                "body": "Pre-release candidate.",
+                "assets": [
+                    {
+                        "name": "AI-Station-Setup-1.2.0-rc.1.exe",
+                        "size": 7_000_000,
+                        "browser_download_url": "https://github.com/mfgAkilae/AIStation/releases/download/v1.2.0-rc.1/AI-Station-Setup-1.2.0-rc.1.exe",
+                    },
+                    {
+                        "name": "AI-Station-Setup-1.2.0-rc.1.exe.sha256",
+                        "size": 95,
+                        "browser_download_url": "https://github.com/mfgAkilae/AIStation/releases/download/v1.2.0-rc.1/AI-Station-Setup-1.2.0-rc.1.exe.sha256",
+                    },
+                ],
+            },
             {
                 "tag_name": "v1.1.0",
                 "name": "AI Station v1.1.0",
+                "prerelease": False,
                 "html_url": "https://github.com/mfgAkilae/AIStation/releases/tag/v1.1.0",
                 "body": "Unified improvements.",
                 "assets": [
@@ -43,17 +102,22 @@ class UpdaterAndPackagingTests(unittest.TestCase):
                         "browser_download_url": "https://github.com/mfgAkilae/AIStation/releases/download/v1.1.0/AI-Station-Setup-1.1.0.exe.sha256",
                     },
                 ],
-            }
+            },
         ]
+        # Stable version ignores prerelease and selects v1.1.0
         picked = updater.pick_release(releases, current_version="1.0.0", platform_name="windows")
         self.assertIsNotNone(picked)
         self.assertEqual(picked["version"], "1.1.0")
+        # Prerelease user can receive newer prerelease v1.2.0-rc.1
+        picked_rc = updater.pick_release(releases, current_version="1.0.0-rc.1", platform_name="windows")
+        self.assertIsNotNone(picked_rc)
+        self.assertEqual(picked_rc["version"], "1.2.0-rc.1")
         # Linux asset missing -> None
         self.assertIsNone(updater.pick_release(releases, current_version="1.0.0", platform_name="linux"))
         # Untrusted host rejected
-        bad = [dict(releases[0], assets=[
-            dict(releases[0]["assets"][0], browser_download_url="https://evil.example/a.exe"),
-            releases[0]["assets"][1],
+        bad = [dict(releases[1], assets=[
+            dict(releases[1]["assets"][0], browser_download_url="https://evil.example/a.exe"),
+            releases[1]["assets"][1],
         ])]
         self.assertIsNone(updater.pick_release(bad, current_version="1.0.0", platform_name="windows"))
 
@@ -63,12 +127,337 @@ class UpdaterAndPackagingTests(unittest.TestCase):
         ico = make_icon.render_ico()
         self.assertTrue(ico.startswith(b"\x00\x00\x01\x00"))
 
-    def test_windows_handoff_script_quotes_args_keeps_backup_and_waits_for_exit(self) -> None:
+    def test_windows_handoff_script_and_clean_env(self) -> None:
         script = updater._WIN_HANDOFF_PS
         self.assertIn("Quote-WinArg", script)
         self.assertIn(".bak", script)
         self.assertIn("Get-Process -Id $oldPid", script)
+        self.assertIn("Get-Process -Id $oldPpid", script)
+        self.assertIn("Test-LocalPortOpen", script)
+        self.assertIn("AIS_INSTALLED_EXE", script)
+        self.assertIn("AIS_UPDATED_FROM", script)
+        self.assertIn("_PYI_*", script)
         self.assertNotIn("Wait-Process -Id $oldPid -Timeout 25", script)
+
+        # Verify clean_handoff_env removes all PyInstaller 6.x & stale handoff vars and _MEIPASS PATH entry
+        fake_mei = r"C:\Temp\_MEI12345" if os.name == "nt" else "/tmp/_MEI12345"
+        dirty = {
+            "PATH": os.pathsep.join([fake_mei, r"C:\Windows\System32" if os.name == "nt" else "/usr/bin"]),
+            "_PYI_APPLICATION_HOME_DIR": fake_mei,
+            "_PYI_ARCHIVE_FILE": r"C:\Apps\AI-Station.exe",
+            "_PYI_PARENT_PROCESS_LEVEL": "1",
+            "_PYI_SPLASH_IPC": "123",
+            "_MEIPASS2": fake_mei,
+            "AIS_OLD_PID": "999",
+            "AIS_UPDATED_FROM": "1.0.7",
+            "APPDIR": "/tmp/.mount_abc",
+            "KEEP_ME": "yes",
+        }
+        with mock.patch.object(sys, "_MEIPASS", fake_mei, create=True):
+            win_clean = updater.clean_handoff_env(dirty, is_windows=True)
+            lin_clean = updater.clean_handoff_env(dirty, is_windows=False)
+        for cleaned in (win_clean, lin_clean):
+            self.assertEqual(cleaned["KEEP_ME"], "yes")
+            self.assertNotIn("_PYI_APPLICATION_HOME_DIR", cleaned)
+            self.assertNotIn("_PYI_ARCHIVE_FILE", cleaned)
+            self.assertNotIn("_PYI_PARENT_PROCESS_LEVEL", cleaned)
+            self.assertNotIn("_PYI_SPLASH_IPC", cleaned)
+            self.assertNotIn("_MEIPASS2", cleaned)
+            self.assertNotIn("AIS_OLD_PID", cleaned)
+            self.assertNotIn("AIS_UPDATED_FROM", cleaned)
+            self.assertNotIn(fake_mei, cleaned["PATH"])
+        self.assertNotIn("APPDIR", lin_clean)
+
+    def test_spawn_handoff_windows_never_uses_detached_process(self) -> None:
+        with isolated_env() as root:
+            staged = root / "updates" / "AI-Station-Setup-1.0.9.exe"
+            staged.parent.mkdir(parents=True, exist_ok=True)
+            staged.write_bytes(b"MZ")
+            captured: dict = {}
+
+            def _fake_popen(cmd, **kwargs):
+                captured["cmd"] = cmd
+                captured["kwargs"] = kwargs
+                return mock.MagicMock()
+
+            with (
+                mock.patch.object(os, "name", "nt"),
+                mock.patch.object(updater.subprocess, "Popen", side_effect=_fake_popen),
+            ):
+                updater.spawn_handoff(
+                    staged,
+                    12345,
+                    ["--lan"],
+                    install_target=root / "Programs" / "AI-Station.exe",
+                    old_parent_pid=12300,
+                    station_port=8013,
+                    old_version="1.0.8",
+                    handoff_log=root / "update-handoff.log",
+                )
+
+            cmd = captured["cmd"]
+            kwargs = captured["kwargs"]
+            self.assertIn("-EncodedCommand", cmd)
+            detached = getattr(subprocess, "DETACHED_PROCESS", 0x8)
+            self.assertEqual(kwargs["creationflags"] & detached, 0)
+            self.assertEqual(kwargs["env"]["AIS_OLD_PID"], "12345")
+            self.assertEqual(kwargs["env"]["AIS_OLD_PPID"], "12300")
+            self.assertEqual(kwargs["env"]["AIS_STATION_PORT"], "8013")
+            self.assertEqual(kwargs["env"]["AIS_UPDATED_FROM"], "1.0.8")
+            self.assertTrue(kwargs["env"]["AIS_INSTALLED_EXE"].endswith("AI-Station.exe"))
+
+    @unittest.skipUnless(os.name == "nt", "Live Windows PowerShell handoff test runs on Windows only")
+    def test_windows_handoff_real_powershell_executes_replaces_and_launches(self) -> None:
+        """End-to-end Windows test: verifies PowerShell 5.1 actually runs, waits for exit, replaces target .exe, strips _PYI_*, and launches."""
+        with isolated_env() as root:
+            # Spawn a short-lived dummy "old" process that exits after 0.25s
+            old_proc = subprocess.Popen(
+                [sys.executable, "-c", "import time; time.sleep(0.25)"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=updater.NO_WINDOW,
+            )
+            marker = root / "launched.json"
+            helper_py = root / "record_launch.py"
+            helper_py.write_text(
+                "import json, os, sys\n"
+                "from pathlib import Path\n"
+                f"Path(r'{marker}').write_text(json.dumps({{\n"
+                "  'argv': sys.argv[1:],\n"
+                "  'updated_from': os.environ.get('AIS_UPDATED_FROM', ''),\n"
+                "  'has_pyi': any(k.upper().startswith('_PYI_') for k in os.environ),\n"
+                "  'has_old_pid': 'AIS_OLD_PID' in os.environ,\n"
+                "}), encoding='utf-8')\n",
+                encoding="utf-8",
+            )
+            # Use a real copied .exe (pythonw.exe if available, else python.exe) to test real CreateProcess + spaced install dir
+            py_src = Path(sys.executable).with_name("pythonw.exe")
+            if not py_src.is_file():
+                py_src = Path(sys.executable)
+            staged = root / "updates" / "AI-Station-Setup-1.0.9.exe"
+            staged.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(py_src, staged)
+            installed_target = root / "Programs" / "AI Station" / "AI-Station.exe"
+            installed_target.parent.mkdir(parents=True, exist_ok=True)
+            installed_target.write_bytes(b"OLD_VERSION_EXE")
+            handoff_log = root / "update-handoff.log"
+
+            # Inject dirty _PYI_* vars to verify handoff strips them end-to-end, plus PYTHONHOME/PATH so copied exe finds python DLL
+            py_dir = str(Path(sys.executable).parent)
+            with mock.patch.dict(os.environ, {
+                "PATH": py_dir + os.pathsep + os.environ.get("PATH", ""),
+                "PYTHONHOME": sys.base_prefix,
+                "_PYI_APPLICATION_HOME_DIR": r"C:\NonExistent\_MEI999",
+                "_PYI_ARCHIVE_FILE": str(installed_target),
+                "_PYI_PARENT_PROCESS_LEVEL": "1",
+            }):
+                handoff_proc = updater.spawn_handoff(
+                    staged,
+                    old_proc.pid,
+                    [str(helper_py), "--flag", "value with spaces"],
+                    install_target=installed_target,
+                    old_version="1.0.8",
+                    handoff_log=handoff_log,
+                )
+
+            old_proc.wait(timeout=10)
+            handoff_proc.wait(timeout=20)
+            deadline = time.monotonic() + 10.0
+            while time.monotonic() < deadline and not marker.is_file():
+                time.sleep(0.1)
+
+            self.assertTrue(
+                marker.is_file(),
+                f"Handoff did not launch target. Log:\n{handoff_log.read_text(encoding='utf-8', errors='replace') if handoff_log.is_file() else '(no log)'}",
+            )
+            result = json.loads(marker.read_text(encoding="utf-8"))
+            self.assertEqual(result["updated_from"], "1.0.8")
+            self.assertFalse(result["has_pyi"])
+            self.assertFalse(result["has_old_pid"])
+            self.assertEqual(result["argv"], ["--flag", "value with spaces"])
+            bak = installed_target.parent / "AI-Station.exe.bak"
+            self.assertTrue(bak.is_file())
+            self.assertEqual(bak.read_bytes(), b"OLD_VERSION_EXE")
+            self.assertIn("Launched PID=", handoff_log.read_text(encoding="utf-8"))
+
+    def test_update_checker_etag_304_retry_download_and_cancel(self) -> None:
+        with isolated_env():
+            payload_bytes = b"fake-installer-binary-payload-v1.0.9"
+            payload_sha = hashlib.sha256(payload_bytes).hexdigest()
+            rel_json = json.dumps([
+                {
+                    "tag_name": "v1.0.9",
+                    "name": "AI Station v1.0.9",
+                    "html_url": "https://github.com/mfgAkilae/AIStation/releases/tag/v1.0.9",
+                    "body": "Reliable auto-update.",
+                    "assets": [
+                        {
+                            "name": updater.expected_asset_name("1.0.9"),
+                            "size": len(payload_bytes),
+                            "browser_download_url": "https://github.com/mfgAkilae/AIStation/releases/download/v1.0.9/" + updater.expected_asset_name("1.0.9"),
+                        },
+                        {
+                            "name": updater.expected_asset_name("1.0.9") + ".sha256",
+                            "size": 95,
+                            "browser_download_url": "https://github.com/mfgAkilae/AIStation/releases/download/v1.0.9/" + updater.expected_asset_name("1.0.9") + ".sha256",
+                        },
+                    ],
+                }
+            ]).encode("utf-8")
+
+            checker = updater.UpdateChecker(enabled=True, current_version="1.0.8", allow_self_update=True)
+
+            # 1. First check returns 200 + ETag
+            with mock.patch.object(updater, "_http_open", return_value=_FakeResponse(rel_json, headers={"ETag": '"etag-1"'})):
+                snap1 = checker.check_sync(manual=False)
+            self.assertEqual(snap1["status"], "available")
+            self.assertEqual(snap1["latest"], "1.0.9")
+
+            # 2. Second non-manual check sends If-None-Match and preserves release on 304
+            def _open_304(url, headers=None, timeout=30):
+                self.assertEqual((headers or {}).get("If-None-Match"), '"etag-1"')
+                raise urllib.error.HTTPError(url, 304, "Not Modified", {}, None)
+
+            with mock.patch.object(updater, "_http_open", side_effect=_open_304):
+                snap2 = checker.check_sync(manual=False)
+            self.assertEqual(snap2["status"], "available")
+            self.assertEqual(snap2["latest"], "1.0.9")
+
+            # 3. Download retries once on transient URLError, verifies SHA-256, and invokes on_ready
+            dl_calls = {"bin": 0}
+            ready_paths: list[Path] = []
+            ready_ev = threading.Event()
+
+            def _open_install(url, headers=None, timeout=30):
+                if url.endswith(".sha256"):
+                    return _FakeResponse(f"{payload_sha}  {updater.expected_asset_name('1.0.9')}\n".encode("ascii"))
+                dl_calls["bin"] += 1
+                if dl_calls["bin"] == 1:
+                    raise urllib.error.URLError("transient reset")
+                return _FakeResponse(payload_bytes)
+
+            def _on_ready(p: Path) -> None:
+                ready_paths.append(p)
+                ready_ev.set()
+
+            with (
+                mock.patch.object(updater, "_http_open", side_effect=_open_install),
+                mock.patch.object(updater.time, "sleep", return_value=None),
+            ):
+                res = checker.start_install(_on_ready)
+                self.assertTrue(res["ok"])
+                self.assertTrue(ready_ev.wait(timeout=5.0))
+
+            self.assertEqual(dl_calls["bin"], 2)
+            self.assertEqual(len(ready_paths), 1)
+            self.assertTrue(ready_paths[0].is_file())
+            self.assertEqual(ready_paths[0].read_bytes(), payload_bytes)
+            self.assertEqual(checker.snapshot()["status"], "restarting")
+
+    def test_installer_replace_retry_and_linux_atomic_rollback(self) -> None:
+        with isolated_env() as root:
+            # 1. _replace_with_retry survives transient PermissionError
+            src = root / "new.tmp"
+            dst = root / "AI-Station.exe"
+            src.write_bytes(b"new-bin")
+            dst.write_bytes(b"old-bin")
+            real_replace = os.replace
+            attempts = {"n": 0}
+
+            def _flaky_replace(a, b):
+                attempts["n"] += 1
+                if attempts["n"] < 3:
+                    raise PermissionError("locked by Defender")
+                return real_replace(a, b)
+
+            with (
+                mock.patch.object(installer.os, "replace", side_effect=_flaky_replace),
+                mock.patch.object(installer.time, "sleep", return_value=None),
+            ):
+                installer._replace_with_retry(src, dst, attempts=5, delay=0.01)
+            self.assertEqual(attempts["n"], 3)
+            self.assertEqual(dst.read_bytes(), b"new-bin")
+
+            # 2. Linux install_linux_app restores backup if staging.rename fails
+            fake_home = root / "home"
+            source = root / "appimage_src"
+            (source / "python").mkdir(parents=True)
+            (source / "AppRun").write_text("#!/bin/sh\n", encoding="utf-8")
+            (source / "ai-station.png").write_bytes(make_icon.render(32))
+            old_app = fake_home / ".local" / "share" / "ai-station" / "app"
+            old_app.mkdir(parents=True)
+            (old_app / "MARKER").write_text("previous-install", encoding="utf-8")
+
+            real_rename = Path.rename
+
+            def _fail_second_rename(self_path: Path, target: Path):
+                if self_path.name == "app.new":
+                    raise OSError("simulated rename failure")
+                return real_rename(self_path, target)
+
+            with (
+                mock.patch.dict(os.environ, {"XDG_DATA_HOME": str(fake_home / ".local" / "share")}),
+                mock.patch.object(Path, "home", return_value=fake_home),
+                mock.patch.object(Path, "rename", _fail_second_rename),
+            ):
+                with self.assertRaises(OSError):
+                    installer.install_linux_app(source)
+            self.assertTrue((old_app / "MARKER").is_file())
+            self.assertEqual((old_app / "MARKER").read_text(encoding="utf-8"), "previous-install")
+
+    def test_update_http_endpoints_and_settings_sync(self) -> None:
+        with isolated_env():
+            cfg = Config(mock=True, station_port=0, api_port=8003, open_window=False, scan_dirs=[])
+            station = app.Station(cfg)
+            httpd = app.make_http_server(station)
+            port = httpd.server_address[1]
+            threading.Thread(target=httpd.serve_forever, daemon=True).start()
+            base = f"http://127.0.0.1:{port}"
+            try:
+                # Dashboard includes progress bar, cancel button, and reload-without-bye guard
+                with urllib.request.urlopen(f"{base}/", timeout=5) as r:
+                    html = r.read().decode("utf-8")
+                self.assertIn("updateProgressTrack", html)
+                self.assertIn("btnCancelUpdate", html)
+                self.assertIn("updateCheckNote", html)
+                self.assertIn("suppressBye", html)
+
+                # /api/update/cancel sets cancelled flag cleanly
+                station.updates.status = "downloading"
+                req = urllib.request.Request(f"{base}/api/update/cancel", data=b"{}", headers={"Content-Type": "application/json"}, method="POST")
+                with urllib.request.urlopen(req, timeout=5) as r:
+                    self.assertEqual(r.status, 200)
+                self.assertTrue(station.updates._cancelled)
+
+                # Toggling check_updates in /api/settings syncs station.updates.enabled (non-mock)
+                station.config.mock = False
+                with mock.patch.object(station.updates, "check_async") as chk:
+                    req2 = urllib.request.Request(
+                        f"{base}/api/settings",
+                        data=json.dumps({"check_updates": False}).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(req2, timeout=5) as r:
+                        self.assertEqual(r.status, 200)
+                    self.assertFalse(station.updates.enabled)
+                    chk.assert_not_called()
+
+                    req3 = urllib.request.Request(
+                        f"{base}/api/settings",
+                        data=json.dumps({"check_updates": True}).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(req3, timeout=5) as r:
+                        self.assertEqual(r.status, 200)
+                    self.assertTrue(station.updates.enabled)
+                    chk.assert_called_once()
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+                station.shutdown()
 
 
 if __name__ == "__main__":
