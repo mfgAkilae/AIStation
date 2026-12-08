@@ -282,11 +282,16 @@ def build_command(
     python = root / "python/python.exe" if os.name == "nt" else Path(sys.executable)
     slots = max(1, min(4, int(config.slots)))
     kv_mode = effective_kv(config, slots)
+    max_ctx = (
+        max(8192, min(1_048_576, int(config.context_size)))
+        if int(getattr(config, "context_size", 0) or 0) > 0
+        else 1_048_576
+    )
     args = [
         str(python), "-I", "-B", "-u", str(bootstrap), str(root), config.basalt_memory,
         "--engine-bin", str(binary(root)), "--model", str((model_folder / PACK).resolve()),
         "--alias", model_id, "--host", config.bind_host, "--port", str(config.api_port),
-        "--gpu", "0", "--max-running", str(slots), "--max-context", "1048576",
+        "--gpu", "0", "--max-running", str(slots), "--max-context", str(max_ctx),
         "--spec", "0" if not config.spec_enabled else "8", "--kv", kv_mode,
         "--vision", "dynamic" if config.vision else "off", "--vram-reserve-mib", "1024",
     ]

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import ipaddress
 import json
 import logging
@@ -133,6 +134,20 @@ GEMMA_TUNING_PROFILES: dict[str, dict] = {
     },
 }
 VALID_TUNING_PROFILES: tuple[str, ...] = tuple(GEMMA_TUNING_PROFILES.keys())
+
+PER_MODEL_KEYS: frozenset[str] = frozenset({
+    "backend", "autotune_mode", "context_size", "kv_cache", "slots",
+    "main_first", "subagent_context", "vision", "fit_context", "spec_enabled",
+    "ram_cache_gib", "ctx_checkpoints", "checkpoint_min_step", "second_gpu",
+    "qwen4_profile", "basalt_memory", "basalt_loop", "basalt_kv", "basalt_conversation_cache_gib",
+    "strata_kv", "strata_ple", "strata_loop", "strata_vram_reserve_mib",
+    "q27_spec", "q27_kv",
+    "tuning_profile", "reasoning_mode", "reasoning_budget", "chat_template_mode",
+    "temp", "top_p", "top_k", "min_p", "repeat_penalty", "presence_penalty", "dry_multiplier",
+    "gemma_spec_mode", "drafter_override",
+    "reasoning_effort", "draft_tokens", "draft_sampling",
+    "extra_args", "extra_env",
+})
 
 _BLACKWELL_RE = re.compile(r"rtx\s*50\d\d|rtx\s*pro\s*[456]000\s*blackwell|blackwell|\bb[12]00\b|\bgb200\b", re.I)
 
@@ -406,6 +421,7 @@ class Config:
     custom_models: list[str] = field(default_factory=list)
     extra_args: str = ""
     extra_env: str = ""
+    model_settings: dict[str, dict] = field(default_factory=dict)
     mock: bool = False
     config_path: str = ""
     extra: dict = field(default_factory=dict)
@@ -473,6 +489,89 @@ class Config:
 
     def scan_library(self) -> LocalLibrary:
         return scan_local_library(self.all_scan_dirs(), extra_files=self.custom_models)
+
+    def for_model(self, model_id: str | None = None) -> Config:
+        """Return an isolated Config resolved for `model_id` (never leaks another model's tuning)."""
+        mid = str(model_id or self.model or "").strip()
+        defaults = per_model_defaults()
+        out = copy.copy(self)
+        out.agents = list(self.agents)
+        out.scan_dirs = list(self.scan_dirs)
+        out.custom_models = list(self.custom_models)
+        out.model_settings = {k: dict(v) for k, v in self.model_settings.items() if isinstance(v, dict)}
+        out.extra = dict(self.extra)
+
+        overrides = self.model_settings.get(mid) if mid else None
+        if isinstance(overrides, dict):
+            for k, dv in defaults.items():
+                setattr(out, k, dv)
+            for k, val in overrides.items():
+                if k in PER_MODEL_KEYS:
+                    setattr(out, k, val)
+            out.model = mid
+            return out
+
+        if mid and self.model and mid != self.model:
+            for k, dv in defaults.items():
+                setattr(out, k, dv)
+            out.model = mid
+            return out
+
+        if mid:
+            out.model = mid
+        return out
+
+    def effective_model_values(self, model_id: str | None = None) -> dict:
+        resolved = self.for_model(model_id)
+        return {k: getattr(resolved, k) for k in PER_MODEL_KEYS}
+
+    def sync_active_model(self, model_id: str | None = None) -> None:
+        """Mirror `model_id`'s resolved per-model settings onto top-level attributes."""
+        mid = str(model_id or self.model or "").strip()
+        resolved = self.for_model(mid)
+        if mid:
+            self.model = mid
+        for k in PER_MODEL_KEYS:
+            setattr(self, k, getattr(resolved, k))
+
+    def set_model_overrides(self, model_id: str, patch: dict) -> list[str]:
+        """Merge `patch` (per-model keys only) into `model_settings[model_id]` and return changed keys."""
+        mid = str(model_id or "").strip()
+        if not mid:
+            return []
+        defaults = per_model_defaults()
+        before = self.for_model(mid)
+        candidate = copy.deepcopy(before)
+        filtered = {k: v for k, v in patch.items() if k in PER_MODEL_KEYS}
+        for k, v in filtered.items():
+            setattr(candidate, k, v)
+        candidate.validate()
+
+        changed = [k for k in filtered if getattr(before, k) != getattr(candidate, k)]
+        entry = {
+            k: getattr(candidate, k)
+            for k in PER_MODEL_KEYS
+            if getattr(candidate, k) != defaults[k]
+        }
+        if entry:
+            self.model_settings[mid] = entry
+        else:
+            self.model_settings.pop(mid, None)
+        return changed
+
+    def reset_model_settings(self, model_id: str) -> list[str]:
+        """Clear saved per-model overrides for `model_id` back to clean defaults."""
+        mid = str(model_id or "").strip()
+        if not mid:
+            return []
+        defaults = per_model_defaults()
+        before = self.for_model(mid)
+        self.model_settings.pop(mid, None)
+        changed = [k for k in PER_MODEL_KEYS if getattr(before, k) != defaults[k]]
+        if mid == self.model:
+            for k, dv in defaults.items():
+                setattr(self, k, dv)
+        return changed
 
     def resolve_gemma_tuning(self, default_profile: str = "gemma4-balanced", local_meta: dict | None = None) -> dict:
         prof_id = self.tuning_profile
@@ -679,6 +778,27 @@ _FILE_KEYS: dict[str, type | tuple[type, ...]] = {
     "extra_env": str,
 }
 
+_PER_MODEL_DEFAULTS_CACHE: dict | None = None
+
+
+def per_model_defaults() -> dict:
+    """Return clean default values for all per-model tuning keys."""
+    global _PER_MODEL_DEFAULTS_CACHE
+    if _PER_MODEL_DEFAULTS_CACHE is None:
+        base = Config(scan_dirs=[])
+        _PER_MODEL_DEFAULTS_CACHE = {k: getattr(base, k) for k in PER_MODEL_KEYS}
+    return dict(_PER_MODEL_DEFAULTS_CACHE)
+
+
+def _coerce_loaded_field(path: Path, key: str, value) -> object:
+    kind = _FILE_KEYS[key]
+    is_float_field = isinstance(kind, tuple)
+    if isinstance(value, bool) and (kind is int or is_float_field):
+        raise ValueError(f"{path}: '{key}' has the wrong type")
+    if not isinstance(value, kind):
+        raise ValueError(f"{path}: '{key}' has the wrong type")
+    return float(value) if is_float_field else value
+
 
 def settings_path() -> Path:
     return config_dir() / CONFIG_NAME
@@ -755,24 +875,64 @@ def load_config(explicit_path: str | None = None, overrides: dict | None = None)
             config.config_path = str(path)
     elif explicit_path:
         raise FileNotFoundError(explicit_path)
-    for key, kind in _FILE_KEYS.items():
+    for key in _FILE_KEYS:
         if key not in file_values:
             continue
-        value = file_values[key]
-        is_float_field = isinstance(kind, tuple)
-        if isinstance(value, bool) and (kind is int or is_float_field):
-            raise ValueError(f"{path}: '{key}' has the wrong type")
-        if not isinstance(value, kind):
-            raise ValueError(f"{path}: '{key}' has the wrong type")
-        setattr(config, key, float(value) if is_float_field else value)
+        setattr(config, key, _coerce_loaded_field(path, key, file_values[key]))
+    if "model_settings" in file_values:
+        raw_ms = file_values["model_settings"]
+        if not isinstance(raw_ms, dict):
+            raise ValueError(f"{path}: 'model_settings' must be a JSON object")
+        defaults = per_model_defaults()
+        loaded_ms: dict[str, dict] = {}
+        for mid_raw, entry_raw in raw_ms.items():
+            mid = str(mid_raw or "").strip()
+            if not mid or not isinstance(entry_raw, dict):
+                continue
+            cleaned: dict = {}
+            for k, v in entry_raw.items():
+                if k in PER_MODEL_KEYS and k in _FILE_KEYS:
+                    coerced = _coerce_loaded_field(path, k, v)
+                    if coerced != defaults[k]:
+                        cleaned[k] = coerced
+            if cleaned:
+                loaded_ms[mid] = cleaned
+        config.model_settings = loaded_ms
+    elif file_values.get("model"):
+        # Seamless one-time migration from pre-v1.1.5 global tuning keys:
+        # scope legacy top-level overrides strictly to the previously configured active model
+        # so other models start clean instead of inheriting stale global values.
+        defaults = per_model_defaults()
+        migrated = {
+            k: getattr(config, k)
+            for k in PER_MODEL_KEYS
+            if k in file_values and getattr(config, k) != defaults[k]
+        }
+        if migrated:
+            config.model_settings[str(file_values["model"]).strip()] = migrated
     if "api_host" not in file_values and file_values.get("lan"):
         config.api_host = ANY_HOST
     if file_values.get("model"):
         config.model_explicit = True
-    for key, value in (overrides or {}).items():
-        if value is not None:
+        if config.model in config.model_settings:
+            config.sync_active_model(config.model)
+    ovr = overrides or {}
+    if ovr.get("model"):
+        new_mid = str(ovr["model"]).strip()
+        config.model_explicit = True
+        if new_mid != config.model:
+            config.sync_active_model(new_mid)
+        else:
+            config.model = new_mid
+    for key, value in ovr.items():
+        if value is not None and key != "model":
             setattr(config, key, value)
-            if key == "model" and value:
-                config.model_explicit = True
+    if ovr and config.model:
+        cli_pm = {k: v for k, v in ovr.items() if v is not None and k in PER_MODEL_KEYS}
+        if cli_pm:
+            config.set_model_overrides(config.model, cli_pm)
+            config.sync_active_model(config.model)
     config.validate()
+    for mid in list(config.model_settings):
+        config.for_model(mid).validate()
     return config

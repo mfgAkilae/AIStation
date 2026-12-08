@@ -222,12 +222,12 @@ def recommend_for_hardware(
     if mem_total >= 28_000 and blackwell:
         if host_ram_gib <= 0 or host_ram_gib >= 32.0:
             model_id = "qwen4-basalt"
-            recommended_preset = "qwen4_balanced"
+            recommended_preset = "qwen4_fast"
             placement = "RAM-cached" if (host_ram_gib <= 0 or host_ram_gib >= 48.0) else "SSD-streamed"
             headline = f"Ideal for {gpu_name} ({vram_text}, {ram_text})"
             reason = (
                 f"32 GB Blackwell GPU + {ram_text}: Qwen4 35B A3B on native Basalt NVFP4 ({placement}) "
-                "delivers full 1M context, 4 slots, and optional Looped-Qwen4 depth. "
+                "delivers peak single-stream NVFP4 speed, full 1M elastic context, and optional multi-slot or Looped-Qwen4 depth. "
                 "Qwen3.8 27B (500+ tok/s) and Inkling 2 Mini NVFP4 are 1 click away; Gemma 4 31B is available for chat & prose."
             )
         else:

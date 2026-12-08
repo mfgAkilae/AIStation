@@ -920,6 +920,7 @@ def sync_agents(
     if not config.register_clients or not config.agents:
         return []
 
+    config = config.for_model(catalog.resolve_model_id(model_id))
     chosen = set(config.agents)
     spec = catalog.get_model(model_id, library) or {}
     family = str(spec.get("family") or "gemma4")

@@ -218,6 +218,7 @@ def resolve_model_assets(
     spec = catalog.get_model(mid, library)
     if spec is None:
         return {"ok": False, "error": f"Unknown model: {model_id}", "files": [], "missing": [], "reused_from": []}
+    config = config.for_model(mid)
 
     engine = spec["engine"]
     own_work = config.resolved_work_dir()
@@ -778,6 +779,7 @@ def provision_model(
     spec = catalog.get_model(mid, library)
     if spec is None:
         raise ValueError(f"Unknown model: {model_id}")
+    config = config.for_model(mid)
 
     def cancelled() -> bool:
         return bool(cancel_event and cancel_event.is_set())
@@ -1041,7 +1043,7 @@ def build_catalog(
 
     # Cache engine availability per engine type so we don't probe repeatedly
     own_work = config.resolved_work_dir()
-    need_pinned = basalt_engine.needs_pinned_build(config)
+    need_pinned = basalt_engine.needs_pinned_build(config.for_model("qwen4-basalt"))
     strata_pkg = strata_engine.select_engine_package(card)
     strata_ready = (
         strata_pkg is not None
@@ -1070,11 +1072,14 @@ def build_catalog(
             continue
         engine = spec["engine"]
         family = spec["family"]
-        fit_gpu = vram.model_fits_card(mid, card, host_ram_gib=host_ram_gib, use_free=False, library=library)
-        fit_now = vram.model_fits_card(mid, card, host_ram_gib=host_ram_gib, use_free=True, library=library)
+        fit_gpu = vram.model_fits_card(mid, card, host_ram_gib=host_ram_gib, use_free=False, library=library, config=config)
+        fit_now = vram.model_fits_card(mid, card, host_ram_gib=host_ram_gib, use_free=True, library=library, config=config)
         assets = resolve_model_assets(config, mid, library, card=card, host_ram_gib=host_ram_gib)
-        eng_key = engine if engine in engine_ready_map else "llama_b12910"
-        eng_ready = engine_ready_map[eng_key]
+        if engine == "llama_qwen4":
+            eng_ready = bool(assets.get("engine_ready"))
+        else:
+            eng_key = engine if engine in engine_ready_map else "llama_b12910"
+            eng_ready = engine_ready_map[eng_key]
 
         missing_bytes = sum(int(f.get("bytes") or 0) for f in assets.get("missing") or [])
         reused_bytes = sum(int(f.get("bytes") or 0) for f in assets.get("files") or [] if f.get("present") and f.get("reused_from"))

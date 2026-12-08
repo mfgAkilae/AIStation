@@ -194,8 +194,9 @@ class MockSupervisor:
         mid = catalog.resolve_model_id(model_id)
         spec = catalog.get_model(mid, library) or catalog.get_model("qwen4-basalt")
         assert spec is not None
+        model_cfg = self.config.for_model(mid)
         plan = vram.plan_fit(
-            self.config, mid, card, host_ram_gib=host_ram_gib, avail_ram_gib=avail_ram_gib, library=library,
+            model_cfg, mid, card, host_ram_gib=host_ram_gib, avail_ram_gib=avail_ram_gib, library=library,
         )
         with self._lock:
             self.model_id = mid

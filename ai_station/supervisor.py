@@ -151,6 +151,7 @@ def build_launch_spec(
     spec = catalog.get_model(mid, library)
     if spec is None:
         return {"ok": False, "error": f"Unknown model: {model_id}"}
+    config = config.for_model(mid)
 
     plan = vram.plan_fit(
         config, mid, card,
@@ -897,10 +898,11 @@ class Supervisor:
 
         rows = all_gpus or ([card] if card else [])
         free_snap = {hardware.gpu_key(r): float(r["mem_free"]) for r in rows if r.get("mem_free") is not None}
-        sec = hardware.second_card(rows, card) if self.config.second_gpu else None
+        model_cfg = self.config.for_model(catalog.resolve_model_id(model_id))
+        sec = hardware.second_card(rows, card) if model_cfg.second_gpu else None
 
         launch = build_launch_spec(
-            self.config, model_id, backend, card,
+            model_cfg, model_id, backend, card,
             second_card=sec, host_ram_gib=host_ram_gib, avail_ram_gib=avail_ram_gib, library=library,
         )
         if not launch.get("ok"):

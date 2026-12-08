@@ -55,8 +55,9 @@ def compute_autotune(
     spec = catalog.get_model(mid, library)
     if spec is None:
         return {"ok": False, "error": f"Unknown model: {model_id}"}
+    base_cfg = config.for_model(mid)
 
-    eff_mode = str(mode or config.autotune_mode or "balanced").strip().lower()
+    eff_mode = str(mode or base_cfg.autotune_mode or "balanced").strip().lower()
     if eff_mode not in AUTOTUNE_MODES:
         raise ValueError(f"autotune_mode must be one of {AUTOTUNE_MODES}")
 
@@ -116,10 +117,10 @@ def compute_autotune(
             if s_variant in ("rdna2", "rx6000"):
                 reasons.append("AMD RDNA 2 detected: enables STRATA_HIP_PROMPT_F16=1 for ~6× faster FP16 prompt prefill.")
         else:
-            patch["slots"] = 2 if (eff_mode == "balanced" and total_gib >= 23.0) else 1
-            patch["main_first"] = patch["slots"] > 1
-            if total_gib < 18.0:
-                patch["vision"] = False
+            patch["vision"] = False
+            patch["slots"] = 1
+            patch["main_first"] = False
+            reasons.append("CUDA Strata: 1 slot + Vision off maximizes GPU expert residency and single-stream decode tok/s.")
 
         # Desktop-VRAM-aware WDDM/OS reserve
         if eff_mode == "max_speed":
@@ -149,29 +150,26 @@ def compute_autotune(
             reasons.append(f"Host RAM {host_ram_gib:.0f} GiB: auto PLE selects {ple_pick} (or reuses existing on-disk PLE).")
 
     elif engine == "basalt":
-        patch["context_size"] = 1_048_576
+        patch["context_size"] = 0
         patch["spec_enabled"] = True
+        patch["vision"] = False
         patch["basalt_memory"] = "auto"
         patch["basalt_conversation_cache_gib"] = -1
         patch["basalt_loop"] = "off"
+        patch["slots"] = 1
+        patch["main_first"] = False
         if eff_mode == "max_speed":
-            patch["slots"] = 1
             patch["basalt_kv"] = "nvfp4"
-            patch["main_first"] = False
-            reasons.append("Max Speed on Blackwell Basalt: 1 slot + NVFP4 KV + T=1 for maximum single-stream tok/s.")
+            reasons.append("Max Speed on Blackwell Basalt: 1 slot + NVFP4 solo KV + T=1 for peak single-stream tok/s (1M elastic context).")
         elif eff_mode == "max_context":
-            patch["slots"] = 1
+            patch["context_size"] = 1_048_576
             patch["basalt_kv"] = "nvfp4"
-            patch["main_first"] = False
-            reasons.append("Max Context on Basalt: full 1M context with NVFP4 KV and auto RAM conversation cache.")
+            reasons.append("Max Context on Basalt: full 1M elastic context with NVFP4 KV and auto RAM conversation cache.")
         else:
-            slots = 4 if (host_ram_gib <= 0 or host_ram_gib >= 48.0) else (2 if host_ram_gib >= 32.0 else 1)
-            patch["slots"] = slots
             patch["basalt_kv"] = "auto"
-            patch["main_first"] = slots > 1
             reasons.append(
-                f"Balanced on Blackwell Basalt: 1M context, {slots} slot(s) with auto INT8 batched / NVFP4 solo KV "
-                f"and auto conversation cache ({host_ram_gib:.0f} GiB RAM)."
+                f"Balanced on Blackwell Basalt: 1M elastic context, 1 slot + NVFP4 solo KV (peak decode speed; "
+                f"raise Slots to 2–4 for batched INT8 multi-agent serving) and auto conversation cache ({host_ram_gib:.0f} GiB RAM)."
             )
 
     elif engine == "llama_qwen4":
@@ -180,43 +178,32 @@ def compute_autotune(
             patch["backend"] = "auto"
             patch["kv_cache"] = "auto"
             patch["context_size"] = 0
-            if total_gib < 18.0:
-                patch["vision"] = False
+            patch["slots"] = 1
+            patch["main_first"] = False
+            patch["vision"] = False
             rt_be = qwen4_engine.effective_runtime_backend(mid, "auto", card)
             be_lbl = "CUDA 13.5" if rt_be == "cuda" else "Vulkan"
             if eff_mode == "max_speed":
                 patch["qwen4_profile"] = "throughput"
-                patch["slots"] = 1
-                patch["main_first"] = False
                 reasons.append(
-                    f"Max Speed on ISTA GSQ-RCO ({be_lbl}): 1 slot, compact auto context & embedded Dec 7 MTP for peak decode tok/s."
+                    f"Max Speed on ISTA GSQ-RCO ({be_lbl}): 1 slot, 128K auto context & embedded Dec 7 MTP for peak decode tok/s."
                 )
             elif eff_mode == "max_context":
                 patch["qwen4_profile"] = "coding"
-                patch["slots"] = 1
-                patch["main_first"] = False
                 reasons.append(
-                    f"Max Context on ISTA GSQ-RCO ({be_lbl}): targets up to 1M context with dynamic --n-cpu-moe & SSD-mmap Q8_0 n-gram table (0 GiB VRAM)."
+                    f"Max Context on ISTA GSQ-RCO ({be_lbl}): stretches to 1M context with safe Q4_0 KV (zero WDDM spill on 32 GB) & SSD-mmap Q8_0 PLE."
                 )
             else:
+                patch["qwen4_profile"] = "coding"
                 if total_gib >= 28.0:
-                    patch["qwen4_profile"] = "coding-agents"
-                    patch["slots"] = 4
-                    patch["main_first"] = True
                     reasons.append(
-                        f"Balanced on {total_gib:.0f} GiB GPU ({be_lbl}): ISTA GSQ-RCO fits 40/40 layers 100% in VRAM at 1M context with 4 slots & embedded MTP."
+                        f"Balanced on {total_gib:.0f} GiB GPU ({be_lbl}): 256K Q8_0 KV, 1 slot, 40/40 layers 100% in VRAM & embedded MTP (8+ GiB WDDM headroom for full 5090 speed)."
                     )
                 elif total_gib >= 22.0:
-                    patch["qwen4_profile"] = "coding-agents"
-                    patch["slots"] = 2
-                    patch["main_first"] = True
                     reasons.append(
-                        f"Balanced on 24 GiB GPU ({be_lbl}): ISTA GSQ-RCO keeps ~95–100% experts in VRAM with 2 slots & SSD-mmap Q8_0 n-gram table."
+                        f"Balanced on 24 GiB GPU ({be_lbl}): 256K context, 1 slot, ~95–100% experts in VRAM & SSD-mmap Q8_0 PLE."
                     )
                 else:
-                    patch["qwen4_profile"] = "coding"
-                    patch["slots"] = 1
-                    patch["main_first"] = False
                     reasons.append(
                         f"Balanced on {total_gib:.0f} GiB GPU ({be_lbl}): 256K context, 1 slot, dynamic --n-cpu-moe & Q8_0 n-gram table via SSD mmap (0 GiB VRAM)."
                     )
@@ -225,7 +212,8 @@ def compute_autotune(
             patch["slots"] = 1
             patch["context_size"] = 131_072
             patch["main_first"] = False
-            reasons.append("Max Speed: Qwen4 llama.cpp throughput profile (131K, 1 slot, fastest prompt & decode).")
+            patch["vision"] = False
+            reasons.append("Max Speed: Qwen4 llama.cpp throughput profile (131K, 1 slot, 0 CPU layers + MTP on 32 GB).")
         elif eff_mode == "max_context":
             patch["qwen4_profile"] = "coding-ram" if host_ram_gib >= 64.0 else "coding"
             patch["slots"] = 1
@@ -233,25 +221,32 @@ def compute_autotune(
             patch["main_first"] = False
             reasons.append(f"Max Context: 1M context with '{patch['qwen4_profile']}' profile and dynamic --n-cpu-moe.")
         else:
-            patch["qwen4_profile"] = "coding-ram" if host_ram_gib >= 64.0 else "coding"
-            patch["slots"] = 2 if total_gib >= 28.0 else 1
-            patch["context_size"] = 0
-            patch["main_first"] = patch["slots"] > 1
-            reasons.append(f"Balanced: '{patch['qwen4_profile']}' profile tailored to {total_gib:.0f} GiB VRAM + {host_ram_gib:.0f} GiB RAM.")
+            if total_gib >= 27.5 and mid in ("qwen4-nvfp4", "qwen4-q4"):
+                patch["qwen4_profile"] = "throughput"
+                patch["slots"] = 1
+                patch["context_size"] = 131_072
+                patch["main_first"] = False
+                patch["vision"] = False
+                reasons.append(
+                    f"Balanced on {total_gib:.0f} GiB GPU: uses 'throughput' (40/40 layers 100% on GPU + MTP) instead of CPU expert offload; choose Max Context for 1M."
+                )
+            else:
+                patch["qwen4_profile"] = "coding-ram" if host_ram_gib >= 64.0 else "coding"
+                patch["slots"] = 1
+                patch["context_size"] = 0
+                patch["main_first"] = False
+                reasons.append(f"Balanced: '{patch['qwen4_profile']}' profile tailored to {total_gib:.0f} GiB VRAM + {host_ram_gib:.0f} GiB RAM.")
 
     elif engine == "q27":
         patch["spec_enabled"] = True
         patch["q27_spec"] = "dspine"
         patch["q27_kv"] = "nvfp4"
         patch["context_size"] = 0
-        if eff_mode == "balanced" and total_gib >= 28.0:
-            patch["slots"] = 4
-            patch["main_first"] = True
-            reasons.append("Balanced on q27: 262K NVFP4 KV + DSpine Block 16 + 4 slots with main-first subagent alias.")
-        else:
-            patch["slots"] = 1
-            patch["main_first"] = False
-            reasons.append(f"{AUTOTUNE_PROFILES[eff_mode]['short']} on q27: 1 slot, 262K NVFP4 KV, DSpine Block 16 (500+ tok/s).")
+        patch["slots"] = 1
+        patch["main_first"] = False
+        reasons.append(
+            f"{AUTOTUNE_PROFILES[eff_mode]['short']} on q27: 1 slot, 262K NVFP4 KV, DSpine Block 16 (500+ tok/s solo peak; raise Slots to 2–4 for subagents)."
+        )
 
     else:
         # Gemma 4, Inkling 2 Mini, and Local GGUFs (llama.cpp b12910)
@@ -259,38 +254,49 @@ def compute_autotune(
         patch["context_size"] = 0
         patch["fit_context"] = True
         patch["spec_enabled"] = True
+        patch["slots"] = 1
+        patch["main_first"] = False
         patch["ram_cache_gib"] = 8 if host_ram_gib >= 64.0 else (4 if host_ram_gib >= 28.0 else 0)
 
-        use_second = bool(sec is not None and float(sec.get("mem_free") or 0.0) >= 6144.0 and (total_gib <= 24.5 or spec.get("vram_gib", 0) >= 20))
+        # Only enable 2-GPU PCIe layer split when the model does NOT comfortably fit on GPU 0 alone
+        # (never split a model that already fits 100% on a 32 GB RTX 5090!).
+        use_second = False
+        if sec is not None and float(sec.get("mem_free") or 0.0) >= 6144.0:
+            if total_gib <= 24.5 and spec.get("vram_gib", 0) >= 16:
+                use_second = True
+            else:
+                probe_single = copy.deepcopy(base_cfg)
+                probe_single.context_size = 0
+                probe_single.slots = 1
+                probe_single.second_gpu = False
+                single_plan = vram.plan_fit(
+                    probe_single, mid, card,
+                    host_ram_gib=host_ram_gib, avail_ram_gib=avail_ram_gib, second_card=None, library=library,
+                )
+                if not single_plan.get("ok") or int(single_plan.get("context") or 0) < 32_768:
+                    use_second = True
         patch["second_gpu"] = use_second
         if use_second and sec is not None:
             reasons.append(f"Detected second GPU ({hardware.short_name(sec)}): enables 2-GPU split for expanded context.")
 
         if eff_mode == "max_context":
-            patch["slots"] = 1
-            patch["main_first"] = False
             patch["kv_cache"] = "nvfp4/nvfp4" if (blackwell and resolve_backend("auto", card) == "cuda" and is_win) else "q4_0/q4_0"
             if total_gib <= 16.5:
                 patch["vision"] = False
             reasons.append(f"Max Context: {patch['kv_cache']} quantized KV (never FP8 on Gemma 4) + 1 slot to stretch context window.")
         elif eff_mode == "max_speed":
-            patch["slots"] = 1
-            patch["main_first"] = False
             patch["kv_cache"] = "auto"
-            if total_gib <= 16.5:
-                patch["vision"] = False
+            patch["vision"] = False
             reasons.append("Max Speed: 1 slot, auto high-speed KV + full speculative drafter enabled.")
         else:
-            patch["slots"] = 2 if (total_gib >= 23.0 and free_gib >= 18.0) else 1
-            patch["main_first"] = patch["slots"] > 1
             patch["kv_cache"] = "auto"
             reasons.append(
-                f"Balanced: auto-fit context into {free_gib:.1f} GiB free VRAM ({patch['slots']} slot(s), "
-                f"{patch['ram_cache_gib']} GiB RAM prompt cache)."
+                f"Balanced: 1 slot, auto-fit context into {free_gib:.1f} GiB free VRAM with safe WDDM headroom "
+                f"({patch['ram_cache_gib']} GiB RAM prompt cache)."
             )
 
     # Preview resulting launch plan cleanly without mutating caller's config
-    cand = copy.deepcopy(config)
+    cand = copy.deepcopy(base_cfg)
     for k, v in patch.items():
         setattr(cand, k, v)
     cand.validate()
@@ -380,10 +386,11 @@ def _profile_plan_line(engine: str, plan: dict) -> str:
 def _profile_matches_config(config: Config, active_model_id: str, model_id: str, patch: dict) -> bool:
     if catalog.resolve_model_id(active_model_id or config.model) != model_id:
         return False
+    cfg = config.for_model(model_id)
     for key in ("autotune_mode", "strata_loop", "basalt_loop"):
-        if key in patch and getattr(config, key, None) != patch[key]:
+        if key in patch and getattr(cfg, key, None) != patch[key]:
             return False
-    if "slots" in patch and model_id == "qwen4-basalt" and config.slots != patch["slots"]:
+    if "slots" in patch and model_id == "qwen4-basalt" and cfg.slots != patch["slots"]:
         return False
     return True
 
@@ -426,12 +433,13 @@ def build_qwen4_profiles(
             "name": "Speed",
             "badge": "Solo Peak",
             "model_id": "qwen4-basalt",
-            "detail": "Maximum single-stream Blackwell decode (NVFP4 KV, 1 slot, 1M ctx).",
+            "detail": "Maximum single-stream Blackwell decode (NVFP4 KV, 1 slot, 1M elastic ctx).",
             "patch": {
                 "autotune_mode": "max_speed",
-                "context_size": 1_048_576,
+                "context_size": 0,
                 "slots": 1,
                 "main_first": False,
+                "vision": False,
                 "spec_enabled": True,
                 "basalt_kv": "nvfp4",
                 "basalt_loop": "off",
@@ -482,18 +490,18 @@ def build_qwen4_profiles(
 
     # 2. Allrounder (best balance of speed, accuracy & 256K–1M context)
     if blackwell and total_gib >= 27.5 and ram_ge_32:
-        bal_slots = 4 if ram_ge_48 else 2
         bal_def = {
             "id": "qwen4_balanced",
             "name": "Allrounder",
-            "badge": f"1M · {bal_slots} Slots",
+            "badge": "1M · 2 Slots",
             "model_id": "qwen4-basalt",
-            "detail": "Best everyday RTX 5090 setup: 1M context, auto batched INT8/NVFP4 KV.",
+            "detail": "Multi-agent RTX 5090 setup: 1M context, 2 batched INT8 slots + subagent alias.",
             "patch": {
                 "autotune_mode": "balanced",
-                "context_size": 1_048_576,
-                "slots": bal_slots,
-                "main_first": bal_slots > 1,
+                "context_size": 0,
+                "slots": 2,
+                "main_first": True,
+                "vision": False,
                 "spec_enabled": True,
                 "basalt_kv": "auto",
                 "basalt_loop": "off",
@@ -524,7 +532,6 @@ def build_qwen4_profiles(
             },
         }
     elif nvidia and total_gib >= 14.5:
-        bal_slots = 4 if total_gib >= 27.5 else (2 if total_gib >= 22.0 else 1)
         bal_def = {
             "id": "qwen4_balanced",
             "name": "Allrounder",
@@ -536,10 +543,10 @@ def build_qwen4_profiles(
                 "backend": "auto",
                 "context_size": 0,
                 "kv_cache": "auto",
-                "qwen4_profile": "coding-agents" if bal_slots > 1 else "coding",
-                "slots": bal_slots,
-                "main_first": bal_slots > 1,
-                "vision": total_gib >= 22.0,
+                "qwen4_profile": "coding",
+                "slots": 1,
+                "main_first": False,
+                "vision": False,
                 "spec_enabled": True,
             },
         }
@@ -550,7 +557,7 @@ def build_qwen4_profiles(
             "name": "Allrounder",
             "badge": "Fast + Precise",
             "model_id": "qwen4-ista-iq2s",
-            "detail": "GSQ-RCO 2.75-bit + Q8_0 PLE + MTP: much sharper than Compact, ~80–90% on GPU.",
+            "detail": "GSQ-RCO 2.75-bit + Q8_0 PLE + MTP: much sharper than Compact, ~70–85% on GPU.",
             "patch": {
                 "autotune_mode": "balanced",
                 "backend": "auto",
@@ -587,7 +594,6 @@ def build_qwen4_profiles(
             },
         }
     else:
-        prec_slots = 4 if total_gib >= 27.5 else (2 if total_gib >= 22.0 else 1)
         prec_def = {
             "id": "qwen4_precision",
             "name": "Max Precision",
@@ -599,10 +605,10 @@ def build_qwen4_profiles(
                 "backend": "auto",
                 "context_size": 0,
                 "kv_cache": "q8_0/q8_0" if total_gib >= 27.5 else "auto",
-                "qwen4_profile": "coding-agents" if prec_slots > 1 else "coding",
-                "slots": prec_slots,
-                "main_first": prec_slots > 1,
-                "vision": total_gib >= 22.0,
+                "qwen4_profile": "coding",
+                "slots": 1,
+                "main_first": False,
+                "vision": False,
                 "spec_enabled": True,
             },
         }
@@ -681,7 +687,7 @@ def build_qwen4_profiles(
         mid = raw["model_id"]
         spec = catalog.get_model(mid, library) or {}
         engine = str(spec.get("engine") or "")
-        cand = copy.deepcopy(config)
+        cand = config.for_model(mid)
         for k, v in raw["patch"].items():
             setattr(cand, k, v)
         cand.model = mid

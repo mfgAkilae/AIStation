@@ -16,6 +16,7 @@ from .config import (
     GEMMA_SPEC_MODES,
     KV_CACHE_CHOICES,
     LOCAL_HOST,
+    PER_MODEL_KEYS,
     Q27_KV_TYPES,
     Q27_SPEC_MODES,
     QWEN4_PROFILES,
@@ -28,6 +29,7 @@ from .config import (
     VALID_REASONING_EFFORTS,
     VALID_TUNING_PROFILES,
     Config,
+    per_model_defaults,
     save_settings,
 )
 
@@ -136,40 +138,134 @@ def coerce_patch(raw: dict) -> dict:
     return patch
 
 
-def apply_settings(config: Config, raw: dict, *, persist: bool = True) -> dict:
-    """Validate and apply settings atomically; returns changed keys and whether model restart is needed."""
-    patch = coerce_patch(raw)
-    candidate = copy.deepcopy(config)
-    for k, v in patch.items():
-        setattr(candidate, k, v)
-    candidate.validate()
+def apply_settings(
+    config: Config,
+    raw: dict,
+    *,
+    model_id: str | None = None,
+    active_model_id: str | None = None,
+    persist: bool = True,
+    reset_model: bool = False,
+) -> dict:
+    """Validate and apply global + per-model settings atomically.
 
-    changed: list[str] = []
-    for k, v in patch.items():
+    Per-model tuning keys (`PER_MODEL_KEYS`) are stored under `config.model_settings[target_model]`
+    so tuning one model never leaks into other models. Truly global keys (API, storage, app, agents)
+    remain top-level.
+    """
+    patch = coerce_patch(raw)
+    global_patch = {k: v for k, v in patch.items() if k not in PER_MODEL_KEYS}
+    model_patch = {k: v for k, v in patch.items() if k in PER_MODEL_KEYS}
+
+    eff_active = catalog.resolve_model_id(active_model_id or config.model) if (active_model_id or config.model) else ""
+    explicit_target = str(model_id or "").strip()
+    if explicit_target:
+        target_mid = catalog.resolve_model_id(explicit_target)
+    elif global_patch.get("model"):
+        target_mid = catalog.resolve_model_id(str(global_patch["model"]))
+    else:
+        target_mid = eff_active
+
+    # 1. Validate global patch atomically before any mutation
+    candidate_global = copy.deepcopy(config)
+    for k, v in global_patch.items():
+        setattr(candidate_global, k, v)
+    candidate_global.validate()
+
+    # 2. Validate per-model patch atomically against target model's effective config
+    if target_mid:
+        if reset_model:
+            defaults = per_model_defaults()
+            candidate_model = candidate_global.for_model(target_mid)
+            for k, dv in defaults.items():
+                setattr(candidate_model, k, dv)
+        else:
+            candidate_model = candidate_global.for_model(target_mid)
+        for k, v in model_patch.items():
+            setattr(candidate_model, k, v)
+        candidate_model.validate()
+    elif model_patch:
+        for k, v in model_patch.items():
+            setattr(candidate_global, k, v)
+        candidate_global.validate()
+
+    # 3. Apply global keys
+    changed_global: list[str] = []
+    for k, v in global_patch.items():
         if getattr(config, k) != v:
             setattr(config, k, v)
-            changed.append(k)
-    if "model" in changed and config.model:
+            changed_global.append(k)
+    if "model" in changed_global and config.model:
         config.model_explicit = True
+        eff_active = catalog.resolve_model_id(config.model)
 
-    if persist and changed:
-        to_save = {k: getattr(config, k) for k in changed}
-        save_settings(to_save, path=config.save_path())
+    # 4. Apply per-model keys strictly to target_mid (or top-level for legacy modelless Config)
+    changed_model: list[str] = []
+    affects_active = True
+    if target_mid:
+        affects_active = (not eff_active) or (target_mid == eff_active)
+        if reset_model:
+            changed_model = config.reset_model_settings(target_mid)
+            if model_patch:
+                more = config.set_model_overrides(target_mid, model_patch)
+                for k in more:
+                    if k not in changed_model:
+                        changed_model.append(k)
+        elif model_patch:
+            changed_model = config.set_model_overrides(target_mid, model_patch)
+        if affects_active:
+            config.sync_active_model(target_mid)
+    elif model_patch:
+        for k, v in model_patch.items():
+            if getattr(config, k) != v:
+                setattr(config, k, v)
+                changed_model.append(k)
 
-    needs_restart = any(k in MODEL_KEYS for k in changed)
-    needs_rescan = any(k in STORAGE_KEYS for k in changed)
+    changed = [*changed_global, *(k for k in changed_model if k not in changed_global)]
+
+    if persist and (changed or (reset_model and target_mid)):
+        to_save: dict = {k: getattr(config, k) for k in changed_global}
+        if target_mid:
+            if changed_model or reset_model:
+                to_save["model_settings"] = {
+                    mid: dict(entry) for mid, entry in config.model_settings.items() if entry
+                }
+        elif changed_model:
+            for k in changed_model:
+                to_save[k] = getattr(config, k)
+        if to_save:
+            save_settings(to_save, path=config.save_path())
+
+    global_model_keys = MODEL_KEYS - PER_MODEL_KEYS
+    needs_restart = any(k in global_model_keys for k in changed_global) or (
+        bool(changed_model) and affects_active
+    )
+    needs_rescan = any(k in STORAGE_KEYS for k in changed_global)
     return {
         "ok": True,
+        "target_model": target_mid,
         "changed": changed,
+        "changed_model": changed_model,
         "needs_restart": needs_restart,
         "needs_rescan": needs_rescan,
     }
 
 
-def export_settings(config: Config) -> dict:
-    """Return UI-safe settings payload plus valid option lists."""
+def export_settings(
+    config: Config,
+    *,
+    active_model_id: str | None = None,
+    model_id: str | None = None,
+) -> dict:
+    """Return UI-safe settings payload (active effective values + per-model map + valid choices)."""
+    focus_raw = str(model_id or active_model_id or config.model or "").strip()
+    focus = catalog.resolve_model_id(focus_raw) if focus_raw else ""
+    resolved = config.for_model(focus) if focus else config
     return {
-        "values": {k: getattr(config, k) for k in sorted(ALL_EDITABLE_KEYS)},
+        "values": {k: getattr(resolved, k) for k in sorted(ALL_EDITABLE_KEYS)},
+        "defaults": per_model_defaults(),
+        "per_model_keys": sorted(PER_MODEL_KEYS),
+        "model_settings": {mid: dict(entry) for mid, entry in config.model_settings.items() if entry},
         "choices": {
             "backends": list(VALID_BACKENDS),
             "autotune_modes": list(AUTOTUNE_MODES),

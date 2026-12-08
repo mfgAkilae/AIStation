@@ -377,6 +377,9 @@ def fit_gemma_for_model(
     if headroom is None:
         if second_card_total_mib:
             headroom = 2 * SPLIT_FIT_TARGET_MIB / 1024.0 + SPLIT_LAYER_MARGIN_GIB
+        elif os.name == "nt" and card_total_mib and float(card_total_mib) >= 24_000:
+            # Extra Windows WDDM margin on 24-32 GB cards prevents silent PCIe Sysmem Fallback during chat
+            headroom = 1.10
         else:
             headroom = OS_HEADROOM_WIN_GIB if os.name == "nt" else OS_HEADROOM_LINUX_GIB
 
@@ -476,9 +479,12 @@ def fit_inkling_context(
     os_headroom_gib: float | None = None,
 ) -> dict | None:
     wanted_ctx = min(NATIVE_MAX_CONTEXT, target_ctx or int(spec.get("context", 262_144)))
-    headroom = os_headroom_gib if os_headroom_gib is not None else (
-        INK_OS_HEADROOM_WIN_GIB if os.name == "nt" else INK_OS_HEADROOM_LINUX_GIB
-    )
+    if os_headroom_gib is not None:
+        headroom = os_headroom_gib
+    elif os.name == "nt" and card and float(card.get("mem_total") or 0.0) >= 24_000:
+        headroom = 1.15
+    else:
+        headroom = INK_OS_HEADROOM_WIN_GIB if os.name == "nt" else INK_OS_HEADROOM_LINUX_GIB
     b, ub = inkling_effective_batch_sizes(spec, wanted_ctx)
 
     weight_bytes = int(spec.get("bytes") or 0)
@@ -683,6 +689,7 @@ def plan_fit(
     spec = catalog.get_model(mid, library)
     if spec is None:
         return {"ok": False, "model_id": mid, "error": f"Unknown model: {model_id}"}
+    config = config.for_model(mid)
 
     family = spec["family"]
     engine = spec["engine"]
@@ -754,12 +761,17 @@ def plan_fit(
         elif config.basalt_conversation_cache_gib < 0:
             notes.append("Conversation cache: off (host RAM unknown)" if host_ram_gib <= 0
                          else "Conversation cache: off (not enough RAM beside the model)")
+        basalt_ctx = (
+            max(MIN_FIT_CONTEXT, min(NATIVE_MAX_CONTEXT, int(config.context_size)))
+            if int(config.context_size or 0) > 0
+            else 1_048_576
+        )
         return {
             "ok": ok,
             "model_id": mid,
             "family": family,
             "engine": engine,
-            "context": 1_048_576,
+            "context": basalt_ctx,
             "slots": slots,
             "kv_k": kv_mode,
             "kv_v": kv_mode,
@@ -1164,6 +1176,7 @@ def model_fits_card(
     host_ram_gib: float = 0.0,
     use_free: bool = False,
     library: LocalLibrary | None = None,
+    config: Config | None = None,
 ) -> dict:
     """Fast fit probe used by hardware selection and catalog annotation."""
     probe_card = None
@@ -1172,5 +1185,6 @@ def model_fits_card(
         if not use_free and card.get("mem_total"):
             # Capacity check uses total VRAM minus ~1 GiB desktop overhead
             probe_card["mem_free"] = max(0.0, float(card["mem_total"]) - 1024.0)
-    cfg = Config(model=model_id)
-    return plan_fit(cfg, model_id, probe_card, host_ram_gib=host_ram_gib, avail_ram_gib=host_ram_gib, library=library)
+    mid = catalog.resolve_model_id(model_id)
+    cfg = config.for_model(mid) if config is not None else Config(model=mid)
+    return plan_fit(cfg, mid, probe_card, host_ram_gib=host_ram_gib, avail_ram_gib=host_ram_gib, library=library)

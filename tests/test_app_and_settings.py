@@ -545,6 +545,139 @@ class AppIntegrationTests(unittest.TestCase):
             finally:
                 station.shutdown()
 
+    def test_per_model_essentials_isolation_persistence_migration_and_reset(self) -> None:
+        with isolated_env() as root:
+            # 1. Legacy v1.1.4 global config migrates cleanly to the active model only (zero bleed into other models)
+            legacy_path = root / "legacy-ai-station.json"
+            legacy_path.write_text(
+                json.dumps({
+                    "model": "qwen4-ista-iq2s",
+                    "context_size": 131_072,
+                    "slots": 4,
+                    "vision": True,
+                    "idle_unload_minutes": 15,
+                }),
+                encoding="utf-8",
+            )
+            loaded = config_mod.load_config(str(legacy_path))
+            self.assertEqual(loaded.for_model("qwen4-ista-iq2s").context_size, 131_072)
+            self.assertEqual(loaded.for_model("qwen4-ista-iq2s").slots, 4)
+            self.assertTrue(loaded.for_model("qwen4-ista-iq2s").vision)
+            # Another model starts completely clean with defaults — NEVER inherits qwen4-ista-iq2s!
+            basalt_cfg = loaded.for_model("qwen4-basalt")
+            self.assertEqual(basalt_cfg.context_size, 0)
+            self.assertEqual(basalt_cfg.slots, 1)
+            self.assertFalse(basalt_cfg.vision)
+            # Global settings (e.g. idle_unload_minutes) still apply everywhere
+            self.assertEqual(basalt_cfg.idle_unload_minutes, 15)
+
+            # CLI --model override to a different model starts clean instead of leaking legacy active model settings
+            loaded_cli = config_mod.load_config(str(legacy_path), overrides={"model": "qwen4-basalt"})
+            self.assertEqual(loaded_cli.model, "qwen4-basalt")
+            self.assertEqual(loaded_cli.context_size, 0)
+            self.assertEqual(loaded_cli.slots, 1)
+            self.assertFalse(loaded_cli.vision)
+            self.assertEqual(loaded_cli.for_model("qwen4-ista-iq2s").context_size, 131_072)
+
+            # 2. HTTP /api/settings with target_model isolates Model A and Model B cleanly & persists across reload
+            cfg_path = root / "per-model.json"
+            cfg = Config(
+                mock=True, station_port=0, api_port=8003, open_window=False,
+                scan_dirs=[], config_path=str(cfg_path),
+            )
+            station = app.Station(cfg)
+            httpd = app.make_http_server(station)
+            port = httpd.server_address[1]
+            threading.Thread(target=httpd.serve_forever, daemon=True).start()
+            base = f"http://127.0.0.1:{port}"
+            try:
+                # Active model on mock RTX 5090 is qwen4-basalt (started with Speed Solo Peak: slots=1, nvfp4)
+                self.assertEqual(station.active_model_id, "qwen4-basalt")
+
+                # Edit qwen4-ista-iq2s Essentials WITHOUT affecting active qwen4-basalt
+                code, raw_a = _req(
+                    f"{base}/api/settings",
+                    {
+                        "target_model": "qwen4-ista-iq2s",
+                        "context_size": 131_072,
+                        "slots": 2,
+                        "vision": True,
+                        "autotune_mode": "custom",
+                        "restart": False,
+                    },
+                )
+                self.assertEqual(code, 200)
+                res_a = json.loads(raw_a)
+                self.assertTrue(res_a["ok"])
+                self.assertEqual(res_a["target_model"], "qwen4-ista-iq2s")
+                self.assertFalse(res_a["needs_restart"])  # Active model (qwen4-basalt) untouched!
+
+                # Active qwen4-basalt still has its own settings (slots=1, vision=False, context_size=0)
+                self.assertEqual(station.config.for_model("qwen4-basalt").slots, 1)
+                self.assertFalse(station.config.for_model("qwen4-basalt").vision)
+                self.assertEqual(station.config.for_model("qwen4-basalt").context_size, 0)
+
+                # qwen4-ista-iq2s has its own independent settings
+                iq2_cfg = station.config.for_model("qwen4-ista-iq2s")
+                self.assertEqual(iq2_cfg.context_size, 131_072)
+                self.assertEqual(iq2_cfg.slots, 2)
+                self.assertTrue(iq2_cfg.vision)
+
+                # Plan preview for qwen4-ista-iq2s uses qwen4-ista-iq2s's settings; Basalt uses Basalt's
+                _, plan_iq2 = _req(f"{base}/api/plan", {"model": "qwen4-ista-iq2s"})
+                p_iq2 = json.loads(plan_iq2)
+                self.assertEqual(p_iq2["plan"]["context"], 131_072)
+                self.assertEqual(p_iq2["plan"]["slots"], 2)
+
+                _, plan_bas = _req(f"{base}/api/plan", {"model": "qwen4-basalt"})
+                p_bas = json.loads(plan_bas)
+                self.assertEqual(p_bas["plan"]["slots"], 1)
+                self.assertEqual(p_bas["plan"]["basalt_kv_effective"], "nvfp4")
+
+                # /api/state exports per-model map & defaults for the dashboard UI
+                _, st_raw = _req(f"{base}/api/state")
+                st = json.loads(st_raw)
+                self.assertIn("qwen4-ista-iq2s", st["settings"]["model_settings"])
+                self.assertEqual(st["settings"]["model_settings"]["qwen4-ista-iq2s"]["context_size"], 131_072)
+                self.assertIn("context_size", st["settings"]["per_model_keys"])
+
+                # Switching to qwen4-ista-iq2s syncs active config to iq2s; switching back restores basalt
+                _req(f"{base}/api/switch", {"model": "qwen4-ista-iq2s"})
+                self.assertEqual(station.config.context_size, 131_072)
+                self.assertEqual(station.config.slots, 2)
+                self.assertTrue(station.config.vision)
+
+                _req(f"{base}/api/switch", {"model": "qwen4-basalt"})
+                self.assertEqual(station.config.context_size, 0)
+                self.assertEqual(station.config.slots, 1)
+                self.assertFalse(station.config.vision)
+
+                # Persists cleanly across load_config()
+                reloaded = config_mod.load_config(str(cfg_path))
+                self.assertEqual(reloaded.for_model("qwen4-ista-iq2s").context_size, 131_072)
+                self.assertEqual(reloaded.for_model("qwen4-ista-iq2s").slots, 2)
+                self.assertEqual(reloaded.for_model("qwen4-basalt").slots, 1)
+
+                # Resetting qwen4-ista-iq2s clears ONLY qwen4-ista-iq2s back to Auto defaults
+                code_rst, _ = _req(
+                    f"{base}/api/settings",
+                    {"target_model": "qwen4-ista-iq2s", "reset_model": True, "restart": False},
+                )
+                self.assertEqual(code_rst, 200)
+                self.assertNotIn("qwen4-ista-iq2s", station.config.model_settings)
+                self.assertEqual(station.config.for_model("qwen4-ista-iq2s").context_size, 0)
+                self.assertEqual(station.config.for_model("qwen4-ista-iq2s").slots, 1)
+                self.assertFalse(station.config.for_model("qwen4-ista-iq2s").vision)
+
+                # Dashboard HTML exposes per-model reset button and scope indicator
+                _, html = _req(f"{base}/")
+                self.assertIn("btnResetModelSettings", html)
+                self.assertIn("settingsScopeName", html)
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+                station.shutdown()
+
 
 if __name__ == "__main__":
     unittest.main()

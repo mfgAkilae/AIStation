@@ -1198,9 +1198,13 @@
           <div class="s-section">
             <div class="s-section-head">
               <h3>Essentials</h3>
-              <span class="pill" id="settingsActiveModelBadge">—</span>
+              <div style="display:flex;align-items:center;gap:6px">
+                <span class="pill accent" id="settingsActiveModelBadge">—</span>
+                <button type="button" class="btn ghost sm" id="btnResetModelSettings" title="Reset this model's tuning back to defaults">Reset Model</button>
+              </div>
             </div>
             <div class="s-card">
+              <span class="help" id="settingsScopeNote" style="margin-top:-2px">Saved per model for <strong id="settingsScopeName">—</strong> — changes here never affect other models.</span>
               <div class="field">
                 <label for="s_context_size">Context Window</label>
                 <div class="preset-pills" id="ctxQuickPills">
@@ -2162,7 +2166,7 @@
           <button type="button" class="btn ${activeRunning ? "good" : "primary"}" id="btnLoadSelected" ${!m.fits_gpu ? "disabled" : ""}>
             ${activeRunning ? "Currently Running" : esc(actionLabel)}
           </button>
-          <button type="button" class="btn" id="btnTuneSelected">Tune Settings…</button>
+          <button type="button" class="btn" id="btnTuneSelected">${(state.data && state.data.settings && state.data.settings.model_settings && state.data.settings.model_settings[m.id]) ? "Tune Settings… (Tuned)" : "Tune Settings…"}</button>
         </div>
 
         ${!m.fits_gpu ? `<div class="err-banner">${esc(m.fit_error || "Exceeds selected GPU VRAM or architecture requirements.")}</div>` : ""}
@@ -3019,9 +3023,34 @@
       }
     }
 
+    function getModelEffectiveSettings(modelId) {
+      const s = state.data && state.data.settings;
+      if (!s) return {};
+      const base = Object.assign({}, s.values || {});
+      const defs = s.defaults || {};
+      const pmKeys = s.per_model_keys || Object.keys(defs);
+      const targetId = modelId || (state.data && state.data.active_model_id) || "";
+      const overrides = (s.model_settings && targetId && s.model_settings[targetId]) || null;
+      for (const k of pmKeys) {
+        if (defs[k] !== undefined) base[k] = defs[k];
+      }
+      if (overrides) {
+        Object.assign(base, overrides);
+      } else if (targetId && targetId === (state.data && state.data.active_model_id)) {
+        for (const k of pmKeys) {
+          if (s.values && s.values[k] !== undefined) base[k] = s.values[k];
+        }
+      }
+      return base;
+    }
+
     function openSettings(tab = "tuning", focusModelId = "") {
       if (!state.data || !state.data.settings) return;
-      const v = state.data.settings.values;
+      const targetId = focusModelId || state.data.active_model_id || "";
+      state.settingsModelId = targetId;
+      const targetModel = state.catalog.find((m) => m.id === targetId) || state.data.active_model || {};
+      const modelShort = targetModel.short || targetId || "Default";
+      const v = getModelEffectiveSettings(targetId);
       const ch = state.data.settings.choices;
       $("s_kv_cache").innerHTML = (ch.kv_cache || []).map((k) => `<option value="${esc(k)}">${esc(k)}</option>`).join("");
 
@@ -3053,11 +3082,14 @@
       $("s_api_key").type = "password";
       $("btnToggleKeyVis").textContent = "Show";
 
-      const targetId = focusModelId || state.data.active_model_id || "";
-      state.settingsModelId = targetId;
-      const targetModel = state.catalog.find((m) => m.id === targetId) || state.data.active_model || {};
       const fam = targetModel.family || "qwen4";
-      $("settingsActiveModelBadge").textContent = targetModel.short || targetId || "Default";
+      $("settingsActiveModelBadge").textContent = `Per-model · ${modelShort}`;
+      $("settingsScopeName").textContent = modelShort;
+      const hasCustom = Boolean(state.data.settings.model_settings && state.data.settings.model_settings[targetId]);
+      $("btnResetModelSettings").disabled = !hasCustom;
+      const isActive = !targetId || targetId === state.data.active_model_id;
+      $("btnSaveRestart").textContent = isActive ? "Save & Restart Model" : "Save & Load Model";
+      $("settingsHint").textContent = `Model tuning saves for ${modelShort} only; API, storage & app stay global.`;
       arrangeFamilySettings(fam);
       $("otherFamiliesDisclosure").open = false;
 
@@ -3228,7 +3260,10 @@
     async function saveSettings(restart) {
       try {
         const payload = collectSettingsPayload();
+        if (state.settingsModelId) payload.target_model = state.settingsModelId;
         payload.restart = restart;
+        const targetModel = state.catalog.find((m) => m.id === state.settingsModelId) || {};
+        const modelShort = targetModel.short || state.settingsModelId || "model";
         const res = await api("/api/settings", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -3236,12 +3271,12 @@
         });
         settingsModal.close();
         if (res.restarted) {
-          toast(res.message === "Started" ? "Settings saved — downloading required files & starting…" : "Settings saved & model starting…", "good");
+          toast(res.message === "Started" ? `Saved for ${modelShort} — downloading required files & starting…` : `Saved for ${modelShort} & starting…`, "good");
           setView("telemetry");
         } else if (restart && res.message) {
-          toast("Settings saved — " + res.message, "good");
+          toast(`Saved for ${modelShort} — ${res.message}`, "good");
         } else {
-          toast("Settings saved", "good");
+          toast(`Saved settings for ${modelShort}`, "good");
         }
         await pollState();
         await refreshCatalog(true);
@@ -3249,6 +3284,23 @@
         toast("Invalid setting: " + e.message, "bad");
       }
     }
+    $("btnResetModelSettings").onclick = async () => {
+      const targetId = state.settingsModelId || (state.data && state.data.active_model_id) || "";
+      if (!targetId) return;
+      try {
+        await api("/api/settings", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ target_model: targetId, reset_model: true, restart: false }),
+        });
+        await pollState();
+        openSettings("tuning", targetId);
+        toast(`Reset ${$("settingsScopeName").textContent} to Auto defaults`, "good");
+        refreshCatalog(true);
+      } catch (e) {
+        toast("Reset failed: " + e.message, "bad");
+      }
+    };
     $("btnSaveOnly").onclick = () => saveSettings(false);
     $("btnSaveRestart").onclick = () => saveSettings(true);
 

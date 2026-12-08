@@ -210,6 +210,7 @@ class Station:
         self._wake_grace_until: float = 0.0
         self.browser: subprocess.Popen | None = None
         self.browser_tracked: bool | None = None
+        self.active_model_id: str = ""
         self.gpu_monitor.discover_now()
 
         # Resolve initial active model: explicit saved/CLI model, else hardware-ideal default!
@@ -219,11 +220,13 @@ class Station:
                 self.active_model_id = resolved
             else:
                 self.active_model_id = self.recommendation()["model_id"]
+            self.config.sync_active_model(self.active_model_id)
         else:
             rec = self.recommendation()
             self.active_model_id = rec["model_id"]
+            self.config.model = self.active_model_id
             # On a fresh install (no saved ai-station.json), apply the hardware-ideal Qwen4 default profile
-            # in-memory for fields still at Config defaults (never clobbers explicit CLI flags).
+            # strictly to the active model in-memory for fields still at Config defaults (never clobbers explicit CLI flags).
             preset_id = rec.get("recommended_preset")
             if preset_id and self.active_model_id.startswith("qwen4-") and not config.save_path().is_file():
                 card, rows = self.planning_cards()
@@ -233,10 +236,14 @@ class Station:
                     host=self.gpu_monitor.host, all_gpus=rows, library=self.library,
                 )
                 if prof and prof.get("ok") and prof["model_id"] == self.active_model_id:
-                    defaults = Config()
-                    for k, v in prof["patch"].items():
-                        if hasattr(self.config, k) and getattr(self.config, k) == getattr(defaults, k):
-                            setattr(self.config, k, v)
+                    defaults = Config(scan_dirs=[])
+                    fresh_patch = {
+                        k: v for k, v in prof["patch"].items()
+                        if hasattr(self.config, k) and getattr(self.config, k) == getattr(defaults, k)
+                    }
+                    if fresh_patch:
+                        self.config.set_model_overrides(self.active_model_id, fresh_patch)
+                        self.config.sync_active_model(self.active_model_id)
                     self.config.validate()
 
     def get_library(self) -> gguf_meta.LocalLibrary:
@@ -260,9 +267,11 @@ class Station:
             out["nvfp4"] = False
         return out
 
-    def effective_backend(self, card: dict | None = None) -> str:
+    def effective_backend(self, card: dict | None = None, model_id: str | None = None) -> str:
         c = card if card is not None else self.gpu_monitor.latest
-        return resolve_backend(self.config.backend, c)
+        mid = catalog.resolve_model_id(model_id or self.active_model_id) if (model_id or self.active_model_id) else ""
+        cfg = self.config.for_model(mid) if mid else self.config
+        return resolve_backend(cfg.backend, c)
 
     def recommendation(self) -> dict:
         card = self.current_card()
@@ -316,14 +325,15 @@ class Station:
             self._catalog_cache = None
 
     def preview_plan(self, overrides: dict | None = None) -> dict:
-        cand = copy.deepcopy(self.config)
         mid = self.active_model_id
+        if overrides and overrides.get("model"):
+            mid = catalog.resolve_model_id(str(overrides["model"]))
+        cand = self.config.for_model(mid)
         if overrides:
-            if overrides.get("model"):
-                mid = catalog.resolve_model_id(str(overrides["model"]))
             patch = settings_mod.coerce_patch(overrides)
             for k, v in patch.items():
                 setattr(cand, k, v)
+            cand.model = mid
             cand.validate()
         card, rows = self.planning_cards()
         sec = hardware.second_card(rows, card) if cand.second_gpu else None
@@ -400,10 +410,16 @@ class Station:
         if not prof.get("ok"):
             return {"ok": False, "error": prof.get("summary") or "Preset does not fit this GPU", "profile": prof}
         patch = {**prof["patch"], "model": prof["model_id"]}
-        res = settings_mod.apply_settings(self.config, patch, persist=persist)
+        res = settings_mod.apply_settings(
+            self.config, patch,
+            model_id=prof["model_id"],
+            active_model_id=prof["model_id"],
+            persist=persist,
+        )
         self.active_model_id = prof["model_id"]
         self.config.model = prof["model_id"]
         self.config.model_explicit = True
+        self.config.sync_active_model(prof["model_id"])
         self.invalidate_catalog()
         loaded = False
         msg = f"Applied Qwen4 {prof['name']} profile ({prof['model_short']})"
@@ -441,7 +457,12 @@ class Station:
         tuned = self.preview_autotune(model_id=model_id, mode=mode)
         if not tuned.get("ok"):
             return tuned
-        res = settings_mod.apply_settings(self.config, tuned["patch"], persist=persist)
+        res = settings_mod.apply_settings(
+            self.config, tuned["patch"],
+            model_id=tuned["model_id"],
+            active_model_id=self.active_model_id,
+            persist=persist,
+        )
         self.invalidate_catalog()
         restarted = False
         restart_msg = ""
@@ -463,14 +484,15 @@ class Station:
         if catalog.get_model(mid, self.library) is None:
             return False, f"Unknown model: {mid}"
         self.active_model_id = mid
-        self.config.model = mid
+        self.config.sync_active_model(mid)
+        model_cfg = self.config.for_model(mid)
         card, rows = self.planning_cards()
-        backend = self.effective_backend(card)
+        backend = self.effective_backend(card, model_id=mid)
         host = self.gpu_monitor.host
-        sec = hardware.second_card(rows, card) if self.config.second_gpu else None
+        sec = hardware.second_card(rows, card) if model_cfg.second_gpu else None
         host_ram = float(host.get("ram_total_gib") or 0.0)
         plan = vram.plan_fit(
-            self.config, mid, card,
+            model_cfg, mid, card,
             host_ram_gib=host_ram,
             avail_ram_gib=float(host.get("ram_avail_gib") or 0.0),
             second_card=sec, library=self.library,
@@ -495,7 +517,7 @@ class Station:
             if not self.config.mock:
                 self.gpu_monitor.discover_now(timeout=3.0)
             card, rows = self.planning_cards()
-            backend = self.effective_backend(card)
+            backend = self.effective_backend(card, model_id=mid)
         self.tracker.reset()
         return self.supervisor.start(
             mid, backend, card,
@@ -586,7 +608,7 @@ class Station:
         if catalog.get_model(mid, self.library) is None:
             return False, f"Unknown model: {model_id}"
         self.active_model_id = mid
-        self.config.model = mid
+        self.config.sync_active_model(mid)
         self.config.model_explicit = True
         if persist:
             try:
@@ -628,6 +650,7 @@ class Station:
             pass
         if not self.config.model_explicit:
             self.active_model_id = sel["recommended_model"]
+            self.config.sync_active_model(self.active_model_id)
         self.invalidate_catalog()
         return sel
 
@@ -856,9 +879,10 @@ class Station:
         context = int(ctx_raw) if isinstance(ctx_raw, int) and not isinstance(ctx_raw, bool) and ctx_raw > 0 else None
         slots_raw = plan.get("slots")
         slots = int(slots_raw) if isinstance(slots_raw, int) and not isinstance(slots_raw, bool) and slots_raw > 0 else None
+        active_cfg = self.config.for_model(model_id or self.active_model_id)
         subagent_model_id = (
             f"{api_model_id}-subagent"
-            if (is_resident and api_model_id and self.config.main_first and (slots or 1) > 1)
+            if (is_resident and api_model_id and active_cfg.main_first and (slots or 1) > 1)
             else None
         )
         loaded: list[str] = []
@@ -906,7 +930,7 @@ class Station:
             "engine": engine,
             "context": context,
             "slots": slots,
-            "vision": bool(self.config.vision),
+            "vision": bool(active_cfg.vision),
             "busy": active_reqs > 0,
             "active_requests": active_reqs,
             "external": bool(sup.get("external")),
@@ -1131,7 +1155,7 @@ class Station:
             "metrics": self.tracker.snapshot(),
             "agents": clients.agent_status(self.config),
             "update": self.updates.snapshot(),
-            "settings": settings_mod.export_settings(self.config),
+            "settings": settings_mod.export_settings(self.config, active_model_id=self.active_model_id),
             "library": {
                 "models_count": len(self.library.models),
                 "drafters_count": len(self.library.drafters),
@@ -1474,8 +1498,22 @@ def make_http_server(station: Station, on_quit=None) -> ThreadingHTTPServer:
                 self._send_json(200, {"ok": True, "selection": sel, "active_model_id": station.active_model_id})
                 return
             if path == "/api/settings":
+                target_mid = str(body.get("target_model") or "").strip() or None
                 try:
-                    res = settings_mod.apply_settings(station.config, body, persist=True)
+                    reset_flag = _opt_bool(body, "reset_model", False)
+                    restart_flag = _opt_bool(body, "restart", False)
+                except ValueError as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                    return
+                try:
+                    res = settings_mod.apply_settings(
+                        station.config,
+                        body,
+                        model_id=target_mid,
+                        active_model_id=station.active_model_id,
+                        persist=True,
+                        reset_model=reset_flag,
+                    )
                 except ValueError as exc:
                     self._send_json(400, {"ok": False, "error": str(exc)})
                     return
@@ -1483,6 +1521,7 @@ def make_http_server(station: Station, on_quit=None) -> ThreadingHTTPServer:
                     station.rescan_library()
                 if "model" in res["changed"] and station.config.model:
                     station.active_model_id = station.config.model
+                    station.config.sync_active_model(station.active_model_id)
                 if "gpu_match" in res["changed"]:
                     station.gpu_monitor.set_match(station.config.gpu_match)
                 if "check_updates" in res["changed"]:
@@ -1492,16 +1531,20 @@ def make_http_server(station: Station, on_quit=None) -> ThreadingHTTPServer:
                 station.invalidate_catalog()
                 restarted = False
                 restart_msg = ""
-                try:
-                    restart_flag = _opt_bool(body, "restart", False)
-                except ValueError as exc:
-                    self._send_json(400, {"ok": False, "error": str(exc)})
-                    return
+                restart_target = res.get("target_model") or station.active_model_id
+                switching_target = bool(restart_target and restart_target != station.active_model_id)
                 if restart_flag and (
-                    res["needs_restart"] or station.supervisor.state in ("stopped", "error")
+                    switching_target
+                    or res["needs_restart"]
+                    or station.supervisor.state in ("stopped", "error")
                 ):
                     with station._lifecycle_lock:
-                        ok, restart_msg = station.start_model(station.active_model_id, auto_download=True)
+                        if switching_target:
+                            ok, restart_msg = station.switch_model(
+                                restart_target, auto_download=True, persist=True, async_start=False,
+                            )
+                        else:
+                            ok, restart_msg = station.start_model(station.active_model_id, auto_download=True)
                     restarted = ok
                 elif not res["needs_restart"] and "agents" in res["changed"] and station.supervisor.state == "running":
                     plan = station.supervisor.plan or {}
@@ -1777,12 +1820,13 @@ def _print_list_models(station: Station) -> int:
 
 def _print_dry_run(station: Station) -> int:
     mid = station.active_model_id
+    model_cfg = station.config.for_model(mid)
     card, rows = station.planning_cards()
-    sec = hardware.second_card(rows, card) if station.config.second_gpu else None
-    backend = station.effective_backend(card)
+    sec = hardware.second_card(rows, card) if model_cfg.second_gpu else None
+    backend = station.effective_backend(card, model_id=mid)
     host = station.gpu_monitor.host
     launch = sup_mod.build_launch_spec(
-        station.config, mid, backend, card,
+        model_cfg, mid, backend, card,
         second_card=sec,
         host_ram_gib=float(host.get("ram_total_gib") or 0.0),
         avail_ram_gib=float(host.get("ram_avail_gib") or 0.0),

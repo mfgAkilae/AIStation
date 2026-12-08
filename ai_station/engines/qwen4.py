@@ -217,11 +217,11 @@ def _ista_profile(
 GGUF_PROFILES: dict[str, dict] = {
     "qwen4-ista-iq3xxs": _ista_profile(
         "IQ3_XXS", "-ista-iq3xxs", ISTA_IQ3_BASE,
-        gpu_gib=13.07, trunk_gib=1.74, expert_layer_mib=290, bpw=3.25, recovery_pct=100.2,
+        gpu_gib=14.0, trunk_gib=2.68, expert_layer_mib=290, bpw=3.25, recovery_pct=100.2,
     ),
     "qwen4-ista-iq2s": _ista_profile(
         "IQ2_S", "-ista-iq2s", ISTA_IQ2_BASE,
-        gpu_gib=11.06, trunk_gib=1.88, expert_layer_mib=235, bpw=2.75, recovery_pct=95.3,
+        gpu_gib=12.0, trunk_gib=2.82, expert_layer_mib=235, bpw=2.75, recovery_pct=95.3,
     ),
     "qwen4-nvfp4": _profile(
         "NVFP4", "-nvfp4", None, source=NVFP4, coding_layers=17, ram_layers=14, expert_layer_mib=432,
@@ -385,11 +385,15 @@ def weights_ready(folder: Path, key: str) -> bool:
         return False
 
 
-def ista_kv_gib(context: int, slots: int, kv_k: str, kv_v: str) -> float:
+def ista_kv_gib(context: int, slots: int, kv_k: str, kv_v: str, *, checkpoints: int = 4) -> float:
     bpt_k = ISTA_KV_BYTES_PER_TOKEN.get(kv_k, ISTA_KV_BYTES_PER_TOKEN["q4_0"])
     bpt_v = ISTA_KV_BYTES_PER_TOKEN.get(kv_v, ISTA_KV_BYTES_PER_TOKEN["q4_0"])
     bpt = (bpt_k + bpt_v) / 2.0
-    return (max(8_192, int(context)) * bpt) / GIB + ISTA_GDN_STATE_GIB * max(1, int(slots))
+    n_slots = max(1, int(slots))
+    n_ckpt = max(0, int(checkpoints))
+    # Each slot holds its live DeltaNet GDN recurrent state plus checkpoint snapshots
+    gdn_gib = ISTA_GDN_STATE_GIB * n_slots * (1 + n_ckpt)
+    return (max(8_192, int(context)) * bpt) / GIB + gdn_gib
 
 
 def _sanitize_ista_kv(raw: str) -> tuple[str, str]:
@@ -435,13 +439,15 @@ def plan_ista(
             "spec_type": "none", "split": False, "notes": notes, "warnings": [err], "error": err,
         }
 
-    # Desktop VRAM headroom (keeps Windows WDDM responsive)
+    # Desktop VRAM headroom (keeps Windows WDDM well away from silent PCIe Sysmem Fallback)
     if at_mode == "max_context" and free_gib < 13.0:
         os_reserve_gib = 0.55 if is_win else 0.35
-    elif free_gib < 14.0:
-        os_reserve_gib = 0.85 if is_win else 0.5
+    elif free_gib < 14.5:
+        os_reserve_gib = 0.85 if is_win else 0.50
+    elif free_gib >= 20.0:
+        os_reserve_gib = 1.50 if is_win else 0.80
     else:
-        os_reserve_gib = 1.0 if is_win else 0.6
+        os_reserve_gib = 1.15 if is_win else 0.65
     usable_gib = max(0.0, free_gib - os_reserve_gib) if card else 28.0
 
     # Slots
@@ -449,15 +455,14 @@ def plan_ista(
     slots = max(1, min(max_slots, int(getattr(config, "slots", 1) or 1)))
     if q4_mode == "coding" and at_mode == "max_context":
         slots = 1
+    checkpoints = 4 if slots == 1 else 2
 
-    # Context window (explicit > 0 respected; Auto adapts to GPU tier & autotune mode)
+    # Context window (explicit > 0 respected; Auto keeps fast 256K Balanced / 128K Max Speed to avoid WDDM spill)
     explicit_ctx = int(getattr(config, "context_size", 0) or 0) > 0
     if explicit_ctx:
         ctx = max(8_192, min(NATIVE_CONTEXT, int(config.context_size)))
     elif at_mode == "max_speed" or q4_mode == "throughput":
-        if usable_gib >= 20.0:
-            ctx = 262_144
-        elif usable_gib >= 9.5:
+        if usable_gib >= 9.5:
             ctx = 131_072
         else:
             ctx = 65_536
@@ -469,15 +474,17 @@ def plan_ista(
         else:
             ctx = 262_144
     else:
-        # Balanced: full 1M on 24–32 GB GPUs (RTX 5090 / R9700 / RX 7900 XTX / RTX 4090), 256K on 8–16 GB cards
-        ctx = NATIVE_CONTEXT if usable_gib >= 20.5 else 262_144
+        # Balanced: 256K sweet spot on 12-32 GB GPUs (zero WDDM spill on RTX 5090, 8+ GiB VRAM margin!)
+        ctx = 262_144 if usable_gib >= 9.5 else 131_072
 
     mtp_on = bool(getattr(config, "spec_enabled", True))
-    runtime_gib = 1.5 if rt_backend == "cuda" else 1.6
+    # Account for CUDA/Vulkan runtime, FlashAttn workspace, compute graph, and long-context mask scratch
+    ctx_scratch_gib = 1.10 if ctx >= 1_000_000 else (0.55 if ctx >= 524_288 else 0.0)
+    runtime_gib = (1.85 if rt_backend == "cuda" else 1.95) + ctx_scratch_gib
     fixed_full_gib = prof["gpu_gib"] + (ISTA_MTP_GIB if mtp_on else 0.0) + runtime_gib
     trunk_min_gib = prof["trunk_gib"] + (ISTA_MTP_GIB if mtp_on else 0.0) + runtime_gib
 
-    # KV precision: Q8_0 when 100% of all 40 expert layers still fit on GPU (e.g. RTX 5090 / R9700), else Q4_0
+    # KV precision: Q8_0 only when 40/40 layers fit cleanly in VRAM with headroom (never risk WDDM spillover)
     req_kv = str(getattr(config, "kv_cache", "auto") or "auto").strip().lower()
     kv_downgraded = False
     if req_kv != "auto" and "/" in req_kv:
@@ -485,20 +492,25 @@ def plan_ista(
         if "nvfp4" in req_kv:
             notes.append("Stock llama.cpp b13083 uses Q4_0 KV instead of custom NVFP4 KV")
     else:
-        q8_kv = ista_kv_gib(ctx, slots, "q8_0", "q8_0")
-        if fixed_full_gib + q8_kv <= usable_gib:
+        q8_kv = ista_kv_gib(ctx, slots, "q8_0", "q8_0", checkpoints=checkpoints)
+        q8_margin = 1.0 if ctx >= 524_288 else 0.25
+        if fixed_full_gib + q8_kv + q8_margin <= usable_gib:
             kv_k, kv_v = ("q8_0", "q8_0")
         else:
             kv_k, kv_v = ("q4_0", "q4_0")
             if usable_gib >= 18.0:
                 kv_downgraded = True
 
-    kv_gib = ista_kv_gib(ctx, slots, kv_k, kv_v)
+    kv_gib = ista_kv_gib(ctx, slots, kv_k, kv_v, checkpoints=checkpoints)
     # In auto mode, step context down if even with all 40 experts on CPU trunk + KV wouldn't fit
     if not explicit_ctx:
         while ctx > 32_768 and (trunk_min_gib + kv_gib > usable_gib):
             ctx //= 2
-            kv_gib = ista_kv_gib(ctx, slots, kv_k, kv_v)
+            ctx_scratch_gib = 1.10 if ctx >= 1_000_000 else (0.55 if ctx >= 524_288 else 0.0)
+            runtime_gib = (1.85 if rt_backend == "cuda" else 1.95) + ctx_scratch_gib
+            fixed_full_gib = prof["gpu_gib"] + (ISTA_MTP_GIB if mtp_on else 0.0) + runtime_gib
+            trunk_min_gib = prof["trunk_gib"] + (ISTA_MTP_GIB if mtp_on else 0.0) + runtime_gib
+            kv_gib = ista_kv_gib(ctx, slots, kv_k, kv_v, checkpoints=checkpoints)
 
     if card is not None and (trunk_min_gib + kv_gib > usable_gib):
         # Last check: if MTP pushes 12 GB 1M just over the edge, advise disabling MTP or lowering ctx
@@ -529,14 +541,22 @@ def plan_ista(
     est_ram_experts_gib = round(cpu_layers * prof["expert_layer_mib"] / 1024.0, 1)
     used_vram_gib = min(usable_gib, full_need_gib - (cpu_layers * prof["expert_layer_mib"] / 1024.0))
     kv_label = kv_k.upper() if kv_k == kv_v else f"{kv_k.upper()} K / {kv_v.upper()} V"
+    # On >= 48 GiB RAM machines (with >= 26 GiB free) and 0 CPU layers, keep the 21.8 GB Q8_0 PLE resident in RAM
+    # (--lazy-mode off --load-mode none) to eliminate per-token disk seeks during prefill & decode!
+    ple_in_ram = bool(
+        cpu_layers == 0
+        and host_ram_gib >= 48.0
+        and (avail_ram_gib <= 0.0 or avail_ram_gib >= 26.0)
+    )
+    ple_note = "PLE Q8_0 resident in RAM (0 GiB VRAM)" if ple_in_ram else "PLE Q8_0 via SSD mmap (0 GiB VRAM)"
 
     notes.append(f"{engine_label_for(key, rt_backend, card)} · ISTA GSQ-RCO {prof['bpw']:.2f}-bit ({prof['recovery_pct']:.1f}% BF16 avg)")
     if cpu_layers == 0:
-        notes.append("100% VRAM resident (40/40 MoE expert layers on GPU) · PLE Q8_0 via SSD mmap (0 GiB VRAM)")
+        notes.append(f"100% VRAM resident (40/40 MoE expert layers on GPU) · {ple_note}")
     else:
         notes.append(
             f"Dynamic MoE split: {gpu_layers}/40 expert layers on GPU, {cpu_layers}/40 in RAM (~{est_ram_experts_gib:.1f} GiB) · "
-            "PLE Q8_0 via SSD mmap (0 GiB VRAM)"
+            f"{ple_note}"
         )
         if avail_ram_gib > 0 and avail_ram_gib < est_ram_experts_gib + 2.0:
             warnings.append(
@@ -564,6 +584,7 @@ def plan_ista(
         "free_gib": round(free_gib, 2),
         "cpu_layers": cpu_layers,
         "gpu_expert_pct": int(round(100.0 * gpu_layers / EXPERT_LAYERS)),
+        "ple_in_ram": ple_in_ram,
         "runtime_backend": rt_backend,
         "spec_type": "draft-mtp" if mtp_on else "none",
         "split": False,
@@ -627,10 +648,12 @@ def build_command(
         kv_v = str(plan["kv_v"]) if (plan and plan.get("kv_v")) else "q4_0"
         cpu_layers = int(plan["cpu_layers"]) if (plan and "cpu_layers" in plan) else 0
         shared_pool = slots > 1
-        ram = config.qwen4_profile in ("coding-ram", "coding-agents")
+        ple_in_ram = bool(plan and plan.get("ple_in_ram"))
+        ram = ple_in_ram or (config.qwen4_profile in ("coding-ram", "coding-agents"))
     else:
         slots = max(1, min(tuning.max_slots, int(config.slots)))
         ram = config.qwen4_profile in ("coding-ram", "coding-agents")
+        ple_in_ram = False
         context = tuning.slot_context(slots)
         pool_ctx = tuning.pool_tokens if tuning.shared_pool else context * slots
         kv_k, kv_v = tuning.cache_k, tuning.cache_v
@@ -654,7 +677,7 @@ def build_command(
         "--parallel", str(slots),
         "--kv-unified" if shared_pool else "--no-kv-unified",
         "--cache-type-k", kv_k, "--cache-type-v", kv_v,
-        "--lazy-mode", "off" if (ram and not is_ista) else "on", "--metrics", "--jinja",
+        "--lazy-mode", "off" if (ple_in_ram if is_ista else ram) else "on", "--metrics", "--jinja",
         "--temp", "1.0", "--top-p", "0.95", "--top-k", "20", "--min-p", "0",
     ]
     if is_ista:
@@ -664,14 +687,30 @@ def build_command(
     if profile["ple"]:
         args += ["--ple", str(_fpath(profile["ple"]))]
     if is_ista:
-        # Always mmap the Q8_0 n-gram table on CPU (0 GiB VRAM, 1 row lookup per token from SSD/page cache)
-        args += ["--load-mode", "mmap", "-ot", "per_layer_token_embd=CPU"]
+        # Keep the Q8_0 n-gram table resident in RAM on >= 48 GiB RAM machines (zero disk seeks),
+        # or mmap from SSD on 16-32 GiB RAM machines (0 GiB VRAM in both cases).
+        args += ["--load-mode", "none" if ple_in_ram else "mmap", "-ot", "per_layer_token_embd=CPU"]
     elif ram or profile["ple"]:
         args += ["--load-mode", "none" if ram else "mmap", "-ot", "per_layer_token_embd=CPU"]
     if ram and not is_ista:
         args += ["--cache-ram", "24576"]
-    if tuning.ubatch:
-        ubatch = min(tuning.ubatch, 128) if cpu_layers == EXPERT_LAYERS else (min(tuning.ubatch, 512) if (is_ista and cpu_layers > 0) else tuning.ubatch)
+    if is_ista:
+        if cpu_layers == EXPERT_LAYERS:
+            batch_sz, ubatch = 1024, 128
+        elif cpu_layers > 0 or pool_ctx >= 524_288:
+            batch_sz, ubatch = 2048, 512
+        else:
+            batch_sz, ubatch = 4096, 1024
+        checkpoints = 4 if slots == 1 else 2
+        args += [
+            "--no-context-shift",
+            "--batch-size", str(batch_sz),
+            "--ubatch-size", str(ubatch),
+            "--ctx-checkpoints", str(checkpoints),
+            "--timeout", str(CODING_TIMEOUT_SECONDS),
+        ]
+    elif tuning.ubatch:
+        ubatch = min(tuning.ubatch, 128) if cpu_layers == EXPERT_LAYERS else tuning.ubatch
         args += ["--no-context-shift", "--ubatch-size", str(ubatch), "--ctx-checkpoints", "8",
                  "--timeout", str(CODING_TIMEOUT_SECONDS)]
     if cpu_layers:
@@ -699,6 +738,9 @@ def build_command(
         env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
         if gpu_index is not None:
             env["CUDA_VISIBLE_DEVICES"] = str(gpu_index)
+        env.setdefault("GGML_CUDA_PDL", "1")
+        env.setdefault("GGML_CUDA_GRAPH_OPT", "1")
+        env.setdefault("GGML_CUDA_GRAPH_CHUNK_SIZE", "4096")
     elif sys.platform == "win32":
         env.setdefault("VK_LOADER_LAYERS_DISABLE", "~implicit~")
     if config.api_key:
