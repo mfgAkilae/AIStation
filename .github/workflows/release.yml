@@ -61,11 +61,14 @@ jobs:
 
           # Live smoke test 2: legacy v1.1.0 self-update migration (setup copied over {app}\AI-Station.exe and launched from there)
           $migDir = Join-Path $env:TEMP 'ais-smoke-migrate'
-          Remove-Item -LiteralPath $migDir -Recurse -Force -ErrorAction SilentlyContinue
+          $migLog1 = Join-Path $env:TEMP 'ais-mig-parent.log'
+          $migLog2 = Join-Path $env:TEMP 'ais-mig-child.log'
+          Remove-Item -LiteralPath $migDir, $migLog1, $migLog2 -Recurse -Force -ErrorAction SilentlyContinue
           New-Item -ItemType Directory -Path $migDir -Force | Out-Null
           $migExe = Join-Path $migDir 'AI-Station.exe'
           Copy-Item -LiteralPath $setup.FullName -Destination $migExe -Force
-          $p2 = Start-Process -FilePath $migExe -ArgumentList '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /NOICONS /AISPORTABLE=1' -Wait -PassThru
+          $p2 = Start-Process -FilePath $migExe -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /NOICONS /AISPORTABLE=1 /LOG=`"$migLog1`" /AISMIGLOG=`"$migLog2`"" -Wait -PassThru
+          Write-Host "Migration parent exited with code $($p2.ExitCode)"
           if ($p2.ExitCode -notin @(0, 1)) { throw "Migration launcher exited with unexpected code $($p2.ExitCode)" }
           $deadline = (Get-Date).AddSeconds(60)
           $migrated = $false
@@ -79,9 +82,17 @@ jobs:
             }
             Start-Sleep -Milliseconds 500
           }
-          if (-not $migrated) { throw 'Legacy v1.1.0 migration smoke test did not replace AI-Station.exe with --onedir app' }
+          if (-not $migrated) {
+            Write-Host '=== Parent Setup Log ==='
+            if (Test-Path $migLog1) { Get-Content $migLog1 | Select-Object -Last 60 | ForEach-Object { Write-Host $_ } } else { Write-Host '(missing)' }
+            Write-Host '=== Child Setup Log ==='
+            if (Test-Path $migLog2) { Get-Content $migLog2 | Select-Object -Last 60 | ForEach-Object { Write-Host $_ } } else { Write-Host '(missing)' }
+            Write-Host '=== Files in migDir ==='
+            Get-ChildItem -LiteralPath $migDir -Recurse -ErrorAction SilentlyContinue | ForEach-Object { Write-Host $_.FullName }
+            throw 'Legacy v1.1.0 migration smoke test did not replace AI-Station.exe with --onedir app'
+          }
           Write-Host "Smoke test 2 PASSED: legacy v1.1.0 self-update migration into $migDir"
-          Remove-Item -LiteralPath $freshDir, $migDir -Recurse -Force -ErrorAction SilentlyContinue
+          Remove-Item -LiteralPath $freshDir, $migDir, $migLog1, $migLog2 -Recurse -Force -ErrorAction SilentlyContinue
       - uses: actions/upload-artifact@v4
         with:
           name: windows-release

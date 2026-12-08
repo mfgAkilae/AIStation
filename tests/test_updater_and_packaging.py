@@ -437,7 +437,7 @@ class UpdaterAndPackagingTests(unittest.TestCase):
             self.assertIn("AppId=AIStation", iss_text)
             self.assertIn("Uninstallable=not IsPortableInstall", iss_text)
             self.assertIn("function InitializeSetup(): Boolean;", iss_text)
-            self.assertIn("/AISMIGRATE=1", iss_text)
+            self.assertIn("/AISMIGTARGET=", iss_text)
             self.assertNotIn("RenameFile(TargetExe", iss_text)
             self.assertIn("skipifsilent", iss_text)
 

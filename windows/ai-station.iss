@@ -89,21 +89,34 @@ function InitializeSetup(): Boolean;
 var
   SrcExe: String;
   SrcDir: String;
+  MigTarget: String;
   TempSetup: String;
+  MigLog: String;
   Params: String;
   Arg: String;
   I: Integer;
+  Retries: Integer;
   ErrorCode: Integer;
 begin
   Result := True;
-  if CompareText(ExpandConstant('{param:AISMIGRATE|0}'), '1') = 0 then
+  MigTarget := ExpandConstant('{param:AISMIGTARGET|}');
+  if MigTarget <> '' then
   begin
-    // Let the launching {app}\AI-Station.exe stub finish exiting before Restart Manager checks locks.
-    Sleep(500);
+    // Re-launched from outside {app} during a legacy v1.1.0 migration: wait for the original
+    // {app}\AI-Station.exe stub to finish exiting and delete it before Restart Manager / [Files].
+    Log('Migration child started; waiting to clear ' + MigTarget);
+    Retries := 0;
+    while FileExists(MigTarget) and (not DeleteFile(MigTarget)) and (Retries < 50) do
+    begin
+      Sleep(200);
+      Retries := Retries + 1;
+    end;
+    Log('Migration target cleared=' + IntToStr(Ord(not FileExists(MigTarget))) + ' after retries=' + IntToStr(Retries));
     Exit;
   end;
 
   SrcExe := ExpandConstant('{srcexe}');
+  Log('InitializeSetup srcexe=' + SrcExe);
   // Handle one-time migration from legacy v1.1.0 single-file self-updater, which copies
   // the downloaded setup executable over {app}\AI-Station.exe and launches it from there.
   // Because Inno Setup reads its compressed payload from {srcexe} during extraction, we must
@@ -114,51 +127,47 @@ begin
     SrcDir := ExtractFileDir(SrcExe);
     TempSetup := ExpandConstant('{localappdata}\AIStation\updates\AI-Station-Setup-{#MyAppVersion}-migrating.exe');
     ForceDirectories(ExtractFileDir(TempSetup));
-    if FileCopy(SrcExe, TempSetup, False) then
+    if not CopyFile(SrcExe, TempSetup, False) then
     begin
-      Params := '/DIR=' + AddQuotes(SrcDir) + ' /AISMIGRATE=1';
-      if FileExists(AddBackslash(SrcDir) + 'ai-station.json') then
-        Params := Params + ' /NOICONS /AISPORTABLE=1';
-      // Forward only safe Inno Setup switches (never internal /SL5= stub flags or app --flags)
-      for I := 1 to ParamCount do
+      Log('Migration CopyFile failed: ' + SrcExe + ' -> ' + TempSetup);
+      Exit;
+    end;
+
+    Params := '/DIR="' + SrcDir + '" /AISMIGTARGET="' + SrcExe + '"';
+    if FileExists(AddBackslash(SrcDir) + 'ai-station.json') then
+      Params := Params + ' /NOICONS /AISPORTABLE=1';
+
+    MigLog := ExpandConstant('{param:AISMIGLOG|}');
+    if MigLog <> '' then
+      Params := Params + ' /LOG="' + MigLog + '"';
+
+    // Forward only safe Inno Setup switches (never internal /SL5= stub flags or app --flags)
+    for I := 1 to ParamCount do
+    begin
+      Arg := Uppercase(ParamStr(I));
+      if (Arg = '/VERYSILENT') or (Arg = '/SILENT') or
+         (Arg = '/SUPPRESSMSGBOXES') or (Arg = '/NORESTART') or
+         (Arg = '/SP-') or (Arg = '/NOICONS') or
+         (Arg = '/AISPORTABLE=1') then
       begin
-        Arg := Uppercase(ParamStr(I));
-        if (Arg = '/VERYSILENT') or (Arg = '/SILENT') or
-           (Arg = '/SUPPRESSMSGBOXES') or (Arg = '/NORESTART') or
-           (Arg = '/SP-') or (Arg = '/NOICONS') or
-           (Arg = '/AISPORTABLE=1') then
-        begin
-          Params := Params + ' ' + ParamStr(I);
-        end;
-      end;
-      if Exec(TempSetup, Params, '', SW_SHOWNORMAL, ewNoWait, ErrorCode) then
-      begin
-        Result := False;
-        Exit;
+        Params := Params + ' ' + ParamStr(I);
       end;
     end;
+
+    Log('Migration launching ' + TempSetup + ' ' + Params);
+    if Exec(TempSetup, Params, ExtractFileDir(TempSetup), SW_SHOWNORMAL, ewNoWait, ErrorCode) then
+    begin
+      Result := False;
+      Exit;
+    end;
+    Log('Migration Exec failed with code ' + IntToStr(ErrorCode));
   end;
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
-var
-  TargetExe: String;
-  Retries: Integer;
 begin
   if CurStep = ssInstall then
   begin
-    // When re-launched from InitializeSetup migration, wait briefly for the original stub to unlock {app}\AI-Station.exe.
-    if CompareText(ExpandConstant('{param:AISMIGRATE|0}'), '1') = 0 then
-    begin
-      TargetExe := ExpandConstant('{app}\AI-Station.exe');
-      Retries := 0;
-      while FileExists(TargetExe) and (not DeleteFile(TargetExe)) and (Retries < 40) do
-      begin
-        Sleep(200);
-        Retries := Retries + 1;
-      end;
-    end;
-
     // Remove the legacy single-file Uninstall entry so Add/Remove Programs only shows one AI Station entry.
     if not IsPortableInstall then
     begin
