@@ -84,6 +84,41 @@ def effective_kv(config, slots: int | None = None) -> str:
     return "int8" if n_slots > 1 else "nvfp4"
 
 
+# Host RAM Basalt holds besides parked conversations, measured on Qwen4 35B A3B: RAM placement keeps the
+# 20.3 GiB n-gram table, 17.5 GB of resident experts and the 4 GiB checkpoint pool; SSD placement the pool.
+PLACEMENT_RAM_GIB = {"ram": 42.0, "ssd": 6.0}
+OS_HEADROOM_GIB = 16.0
+CONVERSATION_CACHE_AUTO_MAX_GIB = 32
+CONVERSATION_CACHE_MIN_GIB = 2
+
+
+def ram_beside_model_gib(host_ram_gib: float, placement: str) -> float:
+    """Host RAM left after Basalt's own footprint for this placement and a 16 GiB OS headroom."""
+    return host_ram_gib - PLACEMENT_RAM_GIB.get(placement, PLACEMENT_RAM_GIB["ram"]) - OS_HEADROOM_GIB
+
+
+def conversation_cache_gib(config, host_ram_gib: float, placement: str) -> int:
+    """GiB of RAM for parked conversations (Basalt's --conversation-cache-mib); 0 turns the cache off.
+
+    Without it, a conversation that loses its slot to another one reads its whole prompt again when it
+    returns. Auto sizes the budget from total RAM so preview, dry-run and start agree: a quarter of what
+    the model and a 16 GiB OS headroom leave, at most 32 GiB. Basalt parks only while 2.5 GiB of
+    physical RAM stay free, so the budget is a ceiling, not a reservation.
+    """
+    setting = int(getattr(config, "basalt_conversation_cache_gib", -1))
+    if setting >= 0:
+        return setting
+    if host_ram_gib <= 0:
+        return 0
+    budget = min(CONVERSATION_CACHE_AUTO_MAX_GIB, int(ram_beside_model_gib(host_ram_gib, placement) // 4))
+    return budget if budget >= CONVERSATION_CACHE_MIN_GIB else 0
+
+
+def conversation_cache_slots(gib: int) -> int:
+    """Parked conversations the budget holds; a 38K-token conversation took about 0.6 GiB."""
+    return max(4, min(16, gib // 2))
+
+
 def needs_pinned_build(config) -> bool:
     """Return True when the pinned station3 runtime is required (Looped-Qwen4 or multi-slot)."""
     return getattr(config, "basalt_loop", "off") != "off" or max(1, int(getattr(config, "slots", 1))) > 1
@@ -241,6 +276,7 @@ def build_command(
     free_mib: float | None = None,
     gpu_index: int | None = None,
     cuda_lib_dir: Path | None = None,
+    conversation_cache_gib: int = 0,
 ) -> tuple[list[str], dict[str, str]]:
     root = runtime_root.resolve()
     python = root / "python/python.exe" if os.name == "nt" else Path(sys.executable)
@@ -261,6 +297,12 @@ def build_command(
         args.extend(["--loop-adapter", str(adapter.resolve())])
         if loop_profile["omega"] > 0.0:
             args.extend(["--loop-cd-omega", f"{loop_profile['omega']:.2f}"])
+
+    if conversation_cache_gib > 0:
+        args.extend([
+            "--conversation-cache-mib", str(conversation_cache_gib * 1024),
+            "--conversation-cache-slots", str(conversation_cache_slots(conversation_cache_gib)),
+        ])
 
     if free_mib is not None:
         reserve_mib = 6656 if adapter is not None else 6144

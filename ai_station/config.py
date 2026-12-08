@@ -32,6 +32,8 @@ MAX_LLAMA_SLOTS = 4
 MAX_DRAFT_TOKENS = 16
 MAX_RAM_CACHE_GIB = 128
 MAX_IDLE_UNLOAD_MINUTES = 1440
+MAX_BASALT_CONVERSATION_CACHE_GIB = 256
+MAX_STRATA_VRAM_RESERVE_MIB = 8192
 MIN_FIT_CONTEXT = 8192
 NATIVE_MAX_CONTEXT = 1_048_576
 MIN_SUBAGENT_CONTEXT = 32768
@@ -49,6 +51,10 @@ QWEN4_PROFILES: tuple[str, ...] = ("coding", "coding-ram", "coding-agents", "thr
 BASALT_MEMORY_MODES: tuple[str, ...] = ("auto", "ram", "ssd")
 BASALT_LOOP_MODES: tuple[str, ...] = ("off", "t2", "t3", "t3_cd")
 BASALT_KV_MODES: tuple[str, ...] = ("auto", "int8", "nvfp4")
+STRATA_KV_MODES: tuple[str, ...] = ("auto", "int8", "k8v4", "q4_0", "fp16", "fp8")
+STRATA_PLE_MODES: tuple[str, ...] = ("auto", "q4", "q8")
+STRATA_LOOP_MODES: tuple[str, ...] = ("off", "t2")
+AUTOTUNE_MODES: tuple[str, ...] = ("balanced", "max_context", "max_speed", "custom")
 Q27_SPEC_MODES: tuple[str, ...] = ("dspine", "dflash2", "none")
 Q27_KV_TYPES: tuple[str, ...] = ("nvfp4", "fp8")
 DRAFT_SAMPLING_MODES: tuple[str, ...] = ("probabilistic", "greedy")
@@ -269,6 +275,7 @@ def discover_sibling_assets() -> dict[str, list[Path]]:
 
         home = Path(os.environ.get("USERPROFILE") or str(Path.home()))
         add(model_dirs, local_app / "llama.cpp")
+        add(model_dirs, local_app / "Strata" / "models")
     else:
         home = Path.home()
         xdg_cfg = Path(os.environ.get("XDG_CONFIG_HOME") or str(home / ".config"))
@@ -289,7 +296,7 @@ def discover_sibling_assets() -> dict[str, list[Path]]:
         add(model_dirs, i_cfg.get("models_dir"))
         add(llama_bin_roots, xdg_data / "gemma-station" / "bin")
         add(llama_bin_roots, xdg_data / "inkling-station" / "bin")
-        for p in (home / "models", home / "AI" / "llm", home / ".cache" / "llama.cpp"):
+        for p in (home / "models", home / "AI" / "llm", home / ".cache" / "llama.cpp", xdg_data / "strata" / "models"):
             add(model_dirs, p)
 
     for p in (home / ".lmstudio" / "models", home / ".cache" / "lm-studio" / "models", home / ".cache" / "huggingface" / "hub"):
@@ -341,6 +348,7 @@ class Config:
     agents: list[str] = field(default_factory=list)
 
     # Shared inference controls
+    autotune_mode: str = "balanced"
     context_size: int = 0
     kv_cache: str = "auto"
     slots: int = 1
@@ -355,11 +363,16 @@ class Config:
     idle_unload_minutes: int = 0
     second_gpu: bool = False
 
-    # Qwen4 / Basalt options
+    # Qwen4 / Basalt / Strata options
     qwen4_profile: str = "coding"
     basalt_memory: str = "auto"
     basalt_loop: str = "off"
     basalt_kv: str = "auto"
+    basalt_conversation_cache_gib: int = -1  # -1 = auto (sized from total RAM), 0 = off
+    strata_kv: str = "auto"
+    strata_ple: str = "auto"
+    strata_loop: str = "off"
+    strata_vram_reserve_mib: int = -1  # -1 = auto desktop/WDDM reserve
 
     # Qwen3.8 (q27) options
     q27_spec: str = "dspine"
@@ -522,6 +535,27 @@ class Config:
             raise ValueError(f"basalt_loop must be one of {BASALT_LOOP_MODES}")
         if self.basalt_kv not in BASALT_KV_MODES:
             raise ValueError(f"basalt_kv must be one of {BASALT_KV_MODES}")
+        conv_gib = self.basalt_conversation_cache_gib
+        if (isinstance(conv_gib, bool) or not isinstance(conv_gib, int)
+                or not -1 <= conv_gib <= MAX_BASALT_CONVERSATION_CACHE_GIB):
+            raise ValueError(
+                "basalt_conversation_cache_gib must be an integer: -1 (auto), 0 (off) "
+                f"or up to {MAX_BASALT_CONVERSATION_CACHE_GIB}"
+            )
+        if self.strata_kv not in STRATA_KV_MODES:
+            raise ValueError(f"strata_kv must be one of {STRATA_KV_MODES}")
+        if self.strata_ple not in STRATA_PLE_MODES:
+            raise ValueError(f"strata_ple must be one of {STRATA_PLE_MODES}")
+        if self.strata_loop not in STRATA_LOOP_MODES:
+            raise ValueError(f"strata_loop must be one of {STRATA_LOOP_MODES}")
+        if self.autotune_mode not in AUTOTUNE_MODES:
+            raise ValueError(f"autotune_mode must be one of {AUTOTUNE_MODES}")
+        svram = self.strata_vram_reserve_mib
+        if isinstance(svram, bool) or not isinstance(svram, int) or not -1 <= svram <= MAX_STRATA_VRAM_RESERVE_MIB:
+            raise ValueError(
+                "strata_vram_reserve_mib must be an integer: -1 (auto), 0, "
+                f"or up to {MAX_STRATA_VRAM_RESERVE_MIB}"
+            )
         if self.q27_spec not in Q27_SPEC_MODES:
             raise ValueError(f"q27_spec must be one of {Q27_SPEC_MODES}")
         if self.q27_kv not in Q27_KV_TYPES:
@@ -595,6 +629,7 @@ _FILE_KEYS: dict[str, type | tuple[type, ...]] = {
     "check_updates": bool,
     "register_clients": bool,
     "agents": list,
+    "autotune_mode": str,
     "context_size": int,
     "kv_cache": str,
     "slots": int,
@@ -612,6 +647,11 @@ _FILE_KEYS: dict[str, type | tuple[type, ...]] = {
     "basalt_memory": str,
     "basalt_loop": str,
     "basalt_kv": str,
+    "basalt_conversation_cache_gib": int,
+    "strata_kv": str,
+    "strata_ple": str,
+    "strata_loop": str,
+    "strata_vram_reserve_mib": int,
     "q27_spec": str,
     "q27_kv": str,
     "tuning_profile": str,

@@ -93,6 +93,38 @@ class EngineCommandTests(unittest.TestCase):
             )
             self.assertEqual(cmd_nvfp4[cmd_nvfp4.index("--kv") + 1], "nvfp4")
 
+    def test_basalt_command_conversation_cache_flags(self) -> None:
+        cfg = Config(model="qwen4-basalt", slots=4)
+        root = Path("/tmp/ai-station-test")
+        cmd, _ = basalt_engine.build_command(
+            cfg, root / "rt", root / "m", root / "boot.py",
+            model_id="qwen4-35b-a3b-basalt", free_mib=30000.0, gpu_index=0, conversation_cache_gib=32,
+        )
+        self.assertEqual(cmd[cmd.index("--conversation-cache-mib") + 1], "32768")
+        self.assertEqual(cmd[cmd.index("--conversation-cache-slots") + 1], "16")
+        cmd_small, _ = basalt_engine.build_command(
+            cfg, root / "rt", root / "m", root / "boot.py",
+            model_id="qwen4-35b-a3b-basalt", free_mib=30000.0, gpu_index=0, conversation_cache_gib=2,
+        )
+        self.assertEqual(cmd_small[cmd_small.index("--conversation-cache-slots") + 1], "4")
+        cmd_off, _ = basalt_engine.build_command(
+            cfg, root / "rt", root / "m", root / "boot.py",
+            model_id="qwen4-35b-a3b-basalt", free_mib=30000.0, gpu_index=0,
+        )
+        self.assertNotIn("--conversation-cache-mib", cmd_off)
+
+    def test_launch_spec_passes_planned_conversation_cache_to_basalt(self) -> None:
+        rtx5090 = {"index": 0, "name": "NVIDIA GeForce RTX 5090", "vendor": "nvidia", "mem_total": 32607.0, "mem_free": 30000.0}
+        install = {"ready": True, "assets": {"engine_path": "/rt", "model_dir": "/m", "cuda_lib_dir": ""}}
+        with mock.patch.object(sup_mod.provision, "check_installation", return_value=install):
+            launch = sup_mod.build_launch_spec(
+                Config(model="qwen4-basalt", slots=4), "qwen4-basalt", "cuda", rtx5090,
+                host_ram_gib=247.7, avail_ram_gib=190.0,
+            )
+        self.assertTrue(launch["ok"], launch.get("error"))
+        cmd = launch["cmd"]
+        self.assertEqual(cmd[cmd.index("--conversation-cache-mib") + 1], "32768")
+
     def test_qwen4_llamacpp_command_includes_cpu_moe_and_ple(self) -> None:
         cfg = Config(model="qwen4-nvfp4", qwen4_profile="coding")
         cmd, _ = qwen4_engine.build_command(

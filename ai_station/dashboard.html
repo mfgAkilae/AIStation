@@ -1090,6 +1090,30 @@
 
         <!-- TAB 1: MODEL & ENGINE -->
         <div class="stab-pane s-section" data-stab="tuning">
+          <div class="s-section" id="autotuneSection">
+            <div class="s-section-head">
+              <h3>Hardware Auto-Tuning</h3>
+              <span class="pill" id="autotuneMachineBadge">—</span>
+            </div>
+            <div class="s-card">
+              <div class="field">
+                <label for="s_autotune_mode">Target-PC Optimization Mode</label>
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
+                  <div class="preset-pills" id="autotunePills">
+                    <button type="button" class="preset-pill" data-at="balanced">Balanced (Auto)</button>
+                    <button type="button" class="preset-pill" data-at="max_context">Max Context (256K–1M)</button>
+                    <button type="button" class="preset-pill" data-at="max_speed">Max Speed</button>
+                    <button type="button" class="preset-pill" data-at="custom">Manual</button>
+                  </div>
+                  <input type="hidden" id="s_autotune_mode" value="balanced" />
+                  <button type="button" class="btn btn-primary" id="btnApplyAutotune" style="padding:6px 12px;font-size:12px">Auto-Tune for This PC</button>
+                </div>
+                <span class="help" id="autotuneSummaryNote">Automatically adapts context, KV cache, desktop VRAM headroom, slots, and RAM offload to this machine's GPU &amp; RAM.</span>
+                <ul id="autotuneReasons" style="margin:6px 0 0 16px;padding:0;font-size:12px;color:var(--muted);display:flex;flex-direction:column;gap:3px"></ul>
+              </div>
+            </div>
+          </div>
+
           <div class="s-section">
             <div class="s-section-head">
               <h3>Essentials</h3>
@@ -1157,9 +1181,25 @@
           <!-- Family option cards (moved cleanly between activeFamilySlot & otherFamiliesSlot) -->
           <div class="hidden" id="familyGroupsPool">
             <div class="s-section" data-fam-group="qwen4">
-              <div class="s-section-head"><h3>Qwen4 &amp; Basalt Options</h3></div>
+              <div class="s-section-head"><h3>Qwen4 · Basalt &amp; Strata Options</h3></div>
               <div class="s-card">
                 <div class="form-grid">
+                  <div class="field">
+                    <label for="s_strata_kv">Strata KV Cache (AMD HIP / CUDA)</label>
+                    <select id="s_strata_kv"><option value="auto">Auto (INT8 → K8V4 → Q4_0 as needed)</option><option value="int8">INT8 (Balanced quality &amp; VRAM)</option><option value="k8v4">K8V4 (Saves ~23% KV VRAM)</option><option value="q4_0">Q4_0 (Min VRAM · max GPU experts)</option><option value="fp16">FP16 (Exact · high VRAM)</option><option value="fp8">FP8 (CUDA only)</option></select>
+                  </div>
+                  <div class="field">
+                    <label for="s_strata_ple">Strata PLE Table (Host RAM)</label>
+                    <select id="s_strata_ple"><option value="auto">Auto (reuse on disk / pick from RAM)</option><option value="q4">Q4 (11.5 GB · 24–32 GB RAM)</option><option value="q8">Q8_0 (21.8 GB · >= 48 GB RAM)</option></select>
+                  </div>
+                  <div class="field">
+                    <label for="s_strata_loop">Strata Looped-Qwen4 Depth</label>
+                    <select id="s_strata_loop"><option value="off">Off (T=1 Base Speed + MTP)</option><option value="t2">Deep (T=2 · disables MTP, 1 slot)</option></select>
+                  </div>
+                  <div class="field">
+                    <label for="s_strata_vram_reserve_mib">Strata Desktop VRAM Reserve</label>
+                    <select id="s_strata_vram_reserve_mib"><option value="-1">Auto (512–1024 MiB WDDM/OS headroom)</option><option value="512">512 MiB (Tight · max GPU experts)</option><option value="768">768 MiB (Balanced desktop)</option><option value="1024">1024 MiB (Safe desktop headroom)</option><option value="1536">1536 MiB (Heavy browser / multi-monitor)</option><option value="2048">2048 MiB (2 GiB extra headroom)</option><option value="3072">3072 MiB (3 GiB extra headroom)</option></select>
+                  </div>
                   <div class="field">
                     <label for="s_basalt_memory">Basalt Expert Placement</label>
                     <select id="s_basalt_memory"><option value="auto">Auto (RAM >= 48 GB else SSD)</option><option value="ram">Host RAM</option><option value="ssd">NVMe SSD</option></select>
@@ -1171,6 +1211,10 @@
                   <div class="field">
                     <label for="s_basalt_kv">Basalt KV Cache</label>
                     <select id="s_basalt_kv"><option value="auto">Auto (INT8 batched >1 slot, NVFP4 solo)</option><option value="int8">INT8 (Batched multi-slot)</option><option value="nvfp4">NVFP4 (Min VRAM · sequential turns)</option></select>
+                  </div>
+                  <div class="field">
+                    <label for="s_basalt_conversation_cache_gib">Basalt Conversation Cache</label>
+                    <select id="s_basalt_conversation_cache_gib"><option value="-1">Auto (sized from RAM, up to 32 GiB)</option><option value="0">Off</option><option value="8">8 GiB RAM</option><option value="16">16 GiB RAM</option><option value="32">32 GiB RAM</option><option value="64">64 GiB RAM</option></select>
                   </div>
                   <div class="field">
                     <label for="s_qwen4_profile">Qwen4 llama.cpp Profile</label>
@@ -2228,6 +2272,16 @@
         internals.push(["Expert Cache (GPU)", `${fmtTok(engInfo.expert_slots || 0)}/${fmtTok(engInfo.expert_total || 0)}`, `${((engInfo.expert_cache_mib || 0) / 1024).toFixed(1)} GiB VRAM`]);
         internals.push(["Host Experts (RAM)", `${((engInfo.ram_experts_mib || 0) / 1024).toFixed(1)} GiB`, `${engInfo.pool_workers || 0} worker threads`]);
         internals.push(["Speculative / KV", `MTP-${engInfo.mtp_max || 0} · ${engInfo.kv_dtype || "NVFP4"}`, `${engInfo.batch_slots || 1} slots · ${tot.decode_gap_last_ms != null ? tot.decode_gap_last_ms + "ms gap" : "0 gaps"}`]);
+      } else if (engInfo.engine === "Strata") {
+        const expMain = engInfo.expert_total
+          ? `${fmtTok(engInfo.expert_slots || 0)}/${fmtTok(engInfo.expert_total)}`
+          : (engInfo.expert_hit_rate_pct != null ? `${engInfo.expert_hit_rate_pct}% hit rate` : (srv.plan && srv.plan.strata_expert_gpu_pct != null ? `~${srv.plan.strata_expert_gpu_pct}% GPU` : "Dynamic"));
+        const expSub = engInfo.expert_cache_mib
+          ? `${(engInfo.expert_cache_mib / 1024).toFixed(1)} GiB VRAM${engInfo.expert_hit_rate_pct != null ? ` · ${engInfo.expert_hit_rate_pct}% hit` : ""}`
+          : (engInfo.backend ? engInfo.backend.toUpperCase() : "HIP / CUDA");
+        internals.push(["Expert Cache (GPU)", expMain, expSub]);
+        internals.push(["Host / PLE (RAM)", engInfo.ram_experts_mib ? `${(engInfo.ram_experts_mib / 1024).toFixed(1)} GiB experts` : `PLE-${((srv.plan && srv.plan.strata_ple) || "q4").toUpperCase()}`, (srv.plan && srv.plan.strata_placement) ? srv.plan.strata_placement : "host memory"]);
+        internals.push(["Speculative / KV", `${engInfo.mtp_max ? "MTP-" + engInfo.mtp_max : "MTP off"} · ${engInfo.kv_dtype || "INT8"}`, `${engInfo.batch_slots || (srv.plan && srv.plan.slots) || 1} slot${(engInfo.batch_slots || 1) === 1 ? "" : "s"}`]);
       } else if (engInfo.engine === "q27") {
         internals.push(["KV Checkpoints", kvp.checkpoints != null ? String(kvp.checkpoints) : "—", kvp.evicted != null ? `${kvp.evicted} evicted` : "64-tok pages"]);
         internals.push(["Target Concurrency", engInfo.target_seqs ? `${engInfo.target_seqs} seqs` : "Auto", engInfo.blocked ? `Blocked: ${engInfo.blocked}` : "No contention"]);
@@ -2706,7 +2760,7 @@
 
     // ---- Context-Aware Settings Dialog ----
     const settingsModal = $("settingsModal");
-    const FAMILY_LABELS = { qwen4: "Qwen4 / Basalt", qwen38: "Qwen3.8 (q27)", gemma4: "Gemma 4", inkling: "Inkling 2" };
+    const FAMILY_LABELS = { qwen4: "Qwen4 · Basalt / Strata", qwen38: "Qwen3.8 (q27)", gemma4: "Gemma 4", inkling: "Inkling 2" };
 
     function arrangeFamilySettings(family) {
       const activeSlot = $("activeFamilySlot");
@@ -2737,6 +2791,54 @@
       $("slotQuickPills").querySelectorAll("[data-slot]").forEach((b) => {
         b.setAttribute("aria-pressed", String(b.dataset.slot === slotVal));
       });
+      const atVal = $("s_autotune_mode").value || "balanced";
+      $("autotunePills").querySelectorAll("[data-at]").forEach((b) => {
+        b.setAttribute("aria-pressed", String(b.dataset.at === atVal));
+      });
+    }
+
+    function applyPatchToForm(patch) {
+      if (!patch || typeof patch !== "object") return;
+      for (const [k, val] of Object.entries(patch)) {
+        const el = $("s_" + k);
+        if (!el) continue;
+        if (el.type === "checkbox") {
+          el.checked = Boolean(val);
+        } else {
+          if (k === "strata_vram_reserve_mib" && el.tagName === "SELECT" && ![...el.options].some((o) => o.value === String(val))) {
+            el.insertAdjacentHTML("beforeend", `<option value="${esc(String(val))}">${esc(String(val))} MiB</option>`);
+          }
+          if (k === "basalt_conversation_cache_gib" && el.tagName === "SELECT" && ![...el.options].some((o) => o.value === String(val))) {
+            el.insertAdjacentHTML("beforeend", `<option value="${esc(String(val))}">${esc(String(val))} GiB RAM</option>`);
+          }
+          el.value = String(val);
+        }
+      }
+      syncQuickPills();
+    }
+
+    async function refreshAutotunePreview(applyToForm = false) {
+      try {
+        const mode = $("s_autotune_mode").value || "balanced";
+        const res = await api("/api/autotune", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ model: state.settingsModelId || undefined, mode, apply: false }),
+        });
+        if (res.machine) {
+          const m = res.machine;
+          const desk = m.desktop_vram_gib > 0 ? ` · ${m.desktop_vram_gib.toFixed(1)}G desktop` : "";
+          $("autotuneMachineBadge").textContent = `${m.gpu} · ${m.vram_free_gib.toFixed(1)}/${m.vram_total_gib.toFixed(0)}G free${desk} · ${Math.round(m.ram_total_gib)}G RAM`;
+        }
+        $("autotuneReasons").innerHTML = (res.reasons || []).map((r) => `<li>${esc(r)}</li>`).join("");
+        if (applyToForm && res.patch) {
+          applyPatchToForm(res.patch);
+          toast(`Auto-Tuned (${res.mode_label}) for ${res.machine ? res.machine.gpu : "this PC"} — click Save to apply`, "good");
+          updateSettingsPlanPreview();
+        }
+      } catch (e) {
+        $("autotuneReasons").innerHTML = "";
+      }
     }
 
     function openSettings(tab = "tuning", focusModelId = "") {
@@ -2746,14 +2848,23 @@
       $("s_kv_cache").innerHTML = (ch.kv_cache || []).map((k) => `<option value="${esc(k)}">${esc(k)}</option>`).join("");
 
       for (const id of [
-        "backend", "context_size", "kv_cache", "slots", "idle_unload_minutes", "ram_cache_gib",
-        "basalt_memory", "basalt_loop", "basalt_kv", "qwen4_profile", "q27_spec", "q27_kv",
+        "backend", "autotune_mode", "context_size", "kv_cache", "slots", "idle_unload_minutes", "ram_cache_gib",
+        "strata_kv", "strata_ple", "strata_loop", "strata_vram_reserve_mib",
+        "basalt_memory", "basalt_loop", "basalt_kv", "basalt_conversation_cache_gib", "qwen4_profile", "q27_spec", "q27_kv",
         "tuning_profile", "reasoning_mode", "chat_template_mode", "reasoning_effort",
         "storage_dir", "models_dir", "api_host", "api_port", "api_key", "close_action",
         "llama_server_bin", "extra_args", "extra_env",
       ]) {
         const el = $("s_" + id);
-        if (el && v[id] !== undefined) el.value = v[id];
+        if (!el || v[id] === undefined) continue;
+        // A value set in the JSON config that the list does not offer gets its own entry, so saving keeps it.
+        if (id === "basalt_conversation_cache_gib" && ![...el.options].some((o) => o.value === String(v[id]))) {
+          el.insertAdjacentHTML("beforeend", `<option value="${esc(String(v[id]))}">${esc(String(v[id]))} GiB RAM</option>`);
+        }
+        if (id === "strata_vram_reserve_mib" && ![...el.options].some((o) => o.value === String(v[id]))) {
+          el.insertAdjacentHTML("beforeend", `<option value="${esc(String(v[id]))}">${esc(String(v[id]))} MiB</option>`);
+        }
+        el.value = v[id];
       }
       for (const id of ["spec_enabled", "vision", "main_first", "second_gpu", "lan", "autostart", "check_updates"]) {
         const el = $("s_" + id);
@@ -2782,6 +2893,7 @@
       syncQuickPills();
       switchSettingsTab(tab);
       if (!settingsModal.open) settingsModal.showModal();
+      refreshAutotunePreview(false);
       updateSettingsPlanPreview();
     }
 
@@ -2815,6 +2927,19 @@
       syncQuickPills();
       schedulePlanPreview();
     });
+    $("autotunePills").addEventListener("click", (e) => {
+      const b = e.target.closest("[data-at]");
+      if (!b) return;
+      $("s_autotune_mode").value = b.dataset.at;
+      syncQuickPills();
+      refreshAutotunePreview(b.dataset.at !== "custom");
+      schedulePlanPreview();
+    });
+    $("btnApplyAutotune").onclick = () => {
+      if ($("s_autotune_mode").value === "custom") $("s_autotune_mode").value = "balanced";
+      syncQuickPills();
+      refreshAutotunePreview(true);
+    };
     $("s_context_size").addEventListener("input", () => { syncQuickPills(); schedulePlanPreview(); });
     $("s_slots").addEventListener("input", () => { syncQuickPills(); schedulePlanPreview(); });
 
@@ -2855,6 +2980,7 @@
       $("agentCheckboxes").querySelectorAll("input[data-agent]:checked").forEach((cb) => agents.push(cb.dataset.agent));
       return {
         backend: $("s_backend").value,
+        autotune_mode: $("s_autotune_mode").value || "balanced",
         context_size: Number($("s_context_size").value) || 0,
         kv_cache: $("s_kv_cache").value,
         slots: Number($("s_slots").value) || 1,
@@ -2864,9 +2990,14 @@
         second_gpu: $("s_second_gpu").checked,
         idle_unload_minutes: Number($("s_idle_unload_minutes").value) || 0,
         ram_cache_gib: Number($("s_ram_cache_gib").value) || 0,
+        strata_kv: $("s_strata_kv").value,
+        strata_ple: $("s_strata_ple").value,
+        strata_loop: $("s_strata_loop").value,
+        strata_vram_reserve_mib: Number($("s_strata_vram_reserve_mib").value),
         basalt_memory: $("s_basalt_memory").value,
         basalt_loop: $("s_basalt_loop").value,
         basalt_kv: $("s_basalt_kv").value,
+        basalt_conversation_cache_gib: Number($("s_basalt_conversation_cache_gib").value),
         qwen4_profile: $("s_qwen4_profile").value,
         q27_spec: $("s_q27_spec").value,
         q27_kv: $("s_q27_kv").value,

@@ -25,6 +25,7 @@ from pathlib import Path
 
 from . import (
     __version__,
+    autotune as autotune_mod,
     catalog,
     clients,
     gguf_meta,
@@ -318,7 +319,10 @@ class Station:
             second_card=sec,
             library=self.library,
         )
-        inst = provision.check_installation(cand, mid, backend, library=self.library, plan=plan)
+        inst = provision.check_installation(
+            cand, mid, backend, library=self.library, plan=plan,
+            card=card, host_ram_gib=float(host.get("ram_total_gib") or 0.0),
+        )
         return {
             "ok": bool(plan.get("ok")),
             "model_id": mid,
@@ -334,6 +338,45 @@ class Station:
             },
         }
 
+    def preview_autotune(self, model_id: str | None = None, mode: str | None = None) -> dict:
+        mid = catalog.resolve_model_id(model_id or self.active_model_id)
+        card, rows = self.planning_cards()
+        return autotune_mod.compute_autotune(
+            self.config, mid, card,
+            host=self.gpu_monitor.host,
+            all_gpus=rows,
+            mode=mode,
+            library=self.library,
+        )
+
+    def apply_autotune(
+        self,
+        *,
+        model_id: str | None = None,
+        mode: str | None = None,
+        persist: bool = True,
+        restart: bool = False,
+    ) -> dict:
+        tuned = self.preview_autotune(model_id=model_id, mode=mode)
+        if not tuned.get("ok"):
+            return tuned
+        res = settings_mod.apply_settings(self.config, tuned["patch"], persist=persist)
+        self.invalidate_catalog()
+        restarted = False
+        restart_msg = ""
+        if restart and (res["needs_restart"] or self.supervisor.state in ("stopped", "error")):
+            with self._lifecycle_lock:
+                ok, restart_msg = self.start_model(tuned["model_id"], auto_download=True)
+            restarted = ok
+        return {
+            **tuned,
+            "applied": True,
+            "changed": res["changed"],
+            "needs_restart": res["needs_restart"],
+            "restarted": restarted,
+            "message": restart_msg,
+        }
+
     def start_model(self, model_id: str | None = None, *, auto_download: bool = False) -> tuple[bool, str]:
         mid = catalog.resolve_model_id(model_id or self.active_model_id)
         if catalog.get_model(mid, self.library) is None:
@@ -344,13 +387,14 @@ class Station:
         backend = self.effective_backend(card)
         host = self.gpu_monitor.host
         sec = hardware.second_card(rows, card) if self.config.second_gpu else None
+        host_ram = float(host.get("ram_total_gib") or 0.0)
         plan = vram.plan_fit(
             self.config, mid, card,
-            host_ram_gib=float(host.get("ram_total_gib") or 0.0),
+            host_ram_gib=host_ram,
             avail_ram_gib=float(host.get("ram_avail_gib") or 0.0),
             second_card=sec, library=self.library,
         )
-        setup_snap = self.setup.check(mid, backend, library=self.library, plan=plan)
+        setup_snap = self.setup.check(mid, backend, library=self.library, plan=plan, card=card, host_ram_gib=host_ram)
         if setup_snap["state"] == "running":
             return False, "Download already in progress"
         if setup_snap["state"] == "needed":
@@ -360,7 +404,7 @@ class Station:
             if not stopped_ok:
                 return False, stop_err
             return self.setup.start(
-                mid, backend, library=self.library, plan=plan,
+                mid, backend, library=self.library, plan=plan, card=card, host_ram_gib=host_ram,
                 on_done=lambda ready_mid: self._after_setup_done(ready_mid),
             )
         if self.supervisor.state in ("running", "sleeping", "starting"):
@@ -516,7 +560,8 @@ class Station:
                 return
             card = self.current_card()
             backend = self.effective_backend(card)
-            check = self.setup.check(self.active_model_id, backend, library=self.library)
+            host_ram = float(self.gpu_monitor.host.get("ram_total_gib") or 0.0)
+            check = self.setup.check(self.active_model_id, backend, library=self.library, card=card, host_ram_gib=host_ram)
             if check["state"] == "done":
                 self.start_model(self.active_model_id, auto_download=False)
 
@@ -540,6 +585,22 @@ class Station:
                                 prom, slots, json_metrics=jmetrics if isinstance(jmetrics, dict) else None,
                                 gpu=gpu, host=host,
                             )
+                    elif eng == "strata":
+                        jmetrics = _http_get_json(f"{base}/metrics", api_key=key)
+                        prom = _http_get_text(f"{base}/metrics?format=prometheus", api_key=key, accept="text/plain") or ""
+                        live_dict = jmetrics.get("live") if isinstance(jmetrics, dict) and isinstance(jmetrics.get("live"), dict) else {}
+                        strata_active = (
+                            live_dict.get("state") in ("reading", "generating")
+                            or int(live_dict.get("running") or 0) > 0
+                        )
+                        slots = None
+                        if self.config.idle_unload_minutes == 0 or strata_active:
+                            slots = _http_get_json(f"{base}/slots", api_key=key)
+                        if prom or isinstance(jmetrics, dict) or isinstance(slots, list):
+                            self.tracker.ingest_strata(
+                                prom, slots, json_metrics=jmetrics if isinstance(jmetrics, dict) else None,
+                                gpu=gpu, host=host,
+                            )
                     elif eng == "q27":
                         prom = _http_get_text(f"{base}/metrics", api_key=key, accept="text/plain") or ""
                         ui_state = _http_get_json(f"{base}/ui/state", api_key=key)
@@ -547,11 +608,18 @@ class Station:
                             self.tracker.ingest_q27(prom, ui_state, gpu=gpu, host=host)
                     else:
                         prom = _http_get_text(f"{base}/metrics", api_key=key, accept="text/plain") or ""
-                        # Auto-detect adopted Basalt / q27 if engine was unknown
+                        # Auto-detect adopted Basalt / Strata / q27 if engine was unknown
                         if not eng and prom and "basalt_generation_tokens_total" in prom:
                             jmetrics = _http_get_json(f"{base}/metrics", api_key=key)
                             slots = _http_get_json(f"{base}/slots", api_key=key)
                             self.tracker.ingest_basalt(
+                                prom, slots, json_metrics=jmetrics if isinstance(jmetrics, dict) else None,
+                                gpu=gpu, host=host,
+                            )
+                        elif not eng and prom and ("strata:" in prom or "vllm:generation_tokens_total" in prom):
+                            jmetrics = _http_get_json(f"{base}/metrics", api_key=key)
+                            slots = _http_get_json(f"{base}/slots", api_key=key)
+                            self.tracker.ingest_strata(
                                 prom, slots, json_metrics=jmetrics if isinstance(jmetrics, dict) else None,
                                 gpu=gpu, host=host,
                             )
@@ -605,6 +673,26 @@ class Station:
                     0,
                     int(parsed.get("basalt_requests_running", parsed.get("basalt_running_requests", 0)))
                     + int(parsed.get("basalt_requests_waiting", parsed.get("basalt_waiting_requests", 0))),
+                )
+        elif eng == "strata":
+            jmetrics = _http_get_json(f"{base}/metrics", api_key=key, timeout=1.5)
+            if isinstance(jmetrics, dict) and isinstance(jmetrics.get("live"), dict):
+                live = jmetrics["live"]
+                r_raw = live.get("running")
+                running = (
+                    int(r_raw)
+                    if isinstance(r_raw, int) and not isinstance(r_raw, bool)
+                    else (1 if live.get("state") in ("reading", "generating") else 0)
+                )
+                waiting = int(live.get("queued") or 0) + int(live.get("waiting") or 0)
+                return max(0, running + waiting)
+            prom = _http_get_text(f"{base}/metrics?format=prometheus", api_key=key, timeout=1.5, accept="text/plain") or ""
+            if prom:
+                parsed = metrics.parse_prometheus(prom)
+                return max(
+                    0,
+                    int(parsed.get("vllm:num_requests_running", 0))
+                    + int(parsed.get("vllm:num_requests_waiting", 0)),
                 )
         elif eng == "q27":
             ui_state = _http_get_json(f"{base}/ui/state", api_key=key, timeout=1.5)
@@ -1101,6 +1189,9 @@ def make_http_server(station: Station, on_quit=None) -> ThreadingHTTPServer:
                     "families": catalog.FAMILIES,
                 })
                 return
+            if path == "/api/autotune":
+                self._send_json(200, station.preview_autotune())
+                return
             self._send_json(404, {"error": f"Unknown endpoint: {path}"})
 
         def do_POST(self) -> None:
@@ -1181,6 +1272,33 @@ def make_http_server(station: Station, on_quit=None) -> ThreadingHTTPServer:
             if path == "/api/plan":
                 try:
                     self._send_json(200, station.preview_plan(body))
+                except ValueError as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                return
+            if path == "/api/autotune":
+                try:
+                    apply_flag = _opt_bool(body, "apply", False)
+                    restart_flag = _opt_bool(body, "restart", False)
+                except ValueError as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                    return
+                if unauth_remote and apply_flag:
+                    self._send_json(403, {"ok": False, "error": "forbidden", "message": "Applying autotune remotely requires an API key"})
+                    return
+                try:
+                    if apply_flag:
+                        res = station.apply_autotune(
+                            model_id=body.get("model") or None,
+                            mode=body.get("mode") or None,
+                            persist=True,
+                            restart=restart_flag,
+                        )
+                    else:
+                        res = station.preview_autotune(
+                            model_id=body.get("model") or None,
+                            mode=body.get("mode") or None,
+                        )
+                    self._send_json(200 if res.get("ok") else 400, res)
                 except ValueError as exc:
                     self._send_json(400, {"ok": False, "error": str(exc)})
                 return
@@ -1282,7 +1400,11 @@ def make_http_server(station: Station, on_quit=None) -> ThreadingHTTPServer:
                     )
                 elif res["needs_restart"] and station.setup.state != "running":
                     card = station.current_card()
-                    station.setup.check(station.active_model_id, station.effective_backend(card), library=station.library)
+                    host_ram = float(station.gpu_monitor.host.get("ram_total_gib") or 0.0)
+                    station.setup.check(
+                        station.active_model_id, station.effective_backend(card),
+                        library=station.library, card=card, host_ram_gib=host_ram,
+                    )
                 res["restarted"] = restarted
                 if restart_msg:
                     res["message"] = restart_msg
@@ -1292,11 +1414,14 @@ def make_http_server(station: Station, on_quit=None) -> ThreadingHTTPServer:
                 mid = str(body.get("model") or station.active_model_id)
                 card = station.current_card()
                 backend = station.effective_backend(card)
+                host_ram = float(station.gpu_monitor.host.get("ram_total_gib") or 0.0)
                 ok, msg = station.setup.start(
                     mid, backend,
                     storage_dir=str(body.get("storage_dir") or ""),
                     models_dir=str(body.get("models_dir") or ""),
                     library=station.library,
+                    card=card,
+                    host_ram_gib=host_ram,
                     on_done=lambda ready_mid: station._after_setup_done(ready_mid),
                 )
                 self._send_json(200 if ok else 400, {"ok": ok, "message": msg})
@@ -1413,6 +1538,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--model-file", help="Run a specific local .gguf file directly")
     p.add_argument("--gpu", dest="gpu_match", help="Select a specific GPU by name substring or index (e.g. '5090', '3080 Ti', '6800')")
     p.add_argument("--backend", choices=("auto", "cuda", "vulkan", "rocm"), help="Inference backend for llama.cpp models")
+    p.add_argument("--autotune", dest="autotune_mode", choices=("balanced", "max_context", "max_speed", "custom"),
+                   help="Hardware auto-tuning goal (balanced, max_context, max_speed, custom)")
+    p.add_argument("--apply-autotune", action="store_true",
+                   help="Compute & save hardware-tuned settings for this machine and active model, then exit")
     p.add_argument("--context", type=int, dest="context_size", help="Context window tokens (0 = auto fit)")
     p.add_argument("--kv-cache", dest="kv_cache", help="KV cache format (e.g. auto, q8_0/nvfp4, f16/f16, nvfp4/nvfp4)")
     p.add_argument("--slots", type=int, help="Parallel slots (1-8)")
@@ -1425,6 +1554,16 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--basalt-memory", choices=("auto", "ram", "ssd"))
     p.add_argument("--basalt-loop", choices=("off", "t2", "t3", "t3_cd"))
     p.add_argument("--basalt-kv", choices=("auto", "int8", "nvfp4"))
+    p.add_argument("--basalt-conversation-cache", type=int, dest="basalt_conversation_cache_gib", metavar="GIB",
+                   help="RAM for parked Basalt conversations in GiB (-1 auto, 0 off)")
+    p.add_argument("--strata-kv", choices=("auto", "int8", "k8v4", "q4_0", "fp16", "fp8"),
+                   help="Strata Qwen4 KV cache dtype (auto steps int8 -> k8v4 -> q4_0; fp8 CUDA-only)")
+    p.add_argument("--strata-ple", choices=("auto", "q4", "q8"),
+                   help="Strata Qwen4 per-layer embedding table (auto reuses on-disk table or picks from RAM)")
+    p.add_argument("--strata-loop", choices=("off", "t2"),
+                   help="Strata Looped-Qwen4 depth (t2 adds 2nd recurrent pass, disables MTP & caps 1 slot)")
+    p.add_argument("--strata-vram-reserve-mib", type=int, dest="strata_vram_reserve_mib", metavar="MIB",
+                   help="VRAM headroom left free for desktop/OS in MiB (-1 auto, 0-8192)")
     p.add_argument("--lan", action="store_true", default=None, help="Listen on 0.0.0.0 for LAN access")
     p.add_argument("--api-host", help="Bind address for API server (default 127.0.0.1)")
     p.add_argument("--api-port", type=int, help="API server port (default 8003)")
@@ -1470,6 +1609,11 @@ def _print_check(station: Station) -> int:
     preview = station.preview_plan({"model": mid})
     print(f"\nActive Model: {mid}")
     print(f"  Plan:       {preview['summary']}")
+    tuned = station.preview_autotune(model_id=mid)
+    if tuned.get("ok"):
+        print(f"  Auto-Tune:  {tuned['mode_label']} -> {tuned['summary']}")
+        for r in tuned.get("reasons") or []:
+            print(f"    * {r}")
     inst = preview["install"]
     reuse_txt = f" (reused from {', '.join(inst['reused_from'])})" if inst["reused_from"] else ""
     inst_status = "READY" if inst["ready"] else f"needs {inst['missing_gb']:.1f} GB download"
@@ -1540,6 +1684,9 @@ def _print_dry_run(station: Station) -> int:
     print("API Model ID:", launch["api_model_id"])
     print("Command:")
     print(" ", " ".join(f'"{a}"' if " " in a else a for a in launch["cmd"]))
+    if launch.get("run_config"):
+        rc = launch["run_config"]
+        print("Strata Engine Args:", " ".join(rc.get("args") or []))
     return 0
 
 
@@ -1559,9 +1706,11 @@ def main(argv: list[str] | None = None) -> int:
 
     overrides: dict = {}
     for k in (
-        "model", "gpu_match", "backend", "context_size", "kv_cache", "slots",
+        "model", "gpu_match", "backend", "autotune_mode", "context_size", "kv_cache", "slots",
         "main_first", "vision", "second_gpu", "idle_unload_minutes",
-        "qwen4_profile", "basalt_memory", "basalt_loop", "basalt_kv", "lan", "api_host",
+        "qwen4_profile", "basalt_memory", "basalt_loop", "basalt_kv", "basalt_conversation_cache_gib",
+        "strata_kv", "strata_ple", "strata_loop", "strata_vram_reserve_mib",
+        "lan", "api_host",
         "api_port", "station_port", "api_key",
     ):
         val = getattr(args, k, None)
@@ -1578,7 +1727,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.lan and not args.api_host:
         overrides["api_host"] = ANY_HOST
 
-    cli_only = bool(args.scan or args.check or args.list_models or args.dry_run or args.setup)
+    cli_only = bool(args.scan or args.check or args.list_models or args.dry_run or args.setup or args.apply_autotune)
     if not cli_only:
         logging.basicConfig(
             filename=str(data_dir() / "station.log"),
@@ -1612,6 +1761,19 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  {m['id']:32s} {m['gb']:5.1f} GB  [{m['architecture']}]  {m['path']}")
         return 0
 
+    if args.apply_autotune:
+        res = station.apply_autotune(model_id=station.active_model_id, mode=config.autotune_mode, persist=True, restart=False)
+        if not res.get("ok"):
+            print("Auto-Tune failed:", res.get("error"), file=sys.stderr)
+            return 1
+        print(f"=== Hardware Auto-Tune Applied ({res['mode_label']}) ===")
+        print(f"Target PC:  {res['machine']['gpu']} ({res['machine']['vram_free_gib']:.1f}/{res['machine']['vram_total_gib']:.1f} GiB free VRAM, {res['machine']['ram_total_gib']:.0f} GiB RAM)")
+        print(f"Model:      {res['model_id']}")
+        print(f"Plan:       {res['summary']}")
+        for r in res.get("reasons") or []:
+            print(f"  - {r}")
+        return 0
+
     if args.check:
         return _print_check(station)
 
@@ -1625,9 +1787,11 @@ def main(argv: list[str] | None = None) -> int:
         mid = station.active_model_id
         card = station.current_card()
         backend = station.effective_backend(card)
+        host_ram = float(station.gpu_monitor.host.get("ram_total_gib") or 0.0)
         print(f"Provisioning {mid} (backend: {backend}) ...")
         res = provision.provision_model(
             config, mid, backend, library=station.library,
+            card=card, host_ram_gib=host_ram,
             log_cb=lambda line: print(" ", line),
         )
         print("Done:" if res["ready"] else "Incomplete:", res)

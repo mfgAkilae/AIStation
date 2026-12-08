@@ -50,7 +50,16 @@ class SetupManager:
         except OSError:
             return 0.0
 
-    def check(self, model_id: str, backend: str, library=None, plan: dict | None = None) -> dict:
+    def check(
+        self,
+        model_id: str,
+        backend: str,
+        library=None,
+        plan: dict | None = None,
+        *,
+        card: dict | None = None,
+        host_ram_gib: float = 0.0,
+    ) -> dict:
         mid = catalog.resolve_model_id(model_id)
         if self.config.mock:
             with self._lock:
@@ -61,7 +70,9 @@ class SetupManager:
                 self.error = ""
             return self.snapshot()
 
-        status = provision.check_installation(self.config, mid, backend, library=library, plan=plan)
+        status = provision.check_installation(
+            self.config, mid, backend, library=library, plan=plan, card=card, host_ram_gib=host_ram_gib,
+        )
         free_gb = self._disk_free_gb(self.config.resolved_models_dir())
         with self._lock:
             self.model_id = mid
@@ -83,6 +94,8 @@ class SetupManager:
         models_dir: str = "",
         library=None,
         plan: dict | None = None,
+        card: dict | None = None,
+        host_ram_gib: float = 0.0,
         on_done=None,
     ) -> tuple[bool, str]:
         mid = catalog.resolve_model_id(model_id)
@@ -112,7 +125,9 @@ class SetupManager:
 
         def worker() -> None:
             try:
-                status = provision.check_installation(self.config, mid, backend, library=library, plan=plan)
+                status = provision.check_installation(
+                    self.config, mid, backend, library=library, plan=plan, card=card, host_ram_gib=host_ram_gib,
+                )
                 needed_gb = float(status.get("missing_gb") or 0.0)
                 free_gb = self._disk_free_gb(self.config.resolved_models_dir())
                 if needed_gb > 0 and free_gb > 0 and free_gb < needed_gb + 1.0:
@@ -138,6 +153,8 @@ class SetupManager:
                     self.config, mid, backend,
                     library=library,
                     plan=plan,
+                    card=card,
+                    host_ram_gib=host_ram_gib,
                     progress_cb=on_progress,
                     cancel_event=cancel_ev,
                     log_cb=self._log,

@@ -201,7 +201,11 @@ class MockSupervisor:
             self.model_id = mid
             self.api_model_id = catalog.model_api_id(mid, library)
             self.engine = spec["engine"]
-            self.engine_label = f"Mock · {catalog.FAMILIES.get(spec['family'], {}).get('engine_label', spec['engine'])}"
+            if spec["engine"] == "strata":
+                pkg_lbl = (plan.get("strata_pkg") or {}).get("label") or "Strata 0.2.29 (q4_lite)"
+                self.engine_label = f"Mock · {pkg_lbl}"
+            else:
+                self.engine_label = f"Mock · {catalog.FAMILIES.get(spec['family'], {}).get('engine_label', spec['engine'])}"
             self.family = spec["family"]
             self.backend = backend
             self.plan = plan
@@ -345,6 +349,72 @@ class MockSupervisor:
                         "accept_hist": [2.1, 2.4, 2.8, 3.1, 2.7, 2.9, 3.3, 2.95],
                     }]
                     self.tracker.ingest_basalt(
+                        prom, slots, json_metrics=jmetrics, gpu=self.gpu_monitor.latest, host=self.gpu_monitor.host,
+                    )
+                elif eng == "strata":
+                    strata_tps = live_tps * 0.72
+                    kv_dtype = str(plan.get("kv_k") or "int8")
+                    prom = (
+                        f"vllm:generation_tokens_total {self._sim_gen:.0f}\n"
+                        f"vllm:prompt_tokens_total {self._sim_prompt:.0f}\n"
+                        f"vllm:prefix_cache_hits_total {self._sim_cached:.0f}\n"
+                        f"vllm:prefix_cache_queries_total {self._sim_prompt:.0f}\n"
+                        f"vllm:spec_decode_num_draft_tokens_total {self._sim_draft:.0f}\n"
+                        f"vllm:spec_decode_num_accepted_tokens_total {self._sim_acc:.0f}\n"
+                        f"vllm:num_requests_running {1 if burst else 0}\n"
+                        f"vllm:num_requests_waiting 0\n"
+                        f"vllm:request_success_total {self._sim_reqs}\n"
+                        f"strata:live_tok_s {strata_tps:.1f}\n"
+                        f"strata:live_prefill_tok_s_mean {base_pp * 0.55:.1f}\n"
+                        f"strata:totals_prompt_seconds_total {self._sim_prompt_s:.3f}\n"
+                        f"strata:totals_decode_seconds_total {self._sim_decode_s:.3f}\n"
+                        f"strata:engine_max_context {ctx_cap}\n"
+                        f"strata:last_hit_rate 0.96\n"
+                    )
+                    jmetrics = {
+                        "engine": {
+                            "version": "0.2.29",
+                            "backend": str(plan.get("strata_backend") or "hip"),
+                            "kv": kv_dtype,
+                            "mtp_max": 2 if plan.get("spec_type") == "mtp" else 0,
+                            "batch_slots": int(plan.get("slots") or 1),
+                            "max_context": ctx_cap,
+                            "expert_slots": 9600,
+                            "expert_total": 10240,
+                            "expert_cache_mib": 7680,
+                            "ram_experts_mib": 1024,
+                        },
+                        "live": {
+                            "state": "generating" if burst else "idle",
+                            "phase": "thinking" if burst else "",
+                            "tok_s": round(strata_tps, 1),
+                            "prefill_tok_s_mean": round(base_pp * 0.55, 1),
+                            "running": 1 if burst else 0,
+                            "queued": 0,
+                            "waiting": 0,
+                            "prompt_tokens": burst_prompt,
+                            "generated": burst_gen,
+                        },
+                        "requests": list(self._sim_req_log),
+                        "best": {"decode": {"tok_s": round(base_tps * 0.85, 1)}, "prefill": {"tok_s": round(base_pp * 0.65, 1)}},
+                        "totals": {
+                            "requests": self._sim_reqs,
+                            "prompt_tokens": int(self._sim_prompt),
+                            "reused": int(self._sim_cached),
+                            "output_tokens": int(self._sim_gen),
+                            "drafts_offered": int(self._sim_draft),
+                            "drafts_accepted": int(self._sim_acc),
+                        },
+                    }
+                    slots = [{
+                        "id": 0, "n_ctx": ctx_cap, "is_processing": burst,
+                        "state": "generating" if burst else "idle",
+                        "tok_s": round(strata_tps, 1), "generated": burst_gen, "max_tokens": 32768,
+                        "prompt_tokens": burst_prompt, "prompt_read": burst_prompt, "reused": burst_cached,
+                        "ctx_used": kv_used, "ttft_s": 0.42, "draft_len": 2.45,
+                        "drafts_offered": int(burst_gen * 1.25), "drafts_accepted": int(burst_gen * 1.25 * base_acc / 100.0),
+                    }]
+                    self.tracker.ingest_strata(
                         prom, slots, json_metrics=jmetrics, gpu=self.gpu_monitor.latest, host=self.gpu_monitor.host,
                     )
                 else:

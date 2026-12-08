@@ -1,9 +1,9 @@
-"""Unified zero-spike live telemetry tracker for Basalt 0.6.2, q27 0.8.1, and llama.cpp (b12910 / b12977).
+"""Unified zero-spike live telemetry tracker for Basalt 0.6.2, Strata 0.2.29, q27 0.8.1, and llama.cpp (b12910 / b12977).
 
 Design principles:
 - NEVER derive live tok/s from completion-only Prometheus counter deltas (which dump thousands of tokens
   in a single 1s tick and create fake 10,000+ tok/s spikes).
-- Basalt 0.6.2: ingests rich JSON `/metrics` + Prometheus `/metrics?format=prometheus` + `/slots`
+- Basalt 0.6.2 & Strata 0.2.29: ingest rich JSON `/metrics` + Prometheus `/metrics?format=prometheus` + `/slots`
   (live phase, exact tok/s, active/warm KV pool, per-position MTP acceptance, TTFT/E2E P50/P95
   histograms, per-request table, VRAM breakdown, PCIe/clocks, host CPU/RAM/disk).
 - llama.cpp: ingests `/metrics` (real `spec_decode_*`, `prompt_tokens_cached_total`, `*_seconds_total`)
@@ -430,6 +430,17 @@ class Tracker:
             bgpus = basalt_hw.get("gpus")
             if isinstance(bgpus, list) and bgpus and isinstance(bgpus[0], dict):
                 bg = bgpus[0]
+            elif any(basalt_hw.get(k) is not None for k in ("gpu_util", "gpu_mem_used", "gpu_temp", "gpu_power")):
+                bg = {
+                    "util": basalt_hw.get("gpu_util"),
+                    "mem_used": basalt_hw.get("gpu_mem_used"),
+                    "mem_total": basalt_hw.get("gpu_mem_total"),
+                    "temp": basalt_hw.get("gpu_temp"),
+                    "power": basalt_hw.get("gpu_power"),
+                }
+            else:
+                bg = None
+            if isinstance(bg, dict):
                 g = out["gpu"]
                 for k in ("util", "temp", "power", "power_limit", "sm_clock", "mem_clock",
                           "pcie_gen", "pcie_gen_max", "pcie_width", "pcie_rx_mb", "pcie_tx_mb", "throttle"):
@@ -956,6 +967,451 @@ class Tracker:
                     "pool_workers": int(eng_meta.get("pool_workers") or 0),
                     "vram_free_mib": int(eng_meta.get("vram_free_mib") or 0),
                 }
+            self._hardware_ext = hw_ext
+            self._append_history_locked(
+                now,
+                gen_tps=live_gen,
+                prompt_tps=live_prompt,
+                kv_pct=kv_pct,
+                kv_active_pct=kv_active_pct,
+                kv_cache_pct=kv_cache_pct,
+                running=running,
+                waiting=waiting,
+                draft_len=live_mean_accept if running > 0 and live_mean_accept > 0 else None,
+                gpu=gpu,
+                hw_ext=hw_ext,
+            )
+
+    # =========================================================================
+    # STRATA 0.2.29 (AMD HIP / CUDA QWEN4) INGESTION
+    # =========================================================================
+
+    def ingest_strata(
+        self,
+        prom_text: str,
+        slots_data: list | dict | None = None,
+        *,
+        json_metrics: dict | None = None,
+        gpu: dict | None = None,
+        host: dict | None = None,
+        now: float | None = None,
+    ) -> None:
+        """Ingest Strata `/metrics` (JSON), `/metrics?format=prometheus` (vllm:* + strata:*), and `/slots`."""
+        now = time.time() if now is None else now
+        samples = parse_prometheus_samples(prom_text)
+        jm = json_metrics if isinstance(json_metrics, dict) else {}
+        eng_meta = jm.get("engine") if isinstance(jm.get("engine"), dict) else {}
+        jlive = jm.get("live") if isinstance(jm.get("live"), dict) else {}
+        jtotals = jm.get("totals") if isinstance(jm.get("totals"), dict) else {}
+        jbest = jm.get("best") if isinstance(jm.get("best"), dict) else {}
+        jhw = jm.get("hardware") if isinstance(jm.get("hardware"), dict) else None
+        jreqs = jm.get("requests") if isinstance(jm.get("requests"), list) else []
+
+        gen_total = max(
+            _num(samples, "vllm:generation_tokens_total"),
+            float(jtotals.get("output_tokens") or jtotals.get("written") or 0),
+        )
+        prompt_total = max(
+            _num(samples, "vllm:prompt_tokens_total"),
+            float(jtotals.get("prompt_tokens") or jtotals.get("prompt") or 0),
+        )
+        cached_total = max(
+            _num(samples, "vllm:prefix_cache_hits_total"),
+            float(jtotals.get("reused") or 0),
+        )
+        prefix_queries = _num(samples, "vllm:prefix_cache_queries_total") or prompt_total
+        new_prompt_total = max(0.0, prompt_total - cached_total)
+
+        drafted = max(
+            _num(samples, "vllm:spec_decode_num_draft_tokens_total"),
+            float(jtotals.get("drafts_offered") or 0),
+        )
+        accepted = max(
+            _num(samples, "vllm:spec_decode_num_accepted_tokens_total"),
+            float(jtotals.get("drafts_accepted") or 0),
+        )
+        reqs_count = max(
+            int(_num(samples, "vllm:request_success_total")),
+            int(jtotals.get("requests") or 0),
+        )
+
+        jlive_state = str(jlive.get("state") or "").lower()
+        jlive_phase = str(jlive.get("phase") or "")
+        running = int(_num(samples, "vllm:num_requests_running"))
+        waiting = int(_num(samples, "vllm:num_requests_waiting"))
+        if jlive.get("running") is not None:
+            running = max(running, int(jlive.get("running") or 0))
+        elif jlive_state in ("reading", "generating"):
+            running = max(running, 1)
+        waiting = max(waiting, int(jlive.get("queued") or 0) + int(jlive.get("waiting") or 0))
+
+        # Strata parallel mode may place per-slot dicts inside live.slots (list) or /slots (list)
+        raw_slots = slots_data if isinstance(slots_data, list) and slots_data else (
+            jlive.get("slots") if isinstance(jlive.get("slots"), list) else []
+        )
+        if isinstance(jlive.get("slots"), dict):
+            running = max(running, int(jlive["slots"].get("active") or 0))
+            waiting = max(waiting, int(jlive["slots"].get("queue_depth") or 0))
+
+        max_ctx = int(
+            eng_meta.get("max_context")
+            or _num(samples, "strata:engine_max_context")
+            or 131_072
+        )
+
+        seqs: list[dict] = []
+        active_kv = 0
+        cache_kv = 0
+        slot_cap_sum = 0
+        slot_decode_tps = 0.0
+        slot_prefill_tps = 0.0
+        live_draft_lens: list[float] = []
+        new_per_pos: list[float] = []
+        new_accept_hist: list[float] = []
+        slot_running = 0
+        slot_decoding = False
+        slot_prefilling = False
+        slot_prefill_prog: float | None = None
+
+        for idx, s in enumerate(raw_slots):
+            if not isinstance(s, dict):
+                continue
+            sid = int(s.get("id", idx))
+            raw_st = str(s.get("state") or "").lower()
+            is_proc = bool(
+                s.get("is_processing")
+                or s.get("active")
+                or raw_st in ("reading", "prefill", "prefilling", "decode", "decoding", "generating")
+            )
+            st_str = raw_st or ("generating" if is_proc else "idle")
+            n_ctx = int(s.get("n_ctx") or max_ctx)
+            pt = int(s.get("prompt_tokens") or s.get("n_prompt_tokens") or 0)
+            reused = int(s.get("reused") or 0)
+            pf_done = int(s.get("prompt_read") or s.get("prefill_done") or 0)
+            gen = int(s.get("generated") or 0)
+            ctx_used = int(s.get("ctx_used") or s.get("n_past") or s.get("tokens") or (pt + gen if is_proc else 0))
+            s_tps = float(s.get("tok_s") or 0.0)
+            s_dlen = float(s["draft_len"]) if s.get("draft_len") is not None else None
+            s_doff = int(s.get("drafts_offered") or 0)
+            s_dacc = int(s.get("drafts_accepted") or 0)
+
+            slot_cap_sum += n_ctx
+            if is_proc:
+                slot_running += 1
+                active_kv += min(n_ctx, max(0, ctx_used))
+                if st_str in ("decode", "decoding", "generating") or gen > 0:
+                    slot_decoding = True
+                    if s_tps > 0:
+                        slot_decode_tps += s_tps
+                else:
+                    slot_prefilling = True
+                    if pt > 0 and pf_done > 0:
+                        slot_prefill_prog = min(1.0, pf_done / pt)
+                if s_dlen and s_dlen > 0:
+                    live_draft_lens.append(s_dlen)
+            else:
+                cache_kv += min(n_ctx, max(0, ctx_used))
+
+            ap = s.get("accept_pos")
+            if isinstance(ap, list) and ap and not new_per_pos:
+                new_per_pos = [
+                    round(float(x) * 100.0 if float(x) <= 1.0 else float(x), 1)
+                    for x in ap[:16]
+                    if isinstance(x, (int, float))
+                ]
+            ah = s.get("accept_hist")
+            if isinstance(ah, list) and ah and not new_accept_hist:
+                new_accept_hist = [round(float(x), 2) for x in ah[-60:] if isinstance(x, (int, float))]
+
+            seqs.append({
+                "id": sid,
+                "rid": f"Slot {sid + 1}",
+                "role": "agent",
+                "state": "running" if is_proc else ("warm" if ctx_used > 0 else "idle"),
+                "phase": st_str if is_proc else ("cached" if ctx_used > 0 else "idle"),
+                "n_ctx": n_ctx,
+                "n_past": ctx_used,
+                "ctx_used": ctx_used,
+                "prompt": pt,
+                "cached": reused,
+                "fed": pf_done,
+                "out": gen,
+                "max_new": int(s.get("max_tokens") or 0),
+                "tok_s": _r(s_tps, 1) if s_tps > 0 else None,
+                "ttft_s": _r(float(s["ttft_s"]), 2) if s.get("ttft_s") is not None else None,
+                "draft_len": _r(s_dlen, 2),
+                "accept_pct": _r(100.0 * s_dacc / s_doff, 1) if s_doff > 0 else None,
+            })
+
+        running = max(running, slot_running)
+
+        if slot_prefill_prog is None and jlive_state == "reading":
+            lpt = int(jlive.get("prompt_tokens") or 0)
+            lpr = int(jlive.get("prompt_read") or _num(samples, "strata:live_prompt_read"))
+            if lpt > 0 and lpr >= 0:
+                slot_prefill_prog = min(1.0, lpr / lpt)
+
+        # KV pool usage
+        if slot_cap_sum > 0:
+            kv_cap = min(slot_cap_sum, max_ctx) if max_ctx > 0 else slot_cap_sum
+            active_kv = min(active_kv, kv_cap)
+            cache_kv = min(cache_kv, max(0, kv_cap - active_kv))
+            kv_used = active_kv + cache_kv
+        else:
+            kv_cap = max_ctx
+            live_used = int(jlive.get("prompt_tokens") or 0) + int(jlive.get("generated") or 0) if running > 0 else 0
+            prom_kv_ratio = _total(samples, "vllm:kv_cache_usage_perc")
+            if live_used > 0:
+                kv_used = min(kv_cap, live_used) if kv_cap > 0 else live_used
+            elif prom_kv_ratio is not None and kv_cap > 0:
+                kv_used = int(round(max(0.0, min(1.0, prom_kv_ratio)) * kv_cap))
+            else:
+                kv_used = 0
+            active_kv = kv_used if running > 0 else 0
+            cache_kv = 0 if running > 0 else kv_used
+
+        kv_pct = (100.0 * kv_used / kv_cap) if kv_cap > 0 else 0.0
+        kv_active_pct = (100.0 * active_kv / kv_cap) if kv_cap > 0 else 0.0
+        kv_cache_pct = (100.0 * cache_kv / kv_cap) if kv_cap > 0 else 0.0
+
+        # Live zero-spike decode / prefill speed
+        jlive_tps = float(jlive.get("tok_s") or 0.0) or _num(samples, "strata:live_tok_s")
+        jlive_pf = float(jlive.get("prefill_tok_s_mean") or 0.0) or _num(samples, "strata:live_prefill_tok_s_mean")
+
+        if running > 0:
+            live_gen = slot_decode_tps or jlive_tps
+            if jlive_state == "generating" or slot_decoding or (jlive_state != "reading" and live_gen > 0):
+                activity = "decode"
+                live_prompt = 0.0
+            else:
+                activity = "prefill"
+                live_gen = 0.0
+                live_prompt = slot_prefill_tps or jlive_pf
+        else:
+            activity = "idle"
+            live_gen = 0.0
+            live_prompt = 0.0
+
+        prompt_s = _num(samples, "strata:totals_prompt_seconds_total") or (float(jtotals.get("prompt_ms") or 0) / 1000.0)
+        decode_s = _num(samples, "strata:totals_decode_seconds_total") or (float(jtotals.get("decode_ms") or 0) / 1000.0)
+        avg_gen_tps = _r(_safe_decode_tps(gen_total, decode_s), 1)
+        avg_prompt_tps = _r(_safe_prompt_tps(new_prompt_total, prompt_s), 1) or _r(
+            _clamp_tps(jlive_pf, MAX_PROMPT_TPS), 1
+        )
+
+        ttft_sum = _num(samples, "vllm:time_to_first_token_seconds_sum")
+        ttft_cnt = _num(samples, "vllm:time_to_first_token_seconds_count")
+        ttft_avg = _r(ttft_sum / ttft_cnt, 2) if ttft_cnt > 0 else None
+        ttft_p50 = _r(histogram_quantile(samples, "vllm:time_to_first_token_seconds_bucket", 0.50), 2)
+        ttft_p95 = _r(histogram_quantile(samples, "vllm:time_to_first_token_seconds_bucket", 0.95), 2)
+
+        e2e_sum = _num(samples, "vllm:e2e_request_latency_seconds_sum")
+        e2e_cnt = _num(samples, "vllm:e2e_request_latency_seconds_count")
+        e2e_avg = _r(e2e_sum / e2e_cnt, 2) if e2e_cnt > 0 else None
+        e2e_p50 = _r(histogram_quantile(samples, "vllm:e2e_request_latency_seconds_bucket", 0.50), 2)
+        e2e_p95 = _r(histogram_quantile(samples, "vllm:e2e_request_latency_seconds_bucket", 0.95), 2)
+
+        itl_sum = _num(samples, "vllm:inter_token_latency_seconds_sum")
+        itl_cnt = _num(samples, "vllm:inter_token_latency_seconds_count")
+        tpot_avg_ms = _r((itl_sum / itl_cnt) * 1000.0, 2) if itl_cnt > 0 else (
+            _r(1000.0 / avg_gen_tps, 2) if avg_gen_tps and avg_gen_tps > 0 else None
+        )
+
+        prefix_hit_pct = _r(100.0 * cached_total / prefix_queries, 1) if prefix_queries > 0 else None
+        cache_saved_s = _r(cached_total / avg_prompt_tps, 1) if cached_total > 0 and avg_prompt_tps and avg_prompt_tps > 0 else None
+        accept_pct = round(100.0 * accepted / drafted, 1) if drafted > 0 else 0.0
+
+        best_dec = float((jbest.get("decode") or {}).get("tok_s") or 0.0) if isinstance(jbest.get("decode"), dict) else 0.0
+        best_pf = float((jbest.get("prefill") or {}).get("tok_s") or 0.0) if isinstance(jbest.get("prefill"), dict) else 0.0
+        last_hit_rate = _total(samples, "strata:last_hit_rate")
+        if last_hit_rate is None and jreqs and isinstance(jreqs[0], dict) and jreqs[0].get("hit_rate") is not None:
+            last_hit_rate = float(jreqs[0]["hit_rate"])
+        hw_ext = self._build_hw_ext(gpu, host, jhw)
+
+        with self._lock:
+            self._engine = "Strata"
+            if (
+                (self._basalt_prev_reqs is not None and reqs_count < self._basalt_prev_reqs)
+                or (self._basalt_prev_gen is not None and gen_total < self._basalt_prev_gen)
+            ):
+                self._basalt_req_ids.clear()
+                self._basalt_mark = None
+                self._totals["peak_gen_tps"] = 0.0
+                self._totals["peak_prompt_tps"] = 0.0
+            self._basalt_prev_reqs = float(reqs_count)
+            self._basalt_prev_gen = float(gen_total)
+            self._set_activity_locked(activity, now)
+            self._seqs = seqs
+            if new_per_pos:
+                self._per_pos = new_per_pos
+            if new_accept_hist:
+                self._accept_hist = new_accept_hist
+
+            if jreqs:
+                for raw in reversed(jreqs):
+                    if not isinstance(raw, dict):
+                        continue
+                    rid = str(raw.get("id") or "")
+                    if rid and rid in self._basalt_req_ids:
+                        continue
+                    if rid:
+                        self._basalt_req_ids.add(rid)
+                    pt = int(raw.get("prompt_tokens") or 0)
+                    reused = int(raw.get("reused") or 0)
+                    new_pt = max(0, pt - reused)
+                    out_tok = int(raw.get("output_tokens") or 0)
+                    p_ms = float(raw.get("prompt_ms") or 0.0)
+                    pf_tps = _r(_safe_prompt_tps(new_pt, p_ms / 1000.0), 0)
+                    dec_tps = (
+                        _r(_clamp_tps(float(raw["decode_tok_s"]), MAX_DECODE_TPS), 1)
+                        if raw.get("decode_tok_s") is not None else None
+                    )
+                    d_off = int(raw.get("drafts_offered") or 0)
+                    d_acc = int(raw.get("drafts_accepted") or 0)
+                    d_len = _r(float(raw["draft_len"]), 2) if raw.get("draft_len") is not None else None
+                    self._requests.append({
+                        "id": rid,
+                        "t": _fmt_time(raw.get("time")),
+                        "slot": int(raw.get("slot") or 0),
+                        "prompt_tokens": pt,
+                        "cached_tokens": reused,
+                        "new_prompt_tokens": new_pt,
+                        "cache_hit_pct": _r(100.0 * reused / pt, 1) if pt > 0 else None,
+                        "prompt_tps": pf_tps,
+                        "ttft_s": _r(raw.get("ttft_s"), 2),
+                        "gen_tokens": out_tok,
+                        "gen_tps": dec_tps,
+                        "tpot_ms": _r(1000.0 / dec_tps, 2) if dec_tps and dec_tps > 0 else None,
+                        "duration_s": _r(raw.get("duration_s"), 2),
+                        "drafted": d_off,
+                        "accepted": d_acc,
+                        "accept_pct": _r(100.0 * d_acc / d_off, 1) if d_off > 0 else None,
+                        "draft_len": d_len,
+                        "finish": str(raw.get("finish") or "stop"),
+                    })
+
+            recent_dlens = [r["draft_len"] for r in self._requests if r.get("draft_len")]
+            live_mean_accept = (
+                round(sum(live_draft_lens) / len(live_draft_lens), 2)
+                if live_draft_lens
+                else (round(sum(recent_dlens[-12:]) / len(recent_dlens[-12:]), 2) if recent_dlens else 0.0)
+            )
+            sess_mean_accept = (
+                round(sum(recent_dlens) / len(recent_dlens), 2)
+                if recent_dlens
+                else (live_mean_accept if live_mean_accept > 0 else None)
+            )
+
+            req_dec_peaks = [float(r["gen_tps"]) for r in self._requests if r.get("gen_tps")]
+            req_pf_peaks = [float(r["prompt_tps"]) for r in self._requests if r.get("prompt_tps")]
+            last_prom_dec = _num(samples, "strata:last_decode_tok_s")
+            peak_gen = max(
+                float(self._totals.get("peak_gen_tps") or 0.0),
+                best_dec,
+                live_gen,
+                last_prom_dec,
+                max(req_dec_peaks, default=0.0),
+            )
+            peak_pf = max(
+                float(self._totals.get("peak_prompt_tps") or 0.0),
+                best_pf,
+                live_prompt,
+                max(req_pf_peaks, default=0.0),
+            )
+            last_req = self._requests[-1] if self._requests else None
+            last_gen = float(last_req["gen_tps"]) if (last_req and last_req.get("gen_tps")) else (
+                live_gen if live_gen > 0 else (last_prom_dec if last_prom_dec > 0 else float(self._totals.get("last_gen_tps") or 0.0))
+            )
+            last_pf = float(last_req["prompt_tps"]) if (last_req and last_req.get("prompt_tps")) else (
+                live_prompt if live_prompt > 0 else float(self._totals.get("last_prompt_tps") or 0.0)
+            )
+
+            kv_label = str(eng_meta.get("kv") or eng_meta.get("kv_dtype") or "INT8").upper()
+            self._live = {
+                "gen_tps": round(live_gen, 1),
+                "prompt_tps": round(live_prompt, 1),
+                "running": running,
+                "waiting": waiting,
+                "activity": activity,
+                "activity_seconds": round(now - self._activity_since, 1),
+                "phase": jlive_phase if running > 0 else "",
+                "prefill_progress": _r(slot_prefill_prog, 3),
+                "kv_pct": round(kv_pct, 1),
+                "kv_active_pct": round(kv_active_pct, 1),
+                "kv_cache_pct": round(kv_cache_pct, 1),
+                "kv_tokens": int(kv_used),
+                "kv_active_tokens": int(active_kv),
+                "kv_cache_tokens": int(cache_kv),
+                "kv_capacity": int(kv_cap),
+                "accept_pct": accept_pct,
+                "mean_accept": live_mean_accept,
+                "t": round(now, 3),
+            }
+            self._totals = {
+                "gen_tokens": int(round(gen_total)),
+                "prompt_tokens": int(round(prompt_total)),
+                "new_prompt_tokens": int(round(new_prompt_total)),
+                "cached_tokens": int(round(cached_total)),
+                "prefix_hit_rate_pct": prefix_hit_pct,
+                "cache_saved_s": cache_saved_s,
+                "requests": int(reqs_count),
+                "finish_reasons": {"stop": int(reqs_count)} if reqs_count > 0 else {},
+                "preemptions": 0,
+                "drafts": 0,
+                "drafted": int(round(drafted)),
+                "accepted": int(round(accepted)),
+                "accept_pct": accept_pct,
+                "mean_accept": sess_mean_accept,
+                "avg_gen_tps": avg_gen_tps,
+                "avg_prompt_tps": avg_prompt_tps,
+                "peak_gen_tps": round(peak_gen, 1),
+                "peak_prompt_tps": round(peak_pf, 1),
+                "last_gen_tps": round(last_gen, 1),
+                "last_prompt_tps": round(last_pf, 1),
+                "avg_prompt_tokens": round(prompt_total / reqs_count) if reqs_count > 0 else None,
+                "avg_gen_tokens": round(gen_total / reqs_count) if reqs_count > 0 else None,
+                "ttft_avg_s": ttft_avg,
+                "ttft_p50_s": ttft_p50,
+                "ttft_p95_s": ttft_p95,
+                "e2e_avg_s": e2e_avg,
+                "e2e_p50_s": e2e_p50,
+                "e2e_p95_s": e2e_p95,
+                "tpot_avg_ms": tpot_avg_ms,
+                "decode_busy_s": _r(decode_s, 1) if decode_s > 0 else None,
+                "decode_gap_last_ms": None,
+                "decode_gaps_over_bar": 0,
+            }
+            self._kv_pool = {
+                "used": int(kv_used),
+                "active_tokens": int(active_kv),
+                "cache_tokens": int(cache_kv),
+                "free_tokens": max(0, int(kv_cap) - int(kv_used)),
+                "total": int(kv_cap),
+                "pct": round(kv_pct, 1),
+                "active_pct": round(kv_active_pct, 1),
+                "cache_pct": round(kv_cache_pct, 1),
+                "checkpoints": None,
+                "evicted": None,
+                "kv_dtype": kv_label,
+            }
+            hit_pct = (
+                round(last_hit_rate * 100.0, 1)
+                if last_hit_rate is not None and last_hit_rate <= 1.0
+                else _r(last_hit_rate, 1)
+            )
+            self._engine_info = {
+                "engine": "Strata",
+                "version": str(eng_meta.get("version") or "0.2.29"),
+                "backend": str(eng_meta.get("backend") or ""),
+                "kv_dtype": kv_label,
+                "mtp_max": int(eng_meta.get("mtp_max") or eng_meta.get("spec") or (2 if drafted > 0 else 0)),
+                "batch_slots": int(eng_meta.get("batch_slots") or eng_meta.get("parallel") or max(1, len(seqs))),
+                "expert_slots": int(eng_meta.get("expert_slots") or 0),
+                "expert_total": int(eng_meta.get("expert_total") or 0),
+                "expert_cache_mib": int(eng_meta.get("expert_cache_mib") or 0),
+                "ram_experts_mib": int(eng_meta.get("ram_experts_mib") or 0),
+                "expert_hit_rate_pct": hit_pct,
+            }
             self._hardware_ext = hw_ext
             self._append_history_locked(
                 now,

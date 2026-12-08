@@ -336,6 +336,23 @@ class AppIntegrationTests(unittest.TestCase):
                 self.assertEqual(station.config.basalt_kv, "int8")
                 code, _ = _req(f"{base}/api/settings", {"basalt_kv": "invalid_kv", "restart": False})
                 self.assertEqual(code, 400)
+
+                # Basalt conversation cache: -1 auto, 0 off, GiB up to the limit
+                self.assertIn("s_basalt_conversation_cache_gib", html)
+                self.assertEqual(station.config.basalt_conversation_cache_gib, -1)
+                code, _ = _req(f"{base}/api/settings", {"basalt_conversation_cache_gib": 16, "restart": False})
+                self.assertEqual(code, 200)
+                self.assertEqual(station.config.basalt_conversation_cache_gib, 16)
+                # Fractions and non-finite numbers are rejected, not truncated (json accepts Infinity)
+                for bad in (-2, 257, "lots", 256.9, -0.5, float("inf"), float("nan")):
+                    code, _ = _req(f"{base}/api/settings", {"basalt_conversation_cache_gib": bad, "restart": False})
+                    self.assertEqual(code, 400, bad)
+                code, _ = _req(f"{base}/api/settings", {"basalt_conversation_cache_gib": 8.0, "restart": False})
+                self.assertEqual(code, 200)
+                self.assertEqual(station.config.basalt_conversation_cache_gib, 8)
+                code, _ = _req(f"{base}/api/settings", {"basalt_conversation_cache_gib": 16, "restart": False})
+                self.assertEqual(code, 200)
+                self.assertEqual(station.config.basalt_conversation_cache_gib, 16)
             finally:
                 httpd.shutdown()
                 httpd.server_close()

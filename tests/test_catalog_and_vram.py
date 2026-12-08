@@ -1,4 +1,4 @@
-"""Tests for the unified 48-model catalog, aliases, and calibrated VRAM planning invariants."""
+"""Tests for the unified 51-model catalog, aliases, and calibrated VRAM planning invariants."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ from ai_station.config import Config
 
 class CatalogAndVramTests(unittest.TestCase):
     def test_catalog_completeness_and_uniqueness(self) -> None:
-        self.assertEqual(len(catalog.MODELS), 48)
+        self.assertEqual(len(catalog.MODELS), 51)
         fams = {m["family"] for m in catalog.MODELS.values()}
         self.assertEqual(fams, {"qwen4", "qwen38", "gemma4", "inkling"})
         for mid, spec in catalog.MODELS.items():
@@ -100,6 +100,46 @@ class CatalogAndVramTests(unittest.TestCase):
         self.assertEqual(p_nvfp4_multi["basalt_kv_effective"], "nvfp4")
         self.assertEqual(p_nvfp4_multi["kv_label"], "NVFP4 elastic")
 
+    def test_basalt_conversation_cache_sized_from_total_ram(self) -> None:
+        rtx5090 = {"index": 0, "name": "NVIDIA GeForce RTX 5090", "vendor": "nvidia", "mem_total": 32607.0, "mem_free": 30000.0}
+
+        def plan(ram: float, **cfg) -> dict:
+            return vram.plan_fit(Config(model="qwen4-basalt", slots=4, **cfg), "qwen4-basalt", rtx5090, host_ram_gib=ram)
+
+        # Auto: a quarter of what the model and a 16 GiB headroom leave, capped at 32 GiB
+        self.assertEqual(plan(247.7)["basalt_conversation_cache_gib"], 32)
+        self.assertEqual(plan(96.0)["basalt_conversation_cache_gib"], 9)
+        self.assertEqual(plan(32.0)["basalt_conversation_cache_gib"], 2)  # SSD placement holds less RAM
+        self.assertEqual(plan(64.0)["basalt_conversation_cache_gib"], 0)  # RAM placement leaves too little
+        self.assertEqual(plan(0.0)["basalt_conversation_cache_gib"], 0)   # unknown RAM: off
+        self.assertIn("Conversation cache: 32 GiB RAM, up to 16 parked conversations", plan(247.7)["notes"])
+        self.assertIn("Conversation cache: off (not enough RAM beside the model)", plan(64.0)["notes"])
+        self.assertIn("Conversation cache: off (host RAM unknown)", plan(0.0)["notes"])
+
+        # Explicit values win over the RAM rule, 0 turns it off without a note
+        self.assertEqual(plan(64.0, basalt_conversation_cache_gib=16)["basalt_conversation_cache_gib"], 16)
+        off = plan(247.7, basalt_conversation_cache_gib=0)
+        self.assertEqual(off["basalt_conversation_cache_gib"], 0)
+        self.assertFalse(any(n.startswith("Conversation cache") for n in off["notes"]))
+
+        # The one-line summary behind the Settings preview and --check shows the budget
+        self.assertIn("conv cache 32 GiB", vram.describe_plan(plan(247.7)))
+        self.assertIn("conv cache off", vram.describe_plan(off))
+        self.assertNotIn("conv cache", vram.describe_plan(
+            vram.plan_fit(Config(model="qwen4-q4"), "qwen4-q4", rtx5090, host_ram_gib=247.7)))
+
+        # An explicit budget beyond the RAM beside the model warns; one that fits does not
+        tight = plan(96.0, basalt_conversation_cache_gib=64)
+        self.assertTrue(any(w.startswith("Conversation cache 64 GiB is more than the 38 GiB") for w in tight["warnings"]))
+        roomy = plan(247.7, basalt_conversation_cache_gib=64)
+        self.assertFalse(any(w.startswith("Conversation cache") for w in roomy["warnings"]))
+        self.assertFalse(any(w.startswith("Conversation cache") for w in plan(96.0)["warnings"]))
+
+        # Config rejects non-integers and bools, as the JSON load and the Settings API do
+        for bad in (True, 16.5, -2, 257):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                Config(model="qwen4-basalt", basalt_conversation_cache_gib=bad).validate()
+
     def test_qwen4_llamacpp_dynamic_cpu_moe(self) -> None:
         rtx4090 = {"index": 0, "name": "NVIDIA GeForce RTX 4090", "vendor": "nvidia", "mem_total": 24576.0, "mem_free": 22000.0}
         plan = vram.plan_fit(Config(model="qwen4-q4"), "qwen4-q4", rtx4090, host_ram_gib=64.0, avail_ram_gib=50.0)
@@ -126,7 +166,7 @@ class CatalogAndVramTests(unittest.TestCase):
 
     def test_plan_fit_without_gpu_fails_honestly(self) -> None:
         self.assertEqual(vram.gpu_vram_tier(None), "unknown")
-        for mid in ("qwen4-basalt", "qwen4-q4", "qwen38-gittensor", "gemma4-31b-q4xl-32g", "iq3-dflash2"):
+        for mid in ("qwen4-basalt", "qwen4-strata-compact", "qwen4-q4", "qwen38-gittensor", "gemma4-31b-q4xl-32g", "iq3-dflash2"):
             plan = vram.plan_fit(Config(model=mid), mid, None)
             self.assertFalse(plan["ok"], mid)
             self.assertIn("No GPU detected", plan["error"])

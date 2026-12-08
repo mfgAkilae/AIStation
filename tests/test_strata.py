@@ -1,0 +1,754 @@
+"""Tests for Strata Qwen4-35B-A3B engine (AMD HIP RDNA2/3/4/Halo & NVIDIA CUDA), planning, provisioning, telemetry & UI."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import tempfile
+import threading
+import time
+import unittest
+import urllib.error
+import urllib.request
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+from unittest import mock
+
+from ai_station import app, autotune, catalog, clients, hardware, metrics, provision, supervisor as sup_mod, vram
+from ai_station.config import Config
+from ai_station.engines import strata as strata_engine
+from tests.isolation import isolated_env
+
+RX_6800_XT_DESKTOP_3GB = {
+    "index": 0,
+    "name": "AMD Radeon RX 6800 XT",
+    "vendor": "amd",
+    "mem_total": 16368.0,
+    "mem_used": 3056.0,
+    "mem_free": 13312.0,  # 13.0 GiB free (~3 GB desktop VRAM taken)
+}
+RX_6800_XT_DESKTOP_2GB = {
+    "index": 0,
+    "name": "AMD Radeon RX 6800 XT",
+    "vendor": "amd",
+    "mem_total": 16368.0,
+    "mem_used": 2032.0,
+    "mem_free": 14336.0,  # 14.0 GiB free (~2 GB desktop VRAM taken)
+}
+
+
+def _http_req(url: str, body: dict | None = None):
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    headers = {"Content-Type": "application/json"} if body is not None else {}
+    req = urllib.request.Request(url, data=data, headers=headers, method="POST" if body is not None else "GET")
+    try:
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            return resp.status, resp.read().decode("utf-8")
+    except urllib.error.HTTPError as exc:
+        try:
+            return exc.code, exc.read().decode("utf-8")
+        finally:
+            exc.close()
+
+
+def _create_fake_strata_install(
+    work_dir: Path,
+    models_dir: Path,
+    pkg: dict,
+    *,
+    build_id: str = "qwen4-strata-compact",
+    ple_kind: str = "q4",
+    include_mtp: bool = True,
+    include_loop: bool = False,
+    include_vision: bool = False,
+    sibling_root: Path | None = None,
+) -> dict[str, Path]:
+    """Populate minimal fake Strata Control, shape engine, and exact-size sparse model files."""
+    if sibling_root is not None:
+        ctrl = sibling_root / "terminal" / strata_engine.CONTROL_VERSION
+        comp = sibling_root / "components"
+        tag = f"{pkg['version']}-{pkg['platform_tag']}-{pkg['backend']}-{pkg['variant']}"
+        eng = comp / "shapes" / strata_engine.SHAPE / "engine" / tag
+        mdir = sibling_root / "models" / "qwen4-35b-a3b"
+    else:
+        ctrl = work_dir / "engine" / f"strata-control-{strata_engine.CONTROL_VERSION}"
+        comp = strata_engine.components_root(work_dir)
+        eng = strata_engine.engine_install_dir(work_dir, pkg)
+        mdir = models_dir / strata_engine.MODEL_DIR
+
+    (ctrl / "serve").mkdir(parents=True, exist_ok=True)
+    (ctrl / "strata_control").mkdir(parents=True, exist_ok=True)
+    (ctrl / "serve" / "server.py").write_text("# stub\n", encoding="utf-8")
+    (ctrl / "strata_control" / "qwen4_family.py").write_text("# stub\n", encoding="utf-8")
+    py = strata_engine.control_python(ctrl)
+    py.parent.mkdir(parents=True, exist_ok=True)
+    py.write_bytes(b"stub-py")
+
+    eng.mkdir(parents=True, exist_ok=True)
+    (eng / strata_engine.engine_exe_name()).write_bytes(b"stub-exe")
+    (eng / "engine-component.json").write_text(json.dumps({"version": pkg["version"]}), encoding="utf-8")
+
+    mdir.mkdir(parents=True, exist_ok=True)
+
+    def _touch_exact(path: Path, size: int) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "wb") as fh:
+            if size > 0:
+                fh.seek(size - 1)
+                fh.write(b"\0")
+
+    pack_name = strata_engine.BUILDS[build_id]["file"]
+    _touch_exact(mdir / pack_name, strata_engine.FILES[pack_name][1])
+    ple_name = strata_engine.PLE_FILES[ple_kind]
+    _touch_exact(mdir / ple_name, strata_engine.FILES[ple_name][1])
+    for tname, (_, tsize, _) in strata_engine.TOKENIZER_FILES.items():
+        _touch_exact(mdir / "tokenizer" / tname, tsize)
+    if include_mtp:
+        _touch_exact(mdir / strata_engine.MTP_FILE, strata_engine.FILES[strata_engine.MTP_FILE][1])
+    if include_loop:
+        _touch_exact(mdir / strata_engine.LOOP_FILE, strata_engine.FILES[strata_engine.LOOP_FILE][1])
+    if include_vision:
+        _touch_exact(mdir / strata_engine.VISION_FILE, strata_engine.FILES[strata_engine.VISION_FILE][1])
+
+    return {"control": ctrl, "engine": eng, "comp": comp, "models": mdir}
+
+
+class StrataEngineTests(unittest.TestCase):
+    def test_pinned_hashes_and_urls_are_valid(self) -> None:
+        sha_re = re.compile(r"^[0-9a-f]{64}$")
+        for plat, (asset, size, sha) in strata_engine.CONTROL_ASSETS.items():
+            self.assertTrue(asset, plat)
+            self.assertGreater(size, 1_000_000)
+            self.assertRegex(sha, sha_re)
+        for key, pkg in strata_engine.ENGINE_PACKAGES.items():
+            self.assertTrue(pkg["url"].startswith("https://github.com/Niko1221/Strata/"), key)
+            self.assertGreater(pkg["size"], 50_000_000)
+            self.assertRegex(pkg["sha256"], sha_re)
+        for fname, (remote, size, sha) in strata_engine.FILES.items():
+            self.assertTrue(remote, fname)
+            self.assertGreater(size, 100_000_000)
+            self.assertRegex(sha, sha_re)
+        for fname, (remote, size, sha) in strata_engine.TOKENIZER_FILES.items():
+            self.assertTrue(remote.startswith("tokenizer/"), fname)
+            self.assertGreater(size, 100)
+            self.assertRegex(sha, sha_re)
+
+    def test_gpu_target_detection_across_amd_nvidia_and_unsupported(self) -> None:
+        cases = [
+            ({"name": "AMD Radeon RX 6800 XT", "vendor": "amd"}, "windows", ("hip", "rdna2")),
+            ({"name": "AMD Radeon RX 6800 XT", "vendor": "amd"}, "linux", ("hip", "rx6000")),
+            ({"name": "AMD Radeon RX 6900 XT", "vendor": "amd"}, "windows", ("hip", "rdna2")),
+            ({"name": "AMD Radeon RX 6700 XT", "vendor": "amd"}, "linux", ("hip", "rx6000")),
+            ({"name": "AMD Radeon RX 7900 XTX", "vendor": "amd"}, "windows", ("hip", "rdna3")),
+            ({"name": "AMD Radeon RX 7900 XTX", "vendor": "amd"}, "linux", ("hip", "rx7900")),
+            ({"name": "AMD Radeon 8060S Graphics", "vendor": "amd"}, "windows", ("hip", "rdna3")),
+            ({"name": "AMD Radeon 8060S Graphics", "vendor": "amd"}, "linux", ("hip", "halo")),
+            ({"name": "AMD Radeon RX 9070 XT", "vendor": "amd"}, "windows", ("hip", "rx9070")),
+            ({"name": "AMD Radeon AI PRO R9700", "vendor": "amd"}, "linux", ("hip", "rx9070")),
+            ({"name": "NVIDIA GeForce RTX 4090", "vendor": "nvidia"}, "windows", ("cuda", "cuda13")),
+            ({"name": "NVIDIA GeForce RTX 5090", "vendor": "nvidia"}, "linux", ("cuda", "cuda13")),
+            ({"name": "NVIDIA GeForce GTX 1080 Ti", "vendor": "nvidia"}, "windows", ("cuda", "cuda12")),
+            ({"name": "NVIDIA Tesla V100", "vendor": "nvidia"}, "linux", ("cuda", "cuda12")),
+        ]
+        for card, plat, expected in cases:
+            self.assertEqual(strata_engine.detect_engine_target(card, plat), expected, (card["name"], plat))
+            pkg = strata_engine.select_engine_package(card, plat)
+            self.assertIsNotNone(pkg)
+
+        unsupported = [
+            {"name": "Intel(R) Arc(TM) A770 Graphics", "vendor": "intel"},
+            {"name": "AMD Radeon 780M Graphics", "vendor": "amd"},
+            {"name": "AMD Radeon 890M Graphics", "vendor": "amd"},
+            {"name": "AMD Radeon RX 5700 XT", "vendor": "amd"},
+            None,
+        ]
+        for card in unsupported:
+            self.assertIsNone(strata_engine.detect_engine_target(card, "windows"), card)
+            self.assertIsNone(strata_engine.select_engine_package(card, "linux"), card)
+            self.assertTrue(strata_engine.unsupported_card_reason(card))
+
+    def test_rx6800xt_with_2_to_3gb_desktop_vram_planning(self) -> None:
+        # 13 GiB free (~3 GB desktop taken), 32 GiB RAM -> Balanced auto targets 256K + K8V4 with >=70% GPU experts
+        p_compact_3gb = strata_engine.plan_strata(
+            Config(model="qwen4-strata-compact"),
+            "qwen4-strata-compact",
+            RX_6800_XT_DESKTOP_3GB,
+            host_ram_gib=32.0,
+            avail_ram_gib=24.0,
+            plat="windows",
+        )
+        self.assertTrue(p_compact_3gb["ok"])
+        self.assertEqual(p_compact_3gb["context"], 262_144)
+        self.assertEqual(p_compact_3gb["kv_k"], "k8v4")
+        self.assertTrue(p_compact_3gb["kv_downgraded"])
+        self.assertEqual(p_compact_3gb["strata_backend"], "hip")
+        self.assertEqual(p_compact_3gb["strata_variant"], "rdna2")
+        self.assertEqual(p_compact_3gb["strata_vram_reserve_mib"], 768)
+        self.assertEqual(p_compact_3gb["strata_ple"], "q4")
+        self.assertEqual(p_compact_3gb["spec_type"], "mtp")
+        self.assertGreaterEqual(p_compact_3gb["strata_expert_gpu_pct"], 70)
+        self.assertTrue(any("STRATA_HIP_PROMPT_F16=1" in n for n in p_compact_3gb["notes"]))
+        desc_3gb = vram.describe_plan(p_compact_3gb)
+        self.assertIn("256K ctx", desc_3gb)
+        self.assertIn("spec: mtp", desc_3gb)
+        self.assertIn("GPU experts", desc_3gb)
+
+        # Max Context mode: 512K on 32 GB RAM, 1M on 64 GB RAM (auto Q4_0 KV)
+        p_max_32 = strata_engine.plan_strata(
+            Config(model="qwen4-strata-compact", autotune_mode="max_context"),
+            "qwen4-strata-compact",
+            RX_6800_XT_DESKTOP_3GB,
+            host_ram_gib=32.0,
+            plat="windows",
+        )
+        self.assertTrue(p_max_32["ok"])
+        self.assertEqual(p_max_32["context"], 524_288)
+        self.assertEqual(p_max_32["kv_k"], "q4_0")
+        self.assertGreaterEqual(p_max_32["strata_expert_gpu_pct"], 55)
+
+        p_max_64 = strata_engine.plan_strata(
+            Config(model="qwen4-strata-compact", autotune_mode="max_context"),
+            "qwen4-strata-compact",
+            RX_6800_XT_DESKTOP_3GB,
+            host_ram_gib=64.0,
+            plat="windows",
+        )
+        self.assertTrue(p_max_64["ok"])
+        self.assertEqual(p_max_64["context"], 1_048_576)
+        self.assertEqual(p_max_64["kv_k"], "q4_0")
+
+        # Max Speed mode: 64K + 512 MiB reserve -> >= 95% GPU experts!
+        p_speed = strata_engine.plan_strata(
+            Config(model="qwen4-strata-compact", autotune_mode="max_speed"),
+            "qwen4-strata-compact",
+            RX_6800_XT_DESKTOP_3GB,
+            host_ram_gib=32.0,
+            plat="windows",
+        )
+        self.assertTrue(p_speed["ok"])
+        self.assertEqual(p_speed["context"], 65_536)
+        self.assertEqual(p_speed["strata_vram_reserve_mib"], 512)
+        self.assertGreaterEqual(p_speed["strata_expert_gpu_pct"], 95)
+
+        # Hard VRAM guard rejects explicit 1M + INT8 on 13 GiB free, but accepts 1M + Q4_0
+        p_1m_int8 = strata_engine.plan_strata(
+            Config(model="qwen4-strata-compact", context_size=1_048_576, strata_kv="int8"),
+            "qwen4-strata-compact",
+            RX_6800_XT_DESKTOP_3GB,
+            host_ram_gib=32.0,
+            plat="windows",
+        )
+        self.assertFalse(p_1m_int8["ok"])
+        self.assertIn("Q4_0", p_1m_int8["error"])
+
+        p_1m_q4 = strata_engine.plan_strata(
+            Config(model="qwen4-strata-compact", context_size=1_048_576, strata_kv="q4_0"),
+            "qwen4-strata-compact",
+            RX_6800_XT_DESKTOP_3GB,
+            host_ram_gib=32.0,
+            plat="windows",
+        )
+        self.assertTrue(p_1m_q4["ok"])
+        self.assertEqual(p_1m_q4["context"], 1_048_576)
+
+        # 14 GiB free (~2 GB desktop taken) at 64K ctx -> auto KV steps int8 -> k8v4 to fit 100% resident in VRAM!
+        p_compact_2gb_64k = strata_engine.plan_strata(
+            Config(model="qwen4-strata-compact", context_size=65_536),
+            "qwen4-strata-compact",
+            RX_6800_XT_DESKTOP_2GB,
+            host_ram_gib=32.0,
+            plat="windows",
+        )
+        self.assertTrue(p_compact_2gb_64k["ok"])
+        self.assertEqual(p_compact_2gb_64k["strata_vram_reserve_mib"], 1024)
+        self.assertEqual(p_compact_2gb_64k["strata_placement"], "resident")
+        self.assertEqual(p_compact_2gb_64k["strata_expert_gpu_pct"], 100)
+        self.assertTrue(p_compact_2gb_64k["kv_downgraded"])
+        self.assertEqual(p_compact_2gb_64k["kv_k"], "k8v4")
+        self.assertIn("100% VRAM", vram.describe_plan(p_compact_2gb_64k))
+
+        # Balanced on RX 6800 XT (13 GiB free) with 48 GiB RAM -> Hybrid GPU + RAM
+        p_bal_48 = strata_engine.plan_strata(
+            Config(model="qwen4-strata-balanced"),
+            "qwen4-strata-balanced",
+            RX_6800_XT_DESKTOP_3GB,
+            host_ram_gib=48.0,
+            avail_ram_gib=38.0,
+            plat="windows",
+        )
+        self.assertTrue(p_bal_48["ok"])
+        self.assertEqual(p_bal_48["strata_placement"], "hybrid")
+        self.assertGreater(p_bal_48["strata_expert_gpu_pct"], 30)
+        self.assertLess(p_bal_48["strata_expert_gpu_pct"], 80)
+
+        # Balanced on RX 6800 XT with only 24 GiB RAM -> SSD streaming warning
+        p_bal_24 = strata_engine.plan_strata(
+            Config(model="qwen4-strata-balanced"),
+            "qwen4-strata-balanced",
+            RX_6800_XT_DESKTOP_3GB,
+            host_ram_gib=24.0,
+            plat="windows",
+        )
+        self.assertTrue(p_bal_24["ok"])
+        self.assertEqual(p_bal_24["strata_placement"], "drive")
+        self.assertTrue(any("SSD" in w for w in p_bal_24["warnings"]))
+
+        # 64 GiB RAM -> auto PLE upgrades to Q8_0
+        p_64 = strata_engine.plan_strata(
+            Config(model="qwen4-strata-compact"),
+            "qwen4-strata-compact",
+            RX_6800_XT_DESKTOP_3GB,
+            host_ram_gib=64.0,
+            plat="windows",
+        )
+        self.assertEqual(p_64["strata_ple"], "q8")
+
+        # On-disk PLE reuse: if PLE-Q8_0 is already present, auto reuses it even on 32 GiB RAM
+        with isolated_env() as tmp_root:
+            q8_path = tmp_root / "models" / strata_engine.MODEL_DIR / strata_engine.PLE_FILES["q8"]
+            q8_path.parent.mkdir(parents=True, exist_ok=True)
+            with open(q8_path, "wb") as fh:
+                fh.seek(strata_engine.FILES[strata_engine.PLE_FILES["q8"]][1] - 1)
+                fh.write(b"\0")
+            p_reuse = strata_engine.plan_strata(
+                Config(model="qwen4-strata-compact"),
+                "qwen4-strata-compact",
+                RX_6800_XT_DESKTOP_3GB,
+                host_ram_gib=32.0,
+                own_models_dir=tmp_root / "models",
+                plat="windows",
+            )
+            self.assertEqual(p_reuse["strata_ple"], "q8")
+            self.assertTrue(any("Reusing Q8_0 PLE" in n for n in p_reuse["notes"]))
+
+        # FP8 KV is CUDA-only -> downgraded to INT8 on AMD HIP with warning
+        p_fp8 = strata_engine.plan_strata(
+            Config(model="qwen4-strata-compact", strata_kv="fp8"),
+            "qwen4-strata-compact",
+            RX_6800_XT_DESKTOP_3GB,
+            host_ram_gib=32.0,
+            plat="windows",
+        )
+        self.assertEqual(p_fp8["kv_k"], "int8")
+        self.assertTrue(p_fp8["kv_downgraded"])
+        self.assertTrue(any("CUDA-only" in w for w in p_fp8["warnings"]))
+
+        # Loop T=2 disables MTP and caps slots to 1
+        p_loop = strata_engine.plan_strata(
+            Config(model="qwen4-strata-compact", strata_loop="t2", spec_enabled=True, slots=4),
+            "qwen4-strata-compact",
+            RX_6800_XT_DESKTOP_3GB,
+            host_ram_gib=32.0,
+            plat="windows",
+        )
+        self.assertEqual(p_loop["slots"], 1)
+        self.assertEqual(p_loop["spec_type"], "none")
+        self.assertEqual(p_loop["strata_loop"], "t2")
+
+        # Tiny free VRAM (< 5 GiB) rejected honestly
+        tiny = dict(RX_6800_XT_DESKTOP_3GB, mem_free=4096.0)
+        p_tiny = strata_engine.plan_strata(Config(model="qwen4-strata-compact"), "qwen4-strata-compact", tiny, plat="windows")
+        self.assertFalse(p_tiny["ok"])
+
+    def test_command_builder_and_launch_spec_for_amd_hip_and_cuda(self) -> None:
+        with isolated_env() as root:
+            work = root / "work"
+            models = root / "models"
+            plat = strata_engine.current_platform()
+            hip_pkg = strata_engine.select_engine_package(RX_6800_XT_DESKTOP_3GB, plat)
+            assert hip_pkg is not None
+            _create_fake_strata_install(work, models, hip_pkg, include_mtp=True, include_loop=True, include_vision=True)
+
+            cfg = Config(
+                model="qwen4-strata-compact",
+                storage_dir=str(work),
+                models_dir=str(models),
+                api_key="strata-secret-key",
+                slots=2,
+                main_first=True,
+                vision=True,
+                idle_unload_minutes=15,
+                strata_vram_reserve_mib=1024,
+            )
+            launch = sup_mod.build_launch_spec(
+                cfg, "qwen4-strata-compact", "vulkan", RX_6800_XT_DESKTOP_3GB, host_ram_gib=32.0,
+            )
+            self.assertTrue(launch["ok"], launch.get("error"))
+            self.assertEqual(launch["engine"], "strata")
+            self.assertEqual(launch["api_model_id"], "qwen4-35b-a3b-compact")
+            rc = launch["run_config"]
+            cmd = launch["cmd"]
+            env = launch["env"]
+
+            # API key is passed only via environment, never on CLI
+            self.assertEqual(env.get("AI_STATION_STRATA_API_KEY"), "strata-secret-key")
+            self.assertNotIn("strata-secret-key", " ".join(cmd))
+            self.assertIn("--idle-unload", cmd)
+            self.assertIn("900", cmd)
+
+            # Exact strata-q4-lite flags
+            args = rc["args"]
+            self.assertIn("--model", args)
+            self.assertIn("--ple-gguf", args)
+            self.assertIn("--max-ctx", args)
+            self.assertIn("--kv", args)
+            self.assertEqual(args[args.index("--vram-reserve") + 1], "1024")
+            self.assertNotIn("--vram-reserve-mib", args)
+            self.assertIn("--ram-reserve-mib", args)
+            self.assertEqual(args[args.index("--parallel") + 1], "2")
+            self.assertIn("--vision", args)
+
+            # AMD HIP omits --device and HIP_VISIBLE_DEVICES so strata-device auto-skips Ryzen iGPU
+            self.assertNotIn("--device", args)
+            self.assertNotIn("HIP_VISIBLE_DEVICES", env)
+            self.assertEqual(env.get("STRATA_HIP_PROMPT_F16"), "1")
+            self.assertEqual(rc["env"].get("STRATA_HIP_PROMPT_F16"), "1")
+            self.assertTrue(env.get("STRATA_COMPONENTS_DIR"))
+            self.assertFalse(rc["open_browser"])
+            self.assertEqual(rc["qwen4_mtp_mode"], "on")
+            self.assertTrue(rc["qwen4_mtp"].endswith(strata_engine.MTP_FILE))
+            self.assertEqual(rc["aliases"], ["qwen4-35b-a3b-compact-subagent"])
+
+            # Loop T=2 disables MTP and drops --parallel
+            cfg_loop = Config(
+                model="qwen4-strata-compact",
+                storage_dir=str(work),
+                models_dir=str(models),
+                strata_loop="t2",
+                slots=4,
+            )
+            launch_loop = sup_mod.build_launch_spec(
+                cfg_loop, "qwen4-strata-compact", "vulkan", RX_6800_XT_DESKTOP_3GB, host_ram_gib=32.0,
+            )
+            self.assertTrue(launch_loop["ok"], launch_loop.get("error"))
+            rc_loop = launch_loop["run_config"]
+            self.assertTrue(rc_loop["qwen4_loop"].endswith(strata_engine.LOOP_FILE))
+            self.assertTrue(rc_loop["loop_direct_t1"])
+            self.assertIs(rc_loop["mtp"], False)
+            self.assertNotIn("qwen4_mtp", rc_loop)
+            self.assertNotIn("--parallel", rc_loop["args"])
+
+            # NVIDIA CUDA sets --device 0 and CUDA_VISIBLE_DEVICES
+            rtx4090 = {"index": 1, "name": "NVIDIA GeForce RTX 4090", "vendor": "nvidia", "mem_total": 24576.0, "mem_free": 23000.0}
+            cuda_pkg = strata_engine.select_engine_package(rtx4090, plat)
+            assert cuda_pkg is not None
+            _create_fake_strata_install(work, models, cuda_pkg, build_id="qwen4-strata-balanced", ple_kind="q4")
+            cfg_nv = Config(model="qwen4-strata-balanced", storage_dir=str(work), models_dir=str(models), strata_kv="fp8")
+            launch_nv = sup_mod.build_launch_spec(cfg_nv, "qwen4-strata-balanced", "cuda", rtx4090, host_ram_gib=32.0)
+            self.assertTrue(launch_nv["ok"], launch_nv.get("error"))
+            self.assertEqual(launch_nv["env"].get("CUDA_VISIBLE_DEVICES"), "1")
+            self.assertEqual(launch_nv["run_config"]["args"][launch_nv["run_config"]["args"].index("--device") + 1], "0")
+            self.assertEqual(launch_nv["run_config"]["args"][launch_nv["run_config"]["args"].index("--kv") + 1], "fp8")
+
+    def test_provision_zero_copy_sibling_reuse_and_missing_bytes(self) -> None:
+        with isolated_env() as root:
+            work = root / "work"
+            models = root / "models"
+            plat = strata_engine.current_platform()
+            pkg = strata_engine.select_engine_package(RX_6800_XT_DESKTOP_3GB, plat)
+            assert pkg is not None
+            cfg = Config(model="qwen4-strata-compact", storage_dir=str(work), models_dir=str(models))
+
+            # Clean install: reports missing Control + Engine + Compact + PLE-Q4 + Tokenizer + MTP
+            st0 = provision.check_installation(cfg, "qwen4-strata-compact", "vulkan", card=RX_6800_XT_DESKTOP_3GB, host_ram_gib=32.0)
+            self.assertFalse(st0["ready"])
+            self.assertFalse(st0["engine_ready"])
+            self.assertFalse(st0["weights_ready"])
+            self.assertGreater(st0["missing_gb"], 23.0)
+
+            # Populate sibling Strata installation via STRATA_DATA_DIR -> zero-copy reuse!
+            sib = root / "Strata"
+            _create_fake_strata_install(work, models, pkg, sibling_root=sib)
+            with mock.patch.dict(os.environ, {"STRATA_DATA_DIR": str(sib)}):
+                st1 = provision.check_installation(
+                    cfg, "qwen4-strata-compact", "vulkan", card=RX_6800_XT_DESKTOP_3GB, host_ram_gib=32.0,
+                )
+            self.assertTrue(st1["ready"])
+            self.assertTrue(st1["engine_ready"])
+            self.assertTrue(st1["weights_ready"])
+            self.assertEqual(st1["missing_bytes"], 0)
+            self.assertIn("Strata", st1["reused_from"])
+
+    def test_probe_api_and_adopt_external_for_strata(self) -> None:
+        state = {"loaded": False}
+
+        class FakeStrataHandler(BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                del format, args
+
+            def do_GET(self):
+                if self.path == "/health":
+                    body = json.dumps({
+                        "status": "ok",
+                        "service": "strata",
+                        "version": "0.1.77",
+                        "loaded": state["loaded"],
+                    }).encode("utf-8")
+                elif self.path == "/v1/models":
+                    body = json.dumps({"data": [{"id": "qwen4-35b-a3b-compact"}]}).encode("utf-8")
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv = HTTPServer(("127.0.0.1", 0), FakeStrataHandler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            with isolated_env():
+                cfg = Config(api_host="127.0.0.1", api_port=srv.server_address[1])
+                self.assertIsNone(sup_mod.probe_api(cfg, timeout=1.0, require_ready=True))
+                state["loaded"] = True
+                res = sup_mod.probe_api(cfg, timeout=1.0, require_ready=True)
+                self.assertIsNotNone(res)
+                self.assertEqual(res["models"], ["qwen4-35b-a3b-compact"])
+
+                sup = sup_mod.Supervisor(cfg)
+                self.assertTrue(sup.adopt_external())
+                self.assertEqual(sup.engine, "strata")
+                self.assertIn("Strata", sup.engine_label)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_metrics_tracker_ingest_strata_prometheus_json_and_slots(self) -> None:
+        tr = metrics.Tracker()
+        prom = """
+vllm:num_requests_running{model_name="qwen4-35b-a3b-compact"} 1
+vllm:num_requests_waiting{model_name="qwen4-35b-a3b-compact"} 0
+vllm:kv_cache_usage_perc{model_name="qwen4-35b-a3b-compact"} 0.125
+vllm:prompt_tokens_total{model_name="qwen4-35b-a3b-compact"} 40000
+vllm:generation_tokens_total{model_name="qwen4-35b-a3b-compact"} 2400
+vllm:request_success_total{model_name="qwen4-35b-a3b-compact"} 8
+vllm:prefix_cache_queries_total{model_name="qwen4-35b-a3b-compact"} 40000
+vllm:prefix_cache_hits_total{model_name="qwen4-35b-a3b-compact"} 32000
+vllm:spec_decode_num_draft_tokens_total{model_name="qwen4-35b-a3b-compact"} 1000
+vllm:spec_decode_num_accepted_tokens_total{model_name="qwen4-35b-a3b-compact"} 710
+vllm:time_to_first_token_seconds_bucket{model_name="qwen4-35b-a3b-compact",le="0.5"} 3
+vllm:time_to_first_token_seconds_bucket{model_name="qwen4-35b-a3b-compact",le="1.0"} 7
+vllm:time_to_first_token_seconds_bucket{model_name="qwen4-35b-a3b-compact",le="2.5"} 8
+vllm:time_to_first_token_seconds_bucket{model_name="qwen4-35b-a3b-compact",le="+Inf"} 8
+vllm:time_to_first_token_seconds_sum{model_name="qwen4-35b-a3b-compact"} 6.4
+vllm:time_to_first_token_seconds_count{model_name="qwen4-35b-a3b-compact"} 8
+vllm:e2e_request_latency_seconds_sum{model_name="qwen4-35b-a3b-compact"} 32.0
+vllm:e2e_request_latency_seconds_count{model_name="qwen4-35b-a3b-compact"} 8
+vllm:inter_token_latency_seconds_sum{model_name="qwen4-35b-a3b-compact"} 24.0
+vllm:inter_token_latency_seconds_count{model_name="qwen4-35b-a3b-compact"} 2400
+strata:live_tok_s{model_name="qwen4-35b-a3b-compact"} 88.5
+strata:live_prefill_tok_s_mean{model_name="qwen4-35b-a3b-compact"} 1250.0
+strata:engine_max_context{model_name="qwen4-35b-a3b-compact"} 131072
+strata:totals_prompt_seconds_total{model_name="qwen4-35b-a3b-compact"} 6.4
+strata:totals_decode_seconds_total{model_name="qwen4-35b-a3b-compact"} 26.0
+strata:last_hit_rate{model_name="qwen4-35b-a3b-compact"} 0.945
+"""
+        jmetrics = {
+            "engine": {"version": "0.1.77", "backend": "hip", "kv": "k8v4", "max_context": 131072, "mtp_max": 2, "parallel": 1},
+            "live": {"state": "generating", "tok_s": 88.5, "prefill_tok_s_mean": 1250.0, "running": 1, "queued": 0, "waiting": 0, "prompt_tokens": 16000, "generated": 384},
+            "totals": {"requests": 8, "prompt_tokens": 40000, "reused": 32000, "output_tokens": 2400, "drafts_offered": 1000, "drafts_accepted": 710, "prompt_ms": 6400, "decode_ms": 26000},
+            "hardware": {"gpu_util": 96.0, "gpu_temp": 68.0, "gpu_power": 235.0, "gpu_mem_used": 12 * 1024**3, "gpu_mem_total": 16 * 1024**3, "cpu": 18.0},
+            "requests": [
+                {
+                    "id": "st_008",
+                    "time": 1700000100.0,
+                    "slot": 0,
+                    "prompt_tokens": 5000,
+                    "reused": 4000,
+                    "output_tokens": 300,
+                    "prompt_ms": 800.0,
+                    "ttft_s": 0.82,
+                    "decode_tok_s": 91.2,
+                    "duration_s": 4.1,
+                    "drafts_offered": 150,
+                    "drafts_accepted": 108,
+                    "draft_len": 2.44,
+                    "hit_rate": 0.945,
+                    "finish": "stop",
+                }
+            ],
+        }
+        tr.ingest_strata(prom, None, json_metrics=jmetrics, now=5000.0)
+        snap = tr.snapshot()
+        self.assertEqual(snap["engine"], "Strata")
+        self.assertEqual(snap["live"]["activity"], "decode")
+        self.assertEqual(snap["live"]["gen_tps"], 88.5)
+        self.assertEqual(snap["totals"]["gen_tokens"], 2400)
+        self.assertEqual(snap["totals"]["prefix_hit_rate_pct"], 80.0)
+        self.assertEqual(snap["totals"]["accept_pct"], 71.0)
+        self.assertEqual(snap["totals"]["ttft_avg_s"], 0.8)
+        self.assertEqual(snap["totals"]["tpot_avg_ms"], 10.0)
+        self.assertEqual(snap["engine_info"]["engine"], "Strata")
+        self.assertEqual(snap["engine_info"]["kv_dtype"], "K8V4")
+        self.assertEqual(snap["engine_info"]["expert_hit_rate_pct"], 94.5)
+        self.assertEqual(snap["hardware_ext"]["gpu"]["temp"], 68.0)
+        self.assertEqual(snap["hardware_ext"]["gpu"]["power"], 235.0)
+
+    def test_hardware_recommendations_and_mock_http_strata_flow(self) -> None:
+        # Hardware family picks for Qwen4 across AMD & NVIDIA tiers
+        rec_6800 = hardware.recommend_for_hardware(RX_6800_XT_DESKTOP_3GB, host_ram_gib=32.0)
+        self.assertEqual(rec_6800["model_id"], "iq3-dflash2")
+        self.assertEqual(rec_6800["family_picks"]["qwen4"], "qwen4-strata-compact")
+
+        rx7900 = {"index": 0, "name": "AMD Radeon RX 7900 XTX", "vendor": "amd", "mem_total": 24576.0, "mem_free": 23000.0}
+        rec_7900 = hardware.recommend_for_hardware(rx7900, host_ram_gib=64.0)
+        self.assertEqual(rec_7900["family_picks"]["qwen4"], "qwen4-strata-balanced")
+
+        r9700 = {"index": 0, "name": "AMD Radeon AI PRO R9700", "vendor": "amd", "mem_total": 32768.0, "mem_free": 31000.0}
+        rec_r9700 = hardware.recommend_for_hardware(r9700, host_ram_gib=64.0)
+        self.assertEqual(rec_r9700["family_picks"]["qwen4"], "qwen4-strata-ultra")
+
+        # Mock HTTP server: GPU switch -> RX 6800 XT -> Strata Compact + settings validation + HTML controls
+        with isolated_env():
+            cfg = Config(mock=True, station_port=0, api_port=8003, open_window=False, scan_dirs=[])
+            station = app.Station(cfg)
+            httpd = app.make_http_server(station)
+            port = httpd.server_address[1]
+            threading.Thread(target=httpd.serve_forever, daemon=True).start()
+            base = f"http://127.0.0.1:{port}"
+            try:
+                code, html = _http_req(f"{base}/")
+                self.assertEqual(code, 200)
+                for ctrl_id in ("s_strata_kv", "s_strata_ple", "s_strata_loop", "s_strata_vram_reserve_mib"):
+                    self.assertIn(ctrl_id, html)
+
+                code, _ = _http_req(f"{base}/api/gpu", {"match": "6800 XT"})
+                self.assertEqual(code, 200)
+
+                code, sw_raw = _http_req(f"{base}/api/switch", {"model": "qwen4-strata-compact"})
+                self.assertEqual(code, 200)
+                self.assertTrue(json.loads(sw_raw)["ok"])
+                time.sleep(1.2)
+                _, st_raw = _http_req(f"{base}/api/state")
+                st = json.loads(st_raw)
+                self.assertEqual(st["server"]["state"], "running")
+                self.assertEqual(st["server"]["engine"], "strata")
+                self.assertEqual(st["metrics"]["engine"], "Strata")
+
+                # Settings API accepts valid Strata values and rejects invalid ones
+                code, _ = _http_req(
+                    f"{base}/api/settings",
+                    {"strata_kv": "k8v4", "strata_ple": "q4", "strata_loop": "t2", "strata_vram_reserve_mib": 1024, "restart": False},
+                )
+                self.assertEqual(code, 200)
+                self.assertEqual(station.config.strata_kv, "k8v4")
+                self.assertEqual(station.config.strata_vram_reserve_mib, 1024)
+
+                for bad_patch in (
+                    {"strata_kv": "bad"},
+                    {"strata_ple": "q16"},
+                    {"strata_loop": "t3"},
+                    {"strata_vram_reserve_mib": -2},
+                    {"strata_vram_reserve_mib": 99999},
+                ):
+                    code, _ = _http_req(f"{base}/api/settings", {**bad_patch, "restart": False})
+                    self.assertEqual(code, 400, bad_patch)
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+                station.shutdown()
+
+    def test_strata_agent_sync_and_packaging_script(self) -> None:
+        with isolated_env() as root:
+            oc_file = root / "opencode.json"
+            cfg = Config(agents=["opencode"], vision=True)
+            res = clients.sync_agents(cfg, "qwen4-strata-compact", 131_072, opencode_file=oc_file)
+            self.assertTrue(all(r["ok"] for r in res))
+            oc = json.loads(oc_file.read_text(encoding="utf-8"))
+            m = oc["provider"]["ai-station"]["models"]["qwen4-35b-a3b-compact"]
+            self.assertEqual(list(m["variants"]), ["off", "low", "high", "xhigh"])
+
+        build_ps1 = (Path(__file__).resolve().parent.parent / "build-exe.ps1").read_text(encoding="utf-8")
+        self.assertIn("strata_runner.py", build_ps1)
+
+    def test_hardware_autotune_across_gpus_engines_and_http_api(self) -> None:
+        # 1. RX 6800 XT (13 GiB free, 32 GiB RAM) + Strata Compact across modes
+        host_32 = {"ram_total_gib": 32.0, "ram_avail_gib": 24.0, "cpu_cores": 16}
+        at_bal = autotune.compute_autotune(
+            Config(model="qwen4-strata-compact"), "qwen4-strata-compact", RX_6800_XT_DESKTOP_3GB,
+            host=host_32, mode="balanced", plat="windows",
+        )
+        self.assertTrue(at_bal["ok"])
+        self.assertEqual(at_bal["patch"]["slots"], 1)
+        self.assertFalse(at_bal["patch"]["vision"])
+        self.assertEqual(at_bal["plan"]["context"], 262_144)
+        self.assertGreaterEqual(at_bal["plan"]["strata_expert_gpu_pct"], 70)
+        self.assertTrue(at_bal["reasons"])
+
+        at_ctx = autotune.compute_autotune(
+            Config(model="qwen4-strata-compact"), "qwen4-strata-compact", RX_6800_XT_DESKTOP_3GB,
+            host=host_32, mode="max_context", plat="windows",
+        )
+        self.assertEqual(at_ctx["patch"]["strata_kv"], "q4_0")
+        self.assertEqual(at_ctx["plan"]["context"], 524_288)
+
+        at_spd = autotune.compute_autotune(
+            Config(model="qwen4-strata-compact"), "qwen4-strata-compact", RX_6800_XT_DESKTOP_3GB,
+            host=host_32, mode="max_speed", plat="windows",
+        )
+        self.assertEqual(at_spd["patch"]["strata_vram_reserve_mib"], 512)
+        self.assertEqual(at_spd["plan"]["context"], 65_536)
+
+        # 2. RTX 5090 + 128 GiB RAM + Basalt -> 4 slots in balanced, 1 slot + NVFP4 in max_speed
+        rtx5090 = {"index": 0, "name": "NVIDIA GeForce RTX 5090", "vendor": "nvidia", "mem_total": 32607.0, "mem_free": 30000.0}
+        host_128 = {"ram_total_gib": 128.0, "ram_avail_gib": 96.0, "cpu_cores": 24}
+        at_5090 = autotune.compute_autotune(Config(model="qwen4-basalt"), "qwen4-basalt", rtx5090, host=host_128, mode="balanced", plat="windows")
+        self.assertEqual(at_5090["patch"]["slots"], 4)
+        self.assertTrue(at_5090["patch"]["main_first"])
+
+        at_5090_spd = autotune.compute_autotune(Config(model="qwen4-basalt"), "qwen4-basalt", rtx5090, host=host_128, mode="max_speed", plat="windows")
+        self.assertEqual(at_5090_spd["patch"]["slots"], 1)
+        self.assertEqual(at_5090_spd["patch"]["basalt_kv"], "nvfp4")
+
+        # 3. Multi-GPU NVIDIA: RTX 4090 + RTX 3080 Ti enables second_gpu automatically for Gemma 4 31B
+        rtx4090 = {"index": 0, "name": "NVIDIA GeForce RTX 4090", "vendor": "nvidia", "mem_total": 24576.0, "mem_free": 22500.0}
+        rtx3080ti = {"index": 1, "name": "NVIDIA GeForce RTX 3080 Ti", "vendor": "nvidia", "mem_total": 12288.0, "mem_free": 11500.0}
+        at_2gpu = autotune.compute_autotune(
+            Config(model="gemma4-31b-q5xl-32g"), "gemma4-31b-q5xl-32g", rtx4090,
+            host=host_128, all_gpus=[rtx4090, rtx3080ti], mode="balanced", plat="windows",
+        )
+        self.assertTrue(at_2gpu["patch"]["second_gpu"])
+        self.assertTrue(at_2gpu["plan"]["split"])
+
+        # 4. HTTP /api/autotune preview, apply, validation & dashboard UI controls
+        with isolated_env():
+            cfg = Config(mock=True, station_port=0, api_port=8003, open_window=False, scan_dirs=[])
+            station = app.Station(cfg)
+            httpd = app.make_http_server(station)
+            port = httpd.server_address[1]
+            threading.Thread(target=httpd.serve_forever, daemon=True).start()
+            base = f"http://127.0.0.1:{port}"
+            try:
+                code, html = _http_req(f"{base}/")
+                self.assertEqual(code, 200)
+                self.assertIn("autotunePills", html)
+                self.assertIn("btnApplyAutotune", html)
+
+                _http_req(f"{base}/api/gpu", {"match": "6800 XT"})
+                code, get_raw = _http_req(f"{base}/api/autotune")
+                self.assertEqual(code, 200)
+                self.assertTrue(json.loads(get_raw)["ok"])
+
+                code, post_raw = _http_req(
+                    f"{base}/api/autotune",
+                    {"model": "qwen4-strata-compact", "mode": "max_context", "apply": True, "restart": False},
+                )
+                self.assertEqual(code, 200)
+                applied = json.loads(post_raw)
+                self.assertTrue(applied["applied"])
+                self.assertEqual(station.config.autotune_mode, "max_context")
+                self.assertEqual(station.config.strata_kv, "q4_0")
+
+                code_bad, _ = _http_req(f"{base}/api/autotune", {"mode": "turbo_invalid", "apply": False})
+                self.assertEqual(code_bad, 400)
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+                station.shutdown()
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -18,6 +18,7 @@ from .engines import basalt as basalt_engine
 from .engines import llamacpp as llamacpp_engine
 from .engines import q27 as q27_engine
 from .engines import qwen4 as qwen4_engine
+from .engines import strata as strata_engine
 from .gguf_meta import LocalLibrary, ModelGeometry
 
 # ---- Calibrated Gemma 4 VRAM constants (llama.cpp b12910) ----
@@ -739,6 +740,20 @@ def plan_fit(
         if loop_mode != "off":
             lp = basalt_engine.LOOP_PROFILES.get(loop_mode, {})
             notes.append(f"Looped-Qwen4 active: {lp.get('label', loop_mode)}")
+        conv_gib = basalt_engine.conversation_cache_gib(config, host_ram_gib, effective_mem)
+        if conv_gib:
+            notes.append(f"Conversation cache: {conv_gib} GiB RAM, up to "
+                         f"{basalt_engine.conversation_cache_slots(conv_gib)} parked conversations")
+            conv_room = basalt_engine.ram_beside_model_gib(host_ram_gib, effective_mem)
+            if config.basalt_conversation_cache_gib > 0 and host_ram_gib > 0 and conv_gib > conv_room:
+                warnings.append(
+                    f"Conversation cache {conv_gib} GiB is more than the {max(0.0, conv_room):.0f} GiB RAM left beside "
+                    "the model and a 16 GiB OS headroom; it can crowd out other programs "
+                    "(Basalt parks only while 2.5 GiB RAM stay free)."
+                )
+        elif config.basalt_conversation_cache_gib < 0:
+            notes.append("Conversation cache: off (host RAM unknown)" if host_ram_gib <= 0
+                         else "Conversation cache: off (not enough RAM beside the model)")
         return {
             "ok": ok,
             "model_id": mid,
@@ -759,11 +774,23 @@ def plan_fit(
             "basalt_cache_slots": cache_slots,
             "basalt_loop": loop_mode,
             "basalt_kv_effective": kv_mode,
+            "basalt_conversation_cache_gib": conv_gib,
             "split": False,
             "notes": notes,
             "warnings": warnings,
             "error": "" if ok else ("Requires 32 GB RTX 50-series Blackwell GPU" if not blackwell or total_mib < 28_000 else f"Only {free_mib / 1024:.1f} GiB VRAM free"),
         }
+
+    # ---- 1b. Qwen4 Strata (AMD HIP RDNA2/3/4/Halo & NVIDIA CUDA) ----
+    if engine == "strata":
+        return strata_engine.plan_strata(
+            config,
+            mid,
+            card,
+            host_ram_gib=host_ram_gib,
+            avail_ram_gib=avail_ram_gib,
+            own_models_dir=config.resolved_models_dir(),
+        )
 
     # ---- 2. Qwen4 llama.cpp ----
     if engine == "llama_qwen4":
@@ -883,6 +910,10 @@ def plan_fit(
             kv_pair = kv_for_card(kv_pair[0], kv_pair[1], card)
             notes.append("NVFP4 KV swapped to Q4_0 on non-Blackwell GPU/backend")
         target_ctx = config.context_size if config.context_size > 0 else int(spec.get("context", 262_144))
+        if config.context_size == 0 and config.autotune_mode == "max_context":
+            target_ctx = NATIVE_MAX_CONTEXT
+            if not kv_explicit:
+                kv_pair = kv_for_card("nvfp4", "nvfp4", card)
         eff_free = free_mib if card else 16_000.0
         fit = fit_inkling_context(
             eff_free, spec,
@@ -979,6 +1010,10 @@ def plan_fit(
 
     b, ub = gemma_default_batch_sizes(spec if not spec.get("is_local") else None, geom)
     target_ctx = config.context_size if config.context_size > 0 else int(spec.get("context", geom.context_length or GEMMA_NATIVE_MAX_CONTEXT))
+    if config.context_size == 0 and config.autotune_mode == "max_context":
+        target_ctx = max(target_ctx, int(geom.context_length or GEMMA_NATIVE_MAX_CONTEXT))
+        if not kv_explicit:
+            kv_k, kv_v = kv_for_card("nvfp4", "nvfp4", card)
     context_explicit = config.context_size > 0
     eff_free = free_mib if card else 31_000.0
     card_total = total_mib if card else 32_607.0
@@ -1100,6 +1135,17 @@ def describe_plan(plan: dict) -> str:
         parts.append(f"{plan['slots']} slots")
     if plan.get("spec_type") and plan["spec_type"] != "none":
         parts.append(f"spec: {plan['spec_type']}")
+    if "basalt_conversation_cache_gib" in plan:
+        conv_gib = int(plan.get("basalt_conversation_cache_gib") or 0)
+        parts.append(f"conv cache {conv_gib} GiB" if conv_gib else "conv cache off")
+    if plan.get("strata_placement"):
+        pct = plan.get("strata_expert_gpu_pct")
+        if plan["strata_placement"] == "resident":
+            parts.append("100% VRAM")
+        elif pct is not None:
+            parts.append(f"{plan['strata_placement']} (~{pct}% GPU experts)")
+        else:
+            parts.append(str(plan["strata_placement"]))
     if plan.get("split"):
         parts.append("2-GPU split")
     return " · ".join(parts)

@@ -7,6 +7,7 @@ from pathlib import Path
 from .engines import basalt as basalt_engine
 from .engines import q27 as q27_engine
 from .engines import qwen4 as qwen4_engine
+from .engines import strata as strata_engine
 from .gguf_meta import KNOWN_GEOMETRIES, LocalLibrary, ModelGeometry
 
 # ---- Family metadata ----
@@ -15,8 +16,8 @@ FAMILIES: dict[str, dict] = {
         "id": "qwen4",
         "label": "Qwen4 35B A3B",
         "short": "Qwen4",
-        "engine_label": "Basalt 0.6.2 / llama.cpp b12977",
-        "tagline": "1M context hybrid MoE (35B / 3B active) with native NVFP4 Basalt or llama.cpp CPU+GPU offload.",
+        "engine_label": "Basalt 0.6.2 / Strata 0.2.29 (HIP & CUDA) / llama.cpp b12977",
+        "tagline": "1M context hybrid MoE (35B / 3B active) on Blackwell Basalt, AMD/NVIDIA Strata, or llama.cpp.",
         "tone": "accent",
     },
     "qwen38": {
@@ -511,6 +512,33 @@ def _qwen4_models() -> dict[str, dict]:
             "tradeoff": "Requires an RTX 50-series Blackwell GPU (32 GB) and a 45.4 GB pack (48+ GB RAM recommended for max speed).",
         },
     }
+    for key, sb in strata_engine.BUILDS.items():
+        out[key] = {
+            "family": "qwen4",
+            "engine": "strata",
+            "strata_build": sb["build"],
+            "category": "standard",
+            "tone": "good" if key == "qwen4-strata-compact" else "accent",
+            "short": sb["short"],
+            "title": sb["title"],
+            "quant_badge": sb["quant_badge"],
+            "badge": sb["badge"],
+            "label": f"[AMD/NVIDIA] {sb['title']} ({sb['top1_pct']:.1f}% match, 1M ctx)",
+            "tier": sb["tier"],
+            "min_vram_gib": sb["min_vram_gib"],
+            "recommended_ram_gib": sb["recommended_ram_gib"],
+            "api_model_id": sb["api_model_id"],
+            "context": strata_engine.NATIVE_CONTEXT,
+            "max_slots": 4,
+            "bytes": sb["bytes"],
+            "vram_gib": round(sb["bytes"] / (1024 ** 3), 1),
+            "variant": f"Qwen4 35B A3B Strata {sb['build']}",
+            "quality_label": f"Strata {sb['build']} ({sb['top1_pct']:.1f}% BF16 match · KL {sb['kl']:.3f}) · {strata_engine.ENGINE_LABEL}",
+            "tagline": sb["tagline"],
+            "why_choose": sb["why_choose"],
+            "best_for": sb["best_for"],
+            "tradeoff": sb["tradeoff"],
+        }
     q4_meta = {
         "qwen4-nvfp4": (
             "NVFP4 GGUF", "Qwen4 35B A3B · NVFP4 GGUF", "QWEN4 NVFP4", "1M · llama.cpp",
@@ -1150,7 +1178,7 @@ def _inkling_models() -> dict[str, dict]:
     return raw
 
 
-# ---- Complete Unified Curated Model Dictionary (48 models) ----
+# ---- Complete Unified Curated Model Dictionary (51 models) ----
 MODELS: dict[str, dict] = {
     **_qwen4_models(),
     **_qwen38_models(),
@@ -1161,6 +1189,12 @@ MODELS: dict[str, dict] = {
 # ---- Legacy & Convenience Aliases ----
 MODEL_ALIASES: dict[str, str] = {
     "basalt": "qwen4-basalt",
+    "strata": "qwen4-strata-compact",
+    "qwen4-strata": "qwen4-strata-compact",
+    "qwen4-amd": "qwen4-strata-compact",
+    "qwen4-compact": "qwen4-strata-compact",
+    "qwen4-balanced": "qwen4-strata-balanced",
+    "qwen4-ultra": "qwen4-strata-ultra",
     "qwen4": "qwen4-q4",
     "qwen38": "qwen38-gittensor",
     "gittensor": "qwen38-gittensor",
@@ -1191,6 +1225,7 @@ SPEC_EXPLAINED: dict[str, str] = {
     "ngram-mod": "Zero-VRAM prompt n-gram speculative decoding — accelerates edits and quotes.",
     "dspine": "Native q27 DSpine Block 16 adaptive speculative decoder (4-16 tokens/round).",
     "dflash2": "Native q27 DFlash2 Block 8 speculative decoder (great for 4+ concurrent lanes).",
+    "mtp": "Native Qwen4 MTP draft head proposing speculative tokens verified by the target model.",
     "none": "Speculative decoding disabled. Every token is one full forward pass.",
 }
 

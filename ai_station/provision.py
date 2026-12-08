@@ -15,6 +15,7 @@ from .engines import basalt as basalt_engine
 from .engines import llamacpp as llamacpp_engine
 from .engines import q27 as q27_engine
 from .engines import qwen4 as qwen4_engine
+from .engines import strata as strata_engine
 from .engines.runtime_download import (
     DownloadCancelled,
     TargetExists,
@@ -157,6 +158,8 @@ def _source_label(path: Path, own_root: Path) -> str:
         return "GemmaStation"
     if "inklingstation" in low or "inkling-station" in low:
         return "InklingStation"
+    if "strata" in low:
+        return "Strata"
     if "lmstudio" in low or "lm-studio" in low:
         return "LM Studio"
     if "huggingface" in low:
@@ -207,6 +210,8 @@ def resolve_model_assets(
     library: LocalLibrary | None = None,
     *,
     plan: dict | None = None,
+    card: dict | None = None,
+    host_ram_gib: float = 0.0,
 ) -> dict:
     """Resolve all required runtime & weight paths for a model (with zero-copy sibling reuse)."""
     mid = catalog.resolve_model_id(model_id)
@@ -274,6 +279,146 @@ def resolve_model_assets(
             "model_dir": str(mdir) if mdir else "",
             "target_path": str(pack_path) if pack_path else "",
             "loop_adapter_path": str(loop_path) if loop_path else "",
+            "installed": all(f["present"] for f in files),
+            "files": files,
+            "missing": [f for f in files if not f["present"]],
+            "reused_from": reused_sources,
+        }
+
+    # ---- Strata (Qwen4-35B-A3B cross-vendor AMD HIP / NVIDIA CUDA) ----
+    if engine == "strata":
+        build = strata_engine.BUILDS[mid]
+        control = strata_engine.find_control(own_work)
+        ctrl_src = _track_reuse(control)
+        pkg = (plan or {}).get("strata_pkg")
+        if pkg is None and card is not None:
+            pkg = strata_engine.select_engine_package(card)
+        if pkg is None and card is None:
+            # Best-effort reuse check when caller didn't pass card/plan
+            cur_plat = strata_engine.current_platform()
+            for (p_plat, _p_be, _p_var), cand_pkg in strata_engine.ENGINE_PACKAGES.items():
+                if p_plat == cur_plat and strata_engine.find_engine(own_work, cand_pkg)[0] is not None:
+                    pkg = cand_pkg
+                    break
+        eng_dir, comp_dir = strata_engine.find_engine(own_work, pkg)
+        eng_src = _track_reuse(eng_dir)
+
+        pack_name = build["file"]
+        pack_size = int(build["bytes"])
+        pack_path = strata_engine.find_model_file(own_models, pack_name)
+        files.append({
+            "key": f"strata_pack_{mid}",
+            "name": pack_name,
+            "role": "target",
+            "bytes": pack_size,
+            "gb": round(pack_size / 1e9, 2),
+            "present": pack_path is not None,
+            "path": str(pack_path) if pack_path else "",
+            "reused_from": _track_reuse(pack_path),
+        })
+
+        if plan and plan.get("strata_ple") in strata_engine.PLE_FILES:
+            ple_kind = str(plan["strata_ple"])
+        else:
+            free_vram_gib = float((card or {}).get("mem_free") or (card or {}).get("mem_total") or 0.0) / 1024.0
+            ple_kind, _ = strata_engine.effective_ple(
+                config, mid, host_ram_gib, free_vram_gib, own_models_dir=own_models,
+            )
+        ple_name = strata_engine.PLE_FILES[ple_kind]
+        ple_size = int(strata_engine.FILES[ple_name][1])
+        ple_path = strata_engine.find_model_file(own_models, ple_name)
+        files.append({
+            "key": f"strata_ple_{ple_kind}",
+            "name": ple_name,
+            "role": "ple",
+            "bytes": ple_size,
+            "gb": round(ple_size / 1e9, 2),
+            "present": ple_path is not None,
+            "path": str(ple_path) if ple_path else "",
+            "reused_from": _track_reuse(ple_path),
+        })
+
+        tok_dir = strata_engine.find_tokenizer_dir(own_models)
+        tok_size = sum(int(sz) for _, sz, _ in strata_engine.TOKENIZER_FILES.values())
+        files.append({
+            "key": "strata_tokenizer",
+            "name": "tokenizer (4 files)",
+            "role": "tokenizer",
+            "bytes": tok_size,
+            "gb": round(tok_size / 1e9, 3),
+            "present": tok_dir is not None,
+            "path": str(tok_dir) if tok_dir else "",
+            "reused_from": _track_reuse(tok_dir),
+        })
+
+        loop_on = (plan.get("strata_loop") == "t2") if (plan and "strata_loop" in plan) else (config.strata_loop == "t2")
+        mtp_on = (plan.get("spec_type") == "mtp") if (plan and "spec_type" in plan) else (bool(config.spec_enabled) and not loop_on)
+        loop_path: Path | None = None
+        mtp_path: Path | None = None
+        vision_path: Path | None = None
+
+        if loop_on:
+            lsize = int(strata_engine.FILES[strata_engine.LOOP_FILE][1])
+            loop_path = strata_engine.find_model_file(own_models, strata_engine.LOOP_FILE)
+            files.append({
+                "key": "strata_loop",
+                "name": strata_engine.LOOP_FILE,
+                "role": "adapter",
+                "bytes": lsize,
+                "gb": round(lsize / 1e9, 3),
+                "present": loop_path is not None,
+                "path": str(loop_path) if loop_path else "",
+                "reused_from": _track_reuse(loop_path),
+            })
+
+        if mtp_on:
+            msize = int(strata_engine.FILES[strata_engine.MTP_FILE][1])
+            mtp_path = strata_engine.find_model_file(own_models, strata_engine.MTP_FILE)
+            files.append({
+                "key": "strata_mtp",
+                "name": strata_engine.MTP_FILE,
+                "role": "drafter",
+                "bytes": msize,
+                "gb": round(msize / 1e9, 3),
+                "present": mtp_path is not None,
+                "path": str(mtp_path) if mtp_path else "",
+                "reused_from": _track_reuse(mtp_path),
+            })
+
+        if config.vision:
+            vsize = int(strata_engine.FILES[strata_engine.VISION_FILE][1])
+            vision_path = strata_engine.find_model_file(own_models, strata_engine.VISION_FILE)
+            files.append({
+                "key": "strata_vision",
+                "name": strata_engine.VISION_FILE,
+                "role": "mmproj",
+                "bytes": vsize,
+                "gb": round(vsize / 1e9, 3),
+                "present": vision_path is not None,
+                "path": str(vision_path) if vision_path else "",
+                "reused_from": _track_reuse(vision_path),
+            })
+
+        return {
+            "ok": True,
+            "engine": engine,
+            "engine_ready": control is not None and eng_dir is not None and comp_dir is not None,
+            "control_ready": control is not None,
+            "shape_engine_ready": eng_dir is not None and comp_dir is not None,
+            "control_path": str(control) if control else "",
+            "engine_path": str(eng_dir) if eng_dir else "",
+            "comp_dir": str(comp_dir) if comp_dir else "",
+            "engine_reused_from": eng_src or ctrl_src,
+            "engine_label": pkg["label"] if pkg else strata_engine.ENGINE_LABEL,
+            "strata_pkg": pkg,
+            "strata_ple": ple_kind,
+            "model_dir": str(pack_path.parent) if pack_path else "",
+            "target_path": str(pack_path) if pack_path else "",
+            "ple_path": str(ple_path) if ple_path else "",
+            "tokenizer_dir": str(tok_dir) if tok_dir else "",
+            "mtp_path": str(mtp_path) if mtp_path else "",
+            "loop_path": str(loop_path) if loop_path else "",
+            "vision_path": str(vision_path) if vision_path else "",
             "installed": all(f["present"] for f in files),
             "files": files,
             "missing": [f for f in files if not f["present"]],
@@ -501,9 +646,11 @@ def check_installation(
     library: LocalLibrary | None = None,
     *,
     plan: dict | None = None,
+    card: dict | None = None,
+    host_ram_gib: float = 0.0,
 ) -> dict:
     """Complete installation status for both the model's engine runtime and its weight files."""
-    assets = resolve_model_assets(config, model_id, library, plan=plan)
+    assets = resolve_model_assets(config, model_id, library, plan=plan, card=card, host_ram_gib=host_ram_gib)
     if not assets.get("ok"):
         return {
             "ready": False, "engine_ready": False, "weights_ready": False,
@@ -525,6 +672,12 @@ def check_installation(
     if not engine_ready:
         if engine == "basalt":
             missing_bytes += 220_000_000
+        elif engine == "strata":
+            if not assets.get("control_ready"):
+                missing_bytes += int(strata_engine.CONTROL_ASSETS[strata_engine.current_platform()][1])
+            if not assets.get("shape_engine_ready"):
+                pkg = assets.get("strata_pkg")
+                missing_bytes += int(pkg["size"]) if pkg else 250_000_000
         elif engine == "q27":
             missing_bytes += 290_000_000
         elif engine == "llama_qwen4":
@@ -595,6 +748,8 @@ def provision_model(
     library: LocalLibrary | None = None,
     *,
     plan: dict | None = None,
+    card: dict | None = None,
+    host_ram_gib: float = 0.0,
     progress_cb: Callable[[str, int, int, str], None] | None = None,
     cancel_event: threading.Event | None = None,
     log_cb: Callable[[str], None] | None = None,
@@ -638,6 +793,29 @@ def provision_model(
         if os.name == "nt" and qwen4_engine.find_executable(own_work) is None:
             emit("engine", 0, 1, "Installing CUDA 13.5 runtime DLLs")
             qwen4_engine.install_runtime(own_work, lambda d, t: emit("engine", d, t, "CUDA 13.5 runtime"), cancelled, log)
+    elif engine == "strata":
+        pkg = (plan or {}).get("strata_pkg") or strata_engine.select_engine_package(card)
+        if pkg is None:
+            raise RuntimeError(strata_engine.unsupported_card_reason(card))
+        if strata_engine.find_control(own_work) is None:
+            emit("engine", 0, 1, f"Installing Strata Control {strata_engine.CONTROL_VERSION}")
+            strata_engine.install_control(
+                own_work,
+                lambda d, t: emit("engine", d, t, f"Strata Control {strata_engine.CONTROL_VERSION}"),
+                cancelled,
+                log,
+            )
+        if cancelled():
+            raise DownloadCancelled("Setup cancelled")
+        if strata_engine.find_engine(own_work, pkg)[0] is None:
+            emit("engine", 0, 1, f"Installing {pkg['label']}")
+            strata_engine.install_engine(
+                own_work,
+                pkg,
+                lambda d, t, lbl=pkg["label"]: emit("engine", d, t, lbl),
+                cancelled,
+                log,
+            )
     elif engine == "llama_qwen4":
         if qwen4_engine.find_executable(own_work) is None:
             emit("engine", 0, 1, f"Installing {qwen4_engine.ENGINE}")
@@ -684,6 +862,48 @@ def provision_model(
                 lambda d, t: emit("drafter", d, t, f"Looped-Qwen4 ({config.basalt_loop})"),
                 cancelled, log,
             )
+    elif engine == "strata":
+        assets = resolve_model_assets(config, mid, library, plan=plan, card=card, host_ram_gib=host_ram_gib)
+        dest_dir = own_models / strata_engine.MODEL_DIR
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        downloads: list[tuple[str, Path, str, int, str, str]] = []
+        for item in assets.get("missing") or []:
+            if item["key"] == "strata_tokenizer":
+                tok_dir = dest_dir / "tokenizer"
+                tok_dir.mkdir(parents=True, exist_ok=True)
+                for tname, (tremote, tsize, tsha) in strata_engine.TOKENIZER_FILES.items():
+                    tdest = tok_dir / tname
+                    if not (tdest.is_file() and tdest.stat().st_size == tsize):
+                        downloads.append(("tokenizer", tdest, tremote, int(tsize), tsha, f"tokenizer/{tname}"))
+            else:
+                fname = item["name"]
+                if fname not in strata_engine.FILES:
+                    raise RuntimeError(f"Unknown Strata model artifact: {fname}")
+                fremote, fsize, fsha = strata_engine.FILES[fname]
+                downloads.append((item["role"], dest_dir / fname, fremote, int(fsize), fsha, fname))
+        total_b = sum(row[3] for row in downloads)
+        done_b = 0
+        for role, dest, remote_path, fsize, fsha, label in downloads:
+            if cancelled():
+                raise DownloadCancelled("Cancelled")
+            url = strata_engine.hf_url(remote_path)
+            log(f"Downloading {label} ({fsize / 1e9:.2f} GB) from {strata_engine.HF_REPO}")
+            base = done_b
+            step_name = "model" if role in ("target", "ple", "tokenizer") else role
+            try:
+                download_file_resumable(
+                    url, dest,
+                    expected_bytes=fsize,
+                    expected_sha256=fsha,
+                    progress=log,
+                    on_bytes=lambda d, _t, b=base, fn=label, st=step_name: emit(st, b + d, total_b, fn),
+                    cancel_event=cancel_event,
+                    label=label,
+                )
+            except TargetExists:
+                if not (dest.is_file() and dest.stat().st_size == fsize):
+                    raise
+            done_b += fsize
     elif engine == "llama_qwen4":
         prof = qwen4_engine.GGUF_PROFILES[mid]
         if qwen4_engine.find_model_dir(own_models, mid) is None:
@@ -755,7 +975,7 @@ def provision_model(
             )
             done_b += int(item.get("bytes") or 0)
 
-    return check_installation(config, mid, backend, library=library, plan=plan)
+    return check_installation(config, mid, backend, library=library, plan=plan, card=card, host_ram_gib=host_ram_gib)
 
 
 def build_catalog(
@@ -768,7 +988,7 @@ def build_catalog(
     library: LocalLibrary | None = None,
     recommendation: dict | None = None,
 ) -> list[dict]:
-    """Build the unified annotated catalog (all 48 curated models + discovered local GGUFs)."""
+    """Build the unified annotated catalog (all 51 curated models + discovered local GGUFs)."""
     rec = recommendation or hardware.recommend_for_hardware(
         card, host_ram_gib=host_ram_gib, avail_ram_gib=avail_ram_gib, library=library,
     )
@@ -780,15 +1000,22 @@ def build_catalog(
     # Cache engine availability per engine type so we don't probe repeatedly
     own_work = config.resolved_work_dir()
     need_pinned = basalt_engine.needs_pinned_build(config)
+    strata_pkg = strata_engine.select_engine_package(card)
+    strata_ready = (
+        strata_pkg is not None
+        and strata_engine.find_control(own_work) is not None
+        and strata_engine.find_engine(own_work, strata_pkg)[0] is not None
+    )
     engine_ready_map = {
         "basalt": basalt_engine.ready(own_work, need_loop=need_pinned),
+        "strata": strata_ready,
         "llama_qwen4": qwen4_engine.find_executable(own_work) is not None,
         "q27": q27_engine.find_runtime(own_work) is not None,
         "llama_b12910": llamacpp_engine.installed_server(config, backend) is not None,
     }
 
     items: list[dict] = []
-    # 1. All 48 curated models
+    # 1. All 51 curated models
     model_ids = list(catalog.MODELS.keys())
     # 2. All discovered local GGUFs
     if library is not None:
@@ -803,7 +1030,7 @@ def build_catalog(
         family = spec["family"]
         fit_gpu = vram.model_fits_card(mid, card, host_ram_gib=host_ram_gib, use_free=False, library=library)
         fit_now = vram.model_fits_card(mid, card, host_ram_gib=host_ram_gib, use_free=True, library=library)
-        assets = resolve_model_assets(config, mid, library)
+        assets = resolve_model_assets(config, mid, library, card=card, host_ram_gib=host_ram_gib)
         eng_key = engine if engine in engine_ready_map else "llama_b12910"
         eng_ready = engine_ready_map[eng_key]
 

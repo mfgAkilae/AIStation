@@ -1,5 +1,5 @@
-"""Unified process supervisor across Basalt 0.6.2, llama.cpp b12977 (Qwen4), q27 0.8.1 (Qwen3.8),
-and llama.cpp b12910 (Gemma 4, Inkling 2 Mini, and arbitrary local GGUFs).
+"""Unified process supervisor across Basalt 0.6.2, Strata 0.2.29 (AMD HIP / CUDA Qwen4),
+llama.cpp b12977 (Qwen4), q27 0.8.1 (Qwen3.8), and llama.cpp b12910 (Gemma 4, Inkling 2 Mini, and local GGUFs).
 
 Uses single-owner start cancellation (_start_cancel) so overlapping start/stop/switch actions never race.
 """
@@ -27,6 +27,7 @@ from .engines import basalt as basalt_engine
 from .engines import llamacpp as llamacpp_engine
 from .engines import q27 as q27_engine
 from .engines import qwen4 as qwen4_engine
+from .engines import strata as strata_engine
 from .gguf_meta import LocalLibrary
 
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -38,6 +39,7 @@ _WAKE_MARKER = re.compile(r"waking up|reloading model|model reloaded", re.I)
 
 _READY_MARKERS = (
     "[api] engine ready:",
+    "ready: http://",
     "Application startup complete.",
     "server is listening on",
     "starting the main loop",
@@ -59,7 +61,9 @@ _HINTS = (
     (re.compile(r"draft model.*incompatible|vocab.*mismatch|speculative", re.I),
      "Speculative drafter incompatible with this checkpoint. Disable Speculative Decoding or switch drafter in Settings."),
     (re.compile(r"sm_120|blackwell|no kernel image", re.I),
-     "Selected model/engine requires an RTX 50-series Blackwell GPU (sm_120). Choose a Gemma 4, Inkling, or Qwen4 Q4 model instead."),
+     "Selected model/engine requires an RTX 50-series Blackwell GPU (sm_120). Choose a Strata, Gemma 4, Inkling, or Qwen4 Q4 model instead."),
+    (re.compile(r"hipError|hipGetDeviceCount|no hip device|amdgpu|adrenalin|strata-q4-lite.*exit", re.I),
+     "AMD HIP/Strata GPU error. Update AMD Adrenalin drivers (Windows) or verify /dev/kfd + video/render permissions (Linux), or raise Desktop VRAM Reserve."),
 )
 
 
@@ -99,7 +103,7 @@ def probe_api(config: Config, timeout: float = 1.5, *, require_ready: bool = Fal
                     health = {}
                 if isinstance(health, dict) and (
                     health.get("loading") is True
-                    or (health.get("service") == "basalt" and health.get("loaded") is False)
+                    or (health.get("service") in ("basalt", "strata") and health.get("loaded") is False)
                 ):
                     return None
         except urllib.error.HTTPError as exc:
@@ -149,7 +153,9 @@ def build_launch_spec(
     if not plan.get("ok"):
         return {"ok": False, "error": plan.get("error") or "Model does not fit", "plan": plan}
 
-    inst = provision.check_installation(config, mid, backend, library=library, plan=plan)
+    inst = provision.check_installation(
+        config, mid, backend, library=library, plan=plan, card=card, host_ram_gib=host_ram_gib,
+    )
     if not inst.get("ready"):
         return {
             "ok": False,
@@ -166,6 +172,7 @@ def build_launch_spec(
     free_mib = float(card["mem_free"]) if (card and card.get("mem_free") is not None) else None
     api_id = catalog.model_api_id(mid, library)
     sub_id = catalog.subagent_api_id(mid, library)
+    run_cfg: dict | None = None
 
     if engine == "basalt":
         bootstrap = resource_path("engines/basalt_runner.py")
@@ -179,6 +186,27 @@ def build_launch_spec(
             free_mib=free_mib,
             gpu_index=gpu_idx,
             cuda_lib_dir=cuda_dir,
+            conversation_cache_gib=int(plan.get("basalt_conversation_cache_gib") or 0),
+        )
+    elif engine == "strata":
+        bootstrap = resource_path("engines/strata_runner.py")
+        cmd, env, run_cfg = strata_engine.build_command(
+            config,
+            model_id=mid,
+            api_model_id=api_id,
+            subagent_model_id=sub_id,
+            control_root=Path(assets["control_path"]),
+            engine_dir=Path(assets["engine_path"]),
+            comp_dir=Path(assets["comp_dir"]),
+            bootstrap=bootstrap,
+            model_path=Path(assets["target_path"]),
+            ple_path=Path(assets["ple_path"]),
+            tokenizer_dir=Path(assets["tokenizer_dir"]),
+            plan=plan,
+            mtp_path=Path(assets["mtp_path"]) if assets.get("mtp_path") else None,
+            loop_path=Path(assets["loop_path"]) if assets.get("loop_path") else None,
+            vision_path=Path(assets["vision_path"]) if assets.get("vision_path") else None,
+            gpu_index=gpu_idx,
         )
     elif engine == "llama_qwen4":
         cmd, env = qwen4_engine.build_command(
@@ -243,7 +271,7 @@ def build_launch_spec(
             device_id=device_id,
         )
 
-    return {
+    out = {
         "ok": True,
         "model_id": mid,
         "api_model_id": api_id,
@@ -255,10 +283,15 @@ def build_launch_spec(
         "cmd": cmd,
         "env": env,
     }
+    if run_cfg is not None:
+        out["run_config"] = run_cfg
+    return out
 
 
 _ENGINE_CMD_MARKERS = (
     "basalt_runner.py",
+    "strata_runner.py",
+    "strata-q4-lite",
     "q27_runner.py",
     "llama-server",
     "basalt.exe",
@@ -721,6 +754,17 @@ class Supervisor:
                 detected_label = "llama.cpp (external)"
         except Exception:
             pass
+        if not detected_engine:
+            try:
+                with urllib.request.urlopen(urllib.request.Request(f"{base}/health", headers=headers), timeout=1.0) as resp:
+                    if resp.status == 200:
+                        health = json.loads(resp.read().decode("utf-8", errors="replace"))
+                        if isinstance(health, dict) and health.get("service") == "strata":
+                            detected_engine = "strata"
+                            ver = health.get("version") or strata_engine.CONTROL_VERSION
+                            detected_label = f"Strata {ver} (external)"
+            except Exception:
+                pass
         if not detected_engine:
             try:
                 with urllib.request.urlopen(urllib.request.Request(f"{base}/ui/state", headers=headers), timeout=1.0) as resp:
