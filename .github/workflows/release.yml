@@ -83,16 +83,27 @@ jobs:
             Start-Sleep -Milliseconds 500
           }
           if (-not $migrated) {
-            Write-Host '=== Parent Setup Log ==='
-            if (Test-Path $migLog1) { Get-Content $migLog1 | Select-Object -Last 60 | ForEach-Object { Write-Host $_ } } else { Write-Host '(missing)' }
-            Write-Host '=== Child Setup Log ==='
-            if (Test-Path $migLog2) { Get-Content $migLog2 | Select-Object -Last 60 | ForEach-Object { Write-Host $_ } } else { Write-Host '(missing)' }
+            Write-Host '=== Parent Setup Log (first 60 + last 30) ==='
+            if (Test-Path $migLog1) {
+              Get-Content $migLog1 | Select-Object -First 60 | ForEach-Object { Write-Host $_ }
+              Write-Host '...'
+              Get-Content $migLog1 | Select-Object -Last 30 | ForEach-Object { Write-Host $_ }
+            } else { Write-Host '(missing)' }
+            Write-Host '=== Child Setup Log (first 60 + last 30) ==='
+            if (Test-Path $migLog2) {
+              Get-Content $migLog2 | Select-Object -First 60 | ForEach-Object { Write-Host $_ }
+              Write-Host '...'
+              Get-Content $migLog2 | Select-Object -Last 30 | ForEach-Object { Write-Host $_ }
+            } else { Write-Host '(missing)' }
+            Write-Host '=== Migrating Copy in AIStation\updates ==='
+            Get-ChildItem -LiteralPath (Join-Path $env:LOCALAPPDATA 'AIStation\updates') -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "$($_.FullName) ($($_.Length) bytes)" }
             Write-Host '=== Files in migDir ==='
             Get-ChildItem -LiteralPath $migDir -Recurse -ErrorAction SilentlyContinue | ForEach-Object { Write-Host $_.FullName }
             throw 'Legacy v1.1.0 migration smoke test did not replace AI-Station.exe with --onedir app'
           }
           Write-Host "Smoke test 2 PASSED: legacy v1.1.0 self-update migration into $migDir"
           Remove-Item -LiteralPath $freshDir, $migDir, $migLog1, $migLog2 -Recurse -Force -ErrorAction SilentlyContinue
+          Remove-Item -Path (Join-Path $env:LOCALAPPDATA 'AIStation\updates\AI-Station-Setup-*-migrating.exe') -Force -ErrorAction SilentlyContinue
       - uses: actions/upload-artifact@v4
         with:
           name: windows-release

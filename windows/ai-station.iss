@@ -85,6 +85,31 @@ begin
   Result := CompareText(ExpandConstant('{param:AISPORTABLE|0}'), '1') = 0;
 end;
 
+function CopyRunningSetupExe(const SourceFile, DestFile: String): Boolean;
+var
+  Payload: AnsiString;
+begin
+  // Inno Setup's CopyFile/FileCopy intentionally refuse {srcexe} before ssInstall
+  // (IsProtectedSrcExe). LoadStringFromLockedFile opens with fsReadWrite sharing and
+  // reads raw binary bytes into an AnsiString, which SaveStringToFile writes verbatim.
+  Result := False;
+  if not LoadStringFromLockedFile(SourceFile, Payload) then
+  begin
+    Log('Migration LoadStringFromLockedFile failed: ' + SourceFile);
+    Exit;
+  end;
+  if Length(Payload) = 0 then
+  begin
+    Log('Migration LoadStringFromLockedFile read 0 bytes: ' + SourceFile);
+    Exit;
+  end;
+  DeleteFile(DestFile);
+  Result := SaveStringToFile(DestFile, Payload, False);
+  Payload := '';
+  if not Result then
+    Log('Migration SaveStringToFile failed: ' + DestFile);
+end;
+
 function InitializeSetup(): Boolean;
 var
   SrcExe: String;
@@ -99,8 +124,8 @@ var
   ErrorCode: Integer;
 begin
   Result := True;
-  MigTarget := ExpandConstant('{param:AISMIGTARGET|}');
-  if MigTarget <> '' then
+  MigTarget := ExpandConstant('{param:AISMIGTARGET|NONE}');
+  if (MigTarget <> '') and (CompareText(MigTarget, 'NONE') <> 0) then
   begin
     // Re-launched from outside {app} during a legacy v1.1.0 migration: wait for the original
     // {app}\AI-Station.exe stub to finish exiting and delete it before Restart Manager / [Files].
@@ -127,18 +152,15 @@ begin
     SrcDir := ExtractFileDir(SrcExe);
     TempSetup := ExpandConstant('{localappdata}\AIStation\updates\AI-Station-Setup-{#MyAppVersion}-migrating.exe');
     ForceDirectories(ExtractFileDir(TempSetup));
-    if not CopyFile(SrcExe, TempSetup, False) then
-    begin
-      Log('Migration CopyFile failed: ' + SrcExe + ' -> ' + TempSetup);
+    if not CopyRunningSetupExe(SrcExe, TempSetup) then
       Exit;
-    end;
 
     Params := '/DIR="' + SrcDir + '" /AISMIGTARGET="' + SrcExe + '"';
     if FileExists(AddBackslash(SrcDir) + 'ai-station.json') then
       Params := Params + ' /NOICONS /AISPORTABLE=1';
 
-    MigLog := ExpandConstant('{param:AISMIGLOG|}');
-    if MigLog <> '' then
+    MigLog := ExpandConstant('{param:AISMIGLOG|NONE}');
+    if (MigLog <> '') and (CompareText(MigLog, 'NONE') <> 0) then
       Params := Params + ' /LOG="' + MigLog + '"';
 
     // Forward only safe Inno Setup switches (never internal /SL5= stub flags or app --flags)
@@ -150,7 +172,8 @@ begin
          (Arg = '/SP-') or (Arg = '/NOICONS') or
          (Arg = '/AISPORTABLE=1') then
       begin
-        Params := Params + ' ' + ParamStr(I);
+        if Pos(' ' + Arg, Uppercase(Params)) = 0 then
+          Params := Params + ' ' + ParamStr(I);
       end;
     end;
 
@@ -160,7 +183,13 @@ begin
       Result := False;
       Exit;
     end;
-    Log('Migration Exec failed with code ' + IntToStr(ErrorCode));
+    Log('Migration Exec failed with code ' + IntToStr(ErrorCode) + '; trying ShellExec');
+    if ShellExec('', TempSetup, Params, ExtractFileDir(TempSetup), SW_SHOWNORMAL, ewNoWait, ErrorCode) then
+    begin
+      Result := False;
+      Exit;
+    end;
+    Log('Migration ShellExec failed with code ' + IntToStr(ErrorCode));
   end;
 end;
 
