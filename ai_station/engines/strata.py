@@ -12,6 +12,7 @@ import os
 import re
 import shlex
 import stat
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -274,6 +275,8 @@ PLE_FILES: dict[str, str] = {
 MTP_FILE = "Qwen4-35B-A3B-MTP.strata"
 VISION_FILE = "Qwen4-35B-A3B-Vision.strata"
 LOOP_FILE = "Qwen4-35B-A3B-Loop.safetensors"
+TOKENIZER_PRE = "qwen35"
+COMPILED_TOKENIZER_FILES: tuple[str, ...] = ("vocab.json", "merges.txt", "token_type.json", "chat_template.jinja")
 
 # Calibrated Qwen4-35B-A3B Strata memory constants (from Niko1221/Strata qwen4_fit.py)
 GIB = 1 << 30
@@ -578,6 +581,28 @@ def find_model_file(own_models_dir: Path, filename: str) -> Path | None:
     return None
 
 
+def is_compiled_tokenizer_dir(folder: Path) -> bool:
+    """Return True if `folder` holds a Strata-compiled tokenizer (`vocab.json`, `merges.txt`, `token_type.json`, `chat_template.jinja`)."""
+    try:
+        return folder.is_dir() and all(
+            (folder / name).is_file() and (folder / name).stat().st_size > 0
+            for name in COMPILED_TOKENIZER_FILES
+        )
+    except OSError:
+        return False
+
+
+def compiled_tokenizer_dir(raw_tokenizer_dir: Path) -> Path:
+    """Return the Strata-compiled tokenizer directory corresponding to `raw_tokenizer_dir`.
+
+    Never writes into `raw_tokenizer_dir` itself so the 13.3 MB Hugging Face `tokenizer.json`
+    stays intact and verified alongside `strata-pack/tokenizer/{vocab.json, merges.txt, ...}`.
+    """
+    if is_compiled_tokenizer_dir(raw_tokenizer_dir):
+        return raw_tokenizer_dir
+    return raw_tokenizer_dir.parent / "strata-pack" / "tokenizer"
+
+
 def find_tokenizer_dir(own_models_dir: Path) -> Path | None:
     for folder in candidate_model_dirs(own_models_dir):
         tok_dir = folder / "tokenizer"
@@ -587,9 +612,86 @@ def find_tokenizer_dir(own_models_dir: Path) -> Path | None:
                 for name, (_, size, _) in TOKENIZER_FILES.items()
             ):
                 return tok_dir
+            if is_compiled_tokenizer_dir(tok_dir):
+                return tok_dir
+        except OSError:
+            continue
+    # Also accept already-compiled tokenizer from a sibling Strata install (`packs/qwen4*/tokenizer`)
+    for sib in _sibling_strata_roots():
+        packs = sib / "packs"
+        if not packs.is_dir():
+            continue
+        try:
+            for cand in sorted(packs.iterdir(), reverse=True):
+                if cand.is_dir() and "qwen4" in cand.name.lower():
+                    tdir = cand / "tokenizer"
+                    if is_compiled_tokenizer_dir(tdir):
+                        return tdir
         except OSError:
             continue
     return None
+
+
+def ensure_compiled_tokenizer(
+    control_root: Path,
+    raw_tokenizer_dir: Path,
+    compiled_dir: Path | None = None,
+    log: Callable[[str], None] | None = None,
+) -> Path:
+    """Compile HF `tokenizer.json` -> Strata `vocab.json`/`merges.txt`/`token_type.json` using Strata's bundled Python."""
+    if is_compiled_tokenizer_dir(raw_tokenizer_dir):
+        return raw_tokenizer_dir
+    target = compiled_dir or compiled_tokenizer_dir(raw_tokenizer_dir)
+    if is_compiled_tokenizer_dir(target):
+        return target
+    py = control_python(control_root.resolve())
+    if not py.is_file():
+        return target
+    out_parent = target.parent
+    try:
+        out_parent.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        out_parent = data_dir() / "strata-packs" / MODEL_DIR
+        out_parent.mkdir(parents=True, exist_ok=True)
+        target = out_parent / "tokenizer"
+        if is_compiled_tokenizer_dir(target):
+            return target
+    if log:
+        log("Compiling Strata tokenizer (vocab.json / merges.txt) from Hugging Face tokenizer files")
+    code = (
+        "import os, shutil, sys, tempfile; "
+        "from pathlib import Path; "
+        "ctrl = Path(sys.argv[1]); raw = Path(sys.argv[2]); out_parent = Path(sys.argv[3]); pre = sys.argv[4]; "
+        "sys.path.insert(0, str(ctrl / 'tools')); sys.path.insert(0, str(ctrl)); "
+        "import strata_tokenizer; "
+        "dst = out_parent / 'tokenizer'; dst.mkdir(parents=True, exist_ok=True); "
+        "tmp_root = Path(tempfile.mkdtemp(dir=str(out_parent), prefix='.tok-stage-'));\n"
+        "try:\n"
+        "  strata_tokenizer.extract_hf(raw, tmp_root, pre=pre)\n"
+        "  staged = tmp_root / 'tokenizer'\n"
+        "  for extra in ('tokenizer_config.json', 'generation_config.json'):\n"
+        "    if (raw / extra).is_file() and not (staged / extra).is_file():\n"
+        "      shutil.copy2(raw / extra, staged / extra)\n"
+        "  names = [p.name for p in staged.iterdir() if p.is_file() and p.name != 'vocab.json']\n"
+        "  for n in names:\n"
+        "    os.replace(staged / n, dst / n)\n"
+        "  if (staged / 'vocab.json').is_file():\n"
+        "    os.replace(staged / 'vocab.json', dst / 'vocab.json')\n"
+        "finally:\n"
+        "  shutil.rmtree(tmp_root, ignore_errors=True)\n"
+    )
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+    proc = subprocess.run(
+        [str(py), "-I", "-B", "-c", code, str(control_root.resolve()), str(raw_tokenizer_dir.resolve()), str(out_parent.resolve()), TOKENIZER_PRE],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        creationflags=creationflags,
+    )
+    if proc.returncode != 0 or not is_compiled_tokenizer_dir(target):
+        err = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
+        raise RuntimeError(f"Failed to compile Strata tokenizer: {err[:300]}")
+    return target
 
 
 def kv_gib(context: int, slots: int = 1, kv: str = "int8") -> float:
@@ -1147,7 +1249,7 @@ def build_run_config(
         "exe": str((engine_dir / engine_exe_name()).resolve()),
         "args": engine_args,
         "cwd": str(control_root.resolve()),
-        "tokenizer": str(tokenizer_dir.resolve()),
+        "tokenizer": str(compiled_tokenizer_dir(tokenizer_dir).resolve()),
         "model_name": api_model_id,
         "arch": ARCH,
         "backend": backend,
@@ -1257,6 +1359,11 @@ def build_command(
 
     path_key = "PATH" if os.name == "nt" else "LD_LIBRARY_PATH"
     env[path_key] = os.pathsep.join(filter(None, (str(engine_dir.resolve()), env.get(path_key))))
+
+    if not is_compiled_tokenizer_dir(tokenizer_dir):
+        env["AI_STATION_STRATA_HF_TOKENIZER"] = str(tokenizer_dir.resolve())
+    else:
+        env.pop("AI_STATION_STRATA_HF_TOKENIZER", None)
 
     if config.api_key:
         env["AI_STATION_STRATA_API_KEY"] = config.api_key

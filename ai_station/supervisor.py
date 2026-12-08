@@ -62,8 +62,15 @@ _HINTS = (
      "Speculative drafter incompatible with this checkpoint. Disable Speculative Decoding or switch drafter in Settings."),
     (re.compile(r"sm_120|blackwell|no kernel image", re.I),
      "Selected model/engine requires an RTX 50-series Blackwell GPU (sm_120). Choose a Strata, Gemma 4, Inkling, or Qwen4 Q4 model instead."),
+    (re.compile(r"tokenizer is missing|vocab\.json", re.I),
+     "Strata tokenizer files (vocab.json / merges.txt) were missing or incomplete. Retry Load to compile automatically, or update AI Station."),
     (re.compile(r"hipError|hipGetDeviceCount|no hip device|amdgpu|adrenalin|strata-q4-lite.*exit", re.I),
      "AMD HIP/Strata GPU error. Update AMD Adrenalin drivers (Windows) or verify /dev/kfd + video/render permissions (Linux), or raise Desktop VRAM Reserve."),
+)
+
+_CLI_ERROR_RE = re.compile(
+    r"(?:^|\b)(?:server\.py|strata-q4-lite|llama-server|basalt)(?:\.exe)?:\s*error:\s*(.+)",
+    re.I,
 )
 
 
@@ -722,7 +729,8 @@ class Supervisor:
                 pass
 
     def _diagnose(self, returncode: int | None, tail_lines: list[str]) -> tuple[str, str]:
-        text = "\n".join(tail_lines[-60:])
+        recent = tail_lines[-60:]
+        text = "\n".join(recent)
         hint = ""
         for pat, msg in _HINTS:
             if pat.search(text):
@@ -732,7 +740,15 @@ class Supervisor:
             u32 = returncode & 0xFFFFFFFF
             if u32 in _NTSTATUS:
                 return _NTSTATUS[u32], hint
+        cli_detail = ""
+        for ln in reversed(recent):
+            m = _CLI_ERROR_RE.search(ln)
+            if m:
+                cli_detail = m.group(1).strip()
+                break
         if returncode is not None:
+            if cli_detail:
+                return f"Server exited with code {returncode}: {cli_detail[:220]}", hint
             return f"Server exited with code {returncode}", hint
         return "Server stopped unexpectedly", hint
 

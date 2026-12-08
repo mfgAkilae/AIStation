@@ -930,6 +930,14 @@ def provision_model(
                 if not (dest.is_file() and dest.stat().st_size == fsize):
                     raise
             done_b += fsize
+        # Compile HF tokenizer.json -> Strata vocab.json / merges.txt / token_type.json right after download
+        ctrl_root = strata_engine.find_control(own_work)
+        raw_tok = strata_engine.find_tokenizer_dir(own_models)
+        if ctrl_root is not None and raw_tok is not None and not strata_engine.is_compiled_tokenizer_dir(raw_tok):
+            try:
+                strata_engine.ensure_compiled_tokenizer(ctrl_root, raw_tok, log=log)
+            except Exception as exc:
+                log(f"Deferred Strata tokenizer compilation to launch ({exc})")
     elif engine == "llama_qwen4":
         prof = qwen4_engine.GGUF_PROFILES[mid]
         dest_dir = own_models / prof["dir"]

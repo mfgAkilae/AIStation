@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import os
 import re
+import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -458,6 +460,8 @@ class StrataEngineTests(unittest.TestCase):
             self.assertEqual(rc["qwen4_mtp_mode"], "on")
             self.assertTrue(rc["qwen4_mtp"].endswith(strata_engine.MTP_FILE))
             self.assertEqual(rc["aliases"], ["qwen4-35b-a3b-compact-subagent"])
+            self.assertTrue(rc["tokenizer"].replace("\\", "/").endswith("/strata-pack/tokenizer"))
+            self.assertTrue(env.get("AI_STATION_STRATA_HF_TOKENIZER", "").replace("\\", "/").endswith("/tokenizer"))
 
             # Loop T=2 disables MTP and drops --parallel
             cfg_loop = Config(
@@ -896,6 +900,101 @@ strata:last_hit_rate{model_name="qwen4-35b-a3b-compact"} 0.945
             self.assertIn("q4_0", cmdr)
             if os.name == "nt":
                 self.assertEqual(launch_rad["env"].get("VK_LOADER_LAYERS_DISABLE"), "~implicit~")
+
+    def test_strata_runner_compiles_hf_tokenizer_and_supervisor_diagnoses_cli_error(self) -> None:
+        runner_script = Path(__file__).resolve().parent.parent / "ai_station" / "engines" / "strata_runner.py"
+        with isolated_env() as root:
+            ctrl = root / "strata-control"
+            (ctrl / "tools").mkdir(parents=True)
+            (ctrl / "serve").mkdir(parents=True)
+            (ctrl / "strata_control").mkdir(parents=True)
+            (ctrl / "serve" / "__init__.py").write_text("", encoding="utf-8")
+            (ctrl / "strata_control" / "__init__.py").write_text("", encoding="utf-8")
+            (ctrl / "strata_control" / "qwen4_family.py").write_text('TOKENIZER_PRE = "qwen35"\n', encoding="utf-8")
+            (ctrl / "tools" / "strata_tokenizer.py").write_text(
+                "import json, pathlib\n"
+                "def extract_hf(model_dir, out_dir, pre='gpt-4o', special_ids=None):\n"
+                "    src = pathlib.Path(model_dir)\n"
+                "    raw = json.loads((src / 'tokenizer.json').read_text(encoding='utf-8'))\n"
+                "    assert raw['model']['type'] == 'BPE'\n"
+                "    out = pathlib.Path(out_dir) / 'tokenizer'\n"
+                "    out.mkdir(parents=True, exist_ok=True)\n"
+                "    (out / 'vocab.json').write_text(json.dumps(raw['model']['vocab']), encoding='utf-8')\n"
+                "    (out / 'merges.txt').write_text('a b\\n', encoding='utf-8')\n"
+                "    (out / 'token_type.json').write_text('[1, 1]', encoding='utf-8')\n"
+                "    (out / 'tokenizer.json').write_text(json.dumps({'pre': pre}), encoding='utf-8')\n"
+                "    if (src / 'chat_template.jinja').is_file():\n"
+                "        (out / 'chat_template.jinja').write_text((src / 'chat_template.jinja').read_text(encoding='utf-8'), encoding='utf-8')\n"
+                "    return {'pre': pre}\n",
+                encoding="utf-8",
+            )
+            marker = root / "server-ran.json"
+            (ctrl / "serve" / "server.py").write_text(
+                "import json, os, sys\n"
+                "from pathlib import Path\n"
+                "cfg_path = Path(sys.argv[sys.argv.index('--config') + 1])\n"
+                "cfg = json.loads(cfg_path.read_text(encoding='utf-8'))\n"
+                "tpath = Path(cfg['tokenizer'])\n"
+                "assert (tpath / 'vocab.json').is_file(), f'missing vocab.json in {tpath}'\n"
+                "assert (tpath / 'merges.txt').is_file()\n"
+                "assert (tpath / 'token_type.json').is_file()\n"
+                "assert (tpath / 'chat_template.jinja').is_file()\n"
+                "assert json.loads((tpath / 'tokenizer.json').read_text(encoding='utf-8'))['pre'] == 'qwen35'\n"
+                "assert 'AI_STATION_STRATA_HF_TOKENIZER' not in os.environ\n"
+                f"Path(r'{marker}').write_text(json.dumps({{'tokenizer': str(tpath)}}), encoding='utf-8')\n",
+                encoding="utf-8",
+            )
+
+            # Raw HF tokenizer directory (exactly what AI Station downloads from Hugging Face)
+            raw_tok = root / "models" / "Qwen4-35B-A3B-Strata" / "tokenizer"
+            raw_tok.mkdir(parents=True)
+            raw_hf_payload = json.dumps({"model": {"type": "BPE", "vocab": {"a": 0, "b": 1}, "merges": ["a b"]}})
+            (raw_tok / "tokenizer.json").write_text(raw_hf_payload, encoding="utf-8")
+            (raw_tok / "tokenizer_config.json").write_text('{"eos_token": "b"}', encoding="utf-8")
+            (raw_tok / "chat_template.jinja").write_text("{{ messages }}", encoding="utf-8")
+            (raw_tok / "generation_config.json").write_text("{}", encoding="utf-8")
+
+            # Case 1: Normal v1.1.3 launch (config points to strata-pack/tokenizer, env gives raw HF dir)
+            compiled_tok = strata_engine.compiled_tokenizer_dir(raw_tok)
+            cfg_path = root / "strata-run.json"
+            cfg_path.write_text(json.dumps({"tokenizer": str(compiled_tok)}), encoding="utf-8")
+            env = dict(os.environ, AI_STATION_STRATA_HF_TOKENIZER=str(raw_tok))
+            res = subprocess.run(
+                [sys.executable, "-B", "-u", str(runner_script), str(ctrl), str(cfg_path), "--port", "8003"],
+                env=env, capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr + "\n" + res.stdout)
+            self.assertTrue(marker.is_file())
+            self.assertTrue(strata_engine.is_compiled_tokenizer_dir(compiled_tok))
+            self.assertTrue((compiled_tok / "tokenizer_config.json").is_file())
+            self.assertTrue((compiled_tok / "generation_config.json").is_file())
+            # Raw HF tokenizer.json must remain untouched (not overwritten by Strata's small config)
+            self.assertEqual((raw_tok / "tokenizer.json").read_text(encoding="utf-8"), raw_hf_payload)
+
+            # Case 2: Legacy config pointing directly at raw HF dir compiles to sibling strata-pack & rewrites config
+            marker.unlink()
+            legacy_cfg = root / "strata-legacy.json"
+            legacy_cfg.write_text(json.dumps({"tokenizer": str(raw_tok)}), encoding="utf-8")
+            res2 = subprocess.run(
+                [sys.executable, "-B", "-u", str(runner_script), str(ctrl), str(legacy_cfg), "--port", "8003"],
+                capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(res2.returncode, 0, res2.stderr + "\n" + res2.stdout)
+            updated = json.loads(legacy_cfg.read_text(encoding="utf-8"))
+            self.assertEqual(Path(updated["tokenizer"]).resolve(), compiled_tok.resolve())
+            self.assertEqual((raw_tok / "tokenizer.json").read_text(encoding="utf-8"), raw_hf_payload)
+
+            # Case 3: Supervisor._diagnose extracts argparse / CLI error detail instead of hiding it behind exit code 2
+            sup = sup_mod.Supervisor(Config())
+            err, hint = sup._diagnose(
+                2,
+                [
+                    "usage: server.py [-h] [--engine {mock,strata}] ...",
+                    "server.py: error: the model's tokenizer is missing (C:\\m\\vocab.json); run setup again",
+                ],
+            )
+            self.assertIn("tokenizer is missing", err)
+            self.assertIn("vocab.json", hint)
 
 
 if __name__ == "__main__":
