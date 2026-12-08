@@ -18,6 +18,8 @@ from . import __version__
 APP_NAME = "AI Station"
 EXE_NAME = "AI-Station.exe"
 UNINSTALL_KEY = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\AIStation"
+INNO_UNINSTALL_KEY = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\AIStation_is1"
+MIGRATING_SETUP_NAME = "AI-Station.setup-migrating.old"
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 NEW_PROCESS_GROUP = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
 IS_WINDOWS = os.name == "nt"
@@ -45,11 +47,42 @@ def installed_version() -> str | None:
     if os.name != "nt":
         return None
     import winreg
+    for key_path in (INNO_UNINSTALL_KEY, UNINSTALL_KEY):
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key_path) as key:
+                return str(winreg.QueryValueEx(key, "DisplayVersion")[0])
+        except OSError:
+            continue
+    return None
+
+
+def is_onedir() -> bool:
+    """True when running from a PyInstaller --onedir bundle (has sibling _internal directory)."""
+    if not getattr(sys, "frozen", False):
+        return False
     try:
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, UNINSTALL_KEY) as key:
-            return str(winreg.QueryValueEx(key, "DisplayVersion")[0])
+        return (Path(sys.executable).resolve().parent / "_internal").is_dir()
     except OSError:
-        return None
+        return False
+
+
+def is_inno_installed() -> bool:
+    """True when the Windows installation is managed by Inno Setup."""
+    if os.name != "nt":
+        return False
+    try:
+        if getattr(sys, "frozen", False) and (Path(sys.executable).resolve().parent / "unins000.exe").is_file():
+            return True
+    except OSError:
+        pass
+    if (install_dir() / "unins000.exe").is_file():
+        return True
+    import winreg
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, INNO_UNINSTALL_KEY):
+            return True
+    except OSError:
+        return False
 
 
 def is_portable() -> bool:
@@ -58,18 +91,23 @@ def is_portable() -> bool:
 
 
 def is_installed() -> bool:
-    """True when running from the installed Windows location (%LOCALAPPDATA%\\Programs\\AI Station)."""
+    """True when running from an installed Windows location (Inno Setup or %LOCALAPPDATA%\\Programs\\AI Station)."""
     if os.name != "nt" or not getattr(sys, "frozen", False):
         return False
     try:
-        return Path(sys.executable).resolve() == installed_exe().resolve()
+        exe = Path(sys.executable).resolve()
+        if exe == installed_exe().resolve():
+            return True
+        if is_onedir() and (exe.parent / "unins000.exe").is_file():
+            return True
+        return False
     except OSError:
         return False
 
 
 def install_needed() -> bool:
-    """True for a release exe started outside its install folder that is newer or not installed."""
-    if os.name != "nt" or not getattr(sys, "frozen", False) or is_portable():
+    """True for a legacy --onefile release exe started outside its install folder that is newer or not installed."""
+    if os.name != "nt" or not getattr(sys, "frozen", False) or is_portable() or is_onedir():
         return False
     if Path(sys.executable).resolve() == installed_exe().resolve():
         return False
@@ -77,12 +115,38 @@ def install_needed() -> bool:
 
 
 def registration_needed() -> bool:
-    """True when running from the installed exe after an in-place update whose registry version lags behind."""
-    if os.name != "nt" or not getattr(sys, "frozen", False) or is_portable():
+    """True when running from a legacy --onefile installed exe whose registry version lags behind."""
+    if os.name != "nt" or not getattr(sys, "frozen", False) or is_portable() or is_inno_installed():
         return False
     if not is_installed():
         return False
     return installed_version() != __version__ or not start_menu_link().is_file()
+
+
+def cleanup_migration_artifacts(folder: Path | None = None) -> None:
+    """Remove leftover migration files (e.g. from upgrading a legacy v1.1.0 single-file install to Inno Setup)."""
+    if os.name != "nt":
+        return
+    roots: list[Path] = []
+    if folder is not None:
+        roots.append(folder)
+    else:
+        roots.append(install_dir())
+        if getattr(sys, "frozen", False):
+            try:
+                cur = Path(sys.executable).resolve().parent
+                if cur not in roots:
+                    roots.append(cur)
+            except OSError:
+                pass
+    for root in roots:
+        if not root.is_dir():
+            continue
+        for name in (MIGRATING_SETUP_NAME, "AI-Station.exe.tmp"):
+            try:
+                (root / name).unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 _SHORTCUTS = r"""
@@ -311,11 +375,26 @@ def uninstall_app() -> None:
                 path.unlink(missing_ok=True)
         return
     import winreg
-    _powershell(_REMOVE_SHORTCUTS, AIS_START_LINK=str(start_menu_link()))
     try:
         winreg.DeleteKey(winreg.HKEY_CURRENT_USER, UNINSTALL_KEY)
     except OSError:
         pass
+    unins_candidates = [install_dir() / "unins000.exe"]
+    if getattr(sys, "frozen", False):
+        try:
+            unins_candidates.insert(0, Path(sys.executable).resolve().parent / "unins000.exe")
+        except OSError:
+            pass
+    for unins in unins_candidates:
+        if unins.is_file():
+            subprocess.Popen(
+                [str(unins), "/SILENT", "/NORESTART"],
+                cwd=os.environ.get("SystemRoot") or None,
+                creationflags=NO_WINDOW | NEW_PROCESS_GROUP,
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            return
+    _powershell(_REMOVE_SHORTCUTS, AIS_START_LINK=str(start_menu_link()))
     folder = install_dir()
     if folder.is_dir():
         subprocess.Popen(

@@ -21,9 +21,32 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Build Windows Setup EXE
+      - name: Ensure Inno Setup 6 is available
         shell: pwsh
-        run: .\build-exe.ps1 -Release
+        run: |
+          $found = (Get-Command iscc.exe -ErrorAction SilentlyContinue) -or
+            (Test-Path 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe') -or
+            (Test-Path 'C:\Program Files\Inno Setup 6\ISCC.exe')
+          if (-not $found) {
+            choco install innosetup -y --no-progress
+          }
+      - name: Build Windows Setup EXE (compiled bootloader + --onedir + Inno Setup)
+        shell: pwsh
+        run: .\build-exe.ps1 -Release -CompileBootloader
+      - name: Verify Windows release artifacts
+        shell: pwsh
+        run: |
+          $appExe = Get-Item 'dist\AI-Station\AI-Station.exe'
+          if ($appExe.VersionInfo.ProductName -ne 'AI Station') {
+            throw "Unexpected ProductName: $($appExe.VersionInfo.ProductName)"
+          }
+          $setup = Get-Item 'dist\AI-Station-Setup-*.exe' | Select-Object -First 1
+          if (-not $setup) { throw 'Setup installer missing' }
+          python -c "from pathlib import Path; from ai_station import updater; assert updater.is_inno_setup_installer(Path(r'$($setup.FullName)')), 'Missing Inno Setup signature'"
+          $shaLine = (Get-Content "$($setup.FullName).sha256").Trim().Split()[0].ToLower()
+          $actual = (Get-FileHash -LiteralPath $setup.FullName -Algorithm SHA256).Hash.ToLower()
+          if ($shaLine -ne $actual) { throw "SHA256 mismatch: $shaLine != $actual" }
+          Write-Host "Verified $($setup.Name) (Inno Setup, PE ProductName=$($appExe.VersionInfo.ProductName), SHA256=$actual)"
       - uses: actions/upload-artifact@v4
         with:
           name: windows-release

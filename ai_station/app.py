@@ -1474,7 +1474,14 @@ def make_http_server(station: Station, on_quit=None) -> ThreadingHTTPServer:
                 def _on_ready(staged: Path) -> None:
                     is_win_frozen = os.name == "nt" and bool(getattr(sys, "frozen", False))
                     portable = Path(sys.executable).resolve() if (is_win_frozen and installer.is_portable()) else None
-                    install_target = installer.installed_exe() if (is_win_frozen and not installer.is_portable()) else None
+                    if is_win_frozen and not installer.is_portable():
+                        install_target = (
+                            Path(sys.executable).resolve()
+                            if installer.is_onedir()
+                            else installer.installed_exe()
+                        )
+                    else:
+                        install_target = None
                     parent_pid = updater.parent_bootloader_pid()
                     LOG.info(
                         "Handing off update to %s (pid=%s, parent_pid=%s, install_target=%s, portable=%s)",
@@ -1816,8 +1823,9 @@ def main(argv: list[str] | None = None) -> int:
             launch_dashboard_window(url)
         return 0
 
-    # Clean up old staged installers only after confirming we are the primary instance.
+    # Clean up old staged installers and any legacy migration artifacts only after confirming we are the primary instance.
     updater.cleanup_old_updates()
+    installer.cleanup_migration_artifacts()
 
     if not config.mock:
         if installer.install_needed():

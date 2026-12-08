@@ -2,9 +2,9 @@
 
 [![ko-fi](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/mfgakilae)
 
-One single-file desktop app and CLI that unifies **Qwen4 35B A3B**, **Qwen3.8 27B**, **Gemma 4**, **Inkling 2 Mini**, and arbitrary **Local GGUFs** across **Basalt**, **Strata** (AMD HIP / NVIDIA CUDA), **q27**, and **llama.cpp** (CUDA / Vulkan / ROCm) — **no Docker, no WSL, no ROCm toolkit, no Python install, and no admin rights required**.
+One unified desktop app and CLI for **Qwen4 35B A3B**, **Qwen3.8 27B**, **Gemma 4**, **Inkling 2 Mini**, and arbitrary **Local GGUFs** across **Basalt**, **Strata** (AMD HIP / NVIDIA CUDA), **q27**, and **llama.cpp** (CUDA / Vulkan / ROCm) — **no Docker, no WSL, no ROCm toolkit, no Python install, and no admin rights required**.
 
-**[Download AI Station v1.1.0](https://github.com/mfgAkilae/AIStation/releases/latest)** — single-file Windows `.exe` installer and Linux x86_64 `.AppImage` with verified SHA-256 1-click self-updates.
+**[Download AI Station v1.1.1](https://github.com/mfgAkilae/AIStation/releases/latest)** — per-user Windows installer (`.exe`) and Linux x86_64 `.AppImage` with verified SHA-256 1-click self-updates.
 
 ---
 
@@ -21,7 +21,7 @@ One single-file desktop app and CLI that unifies **Qwen4 35B A3B**, **Qwen3.8 27
 | **Multi-Slot Concurrency, Vision & Subagents** | Up to **8 concurrent slots** (4 on llama.cpp) sharing a unified KV pool, multimodal vision input (including 0-VRAM host-streamed vision on `q27`), optional `main-first` subagent alias on the same loaded weights (zero extra VRAM), and optional idle VRAM unload. |
 | **Opt-In Coding Agent Integration** | Strictly opt-in (`agents: []` by default) registration for **T3 Code**, **OpenCode**, **Pi**, **DeepSeek Harness**, and **VS Code Copilot** — automatically matching each family's exact reasoning levels and template quirks (including Gemma 4's canonical 2026-07-09 tool-calling template). |
 | **LAN Control Plane & VRAM Lifecycle API** | Optional `--lan` sharing with Bearer authentication plus blocking `unload`, `load`, and `status` lifecycle endpoints so external orchestrators (such as ComfyUI / image generators) can cleanly coordinate shared GPU VRAM. |
-| **Zero-Dependency Native Builds & Verified Updates** | Pure Python 3.10+ stdlib packaged as a single Windows `.exe` or Linux `.AppImage`, with non-destructive SHA-256 verified downloads and background GitHub release self-updates. |
+| **Zero-Dependency Native Builds & Verified Updates** | Pure Python 3.10+ stdlib packaged as a native Windows installer (compiled PyInstaller bootloader + Inno Setup, `--onedir`, no admin rights) or Linux `.AppImage`, with non-destructive SHA-256 verified downloads and 1-click silent GitHub release self-updates. |
 
 ---
 
@@ -55,15 +55,15 @@ See [MODELS.md](MODELS.md) for the complete catalog across all families.
 
 ## Install on Windows
 
-Download **`AI-Station-Setup-1.1.0.exe`** (plus its `.sha256` checksum) from the [latest GitHub Release](https://github.com/mfgAkilae/AIStation/releases/latest) and run it. No Python install or admin rights required — it installs cleanly into `%LOCALAPPDATA%\Programs\AI Station` with Start Menu and Desktop shortcuts and supports verified 1-click self-updates.
+Download **`AI-Station-Setup-1.1.1.exe`** (plus its `.sha256` checksum) from the [latest GitHub Release](https://github.com/mfgAkilae/AIStation/releases/latest) and run it. No Python install or admin rights required — the Inno Setup installer installs cleanly into `%LOCALAPPDATA%\Programs\AI Station` with Start Menu and Desktop shortcuts and supports verified 1-click silent self-updates.
 
 ## Install on Linux
 
-Download **`AI-Station-1.1.0-x86_64.AppImage`** (plus `.sha256`) from the [latest GitHub Release](https://github.com/mfgAkilae/AIStation/releases/latest):
+Download **`AI-Station-1.1.1-x86_64.AppImage`** (plus `.sha256`) from the [latest GitHub Release](https://github.com/mfgAkilae/AIStation/releases/latest):
 
 ```bash
-chmod +x AI-Station-1.1.0-x86_64.AppImage
-./AI-Station-1.1.0-x86_64.AppImage
+chmod +x AI-Station-1.1.1-x86_64.AppImage
+./AI-Station-1.1.1-x86_64.AppImage
 ```
 
 On first run it self-installs into `~/.local/share/ai-station/app` with a `~/.local/bin/ai-station` launcher and desktop menu entry.

@@ -7,7 +7,6 @@ against its matching `.sha256` release asset, and hands off execution to the upd
 
 from __future__ import annotations
 
-import base64
 import ctypes
 import hashlib
 import http.client
@@ -69,11 +68,33 @@ _HANDOFF_ENV_KEYS = frozenset({
     "AIS_NEW_APP",
     "AIS_PORTABLE_EXE",
     "AIS_INSTALLED_EXE",
+    "AIS_INSTALL_MODE",
+    "AIS_HANDOFF_SCRIPT",
     "AIS_ARGS_JSON",
     "AIS_STATION_PORT",
     "AIS_HANDOFF_LOG",
     "AIS_UPDATED_FROM",
 })
+_INNO_SIGNATURES: tuple[bytes, ...] = (
+    b"Inno Setup Setup Data (",
+    b"Inno Setup Messages (",
+)
+
+
+def is_inno_setup_installer(path: Path) -> bool:
+    """Return True if path contains a standard Inno Setup installer header signature."""
+    try:
+        overlap = max(len(sig) for sig in _INNO_SIGNATURES)
+        tail = b""
+        with path.open("rb") as handle:
+            while chunk := handle.read(_CHUNK_BYTES):
+                buf = tail + chunk
+                if any(sig in buf for sig in _INNO_SIGNATURES):
+                    return True
+                tail = buf[-overlap:]
+    except OSError:
+        return False
+    return False
 
 
 def parse_version(text: str) -> tuple[int, int, int, int, int] | None:
@@ -205,21 +226,28 @@ def updates_dir() -> Path:
 
 def cleanup_old_updates(folder: Path | None = None) -> None:
     root = folder or (data_dir() / "updates")
-    if not root.is_dir():
-        return
     try:
         running = Path(sys.executable).resolve()
     except OSError:
         running = None
-    for item in root.iterdir():
-        if not item.is_file():
-            continue
-        try:
-            if running is not None and item.resolve() == running:
+    if root.is_dir():
+        for item in root.iterdir():
+            if not item.is_file():
                 continue
-            item.unlink(missing_ok=True)
-        except OSError:
-            continue
+            try:
+                if running is not None and item.resolve() == running:
+                    continue
+                item.unlink(missing_ok=True)
+            except OSError:
+                continue
+    # Also remove any orphaned handoff scripts left behind in the parent data dir.
+    parent = root.parent if folder is not None else data_dir()
+    if parent.is_dir():
+        for script in parent.glob("update-handoff*.ps1"):
+            try:
+                script.unlink(missing_ok=True)
+            except OSError:
+                continue
 
 
 def _http_open(url: str, headers: dict[str, str] | None = None, timeout: int = 30):
@@ -372,6 +400,8 @@ if ($env:AIS_STATION_PORT) { [void][int]::TryParse($env:AIS_STATION_PORT, [ref]$
 $newExe = $env:AIS_NEW_EXE
 $portable = $env:AIS_PORTABLE_EXE
 $installTarget = $env:AIS_INSTALLED_EXE
+$installMode = if ($env:AIS_INSTALL_MODE) { $env:AIS_INSTALL_MODE } else { 'replace' }
+$scriptSelf = $env:AIS_HANDOFF_SCRIPT
 $argsJson = $env:AIS_ARGS_JSON
 $logPath = $env:AIS_HANDOFF_LOG
 $updatedFrom = $env:AIS_UPDATED_FROM
@@ -390,7 +420,7 @@ if ($logPath) {
     if ($logDir -and -not (Test-Path -LiteralPath $logDir)) {
       New-Item -ItemType Directory -Path $logDir -Force | Out-Null
     }
-    Set-Content -LiteralPath $logPath -Value "$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss.fff') Handoff started (oldPid=$oldPid, oldPpid=$oldPpid, port=$stationPort, from=$updatedFrom)" -Encoding UTF8 -ErrorAction SilentlyContinue
+    Set-Content -LiteralPath $logPath -Value "$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss.fff') Handoff started (mode=$installMode, oldPid=$oldPid, oldPpid=$oldPpid, port=$stationPort, from=$updatedFrom)" -Encoding UTF8 -ErrorAction SilentlyContinue
   } catch {}
 }
 
@@ -481,7 +511,30 @@ try {
   Start-Sleep -Milliseconds 300
 
   $target = $newExe
-  if ($portable) {
+  if ($installMode -eq 'inno') {
+    $destExe = if ($portable) { $portable } elseif ($installTarget) { $installTarget } else { '' }
+    $destDir = if ($destExe) { Split-Path -Parent $destExe } else { '' }
+    $setupArgs = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-')
+    if ($destDir) {
+      $setupArgs += ("/DIR=" + $destDir)
+    }
+    if ($portable) {
+      $setupArgs += @('/NOICONS', '/AISPORTABLE=1')
+    }
+    $setupJoined = ($setupArgs | ForEach-Object { Quote-WinArg ([string]$_) }) -join ' '
+    Write-Log "Running Inno Setup installer $newExe ($setupJoined)"
+    $setupProc = Start-Process -FilePath $newExe -ArgumentList $setupJoined -Wait -PassThru
+    $setupCode = if ($null -ne $setupProc) { $setupProc.ExitCode } else { -1 }
+    Write-Log "Inno Setup finished (exit=$setupCode)"
+    if ($setupCode -ne 0) {
+      throw "Inno Setup installer exited with code $setupCode"
+    }
+    if ($destExe -and (Test-Path -LiteralPath $destExe)) {
+      $target = $destExe
+    } else {
+      throw "Updated executable not found after Inno Setup: $destExe"
+    }
+  } elseif ($portable) {
     if (Replace-ExeWithRetry $newExe $portable) {
       $target = $portable
       Remove-Item -LiteralPath $newExe -Force -ErrorAction SilentlyContinue
@@ -492,7 +545,7 @@ try {
     }
   }
 
-  foreach ($varName in @('AIS_OLD_PID','AIS_OLD_PPID','AIS_NEW_EXE','AIS_PORTABLE_EXE','AIS_INSTALLED_EXE','AIS_ARGS_JSON','AIS_STATION_PORT','AIS_HANDOFF_LOG')) {
+  foreach ($varName in @('AIS_OLD_PID','AIS_OLD_PPID','AIS_NEW_EXE','AIS_PORTABLE_EXE','AIS_INSTALLED_EXE','AIS_INSTALL_MODE','AIS_HANDOFF_SCRIPT','AIS_ARGS_JSON','AIS_STATION_PORT','AIS_HANDOFF_LOG')) {
     Remove-Item -Path ("Env:" + $varName) -ErrorAction SilentlyContinue
   }
   Get-ChildItem Env: | Where-Object { $_.Name -like '_PYI_*' -or $_.Name -like '_MEIPASS*' -or $_.Name -like 'PYINSTALLER_*' } | ForEach-Object {
@@ -516,6 +569,10 @@ try {
 } catch {
   Write-Log ("FATAL: " + $_.Exception.Message)
   exit 1
+} finally {
+  if ($scriptSelf) {
+    Remove-Item -LiteralPath $scriptSelf -Force -ErrorAction SilentlyContinue
+  }
 }
 """
 
@@ -553,6 +610,7 @@ def spawn_handoff(
     portable_target: Path | None = None,
     *,
     install_target: Path | None = None,
+    install_mode: str | None = None,
     old_parent_pid: int | None = None,
     station_port: int | None = None,
     old_version: str = __version__,
@@ -561,6 +619,11 @@ def spawn_handoff(
     args = list(relaunch_args or [])
     log_path = handoff_log or (data_dir() / "update-handoff.log")
     if os.name == "nt":
+        mode = install_mode or ("inno" if is_inno_setup_installer(staged_path) else "replace")
+        script_dir = log_path.parent
+        script_dir.mkdir(parents=True, exist_ok=True)
+        script_path = script_dir / f"update-handoff-{os.getpid()}.ps1"
+        script_path.write_text(_WIN_HANDOFF_PS, encoding="utf-8", newline="\r\n")
         env = clean_handoff_env(is_windows=True)
         env.update({
             "AIS_OLD_PID": str(old_pid),
@@ -568,17 +631,27 @@ def spawn_handoff(
             "AIS_NEW_EXE": str(staged_path),
             "AIS_PORTABLE_EXE": str(portable_target) if portable_target else "",
             "AIS_INSTALLED_EXE": str(install_target) if (install_target and not portable_target) else "",
+            "AIS_INSTALL_MODE": mode,
+            "AIS_HANDOFF_SCRIPT": str(script_path),
             "AIS_ARGS_JSON": json.dumps(args) if args else "",
             "AIS_STATION_PORT": str(station_port) if station_port else "",
             "AIS_HANDOFF_LOG": str(log_path),
             "AIS_UPDATED_FROM": str(old_version or ""),
         })
-        encoded = base64.b64encode(_WIN_HANDOFF_PS.encode("utf-16le")).decode("ascii")
         # IMPORTANT: Never combine DETACHED_PROCESS with powershell.exe 5.1!
-        # PowerShell 5.1 exits 0 without executing -Command/-EncodedCommand when DETACHED_PROCESS is set.
-        # CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP keeps PowerShell completely hidden and alive across exit.
+        # PowerShell 5.1 exits 0 without executing scripts when DETACHED_PROCESS is set.
+        # CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP keeps PowerShell completely hidden and alive across exit,
+        # without needing -WindowStyle Hidden or -EncodedCommand.
         return subprocess.Popen(
-            [_powershell_exe(), "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-EncodedCommand", encoded],
+            [
+                _powershell_exe(),
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "RemoteSigned",
+                "-File",
+                str(script_path),
+            ],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,

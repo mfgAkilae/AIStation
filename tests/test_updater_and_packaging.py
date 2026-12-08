@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import ast
 import hashlib
+import importlib.util
 import io
 import json
 import os
@@ -135,6 +137,10 @@ class UpdaterAndPackagingTests(unittest.TestCase):
         self.assertIn("Get-Process -Id $oldPpid", script)
         self.assertIn("Test-LocalPortOpen", script)
         self.assertIn("AIS_INSTALLED_EXE", script)
+        self.assertIn("AIS_INSTALL_MODE", script)
+        self.assertIn("AIS_HANDOFF_SCRIPT", script)
+        self.assertIn("/VERYSILENT", script)
+        self.assertIn("/AISPORTABLE=1", script)
         self.assertIn("AIS_UPDATED_FROM", script)
         self.assertIn("_PYI_*", script)
         self.assertNotIn("Wait-Process -Id $oldPid -Timeout 25", script)
@@ -168,11 +174,17 @@ class UpdaterAndPackagingTests(unittest.TestCase):
             self.assertNotIn(fake_mei, cleaned["PATH"])
         self.assertNotIn("APPDIR", lin_clean)
 
-    def test_spawn_handoff_windows_never_uses_detached_process(self) -> None:
+    def test_spawn_handoff_windows_uses_file_not_encoded_command_and_detects_inno(self) -> None:
         with isolated_env() as root:
-            staged = root / "updates" / "AI-Station-Setup-1.0.9.exe"
+            staged = root / "updates" / "AI-Station-Setup-1.1.1.exe"
             staged.parent.mkdir(parents=True, exist_ok=True)
-            staged.write_bytes(b"MZ")
+            staged.write_bytes(b"MZ" + b"\x00" * 128 + b"Inno Setup Setup Data (6.4.0)" + b"\x00" * 64)
+            self.assertTrue(updater.is_inno_setup_installer(staged))
+
+            plain = root / "updates" / "plain.exe"
+            plain.write_bytes(b"MZ" + b"\x00" * 256)
+            self.assertFalse(updater.is_inno_setup_installer(plain))
+
             captured: dict = {}
 
             def _fake_popen(cmd, **kwargs):
@@ -191,20 +203,34 @@ class UpdaterAndPackagingTests(unittest.TestCase):
                     install_target=root / "Programs" / "AI-Station.exe",
                     old_parent_pid=12300,
                     station_port=8013,
-                    old_version="1.0.8",
+                    old_version="1.1.0",
                     handoff_log=root / "update-handoff.log",
                 )
 
             cmd = captured["cmd"]
             kwargs = captured["kwargs"]
-            self.assertIn("-EncodedCommand", cmd)
+            self.assertNotIn("-EncodedCommand", cmd)
+            self.assertNotIn("-WindowStyle", cmd)
+            self.assertIn("-ExecutionPolicy", cmd)
+            self.assertIn("RemoteSigned", cmd)
+            self.assertIn("-File", cmd)
+            script_path = Path(cmd[cmd.index("-File") + 1])
+            self.assertTrue(script_path.is_file())
+            self.assertEqual(script_path.suffix.lower(), ".ps1")
+            self.assertIn("Quote-WinArg", script_path.read_text(encoding="utf-8"))
             detached = getattr(subprocess, "DETACHED_PROCESS", 0x8)
             self.assertEqual(kwargs["creationflags"] & detached, 0)
             self.assertEqual(kwargs["env"]["AIS_OLD_PID"], "12345")
             self.assertEqual(kwargs["env"]["AIS_OLD_PPID"], "12300")
             self.assertEqual(kwargs["env"]["AIS_STATION_PORT"], "8013")
-            self.assertEqual(kwargs["env"]["AIS_UPDATED_FROM"], "1.0.8")
+            self.assertEqual(kwargs["env"]["AIS_UPDATED_FROM"], "1.1.0")
+            self.assertEqual(kwargs["env"]["AIS_INSTALL_MODE"], "inno")
+            self.assertEqual(kwargs["env"]["AIS_HANDOFF_SCRIPT"], str(script_path))
             self.assertTrue(kwargs["env"]["AIS_INSTALLED_EXE"].endswith("AI-Station.exe"))
+
+            # cleanup_old_updates removes orphaned handoff scripts in parent data dir
+            updater.cleanup_old_updates(root / "updates")
+            self.assertFalse(script_path.exists())
 
     @unittest.skipUnless(os.name == "nt", "Live Windows PowerShell handoff test runs on Windows only")
     def test_windows_handoff_real_powershell_executes_replaces_and_launches(self) -> None:
@@ -283,6 +309,135 @@ class UpdaterAndPackagingTests(unittest.TestCase):
             self.assertTrue(bak.is_file())
             self.assertEqual(bak.read_bytes(), b"OLD_VERSION_EXE")
             self.assertIn("Launched PID=", log_text)
+            # Handoff .ps1 script self-cleans in finally block
+            self.assertEqual(list(root.glob("update-handoff*.ps1")), [])
+
+    @unittest.skipUnless(os.name == "nt", "Live Windows Inno Setup handoff test runs on Windows only")
+    def test_windows_handoff_inno_mode_runs_silent_installer_and_launches(self) -> None:
+        """End-to-end Windows test: verifies inno mode runs silent installer args, waits for completion, and launches installed exe."""
+        with isolated_env() as root:
+            old_proc = subprocess.Popen(
+                [sys.executable, "-c", "import time; time.sleep(0.2)"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=updater.NO_WINDOW,
+            )
+            setup_args_file = root / "setup-args.txt"
+            marker = root / "launched-inno.json"
+            helper_py = root / "record_inno_launch.py"
+            helper_py.write_text(
+                "import json, os, sys\n"
+                "from pathlib import Path\n"
+                f"Path(r'{marker}').write_text(json.dumps({{\n"
+                "  'argv': sys.argv[1:],\n"
+                "  'updated_from': os.environ.get('AIS_UPDATED_FROM', ''),\n"
+                "  'has_install_mode': 'AIS_INSTALL_MODE' in os.environ,\n"
+                "}), encoding='utf-8')\n",
+                encoding="utf-8",
+            )
+            py_src = Path(sys.base_prefix) / "python.exe"
+            if not py_src.is_file():
+                py_src = Path(sys.executable)
+            installed_target = root / "Programs" / "AI Station" / "AI-Station.exe"
+            installed_target.parent.mkdir(parents=True, exist_ok=True)
+            # Mock Inno Setup executable (.cmd stub invoked by Start-Process -Wait)
+            fake_setup = root / "updates" / "AI-Station-Setup-1.1.1.cmd"
+            fake_setup.parent.mkdir(parents=True, exist_ok=True)
+            fake_setup.write_text(
+                "@echo off\r\n"
+                f"echo %*>\"{setup_args_file}\"\r\n"
+                f"copy /Y \"{py_src}\" \"{installed_target}\" >nul\r\n"
+                "exit /b 0\r\n",
+                encoding="utf-8",
+            )
+            handoff_log = root / "update-handoff-inno.log"
+            py_dir = str(py_src.parent)
+            with mock.patch.dict(os.environ, {
+                "PATH": py_dir + os.pathsep + os.environ.get("PATH", ""),
+                "PYTHONHOME": sys.base_prefix,
+            }):
+                handoff_proc = updater.spawn_handoff(
+                    fake_setup,
+                    old_proc.pid,
+                    [str(helper_py), "--lan"],
+                    install_target=installed_target,
+                    install_mode="inno",
+                    old_version="1.1.0",
+                    handoff_log=handoff_log,
+                )
+
+            old_proc.wait(timeout=10)
+            handoff_proc.wait(timeout=20)
+            deadline = time.monotonic() + 15.0
+            while time.monotonic() < deadline and not marker.is_file():
+                time.sleep(0.1)
+
+            log_text = handoff_log.read_text(encoding="utf-8", errors="replace") if handoff_log.is_file() else "(no log)"
+            time.sleep(0.35)
+            self.assertTrue(setup_args_file.is_file(), f"Mock Inno Setup did not run. Log:\n{log_text}")
+            passed_args = setup_args_file.read_text(encoding="utf-8", errors="replace")
+            self.assertIn("/VERYSILENT", passed_args)
+            self.assertIn("/SUPPRESSMSGBOXES", passed_args)
+            self.assertIn("/NORESTART", passed_args)
+            self.assertIn("/SP-", passed_args)
+            self.assertIn(f"/DIR={installed_target.parent}", passed_args)
+            self.assertTrue(marker.is_file(), f"Handoff did not launch installed target. Log:\n{log_text}")
+            result = json.loads(marker.read_text(encoding="utf-8"))
+            self.assertEqual(result["updated_from"], "1.1.0")
+            self.assertFalse(result["has_install_mode"])
+            self.assertEqual(result["argv"], ["--lan"])
+            self.assertEqual(list(root.glob("update-handoff*.ps1")), [])
+
+    def test_onedir_and_inno_installer_guards_and_version_info_script(self) -> None:
+        with isolated_env() as root:
+            # 1. --onedir bundle is recognized and never triggers legacy single-file self-copy
+            app_dir = root / "CustomInstall" / "AI Station"
+            (app_dir / "_internal").mkdir(parents=True)
+            fake_exe = app_dir / "AI-Station.exe"
+            fake_exe.write_bytes(b"MZ")
+            with (
+                mock.patch.object(sys, "frozen", True, create=True),
+                mock.patch.object(sys, "executable", str(fake_exe)),
+            ):
+                self.assertTrue(installer.is_onedir())
+                self.assertFalse(installer.install_needed())
+                # With unins000.exe present, Inno Setup owns registration & installed detection
+                (app_dir / "unins000.exe").write_bytes(b"MZ")
+                if os.name == "nt":
+                    self.assertTrue(installer.is_inno_installed())
+                    self.assertTrue(installer.is_installed())
+                    self.assertFalse(installer.registration_needed())
+
+            # 2. Migration artifact cleanup removes legacy v1.1.0 migrating file
+            mig = app_dir / installer.MIGRATING_SETUP_NAME
+            mig.write_bytes(b"old")
+            installer.cleanup_migration_artifacts(app_dir)
+            if os.name == "nt":
+                self.assertFalse(mig.exists())
+
+            # 3. windows/make_version_info.py produces valid Python VSVersionInfo with correct codepage
+            repo_root = Path(__file__).resolve().parent.parent
+            mvi_path = repo_root / "windows" / "make_version_info.py"
+            spec = importlib.util.spec_from_file_location("test_make_version_info", mvi_path)
+            assert spec is not None and spec.loader is not None
+            mvi = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mvi)
+            self.assertEqual(mvi.parse_version_quad("1.1.1"), (1, 1, 1, 0))
+            self.assertEqual(mvi.parse_version_quad("1.2.0-rc.3"), (1, 2, 0, 3))
+            rendered = mvi.render_version_info("1.1.1")
+            ast.parse(rendered)
+            self.assertIn("filevers=(1, 1, 1, 0)", rendered)
+            self.assertIn("StringStruct('ProductName', 'AI Station')", rendered)
+            self.assertIn("VarStruct('Translation', [1033, 1200])", rendered)
+
+            # 4. windows/ai-station.iss preserves per-user install, portable flag, and v1.1.0 migration
+            iss_text = (repo_root / "windows" / "ai-station.iss").read_text(encoding="utf-8")
+            self.assertIn("PrivilegesRequired=lowest", iss_text)
+            self.assertIn("AppId=AIStation", iss_text)
+            self.assertIn("Uninstallable=not IsPortableInstall", iss_text)
+            self.assertIn("AI-Station.setup-migrating.old", iss_text)
+            self.assertIn("skipifsilent", iss_text)
 
     def test_update_checker_etag_304_retry_download_and_cancel(self) -> None:
         with isolated_env():
