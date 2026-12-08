@@ -291,7 +291,7 @@ TRUNK_GIB = 2.6
 WORK_GIB = 1.2
 VISION_GPU_GIB = 1.2
 OS_RAM_RESERVE_GIB = 6.0
-PLE_Q8_RAM_EXTRA_GIB = 8.0  # Auto-select Q8_0 PLE (21.8 GB) only when >= ~36-48 GiB RAM is available
+PLE_Q8_MIN_RAM_GIB = 28.0  # Prefer Q8_0 PLE (~6% less drift, 0 GiB VRAM, SSD-mmap) on >= 28 GiB RAM (32 GB+ PCs)
 
 BUILDS: dict[str, dict] = {
     "qwen4-strata-compact": {
@@ -614,7 +614,12 @@ def effective_ple(
     free_vram_gib: float,
     own_models_dir: Path | None = None,
 ) -> tuple[str, str | None]:
-    """Choose PLE table (`'q4'` or `'q8'`) — reuses whichever table is already on disk in auto mode."""
+    """Choose PLE table (`'q8'` or `'q4'`) — reuses existing table on disk; otherwise prefers Q8_0 on >= 28 GiB RAM.
+
+    Unsloth benchmarks show Q8_0 PLE drifts ~6% less than 4-bit PLE (while BF16 adds no gain over Q8_0),
+    and the table uses 0 GiB VRAM (read 1 row/token from OS page cache / SSD mmap).
+    """
+    del model_id, free_vram_gib
     asked = str(getattr(config, "strata_ple", "auto") or "auto").strip().lower()
     if asked in ("q4", "q8"):
         return asked, None
@@ -623,13 +628,8 @@ def effective_ple(
         if find_model_file(own_models_dir, PLE_FILES["q8"]) is not None:
             return "q8", "Reusing Q8_0 PLE table already present on disk"
         if find_model_file(own_models_dir, PLE_FILES["q4"]) is not None:
-            return "q4", None
-    if host_ram_gib <= 0:
-        return "q4", None
-    need_vram = weights_gib(model_id, mtp=bool(config.spec_enabled), loop=(getattr(config, "strata_loop", "off") != "off")) + kv_gib(DEFAULT_CONTEXT) + WORK_GIB
-    spill = max(0.0, need_vram - max(0.0, free_vram_gib))
-    ple_q8_gib = FILES[PLE_FILES["q8"]][1] / GIB
-    if host_ram_gib >= ple_q8_gib + spill + OS_RAM_RESERVE_GIB + PLE_Q8_RAM_EXTRA_GIB:
+            return "q4", "Reusing Q4 PLE table already present on disk (set PLE to Q8_0 for ~6% less drift)"
+    if host_ram_gib <= 0 or host_ram_gib >= PLE_Q8_MIN_RAM_GIB:
         return "q8", None
     return "q4", None
 

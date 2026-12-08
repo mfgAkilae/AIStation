@@ -16,8 +16,8 @@ FAMILIES: dict[str, dict] = {
         "id": "qwen4",
         "label": "Qwen4 35B A3B",
         "short": "Qwen4",
-        "engine_label": "Basalt 0.6.2 / Strata 0.2.29 (HIP & CUDA) / llama.cpp b12977",
-        "tagline": "1M context hybrid MoE (35B / 3B active) on Blackwell Basalt, AMD/NVIDIA Strata, or llama.cpp.",
+        "engine_label": "Basalt 0.6.2 / Strata 0.2.29 (HIP & CUDA) / llama.cpp b13083 & b12977",
+        "tagline": "1M context hybrid MoE (35B / 3B active) on Basalt, Strata (AMD/NVIDIA), or llama.cpp (ISTA GSQ-RCO & Q4–Q8).",
         "tone": "accent",
     },
     "qwen38": {
@@ -540,6 +540,20 @@ def _qwen4_models() -> dict[str, dict]:
             "tradeoff": sb["tradeoff"],
         }
     q4_meta = {
+        "qwen4-ista-iq3xxs": (
+            "Qwen4 ISTA IQ3_XXS", "Qwen4 35B A3B · ISTA GSQ-RCO IQ3_XXS", "ISTA 3.25-BIT", "14 GB GPU · 100% Avg",
+            "ISTA-DASLab non-uniform 3.25-bit GSQ-RCO GGUF (14.0 GB on GPU) + Q8_0 SSD-mmap n-gram table & embedded Dec 7 MTP on llama.cpp b13083 (CUDA & AMD/Intel Vulkan).",
+            "Allocates per-tensor precision via gradient search (Q4_K–Q6_K attention, IQ2–IQ3_S experts) to match BF16 benchmark average at 14 GB GPU — fits 100% on-GPU with 1M context on RTX 5090 / R9700 / 24 GB cards and runs down to 8–16 GB GPUs via dynamic --n-cpu-moe.",
+            "8–16 GB NVIDIA GPUs (RTX 5070 Ti / 3080 Ti / 3060), AMD Radeon Vulkan alternative to Strata, or RTX 5090 / 24–32 GB GPUs wanting 100% VRAM-resident 1M Qwen4 with zero expert streaming.",
+            "38.2 GB total disk (15.5 GB weights + 21.8 GB Q8_0 n-gram table + 0.9 GB vision; table uses 0 GiB VRAM via SSD mmap).",
+        ),
+        "qwen4-ista-iq2s": (
+            "Qwen4 ISTA IQ2_S", "Qwen4 35B A3B · ISTA GSQ-RCO IQ2_S", "ISTA 2.75-BIT", "11.9 GB GPU · Compact",
+            "ISTA-DASLab compact 2.75-bit GSQ-RCO GGUF (11.9 GB on GPU, 95.3% BF16 recovery) + shared Q8_0 n-gram table & embedded Dec 7 MTP on llama.cpp b13083 (CUDA & Vulkan).",
+            "Smallest high-accuracy Qwen4 GGUF: keeps 70–100% of experts on GPU on 12–16 GB cards (RX 6800 XT, RTX 3080 Ti / 4070 / 5070) and runs smoothly at 256K on 8 GB GPUs.",
+            "8–12 GB NVIDIA & AMD Radeon GPUs or tight 16 GB desktop-VRAM systems wanting fast Qwen4 GGUF decode with minimal CPU MoE offload.",
+            "Trades ~4.7% task average vs IQ3_XXS for 2.1 GB less VRAM; shares the same 21.8 GB Q8_0 n-gram table on disk.",
+        ),
         "qwen4-nvfp4": (
             "NVFP4 GGUF", "Qwen4 35B A3B · NVFP4 GGUF", "QWEN4 NVFP4", "1M · llama.cpp",
             "Qwen4 35B A3B in NVFP4 GGUF + separate PLE on llama.cpp b12977-nvfp4kv (1M context, auto CPU/GPU MoE).",
@@ -571,28 +585,40 @@ def _qwen4_models() -> dict[str, dict]:
     }
     for key, prof in qwen4_engine.GGUF_PROFILES.items():
         short, title, qbadge, badge, tagline, why, best_for, tradeoff = q4_meta[key]
+        is_ista = bool(prof.get("ista"))
         out[key] = {
             "family": "qwen4",
             "engine": "llama_qwen4",
             "category": "standard",
-            "tone": "good" if key == "qwen4-nvfp4" else "accent",
+            "tone": "good" if key in ("qwen4-ista-iq3xxs", "qwen4-nvfp4") else "accent",
             "short": short,
             "title": title,
             "quant_badge": qbadge,
             "badge": badge,
-            "label": f"[24-32 GB] {title} (1M ctx)",
-            "tier": "32gb",
-            "min_vram_gib": 16,
-            "cuda_required": True,
+            "label": (
+                f"[8-32 GB CUDA/Vulkan] {title} ({prof['gpu_gib']:.1f} GiB GPU, 1M ctx)"
+                if is_ista
+                else f"[24-32 GB] {title} (1M ctx)"
+            ),
+            "tier": ("12gb" if key == "qwen4-ista-iq2s" else "16gb") if is_ista else "32gb",
+            "min_vram_gib": 6 if is_ista else 16,
+            "cuda_required": not is_ista,
             "blackwell_required": key == "qwen4-nvfp4",
-            "recommended_ram_gib": 64 if key in ("qwen4-q6", "qwen4-q8") else 48,
+            "recommended_ram_gib": (
+                16 if key == "qwen4-ista-iq2s"
+                else (24 if is_ista else (64 if key in ("qwen4-q6", "qwen4-q8") else 48))
+            ),
             "api_model_id": prof["model_id"],
             "context": qwen4_engine.NATIVE_CONTEXT,
             "max_slots": 4,
             "bytes": prof["bytes"],
             "vram_gib": prof["vram_gib"],
             "variant": prof["label"],
-            "quality_label": f"{prof['quant']} · {qwen4_engine.ENGINE}",
+            "quality_label": (
+                f"ISTA {prof['quant']} ({prof['bpw']:.2f} bpw · {prof['recovery_pct']:.1f}% avg) · {qwen4_engine.ISTA_ENGINE}"
+                if is_ista
+                else f"{prof['quant']} · {qwen4_engine.ENGINE}"
+            ),
             "tagline": tagline,
             "why_choose": why,
             "best_for": best_for,
@@ -1178,7 +1204,7 @@ def _inkling_models() -> dict[str, dict]:
     return raw
 
 
-# ---- Complete Unified Curated Model Dictionary (51 models) ----
+# ---- Complete Unified Curated Model Dictionary (53 models) ----
 MODELS: dict[str, dict] = {
     **_qwen4_models(),
     **_qwen38_models(),
@@ -1195,6 +1221,11 @@ MODEL_ALIASES: dict[str, str] = {
     "qwen4-compact": "qwen4-strata-compact",
     "qwen4-balanced": "qwen4-strata-balanced",
     "qwen4-ultra": "qwen4-strata-ultra",
+    "ista": "qwen4-ista-iq3xxs",
+    "qwen4-ista": "qwen4-ista-iq3xxs",
+    "qwen4-iq3": "qwen4-ista-iq3xxs",
+    "qwen4-iq2": "qwen4-ista-iq2s",
+    "qwen4-3bit": "qwen4-ista-iq3xxs",
     "qwen4": "qwen4-q4",
     "qwen38": "qwen38-gittensor",
     "gittensor": "qwen38-gittensor",

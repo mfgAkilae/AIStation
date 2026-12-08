@@ -17,7 +17,7 @@ from unittest import mock
 
 from ai_station import app, autotune, catalog, clients, hardware, metrics, provision, supervisor as sup_mod, vram
 from ai_station.config import Config
-from ai_station.engines import strata as strata_engine
+from ai_station.engines import qwen4 as qwen4_engine, strata as strata_engine
 from tests.isolation import isolated_env
 
 RX_6800_XT_DESKTOP_3GB = {
@@ -216,7 +216,8 @@ class StrataEngineTests(unittest.TestCase):
         self.assertEqual(p_compact_3gb["strata_backend"], "hip")
         self.assertEqual(p_compact_3gb["strata_variant"], "rdna2")
         self.assertEqual(p_compact_3gb["strata_vram_reserve_mib"], 768)
-        self.assertEqual(p_compact_3gb["strata_ple"], "q4")
+        # On >= 28 GiB RAM (32 GB Radeon PC), auto PLE prefers Q8_0 (~6% less drift, 0 GiB VRAM)
+        self.assertEqual(p_compact_3gb["strata_ple"], "q8")
         self.assertEqual(p_compact_3gb["spec_type"], "mtp")
         self.assertGreaterEqual(p_compact_3gb["strata_expert_gpu_pct"], 70)
         self.assertTrue(any("STRATA_HIP_PROMPT_F16=1" in n for n in p_compact_3gb["notes"]))
@@ -325,7 +326,10 @@ class StrataEngineTests(unittest.TestCase):
         self.assertEqual(p_bal_24["strata_placement"], "drive")
         self.assertTrue(any("SSD" in w for w in p_bal_24["warnings"]))
 
-        # 64 GiB RAM -> auto PLE upgrades to Q8_0
+        # Tight RAM (< 28 GiB, e.g. 24 GiB) falls back to Q4 PLE automatically
+        self.assertEqual(p_bal_24["strata_ple"], "q4")
+
+        # 64 GiB RAM -> auto PLE uses Q8_0
         p_64 = strata_engine.plan_strata(
             Config(model="qwen4-strata-compact"),
             "qwen4-strata-compact",
@@ -335,7 +339,22 @@ class StrataEngineTests(unittest.TestCase):
         )
         self.assertEqual(p_64["strata_ple"], "q8")
 
-        # On-disk PLE reuse: if PLE-Q8_0 is already present, auto reuses it even on 32 GiB RAM
+        # On-disk PLE reuse: if PLE-Q4 is already on disk, auto reuses it even on 32 GiB RAM (zero surprise download)
+        with isolated_env() as tmp_root, _FakeExactFiles() as ff:
+            q4_path = tmp_root / "models" / strata_engine.MODEL_DIR / strata_engine.PLE_FILES["q4"]
+            ff.touch(q4_path, strata_engine.FILES[strata_engine.PLE_FILES["q4"]][1])
+            p_reuse_q4 = strata_engine.plan_strata(
+                Config(model="qwen4-strata-compact"),
+                "qwen4-strata-compact",
+                RX_6800_XT_DESKTOP_3GB,
+                host_ram_gib=32.0,
+                own_models_dir=tmp_root / "models",
+                plat="windows",
+            )
+            self.assertEqual(p_reuse_q4["strata_ple"], "q4")
+            self.assertTrue(any("Reusing Q4 PLE" in n for n in p_reuse_q4["notes"]))
+
+        # On-disk PLE reuse: if PLE-Q8_0 is already present, auto reuses it even on 24 GiB RAM
         with isolated_env() as tmp_root, _FakeExactFiles() as ff:
             q8_path = tmp_root / "models" / strata_engine.MODEL_DIR / strata_engine.PLE_FILES["q8"]
             ff.touch(q8_path, strata_engine.FILES[strata_engine.PLE_FILES["q8"]][1])
@@ -343,7 +362,7 @@ class StrataEngineTests(unittest.TestCase):
                 Config(model="qwen4-strata-compact"),
                 "qwen4-strata-compact",
                 RX_6800_XT_DESKTOP_3GB,
-                host_ram_gib=32.0,
+                host_ram_gib=24.0,
                 own_models_dir=tmp_root / "models",
                 plat="windows",
             )
@@ -778,6 +797,105 @@ strata:last_hit_rate{model_name="qwen4-35b-a3b-compact"} 0.945
                 httpd.shutdown()
                 httpd.server_close()
                 station.shutdown()
+
+    def test_ista_gsq_rco_planning_commands_and_hashes_for_rtx5090_and_radeon(self) -> None:
+        # 1. Verify pinned ISTA GGUF & llama.cpp b13083 CUDA/Vulkan SHA-256 digests
+        sha_re = re.compile(r"^[0-9a-f]{64}$")
+        for fname, (remote, size, sha) in qwen4_engine.ISTA_FILE_META.items():
+            self.assertTrue(remote, fname)
+            self.assertGreater(size, 500_000_000)
+            self.assertRegex(sha, sha_re)
+        for key, assets in qwen4_engine.ISTA_ASSETS.items():
+            self.assertTrue(assets, key)
+            for asset, sha in assets.items():
+                self.assertRegex(sha, sha_re, asset)
+
+        # 2. RTX 5090 (32 GB, ~30 GiB free): ISTA IQ3_XXS fits 100% ON GPU (0/40 CPU layers) at 1M ctx + Q8_0 KV + MTP!
+        rtx5090 = {"index": 0, "name": "NVIDIA GeForce RTX 5090", "vendor": "nvidia", "mem_total": 32607.0, "mem_free": 30000.0}
+        host_128 = {"ram_total_gib": 128.0, "ram_avail_gib": 96.0, "cpu_cores": 24}
+        p_5090 = vram.plan_fit(Config(model="qwen4-ista-iq3xxs", slots=4), "qwen4-ista-iq3xxs", rtx5090, host_ram_gib=128.0)
+        self.assertTrue(p_5090["ok"], p_5090.get("error"))
+        self.assertEqual(p_5090["context"], 1_048_576)
+        self.assertEqual(p_5090["cpu_layers"], 0)
+        self.assertEqual(p_5090["gpu_expert_pct"], 100)
+        self.assertEqual(p_5090["kv_k"], "q8_0")
+        self.assertEqual(p_5090["runtime_backend"], "cuda")
+        self.assertEqual(p_5090["spec_type"], "draft-mtp")
+
+        at_5090 = autotune.compute_autotune(Config(model="qwen4-ista-iq3xxs"), "qwen4-ista-iq3xxs", rtx5090, host=host_128, mode="balanced")
+        self.assertEqual(at_5090["patch"]["slots"], 4)
+        self.assertEqual(at_5090["plan"]["cpu_layers"], 0)
+
+        # 3. AMD Radeon RX 6800 XT (16 GB, 13 GiB free, 32 GiB RAM): ISTA IQ3_XXS & IQ2_S run via b13083 Vulkan!
+        p_rad_iq3 = vram.plan_fit(Config(model="qwen4-ista-iq3xxs"), "qwen4-ista-iq3xxs", RX_6800_XT_DESKTOP_3GB, host_ram_gib=32.0)
+        self.assertTrue(p_rad_iq3["ok"], p_rad_iq3.get("error"))
+        self.assertEqual(p_rad_iq3["runtime_backend"], "vulkan")
+        self.assertEqual(p_rad_iq3["context"], 262_144)
+        self.assertEqual(p_rad_iq3["kv_k"], "q4_0")
+        self.assertGreater(p_rad_iq3["gpu_expert_pct"], 50)
+
+        p_rad_iq2 = vram.plan_fit(Config(model="qwen4-ista-iq2s"), "qwen4-ista-iq2s", RX_6800_XT_DESKTOP_3GB, host_ram_gib=32.0)
+        self.assertTrue(p_rad_iq2["ok"], p_rad_iq2.get("error"))
+        self.assertEqual(p_rad_iq2["runtime_backend"], "vulkan")
+        self.assertGreaterEqual(p_rad_iq2["gpu_expert_pct"], 70)
+
+        # AMD Radeon AI PRO R9700 (32 GB): 100% GPU resident at 1M ctx on Vulkan!
+        r9700 = {"index": 0, "name": "AMD Radeon AI PRO R9700", "vendor": "amd", "mem_total": 32768.0, "mem_free": 31000.0}
+        p_r9700 = vram.plan_fit(Config(model="qwen4-ista-iq3xxs"), "qwen4-ista-iq3xxs", r9700, host_ram_gib=64.0)
+        self.assertTrue(p_r9700["ok"])
+        self.assertEqual(p_r9700["runtime_backend"], "vulkan")
+        self.assertEqual(p_r9700["context"], 1_048_576)
+        self.assertEqual(p_r9700["cpu_layers"], 0)
+
+        # 4. 8 GB & 12 GB NVIDIA GPUs fit cleanly at 256K (and 1M on 12 GB in max_context)
+        rtx3060 = {"index": 0, "name": "NVIDIA GeForce RTX 3060", "vendor": "nvidia", "mem_total": 12288.0, "mem_free": 11500.0}
+        p_3060_1m = vram.plan_fit(
+            Config(model="qwen4-ista-iq3xxs", autotune_mode="max_context"), "qwen4-ista-iq3xxs", rtx3060, host_ram_gib=32.0,
+        )
+        self.assertTrue(p_3060_1m["ok"], p_3060_1m.get("error"))
+        self.assertEqual(p_3060_1m["context"], 1_048_576)
+
+        rtx4060 = {"index": 0, "name": "NVIDIA GeForce RTX 4060", "vendor": "nvidia", "mem_total": 8192.0, "mem_free": 7400.0}
+        p_4060 = vram.plan_fit(Config(model="qwen4-ista-iq2s"), "qwen4-ista-iq2s", rtx4060, host_ram_gib=32.0)
+        self.assertTrue(p_4060["ok"], p_4060.get("error"))
+        self.assertEqual(p_4060["context"], 262_144)
+
+        # 5. End-to-end build_launch_spec on BOTH RTX 5090 (CUDA b13083) and RX 6800 XT (Vulkan b13083)
+        with isolated_env() as root, _FakeExactFiles() as ff:
+            work = root / "work"
+            models = root / "models"
+            exe = "llama-server.exe" if os.name == "nt" else "llama-server"
+            for rt in ("cuda", "vulkan"):
+                srv = work / "engine" / f"llama-{qwen4_engine.ISTA_BUILD}-{rt}" / exe
+                srv.parent.mkdir(parents=True, exist_ok=True)
+                srv.write_bytes(b"stub")
+            mdir = models / qwen4_engine.ISTA_DIR
+            for fname, (_, fsize, _) in qwen4_engine.ISTA_FILE_META.items():
+                ff.touch(mdir / fname, fsize)
+
+            cfg_5090 = Config(model="qwen4-ista-iq3xxs", storage_dir=str(work), models_dir=str(models), slots=4)
+            launch_5090 = sup_mod.build_launch_spec(cfg_5090, "qwen4-ista-iq3xxs", "cuda", rtx5090, host_ram_gib=128.0)
+            self.assertTrue(launch_5090["ok"], launch_5090.get("error"))
+            cmd5 = launch_5090["cmd"]
+            self.assertIn("--ple", cmd5)
+            self.assertIn("--spec-type", cmd5)
+            self.assertIn("draft-mtp", cmd5)
+            self.assertNotIn("-md", cmd5)  # MTP is embedded inside ISTA GGUF
+            self.assertNotIn("--n-cpu-moe", cmd5)  # 40/40 layers on RTX 5090!
+            self.assertIn("CUDA0", cmd5)
+
+            cfg_rad = Config(model="qwen4-ista-iq3xxs", storage_dir=str(work), models_dir=str(models), slots=1)
+            with mock.patch.object(qwen4_engine.llamacpp_engine, "resolve_ggml_device", return_value="Vulkan0"):
+                launch_rad = sup_mod.build_launch_spec(cfg_rad, "qwen4-ista-iq3xxs", "vulkan", RX_6800_XT_DESKTOP_3GB, host_ram_gib=32.0)
+            self.assertTrue(launch_rad["ok"], launch_rad.get("error"))
+            cmdr = launch_rad["cmd"]
+            self.assertIn("--ple", cmdr)
+            self.assertIn("--n-cpu-moe", cmdr)
+            self.assertIn("Vulkan0", cmdr)
+            self.assertNotIn("CUDA0", cmdr)
+            self.assertIn("q4_0", cmdr)
+            if os.name == "nt":
+                self.assertEqual(launch_rad["env"].get("VK_LOADER_LAYERS_DISABLE"), "~implicit~")
 
 
 if __name__ == "__main__":

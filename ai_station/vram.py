@@ -794,6 +794,12 @@ def plan_fit(
 
     # ---- 2. Qwen4 llama.cpp ----
     if engine == "llama_qwen4":
+        if qwen4_engine.is_ista_profile(mid):
+            return qwen4_engine.plan_ista(
+                config, mid, card,
+                host_ram_gib=host_ram_gib,
+                avail_ram_gib=avail_ram_gib,
+            )
         prof = qwen4_engine.GGUF_PROFILES[mid]
         q4_mode = config.qwen4_profile
         tuning = prof["modes"][q4_mode]

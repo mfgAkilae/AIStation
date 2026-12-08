@@ -209,12 +209,17 @@ def build_launch_spec(
             gpu_index=gpu_idx,
         )
     elif engine == "llama_qwen4":
+        fpaths = {k: Path(v) for k, v in (assets.get("file_paths") or {}).items() if v}
         cmd, env = qwen4_engine.build_command(
             config, mid,
             Path(assets["engine_path"]),
             Path(assets["model_dir"]),
             free_mib=free_mib,
             gpu_index=gpu_idx,
+            plan=plan,
+            card=card,
+            backend=assets.get("runtime_backend") or backend,
+            file_paths=fpaths or None,
         )
     elif engine == "q27":
         cmd, env = q27_engine.build_command(

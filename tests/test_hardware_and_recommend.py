@@ -23,6 +23,8 @@ class HardwareRecommendTests(unittest.TestCase):
         card = {"index": 0, "name": "NVIDIA GeForce RTX 5090", "vendor": "nvidia", "mem_total": 32607.0, "mem_free": 30200.0}
         rec = hardware.recommend_for_hardware(card, host_ram_gib=24.0, avail_ram_gib=18.0)
         self.assertEqual(rec["model_id"], "qwen38-gittensor")
+        # Low-RAM 5090 picks 100%-VRAM ISTA IQ3_XXS for Qwen4 instead of SSD-streaming Basalt
+        self.assertEqual(rec["family_picks"]["qwen4"], "qwen4-ista-iq3xxs")
 
     def test_32gb_non_blackwell_picks_gemma4_31b(self) -> None:
         card = {"index": 0, "name": "NVIDIA RTX 6000 Ada Generation", "vendor": "nvidia", "mem_total": 32768.0, "mem_free": 31000.0}
@@ -49,12 +51,14 @@ class HardwareRecommendTests(unittest.TestCase):
         card = {"index": 1, "name": "NVIDIA GeForce RTX 3080 Ti", "vendor": "nvidia", "mem_total": 12288.0, "mem_free": 11800.0}
         rec = hardware.recommend_for_hardware(card, host_ram_gib=32.0)
         self.assertEqual(rec["model_id"], "gemma4-12b-q4xl-12g")
+        self.assertEqual(rec["family_picks"]["qwen4"], "qwen4-ista-iq3xxs")
         self.assertEqual(rec["family_picks"]["inkling"], "q2xl-dflash2-12g")
 
     def test_8gb_gpu_picks_gemma4_e4b(self) -> None:
         card = {"index": 0, "name": "NVIDIA GeForce RTX 4060", "vendor": "nvidia", "mem_total": 8192.0, "mem_free": 7600.0}
         rec = hardware.recommend_for_hardware(card, host_ram_gib=16.0)
         self.assertEqual(rec["model_id"], "gemma4-e4b-q8-12g")
+        self.assertEqual(rec["family_picks"]["qwen4"], "qwen4-ista-iq2s")
         self.assertIsNone(rec["family_picks"]["inkling"])
 
     def test_multi_gpu_selection_and_manual_override(self) -> None:

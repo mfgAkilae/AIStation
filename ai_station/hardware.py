@@ -235,7 +235,7 @@ def recommend_for_hardware(
                 "fits 100% in VRAM at 500+ tok/s with full 262K context and minimal host RAM usage."
             )
         family_picks = {
-            "qwen4": "qwen4-basalt",
+            "qwen4": "qwen4-basalt" if (host_ram_gib <= 0 or host_ram_gib >= 32.0) else "qwen4-ista-iq3xxs",
             "qwen38": "qwen38-gittensor",
             "gemma4": gemma_32g_pick,
             "inkling": "nvfp4-dflash2-32g",
@@ -245,10 +245,10 @@ def recommend_for_hardware(
         headline = f"Ideal for {gpu_name} ({vram_text}, {ram_text})"
         reason = (
             f"32 GB GPU: Gemma 4 31B UD-Q4_K_XL + MTP Q8 runs completely in VRAM with up to 256K context "
-            "and high speculative decode speed. Inkling 2 Mini Q4_K_XL and Qwen4 llama.cpp are also available."
+            "and high speculative decode speed. Inkling 2 Mini Q4_K_XL and Qwen4 llama.cpp / Strata are also available."
         )
         family_picks = {
-            "qwen4": "qwen4-q4" if nvidia else ("qwen4-strata-ultra" if strata_ok else None),
+            "qwen4": "qwen4-q4" if nvidia else ("qwen4-strata-ultra" if strata_ok else "qwen4-ista-iq3xxs"),
             "qwen38": None,
             "gemma4": gemma_32g_pick,
             "inkling": "q4xl-dflash2-32g",
@@ -258,13 +258,13 @@ def recommend_for_hardware(
         headline = f"Ideal for {gpu_name} ({vram_text}, {ram_text})"
         reason = (
             f"24 GB GPU: Gemma 4 26B-A4B MoE (4B active) UD-Q4_K_XL + MTP Q8 fits comfortably with exact F16 KV "
-            "and full 256K context. Inkling 2 Mini IQ4_XS (262K) and Qwen4 35B A3B Strata Balanced are also 1 click away."
+            "and full 256K context. Inkling 2 Mini IQ4_XS (262K), Qwen4 Strata Balanced, and ISTA GSQ-RCO IQ3_XXS are also 1 click away."
         )
         family_picks = {
             "qwen4": (
                 "qwen4-q4"
                 if (nvidia and (host_ram_gib <= 0 or host_ram_gib >= 48.0))
-                else ("qwen4-strata-balanced" if strata_ok else None)
+                else ("qwen4-strata-balanced" if strata_ok else "qwen4-ista-iq3xxs")
             ),
             "qwen38": None,
             "gemma4": "gemma4-26b-a4b-q4xl-24g",
@@ -275,11 +275,12 @@ def recommend_for_hardware(
         headline = f"Ideal for {gpu_name} ({vram_text}, {ram_text})"
         reason = (
             f"16 GB GPU: Inkling 2 Mini UD-IQ3_XXS + DFlash2 Q4 keeps 26.4B Looped MoE coding + 64K context "
-            "100% on-GPU without paging. Qwen4 35B A3B via Strata Compact (native AMD HIP / CUDA + MTP) and "
-            "Gemma 4 12B Q8_0 (128K) are also 1 click away."
+            "100% on-GPU without paging. Qwen4 35B A3B via "
+            + ("ISTA GSQ-RCO IQ3_XXS (14 GB GPU, near-BF16 accuracy)" if nvidia else "Strata Compact (native AMD HIP + Q8_0 PLE) or ISTA GSQ-RCO Vulkan")
+            + " and Gemma 4 12B Q8_0 (128K) are also 1 click away."
         )
         family_picks = {
-            "qwen4": "qwen4-strata-compact" if strata_ok else None,
+            "qwen4": "qwen4-ista-iq3xxs" if nvidia else ("qwen4-strata-compact" if strata_ok else "qwen4-ista-iq3xxs"),
             "qwen38": None,
             "gemma4": "gemma4-12b-q8-16g",
             "inkling": "iq3-dflash2",
@@ -289,10 +290,10 @@ def recommend_for_hardware(
         headline = f"Ideal for {gpu_name} ({vram_text}, {ram_text})"
         reason = (
             f"12 GB GPU: Gemma 4 12B UD-Q4_K_XL + MTP Q8 uses ~7.8 GiB weights + drafter, leaving generous headroom "
-            "for 128K F16 context without spilling to system RAM."
+            "for 128K F16 context without spilling to system RAM. Qwen4 ISTA GSQ-RCO IQ3_XXS is also 1 click away."
         )
         family_picks = {
-            "qwen4": "qwen4-strata-compact" if strata_ok else None,
+            "qwen4": "qwen4-ista-iq3xxs" if nvidia else ("qwen4-strata-compact" if strata_ok else "qwen4-ista-iq3xxs"),
             "qwen38": None,
             "gemma4": "gemma4-12b-q4xl-12g",
             "inkling": "q2xl-dflash2-12g",
@@ -302,10 +303,10 @@ def recommend_for_hardware(
         headline = f"Ideal for {gpu_name} ({vram_text}, {ram_text})"
         reason = (
             "8–10 GB GPU: Gemma 4 E4B Q8_0 + MTP Q8 keeps per-layer embeddings in host RAM so only ~4.8 GiB VRAM "
-            "is needed for weights, leaving room for 131K context."
+            "is needed for weights, leaving room for 131K context. Qwen4 ISTA GSQ-RCO IQ2_S also fits at 256K via dynamic CPU MoE."
         )
         family_picks = {
-            "qwen4": "qwen4-strata-compact" if (strata_ok and (host_ram_gib <= 0 or host_ram_gib >= 24.0)) else None,
+            "qwen4": "qwen4-ista-iq2s" if nvidia else ("qwen4-strata-compact" if (strata_ok and (host_ram_gib <= 0 or host_ram_gib >= 24.0)) else "qwen4-ista-iq2s"),
             "qwen38": None,
             "gemma4": "gemma4-e4b-q8-12g",
             "inkling": None,

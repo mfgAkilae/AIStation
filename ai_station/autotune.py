@@ -12,7 +12,7 @@ import os
 
 from . import catalog, hardware, vram
 from .config import AUTOTUNE_MODES, Config, is_blackwell, resolve_backend
-from .engines import strata as strata_engine
+from .engines import qwen4 as qwen4_engine, strata as strata_engine
 from .gguf_meta import LocalLibrary
 
 AUTOTUNE_PROFILES: dict[str, dict[str, str]] = {
@@ -145,7 +145,7 @@ def compute_autotune(
             )
 
         if host_ram_gib > 0:
-            ple_pick = "Q8_0 (21.8 GB)" if host_ram_gib >= 40.0 else "Q4 (11.5 GB)"
+            ple_pick = "Q8_0 (21.8 GB, ~6% less drift, 0 GiB VRAM)" if host_ram_gib >= strata_engine.PLE_Q8_MIN_RAM_GIB else "Q4 (11.5 GB, tight RAM)"
             reasons.append(f"Host RAM {host_ram_gib:.0f} GiB: auto PLE selects {ple_pick} (or reuses existing on-disk PLE).")
 
     elif engine == "basalt":
@@ -176,7 +176,51 @@ def compute_autotune(
 
     elif engine == "llama_qwen4":
         patch["spec_enabled"] = True
-        if eff_mode == "max_speed":
+        if qwen4_engine.is_ista_profile(mid):
+            patch["backend"] = "auto"
+            patch["kv_cache"] = "auto"
+            patch["context_size"] = 0
+            if total_gib < 18.0:
+                patch["vision"] = False
+            rt_be = qwen4_engine.effective_runtime_backend(mid, "auto", card)
+            be_lbl = "CUDA 13.5" if rt_be == "cuda" else "Vulkan"
+            if eff_mode == "max_speed":
+                patch["qwen4_profile"] = "throughput"
+                patch["slots"] = 1
+                patch["main_first"] = False
+                reasons.append(
+                    f"Max Speed on ISTA GSQ-RCO ({be_lbl}): 1 slot, compact auto context & embedded Dec 7 MTP for peak decode tok/s."
+                )
+            elif eff_mode == "max_context":
+                patch["qwen4_profile"] = "coding"
+                patch["slots"] = 1
+                patch["main_first"] = False
+                reasons.append(
+                    f"Max Context on ISTA GSQ-RCO ({be_lbl}): targets up to 1M context with dynamic --n-cpu-moe & SSD-mmap Q8_0 n-gram table (0 GiB VRAM)."
+                )
+            else:
+                if total_gib >= 28.0:
+                    patch["qwen4_profile"] = "coding-agents"
+                    patch["slots"] = 4
+                    patch["main_first"] = True
+                    reasons.append(
+                        f"Balanced on {total_gib:.0f} GiB GPU ({be_lbl}): ISTA GSQ-RCO fits 40/40 layers 100% in VRAM at 1M context with 4 slots & embedded MTP."
+                    )
+                elif total_gib >= 22.0:
+                    patch["qwen4_profile"] = "coding-agents"
+                    patch["slots"] = 2
+                    patch["main_first"] = True
+                    reasons.append(
+                        f"Balanced on 24 GiB GPU ({be_lbl}): ISTA GSQ-RCO keeps ~95–100% experts in VRAM with 2 slots & SSD-mmap Q8_0 n-gram table."
+                    )
+                else:
+                    patch["qwen4_profile"] = "coding"
+                    patch["slots"] = 1
+                    patch["main_first"] = False
+                    reasons.append(
+                        f"Balanced on {total_gib:.0f} GiB GPU ({be_lbl}): 256K context, 1 slot, dynamic --n-cpu-moe & Q8_0 n-gram table via SSD mmap (0 GiB VRAM)."
+                    )
+        elif eff_mode == "max_speed":
             patch["qwen4_profile"] = "throughput"
             patch["slots"] = 1
             patch["context_size"] = 131_072

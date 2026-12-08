@@ -431,12 +431,14 @@ class UpdaterAndPackagingTests(unittest.TestCase):
             self.assertIn("StringStruct('ProductName', 'AI Station')", rendered)
             self.assertIn("VarStruct('Translation', [1033, 1200])", rendered)
 
-            # 4. windows/ai-station.iss preserves per-user install, portable flag, and v1.1.0 migration
+            # 4. windows/ai-station.iss preserves per-user install, portable flag, and safe v1.1.0 migration re-launch
             iss_text = (repo_root / "windows" / "ai-station.iss").read_text(encoding="utf-8")
             self.assertIn("PrivilegesRequired=lowest", iss_text)
             self.assertIn("AppId=AIStation", iss_text)
             self.assertIn("Uninstallable=not IsPortableInstall", iss_text)
-            self.assertIn("AI-Station.setup-migrating.old", iss_text)
+            self.assertIn("function InitializeSetup(): Boolean;", iss_text)
+            self.assertIn("/AISMIGRATE=1", iss_text)
+            self.assertNotIn("RenameFile(TargetExe", iss_text)
             self.assertIn("skipifsilent", iss_text)
 
     def test_update_checker_etag_304_retry_download_and_cancel(self) -> None:

@@ -427,18 +427,33 @@ def resolve_model_assets(
 
     # ---- Qwen4 llama.cpp ----
     if engine == "llama_qwen4":
-        exe = qwen4_engine.find_executable(own_work)
+        rt_backend = (
+            (plan or {}).get("runtime_backend")
+            or qwen4_engine.effective_runtime_backend(mid, getattr(config, "backend", "auto"), card)
+        )
+        exe = qwen4_engine.find_executable(own_work, key=mid, backend=rt_backend)
         exe_src = _track_reuse(exe)
         prof = qwen4_engine.GGUF_PROFILES[mid]
-        mdir = qwen4_engine.find_model_dir(own_models, mid)
+        mdir = qwen4_engine.find_model_dir(own_models, mid, library=library)
+        file_paths: dict[str, str] = {}
         for fname, fbytes in prof["files"].items():
             fpath = (mdir / fname) if mdir and (mdir / fname).is_file() else None
+            if fpath is not None:
+                try:
+                    if fpath.stat().st_size != fbytes:
+                        fpath = None
+                except OSError:
+                    fpath = None
             if fpath is None:
-                cand = own_models / prof["dir"] / fname
-                if cand.is_file() and cand.stat().st_size == fbytes:
-                    fpath = cand
+                fpath = qwen4_engine.find_profile_file(own_models, mid, fname, library=library)
+            if fpath is not None:
+                file_paths[fname] = str(fpath)
             fsrc = _track_reuse(fpath)
-            role = "mmproj" if "mmproj" in fname.lower() else ("drafter" if fname.startswith("mtp-") else ("ple" if fname.startswith("ple-") else "target"))
+            low_f = fname.lower()
+            role = (
+                "mmproj" if "mmproj" in low_f
+                else ("drafter" if low_f.startswith("mtp-") else ("ple" if ("ple-" in low_f or "ngram-" in low_f) else "target"))
+            )
             files.append({
                 "key": fname,
                 "name": fname,
@@ -449,15 +464,19 @@ def resolve_model_assets(
                 "path": str(fpath) if fpath else "",
                 "reused_from": fsrc,
             })
+        base_path = file_paths.get(prof["base"], "")
+        resolved_dir = str(Path(base_path).parent) if base_path else (str(mdir) if mdir else "")
         return {
             "ok": True,
             "engine": engine,
             "engine_ready": exe is not None,
             "engine_path": str(exe) if exe else "",
             "engine_reused_from": exe_src,
-            "engine_label": qwen4_engine.ENGINE,
-            "model_dir": str(mdir) if mdir else "",
-            "target_path": str(mdir / prof["base"]) if mdir else "",
+            "engine_label": qwen4_engine.engine_label_for(mid, rt_backend, card),
+            "runtime_backend": rt_backend,
+            "model_dir": resolved_dir,
+            "target_path": base_path,
+            "file_paths": file_paths,
             "installed": all(f["present"] for f in files),
             "files": files,
             "missing": [f for f in files if not f["present"]],
@@ -681,7 +700,7 @@ def check_installation(
         elif engine == "q27":
             missing_bytes += 290_000_000
         elif engine == "llama_qwen4":
-            missing_bytes += 520_000_000
+            missing_bytes += 40_000_000 if assets.get("runtime_backend") == "vulkan" else 660_000_000
         else:
             missing_bytes += 660_000_000 if backend == "cuda" else 40_000_000
     return {
@@ -817,9 +836,16 @@ def provision_model(
                 log,
             )
     elif engine == "llama_qwen4":
-        if qwen4_engine.find_executable(own_work) is None:
-            emit("engine", 0, 1, f"Installing {qwen4_engine.ENGINE}")
-            qwen4_engine.install_runtime(own_work, lambda d, t: emit("engine", d, t, qwen4_engine.ENGINE), cancelled, log)
+        rt_backend = (plan or {}).get("runtime_backend") or qwen4_engine.effective_runtime_backend(mid, backend, card)
+        if qwen4_engine.find_executable(own_work, key=mid, backend=rt_backend) is None:
+            lbl = qwen4_engine.engine_label_for(mid, rt_backend, card)
+            emit("engine", 0, 1, f"Installing {lbl}")
+            qwen4_engine.install_runtime(
+                own_work,
+                lambda d, t, label=lbl: emit("engine", d, t, label),
+                cancelled, log,
+                key=mid, backend=rt_backend,
+            )
     elif engine == "q27":
         if q27_engine.find_runtime(own_work) is None:
             emit("engine", 0, 1, f"Installing {q27_engine.ENGINE_LABEL}")
@@ -906,33 +932,41 @@ def provision_model(
             done_b += fsize
     elif engine == "llama_qwen4":
         prof = qwen4_engine.GGUF_PROFILES[mid]
-        if qwen4_engine.find_model_dir(own_models, mid) is None:
-            dest_dir = own_models / prof["dir"]
-            dest_dir.mkdir(parents=True, exist_ok=True)
-            total_b = sum(prof["files"].values())
-            done_b = 0
-            for fname, fsize in prof["files"].items():
-                if cancelled():
-                    raise DownloadCancelled("Cancelled")
-                dest = dest_dir / fname
-                if dest.is_file() and dest.stat().st_size == fsize:
-                    done_b += fsize
-                    continue
-                url = f"https://huggingface.co/{prof['repo']}/resolve/{prof['rev']}/{fname}?download=true"
-                log(f"Downloading {fname} ({fsize / 1e9:.2f} GB)")
-                base = done_b
-                try:
-                    download_file_resumable(
-                        url, dest,
-                        expected_bytes=fsize,
-                        progress=log,
-                        on_bytes=lambda d, _t, b=base, fn=fname: emit("model", b + d, total_b, fn),
-                        cancel_event=cancel_event,
-                        label=fname,
-                    )
-                except TargetExists:
-                    pass
+        dest_dir = own_models / prof["dir"]
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        remote_map = prof.get("remote_paths") or {}
+        sha_map = prof.get("sha256s") or {}
+        downloads: list[tuple[str, str, int, str]] = []
+        for fname, fsize in prof["files"].items():
+            if qwen4_engine.find_profile_file(own_models, mid, fname, library=library) is not None:
+                continue
+            downloads.append((fname, remote_map.get(fname, fname), int(fsize), str(sha_map.get(fname) or "")))
+        total_b = sum(row[2] for row in downloads)
+        done_b = 0
+        for fname, remote_path, fsize, expected_sha in downloads:
+            if cancelled():
+                raise DownloadCancelled("Cancelled")
+            dest = dest_dir / fname
+            if dest.is_file() and dest.stat().st_size == fsize:
                 done_b += fsize
+                continue
+            url = f"https://huggingface.co/{prof['repo']}/resolve/{prof['rev']}/{remote_path}?download=true"
+            log(f"Downloading {fname} ({fsize / 1e9:.2f} GB) from {prof['repo']}")
+            base = done_b
+            try:
+                download_file_resumable(
+                    url, dest,
+                    expected_bytes=fsize,
+                    expected_sha256=expected_sha or None,
+                    progress=log,
+                    on_bytes=lambda d, _t, b=base, fn=fname: emit("model", b + d, total_b, fn),
+                    cancel_event=cancel_event,
+                    label=fname,
+                )
+            except TargetExists:
+                if not (dest.is_file() and dest.stat().st_size == fsize):
+                    raise
+            done_b += fsize
     elif engine == "q27":
         wp = q27_engine.WEIGHT_PROFILES[mid]
         if q27_engine.find_checkpoint_dir(own_models, wp["dir"]) is None:

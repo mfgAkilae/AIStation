@@ -4,7 +4,7 @@
 
 One unified desktop app and CLI for **Qwen4 35B A3B**, **Qwen3.8 27B**, **Gemma 4**, **Inkling 2 Mini**, and arbitrary **Local GGUFs** across **Basalt**, **Strata** (AMD HIP / NVIDIA CUDA), **q27**, and **llama.cpp** (CUDA / Vulkan / ROCm) — **no Docker, no WSL, no ROCm toolkit, no Python install, and no admin rights required**.
 
-**[Download AI Station v1.1.1](https://github.com/mfgAkilae/AIStation/releases/latest)** — per-user Windows installer (`.exe`) and Linux x86_64 `.AppImage` with verified SHA-256 1-click self-updates.
+**[Download AI Station v1.1.2](https://github.com/mfgAkilae/AIStation/releases/latest)** — per-user Windows installer (`.exe`) and Linux x86_64 `.AppImage` with verified SHA-256 1-click self-updates.
 
 ---
 
@@ -12,7 +12,7 @@ One unified desktop app and CLI for **Qwen4 35B A3B**, **Qwen3.8 27B**, **Gemma 
 
 | Feature | What you get |
 | :--- | :--- |
-| **51 Curated Models + Any Local GGUF** | Switch between **Qwen4 35B A3B** (1M context on Blackwell Basalt or cross-vendor AMD HIP / CUDA Strata), **Qwen3.8 27B** (500+ tok/s), **Gemma 4** (31B / 26B-A4B / 12B / E4B + Artemis v1.2, Sprinkle Vanilla, Heretic), and **Inkling 2 Mini** (Standard, Cybersecurity, Unbound v3.1). Drop in any local `.gguf`: a built-in pure-Python GGUF v3 header parser computes exact VRAM/KV budgets and auto-pairs compatible MTP/DFlash drafters and vision `mmproj` projectors ([MODELS.md](MODELS.md)). |
+| **53 Curated Models + Any Local GGUF** | Switch between **Qwen4 35B A3B** (1M context on Blackwell Basalt, cross-vendor AMD HIP / CUDA Strata with Q8_0 PLE, or **ISTA GSQ-RCO 3.25-bit/2.75-bit** on `llama.cpp b13083` CUDA/Vulkan), **Qwen3.8 27B** (500+ tok/s), **Gemma 4** (31B / 26B-A4B / 12B / E4B + Artemis v1.2, Sprinkle Vanilla, Heretic), and **Inkling 2 Mini** (Standard, Cybersecurity, Unbound v3.1). Drop in any local `.gguf`: a built-in pure-Python GGUF v3 header parser computes exact VRAM/KV budgets and auto-pairs compatible MTP/DFlash drafters and vision `mmproj` projectors ([MODELS.md](MODELS.md)). |
 | **Hardware Auto-Tuning (`Balanced` / `Max Context` / `Max Speed`)** | Inspects your GPU(s) (NVIDIA CUDA & Blackwell `sm_120`, AMD HIP/RDNA2–4, Intel/AMD Vulkan), live free VRAM & desktop VRAM load, Host RAM, and CPU threads to auto-select the ideal model and 1-click tune context (256K–1M), KV cache, desktop VRAM reserve, slots, PLE table, and multi-GPU split for your exact PC. |
 | **Pre-Launch VRAM Planner & Engine Safeguards** | Computes exact weights + KV cache fit before loading, with a live start-plan preview inside Settings. Automatically applies battle-tested engine rules: **Basalt** auto INT8 batched KV for multi-slot (up to **283 tok/s** across 4 concurrent slots on RTX 5090) and NVFP4 solo, **Gemma 4** auto-KV that never picks FP8 (preserving full MTP acceptance), **Inkling** FP16 draft-KV pinning, and WDDM VRAM protection against shared-memory spill. |
 | **Deep Live Telemetry Dashboard** | Live decode/prefill/KV time-series charts (`5m` / `15m` / `30m`), 6 primary KPIs (Decode speed, TTFT & Prefill, Prefix Cache Hits, Speculative Decode, KV Cache Pool, Session Volume), multi-series GPU & host telemetry (Util, Power, Temp/Fan, Clocks, PCIe I/O, VRAM breakdown, Host RAM & CPU), active slot residency, engine internals, per-position draft acceptance bars, 12-cell session analytics, and a 12-column recent-requests table. |
@@ -29,7 +29,7 @@ One unified desktop app and CLI for **Qwen4 35B A3B**, **Qwen3.8 27B**, **Gemma 
 
 | Family | Curated Models | Engine(s) | Highlights |
 | :--- | :---: | :--- | :--- |
-| **Qwen4 35B A3B** | 8 | Basalt 0.6.2 (`station3`) / **Strata 0.2.29** (AMD HIP & CUDA) / llama.cpp `b12977` | Native **1M context**, Blackwell NVFP4 + cross-vendor AMD Radeon (RX 6000/7000/9000, Strix Halo) & non-Blackwell CUDA via Strata Compact/Balanced/Ultra, built-in MTP drafting, optional Looped-Qwen4 |
+| **Qwen4 35B A3B** | 10 | Basalt 0.6.2 / **Strata 0.2.29** (AMD HIP & CUDA) / llama.cpp `b13083` (CUDA/Vulkan) & `b12977` | Native **1M context**, Blackwell NVFP4, AMD Radeon HIP Strata (auto Q8_0 PLE), **ISTA GSQ-RCO `IQ3_XXS` (14 GB GPU, near-BF16)** & `IQ2_S` (11.9 GB GPU) with Dec 7 MTP |
 | **Qwen3.8 27B** | 6 | `q27` 0.8.1 (native Blackwell) | **500+ tok/s** decode, DSpine Block 16 / DFlash2, 262K NVFP4 KV in 100% VRAM, 0-VRAM host-streamed vision, up to 8 slots, Cyber & Uncensored variants |
 | **Gemma 4** | 16 | llama.cpp `b12910` (CUDA / Vulkan / ROCm) | 31B, 26B-A4B MoE, 12B & E4B — Official, Google QAT, **Artemis v1.2**, **Sprinkle Vanilla**, **Heretic**, MTP drafters, 2026-07-09 canonical tool fix, optional 2nd-GPU split |
 | **Inkling 2 Mini** | 21 | llama.cpp `b12910` (CUDA / Vulkan / ROCm) | 26.4B Looped MoE up to **1M context**, stacked `ngram-mod` + DFlash2 / DSpark, Standard, Cybersecurity & **Unbound v3.1** (Prime anti-overthink) |
@@ -44,26 +44,26 @@ See [MODELS.md](MODELS.md) for the complete catalog across all families.
 | Detected Machine Hardware | Automatic Ideal Default | Best Alternative Picks |
 | :--- | :--- | :--- |
 | **32 GB Blackwell** (RTX 5090, RAM >= 32 GiB) | **`qwen4-basalt`** — Qwen4 35B A3B Basalt NVFP4 (1M ctx, 4 slots, auto RAM/SSD + optional Looped-Qwen4) | `qwen38-gittensor` (500+ tok/s), `gemma4-31b-q4xl-32g` / `artemis-v1.2-q5ks-32g`, `nvfp4-dflash2-32g` |
-| **32 GB Blackwell** (RTX 5090, RAM < 32 GiB) | **`qwen38-gittensor`** — Qwen3.8 27B q27 NVFP4 + DSpine (500+ tok/s, 262K, 100% VRAM) | `gemma4-31b-q4xl-32g`, `nvfp4-dflash2-32g`, `qwen4-basalt` (SSD mode) |
-| **32 GB Non-Blackwell** (RTX 6000 Ada, R9700, etc.) | **`gemma4-31b-q4xl-32g`** — Gemma 4 31B UD-Q4_K_XL + MTP Q8 (256K) | `q4xl-dflash2-32g`, `qwen4-q4` (NVIDIA), `qwen4-strata-ultra` (AMD) |
-| **24 GB GPU** (RTX 4090 / 3090 / RX 7900 XTX) | **`gemma4-26b-a4b-q4xl-24g`** — Gemma 4 26B-A4B MoE UD-Q4_K_XL + MTP Q8 (256K F16 KV) | `iq4xs-dflash2-24g`, `qwen4-strata-balanced` (AMD & CUDA), `qwen4-q4` (NVIDIA) |
-| **16 GB GPU** (RX 6800 XT / RTX 4080 / 5080) | **`iq3-dflash2`** — Inkling 2 Mini UD-IQ3_XXS + DFlash2 Q4 (64K) | `qwen4-strata-compact` (AMD HIP / CUDA + MTP), `gemma4-12b-q8-16g`, `gemma4-26b-a4b-iq3-16g` |
-| **12 GB GPU** (RTX 3080 Ti / RTX 4070 / RX 6700 XT) | **`gemma4-12b-q4xl-12g`** — Gemma 4 12B UD-Q4_K_XL + MTP Q8 (128K F16 KV) | `qwen4-strata-compact` (hybrid), `q2xl-dflash2-12g`, `gemma4-e4b-q8-12g` |
-| **8–10 GB GPU** | **`gemma4-e4b-q8-12g`** — Gemma 4 E4B Q8_0 + MTP Q8 (131K, ~4.8 GiB VRAM) | Local GGUFs |
+| **32 GB Blackwell** (RTX 5090, RAM < 32 GiB) | **`qwen38-gittensor`** — Qwen3.8 27B q27 NVFP4 + DSpine (500+ tok/s, 262K, 100% VRAM) | `qwen4-ista-iq3xxs` (100% VRAM 1M Qwen4), `gemma4-31b-q4xl-32g`, `nvfp4-dflash2-32g`, `qwen4-basalt` (SSD mode) |
+| **32 GB Non-Blackwell** (RTX 6000 Ada, R9700, etc.) | **`gemma4-31b-q4xl-32g`** — Gemma 4 31B UD-Q4_K_XL + MTP Q8 (256K) | `q4xl-dflash2-32g`, `qwen4-q4` (NVIDIA), `qwen4-strata-ultra` (AMD), `qwen4-ista-iq3xxs` (100% VRAM 1M) |
+| **24 GB GPU** (RTX 4090 / 3090 / RX 7900 XTX) | **`gemma4-26b-a4b-q4xl-24g`** — Gemma 4 26B-A4B MoE UD-Q4_K_XL + MTP Q8 (256K F16 KV) | `iq4xs-dflash2-24g`, `qwen4-strata-balanced` (AMD & CUDA), `qwen4-ista-iq3xxs`, `qwen4-q4` (NVIDIA) |
+| **16 GB GPU** (RX 6800 XT / RTX 4080 / 5070 Ti / 5080) | **`iq3-dflash2`** — Inkling 2 Mini UD-IQ3_XXS + DFlash2 Q4 (64K) | `qwen4-strata-compact` (AMD HIP + Q8_0 PLE), `qwen4-ista-iq3xxs` (14 GB GPU, CUDA/Vulkan), `gemma4-12b-q8-16g` |
+| **12 GB GPU** (RTX 3080 Ti / RTX 4070 / RX 6700 XT) | **`gemma4-12b-q4xl-12g`** — Gemma 4 12B UD-Q4_K_XL + MTP Q8 (128K F16 KV) | `qwen4-ista-iq3xxs` / `qwen4-ista-iq2s`, `qwen4-strata-compact`, `q2xl-dflash2-12g` |
+| **8–10 GB GPU** | **`gemma4-e4b-q8-12g`** — Gemma 4 E4B Q8_0 + MTP Q8 (131K, ~4.8 GiB VRAM) | `qwen4-ista-iq2s` (256K via dynamic CPU MoE), Local GGUFs |
 
 ---
 
 ## Install on Windows
 
-Download **`AI-Station-Setup-1.1.1.exe`** (plus its `.sha256` checksum) from the [latest GitHub Release](https://github.com/mfgAkilae/AIStation/releases/latest) and run it. No Python install or admin rights required — the Inno Setup installer installs cleanly into `%LOCALAPPDATA%\Programs\AI Station` with Start Menu and Desktop shortcuts and supports verified 1-click silent self-updates.
+Download **`AI-Station-Setup-1.1.2.exe`** (plus its `.sha256` checksum) from the [latest GitHub Release](https://github.com/mfgAkilae/AIStation/releases/latest) and run it. No Python install or admin rights required — the Inno Setup installer installs cleanly into `%LOCALAPPDATA%\Programs\AI Station` with Start Menu and Desktop shortcuts and supports verified 1-click silent self-updates.
 
 ## Install on Linux
 
-Download **`AI-Station-1.1.1-x86_64.AppImage`** (plus `.sha256`) from the [latest GitHub Release](https://github.com/mfgAkilae/AIStation/releases/latest):
+Download **`AI-Station-1.1.2-x86_64.AppImage`** (plus `.sha256`) from the [latest GitHub Release](https://github.com/mfgAkilae/AIStation/releases/latest):
 
 ```bash
-chmod +x AI-Station-1.1.1-x86_64.AppImage
-./AI-Station-1.1.1-x86_64.AppImage
+chmod +x AI-Station-1.1.2-x86_64.AppImage
+./AI-Station-1.1.2-x86_64.AppImage
 ```
 
 On first run it self-installs into `~/.local/share/ai-station/app` with a `~/.local/bin/ai-station` launcher and desktop menu entry.

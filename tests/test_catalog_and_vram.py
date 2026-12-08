@@ -1,4 +1,4 @@
-"""Tests for the unified 51-model catalog, aliases, and calibrated VRAM planning invariants."""
+"""Tests for the unified 53-model catalog, aliases, and calibrated VRAM planning invariants."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ from ai_station.config import Config
 
 class CatalogAndVramTests(unittest.TestCase):
     def test_catalog_completeness_and_uniqueness(self) -> None:
-        self.assertEqual(len(catalog.MODELS), 51)
+        self.assertEqual(len(catalog.MODELS), 53)
         fams = {m["family"] for m in catalog.MODELS.values()}
         self.assertEqual(fams, {"qwen4", "qwen38", "gemma4", "inkling"})
         for mid, spec in catalog.MODELS.items():

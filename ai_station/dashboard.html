@@ -1189,8 +1189,8 @@
                     <select id="s_strata_kv"><option value="auto">Auto (INT8 → K8V4 → Q4_0 as needed)</option><option value="int8">INT8 (Balanced quality &amp; VRAM)</option><option value="k8v4">K8V4 (Saves ~23% KV VRAM)</option><option value="q4_0">Q4_0 (Min VRAM · max GPU experts)</option><option value="fp16">FP16 (Exact · high VRAM)</option><option value="fp8">FP8 (CUDA only)</option></select>
                   </div>
                   <div class="field">
-                    <label for="s_strata_ple">Strata PLE Table (Host RAM)</label>
-                    <select id="s_strata_ple"><option value="auto">Auto (reuse on disk / pick from RAM)</option><option value="q4">Q4 (11.5 GB · 24–32 GB RAM)</option><option value="q8">Q8_0 (21.8 GB · >= 48 GB RAM)</option></select>
+                    <label for="s_strata_ple">Strata PLE Table (0 GiB VRAM · SSD mmap)</label>
+                    <select id="s_strata_ple"><option value="auto">Auto (reuse on disk / Q8_0 on >= 28 GB RAM)</option><option value="q8">Q8_0 (21.8 GB · recommended, ~6% less drift)</option><option value="q4">Q4 (11.5 GB · tight RAM/disk)</option></select>
                   </div>
                   <div class="field">
                     <label for="s_strata_loop">Strata Looped-Qwen4 Depth</label>
