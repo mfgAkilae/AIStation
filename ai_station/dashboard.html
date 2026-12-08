@@ -336,6 +336,75 @@
     .fam-quick-btn .fq-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--dim); }
     .fam-quick-btn.is-ready .fq-dot { background: var(--good); }
 
+    /* Compact 4-Card Qwen4 Default Profiles Strip */
+    .q4-profiles-wrap {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 12px 14px;
+      display: flex; flex-direction: column; gap: 10px;
+    }
+    .q4-profiles-head {
+      display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+    }
+    .q4-profiles-title {
+      display: flex; align-items: center; gap: 8px;
+      font-size: 13px; font-weight: 700; color: var(--text);
+    }
+    .q4-profiles-sub { font-size: 11.5px; color: var(--muted); }
+    .q4-profiles-grid {
+      display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 9px;
+    }
+    @media (max-width: 1080px) { .q4-profiles-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+    @media (max-width: 600px) { .q4-profiles-grid { grid-template-columns: 1fr; } }
+    .q4-prof-card {
+      background: var(--bg2);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px 11px;
+      display: flex; flex-direction: column; gap: 6px;
+      transition: border-color .14s, background .14s;
+      cursor: pointer; min-width: 0;
+    }
+    .q4-prof-card:hover { border-color: var(--border2); background: var(--panel2); }
+    .q4-prof-card.is-rec { border-color: color-mix(in srgb, var(--good) 45%, var(--border)); }
+    .q4-prof-card.is-active {
+      border-color: var(--data);
+      background: color-mix(in srgb, var(--data) 9%, var(--bg2));
+    }
+    .q4-prof-top {
+      display: flex; align-items: center; justify-content: space-between; gap: 6px;
+    }
+    .q4-prof-name {
+      font-size: 13px; font-weight: 700; color: var(--text);
+      display: inline-flex; align-items: center; gap: 6px; min-width: 0;
+    }
+    .q4-prof-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--dim); flex: none; }
+    .q4-prof-card.is-ready .q4-prof-dot { background: var(--good); }
+    .q4-prof-card.is-active .q4-prof-dot { background: var(--data); }
+    .q4-prof-model {
+      font-size: 12px; font-weight: 600; color: var(--text);
+      white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    }
+    .q4-prof-eng { font-weight: 500; color: var(--muted); }
+    .q4-prof-plan {
+      font: 600 11px/1.35 var(--font-mono); color: var(--data);
+      white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    }
+    .q4-prof-desc {
+      font-size: 11.5px; color: var(--muted); line-height: 1.38;
+      display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+      flex: 1;
+    }
+    .q4-prof-foot {
+      display: flex; align-items: center; justify-content: space-between; gap: 6px;
+      margin-top: 2px; padding-top: 6px;
+      border-top: 1px solid color-mix(in srgb, var(--border) 55%, transparent);
+    }
+    .q4-prof-tag { font-size: 10.5px; font-weight: 700; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; }
+    .q4-prof-tag.good { color: var(--good); }
+    .q4-prof-tag.accent { color: var(--data); }
+
     /* Unified Single-Row Toolbar */
     .models-shell {
       background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius);
@@ -798,6 +867,18 @@
         <div class="fam-quick-bar" id="familyStrip"></div>
       </div>
 
+      <!-- Compact 1-Click Qwen4 Default Profiles Strip -->
+      <section class="q4-profiles-wrap hidden" id="qwen4ProfilesPanel" aria-label="Qwen4 Default Profiles">
+        <div class="q4-profiles-head">
+          <div class="q4-profiles-title">
+            <span>Qwen4 Default Profiles</span>
+            <span class="pill accent" style="font-size:10.5px;padding:1px 7px">1-Click Tuned</span>
+          </div>
+          <span class="q4-profiles-sub" id="qwen4ProfilesSub"></span>
+        </div>
+        <div class="q4-profiles-grid" id="qwen4ProfilesGrid"></div>
+      </section>
+
       <!-- Unified Models Browser & Inspector -->
       <div class="models-shell">
         <div class="models-bar">
@@ -805,8 +886,8 @@
             <button class="fam-tab active" data-fam="all">All</button>
             <button class="fam-tab" data-fam="qwen4">Qwen4</button>
             <button class="fam-tab" data-fam="qwen38">Qwen3.8</button>
-            <button class="fam-tab" data-fam="gemma4">Gemma 4</button>
             <button class="fam-tab" data-fam="inkling">Inkling 2</button>
+            <button class="fam-tab" data-fam="gemma4">Gemma 4</button>
             <button class="fam-tab" data-fam="local">Local</button>
           </div>
 
@@ -1525,7 +1606,10 @@
         }
         renderStudio();
         renderFamilyStrip();
-        if (state.data) renderHero(state.data);
+        if (state.data) {
+          renderHero(state.data);
+          renderQwen4Profiles(state.data);
+        }
       } catch (e) {
         console.error(e);
       }
@@ -1570,6 +1654,7 @@
         if (!state.selectedModel) state.selectedModel = d.active_model_id;
         renderTopbar(d);
         renderHero(d);
+        renderQwen4Profiles(d);
         renderSetupBanner(d);
         renderUpdateBanner(d);
         renderTelemetry(d);
@@ -1846,11 +1931,98 @@
       }
     }
 
+    function renderQwen4Profiles(d) {
+      const panel = $("qwen4ProfilesPanel");
+      const grid = $("qwen4ProfilesGrid");
+      if (!panel || !grid) return;
+      const profiles = (d && d.qwen4_profiles) || [];
+      if (!profiles.length) {
+        panel.classList.add("hidden");
+        return;
+      }
+      panel.classList.remove("hidden");
+      const subParts = [];
+      if (d.gpu) subParts.push(`${d.gpu.short_name} (${((d.gpu.mem_free || d.gpu.mem_total || 0) / 1024).toFixed(1)} GiB free)`);
+      if (d.host && d.host.ram_total_gib) subParts.push(`${d.host.ram_total_gib} GiB RAM`);
+      $("qwen4ProfilesSub").textContent = subParts.length ? `Tuned for ${subParts.join(" · ")}` : "Tuned for this PC";
+
+      const srvState = (d.server && d.server.state) || "stopped";
+      grid.innerHTML = profiles.map((p) => {
+        const catItem = state.catalog.find((x) => x.id === p.model_id);
+        const ready = p.ready != null ? p.ready : !!(catItem && catItem.ready);
+        const missingGb = p.missing_gb != null ? p.missing_gb : (catItem ? catItem.missing_gb : 0);
+        const isRunning = p.active && srvState === "running";
+        const badgeCls = p.recommended ? "pill good" : (p.id === "qwen4_deep" ? "pill warn" : "pill accent");
+        let tagHtml = `<span class="q4-prof-tag">${ready ? "On disk" : (missingGb > 0 ? `${missingGb} GB` : "Setup")}</span>`;
+        if (isRunning) tagHtml = `<span class="q4-prof-tag accent">Running</span>`;
+        else if (p.active) tagHtml = `<span class="q4-prof-tag accent">Active</span>`;
+        else if (p.recommended) tagHtml = `<span class="q4-prof-tag good">Default</span>`;
+
+        const btnLabel = isRunning ? "Telemetry" : (ready ? "Load" : (missingGb > 0 ? `Get & Load` : "Apply"));
+        const btnCls = isRunning ? "btn sm good" : (p.recommended || p.active ? "btn sm primary" : "btn sm");
+        const cardCls = `q4-prof-card${p.active ? " is-active" : ""}${p.recommended ? " is-rec" : ""}${ready ? " is-ready" : ""}`;
+        return `<div class="${cardCls}" data-q4-card="${esc(p.id)}" data-q4-mid="${esc(p.model_id)}" title="${esc(p.model_title)} — ${esc(p.detail)}">
+          <div class="q4-prof-top">
+            <span class="q4-prof-name"><span class="q4-prof-dot"></span>${esc(p.name)}</span>
+            <span class="${badgeCls}" style="font-size:10px;padding:1px 6px">${esc(p.badge)}</span>
+          </div>
+          <div class="q4-prof-model">${esc(p.model_short)} <span class="q4-prof-eng">· ${esc(p.engine_short)}</span></div>
+          <div class="q4-prof-plan">${esc(p.summary)}</div>
+          <div class="q4-prof-desc">${esc(p.detail)}</div>
+          <div class="q4-prof-foot">
+            ${tagHtml}
+            <button type="button" class="${btnCls}" data-q4-apply="${esc(p.id)}" ${!p.ok ? "disabled" : ""}>${esc(btnLabel)}</button>
+          </div>
+        </div>`;
+      }).join("");
+
+      grid.querySelectorAll("[data-q4-card]").forEach((cardEl) => {
+        cardEl.onclick = (e) => {
+          if (e.target.closest("[data-q4-apply]")) return;
+          state.selectedModel = cardEl.dataset.q4Mid;
+          renderStudio();
+          renderFamilyStrip();
+        };
+      });
+      grid.querySelectorAll("[data-q4-apply]").forEach((btn) => {
+        btn.onclick = async (e) => {
+          e.stopPropagation();
+          const pid = btn.dataset.q4Apply;
+          const prof = profiles.find((x) => x.id === pid);
+          if (prof && prof.active && srvState === "running") {
+            setView("telemetry");
+            return;
+          }
+          await applyQwen4Preset(pid, btn);
+        };
+      });
+    }
+
+    async function applyQwen4Preset(presetId, btn) {
+      try {
+        if (btn) btn.disabled = true;
+        const res = await api("/api/preset", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ preset: presetId, load: true, auto_download: true }),
+        });
+        if (res && res.model_id) state.selectedModel = res.model_id;
+        toast(res.message || `Applied ${presetId}`, "good");
+        setView("telemetry");
+        pollState();
+        refreshCatalog(true);
+      } catch (err) {
+        toast("Profile apply failed: " + err.message, "bad");
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    }
+
     function renderFamilyStrip() {
       if (!state.data) return;
       const rec = state.data.recommendation || {};
       const picks = rec.family_picks || {};
-      const fams = ["qwen4", "qwen38", "gemma4", "inkling"];
+      const fams = ["qwen4", "qwen38", "inkling", "gemma4"];
       const html = `<span class="fam-quick-lbl">Top picks:</span>` + fams.map((fid) => {
         const fmeta = state.data.families[fid] || { short: fid, engine_label: "" };
         const mid = picks[fid];
@@ -2625,9 +2797,15 @@
 
     $("btnLoadIdeal").onclick = async () => {
       if (!state.data || !state.data.recommendation) return;
-      const mid = state.data.recommendation.model_id;
+      const rec = state.data.recommendation;
+      const mid = rec.model_id;
       if (state.data.active_model_id === mid && state.data.server.state === "running") {
         setView("telemetry");
+        return;
+      }
+      const matchingPreset = (state.data.qwen4_profiles || []).find((p) => p.id === rec.recommended_preset && p.model_id === mid);
+      if (matchingPreset) {
+        await applyQwen4Preset(matchingPreset.id, $("btnLoadIdeal"));
         return;
       }
       try {

@@ -67,11 +67,11 @@ class AppIntegrationTests(unittest.TestCase):
                 self.assertTrue(plan["ok"])
                 self.assertEqual(plan["plan"]["slots"], 2)
 
-                # Switch GPU to RX 6800 XT (16 GB) -> hardware recommendation adapts to Inkling IQ3!
+                # Switch GPU to RX 6800 XT (16 GB) -> hardware recommendation adapts to Qwen4 Strata Compact!
                 _, gpu_raw = _req(f"{base}/api/gpu", {"match": "6800 XT"})
                 gpu_res = json.loads(gpu_raw)
-                self.assertEqual(gpu_res["selection"]["recommended_model"], "iq3-dflash2")
-                self.assertEqual(gpu_res["active_model_id"], "iq3-dflash2")
+                self.assertEqual(gpu_res["selection"]["recommended_model"], "qwen4-strata-compact")
+                self.assertEqual(gpu_res["active_model_id"], "qwen4-strata-compact")
 
                 # Switch model to Gemma 4 12B in mock mode -> starts immediately
                 _, sw_raw = _req(f"{base}/api/switch", {"model": "gemma4-12b-q8-16g"})

@@ -316,3 +316,433 @@ def compute_autotune(
         "plan": plan,
         "summary": vram.describe_plan(plan),
     }
+
+
+QWEN4_DEFAULT_PROFILE_IDS: tuple[str, ...] = (
+    "qwen4_fast",
+    "qwen4_balanced",
+    "qwen4_precision",
+    "qwen4_deep",
+)
+
+
+def _fmt_ctx_short(ctx: int) -> str:
+    if not ctx:
+        return "Auto"
+    if ctx >= 1_000_000:
+        return "1M"
+    return f"{int(round(ctx / 1024))}K"
+
+
+def _profile_engine_short(engine: str, plan: dict) -> str:
+    if engine == "basalt":
+        return "Basalt NVFP4"
+    if engine == "strata":
+        be = str(plan.get("strata_backend") or "hip").upper()
+        var = str(plan.get("strata_variant") or "").upper()
+        return f"Strata {be}" + (f" {var}" if var in ("RDNA2", "RDNA3") else "")
+    if engine == "llama_qwen4":
+        rt = str(plan.get("runtime_backend") or "cuda")
+        return "Vulkan b13083" if rt == "vulkan" else "CUDA b13083"
+    return engine
+
+
+def _profile_plan_line(engine: str, plan: dict) -> str:
+    if not plan.get("ok"):
+        return str(plan.get("error") or "Does not fit")
+    bits = [_fmt_ctx_short(int(plan.get("context") or 0))]
+    kv = str(plan.get("kv_k") or "").upper()
+    if kv:
+        bits.append(kv)
+    if engine == "strata":
+        if plan.get("strata_loop") == "t2":
+            bits.append("Loop T=2")
+        elif plan.get("spec_type") == "mtp":
+            bits.append("MTP")
+        pct = int(plan.get("strata_expert_gpu_pct") or 100)
+        bits.append("100% VRAM" if pct >= 99 else f"{pct}% GPU")
+    elif engine == "basalt":
+        loop_m = str(plan.get("basalt_loop") or "off")
+        if loop_m != "off":
+            bits.append(f"Loop {loop_m.upper()}")
+        elif int(plan.get("slots") or 1) > 1:
+            bits.append(f"{plan['slots']} slots")
+        else:
+            bits.append("Solo Peak")
+    elif engine == "llama_qwen4":
+        if plan.get("spec_type") and plan.get("spec_type") != "none":
+            bits.append("MTP")
+        pct = int(plan.get("gpu_expert_pct") if plan.get("gpu_expert_pct") is not None else 100)
+        bits.append("100% VRAM" if pct >= 99 else f"{pct}% GPU")
+    return " · ".join(bits)
+
+
+def _profile_matches_config(config: Config, active_model_id: str, model_id: str, patch: dict) -> bool:
+    if catalog.resolve_model_id(active_model_id or config.model) != model_id:
+        return False
+    for key in ("autotune_mode", "strata_loop", "basalt_loop"):
+        if key in patch and getattr(config, key, None) != patch[key]:
+            return False
+    if "slots" in patch and model_id == "qwen4-basalt" and config.slots != patch["slots"]:
+        return False
+    return True
+
+
+def build_qwen4_profiles(
+    config: Config,
+    card: dict | None,
+    *,
+    active_model_id: str = "",
+    host: dict | None = None,
+    all_gpus: list[dict] | None = None,
+    catalog_items: list[dict] | None = None,
+    library: LocalLibrary | None = None,
+    plat: str | None = None,
+) -> list[dict]:
+    """Build 4 clear, hardware-adapted 1-click Qwen4 default profiles (Speed, Allrounder, Max Precision, Deep Loop)."""
+    p = plat or ("windows" if os.name == "nt" else "linux")
+    is_win = p == "windows"
+    h = host or {}
+    host_ram_gib = float(h.get("ram_total_gib") or 0.0)
+    avail_ram_gib = float(h.get("ram_avail_gib") or 0.0)
+    mem_total_mib = float(card.get("mem_total") or 0.0) if card else 0.0
+    total_gib = mem_total_mib / 1024.0
+    vendor = str((card or {}).get("vendor") or "").lower()
+    nvidia = vendor == "nvidia" or bool(card and any(t in str(card.get("name") or "").lower() for t in ("nvidia", "geforce", "rtx", "gtx", "quadro")))
+    blackwell = is_blackwell(card)
+    strata_ok = strata_engine.select_engine_package(card, p) is not None
+    rec = hardware.recommend_for_hardware(card, host_ram_gib=host_ram_gib, avail_ram_gib=avail_ram_gib, library=library)
+    rec_preset = str(rec.get("recommended_preset") or "qwen4_balanced")
+    rows = all_gpus or ([card] if card else [])
+    sec = hardware.second_card(rows, card)
+    tight_reserve = 512 if is_win else 384
+    ram_ge_48 = host_ram_gib <= 0 or host_ram_gib >= 48.0
+    ram_ge_32 = host_ram_gib <= 0 or host_ram_gib >= 32.0
+
+    # 1. Speed (100% VRAM / peak decode tok/s)
+    if blackwell and total_gib >= 27.5 and ram_ge_32:
+        fast_def = {
+            "id": "qwen4_fast",
+            "name": "Speed",
+            "badge": "Solo Peak",
+            "model_id": "qwen4-basalt",
+            "detail": "Maximum single-stream Blackwell decode (NVFP4 KV, 1 slot, 1M ctx).",
+            "patch": {
+                "autotune_mode": "max_speed",
+                "context_size": 1_048_576,
+                "slots": 1,
+                "main_first": False,
+                "spec_enabled": True,
+                "basalt_kv": "nvfp4",
+                "basalt_loop": "off",
+                "basalt_memory": "auto",
+                "basalt_conversation_cache_gib": -1,
+            },
+        }
+    elif strata_ok and (not nvidia or total_gib >= 11.5):
+        fast_def = {
+            "id": "qwen4_fast",
+            "name": "Speed",
+            "badge": "100% VRAM",
+            "model_id": "qwen4-strata-compact",
+            "detail": "Fastest Qwen4 decode on GPU: native HIP/CUDA + MTP, 0 CPU layers on 16 GB+.",
+            "patch": {
+                "autotune_mode": "max_speed",
+                "backend": "auto",
+                "context_size": 0,
+                "slots": 1,
+                "main_first": False,
+                "vision": False,
+                "spec_enabled": True,
+                "strata_kv": "auto",
+                "strata_ple": "auto",
+                "strata_loop": "off",
+                "strata_vram_reserve_mib": tight_reserve,
+            },
+        }
+    else:
+        fast_def = {
+            "id": "qwen4_fast",
+            "name": "Speed",
+            "badge": "Fastest",
+            "model_id": "qwen4-ista-iq2s",
+            "detail": "Compact 2.75-bit GSQ-RCO + Q8_0 PLE + embedded MTP for highest tok/s.",
+            "patch": {
+                "autotune_mode": "max_speed",
+                "backend": "auto",
+                "context_size": 0,
+                "kv_cache": "auto",
+                "qwen4_profile": "throughput",
+                "slots": 1,
+                "main_first": False,
+                "vision": False,
+                "spec_enabled": True,
+            },
+        }
+
+    # 2. Allrounder (best balance of speed, accuracy & 256K–1M context)
+    if blackwell and total_gib >= 27.5 and ram_ge_32:
+        bal_slots = 4 if ram_ge_48 else 2
+        bal_def = {
+            "id": "qwen4_balanced",
+            "name": "Allrounder",
+            "badge": f"1M · {bal_slots} Slots",
+            "model_id": "qwen4-basalt",
+            "detail": "Best everyday RTX 5090 setup: 1M context, auto batched INT8/NVFP4 KV.",
+            "patch": {
+                "autotune_mode": "balanced",
+                "context_size": 1_048_576,
+                "slots": bal_slots,
+                "main_first": bal_slots > 1,
+                "spec_enabled": True,
+                "basalt_kv": "auto",
+                "basalt_loop": "off",
+                "basalt_memory": "auto",
+                "basalt_conversation_cache_gib": -1,
+            },
+        }
+    elif not nvidia and strata_ok and total_gib >= 22.0 and ram_ge_48:
+        bal_mid = "qwen4-strata-ultra" if total_gib >= 27.5 else "qwen4-strata-balanced"
+        bal_def = {
+            "id": "qwen4_balanced",
+            "name": "Allrounder",
+            "badge": "97.6% Match" if total_gib >= 27.5 else "96.8% Match",
+            "model_id": bal_mid,
+            "detail": "High-accuracy native AMD HIP + MTP without SSD spill on >= 48 GB RAM.",
+            "patch": {
+                "autotune_mode": "balanced",
+                "backend": "auto",
+                "context_size": 0,
+                "slots": 1,
+                "main_first": False,
+                "vision": False,
+                "spec_enabled": True,
+                "strata_kv": "auto",
+                "strata_ple": "auto",
+                "strata_loop": "off",
+                "strata_vram_reserve_mib": -1,
+            },
+        }
+    elif nvidia and total_gib >= 14.5:
+        bal_slots = 4 if total_gib >= 27.5 else (2 if total_gib >= 22.0 else 1)
+        bal_def = {
+            "id": "qwen4_balanced",
+            "name": "Allrounder",
+            "badge": "Fast + Precise",
+            "model_id": "qwen4-ista-iq3xxs",
+            "detail": "GSQ-RCO 3.25-bit (near-BF16) on CUDA 13.5 + Q8_0 PLE + embedded Dec 7 MTP.",
+            "patch": {
+                "autotune_mode": "balanced",
+                "backend": "auto",
+                "context_size": 0,
+                "kv_cache": "auto",
+                "qwen4_profile": "coding-agents" if bal_slots > 1 else "coding",
+                "slots": bal_slots,
+                "main_first": bal_slots > 1,
+                "vision": total_gib >= 22.0,
+                "spec_enabled": True,
+            },
+        }
+    else:
+        # RX 6800 XT (16 GB AMD / 32 GB RAM), 8–12 GB GPUs, Intel Vulkan: ISTA IQ2_S sweet spot
+        bal_def = {
+            "id": "qwen4_balanced",
+            "name": "Allrounder",
+            "badge": "Fast + Precise",
+            "model_id": "qwen4-ista-iq2s",
+            "detail": "GSQ-RCO 2.75-bit + Q8_0 PLE + MTP: much sharper than Compact, ~80–90% on GPU.",
+            "patch": {
+                "autotune_mode": "balanced",
+                "backend": "auto",
+                "context_size": 0,
+                "kv_cache": "auto",
+                "qwen4_profile": "coding",
+                "slots": 1,
+                "main_first": False,
+                "vision": False,
+                "spec_enabled": True,
+            },
+        }
+
+    # 3. Max Precision (highest Qwen4 accuracy cleanly fitting VRAM + RAM)
+    if not nvidia and strata_ok and total_gib >= 27.5 and ram_ge_48:
+        prec_def = {
+            "id": "qwen4_precision",
+            "name": "Max Precision",
+            "badge": "97.6% BF16",
+            "model_id": "qwen4-strata-ultra",
+            "detail": "Highest Strata accuracy (KL 0.013) + Q8_0 PLE on 32 GB AMD HIP.",
+            "patch": {
+                "autotune_mode": "balanced",
+                "backend": "auto",
+                "context_size": 0,
+                "slots": 1,
+                "main_first": False,
+                "vision": False,
+                "spec_enabled": True,
+                "strata_kv": "auto",
+                "strata_ple": "q8",
+                "strata_loop": "off",
+                "strata_vram_reserve_mib": -1,
+            },
+        }
+    else:
+        prec_slots = 4 if total_gib >= 27.5 else (2 if total_gib >= 22.0 else 1)
+        prec_def = {
+            "id": "qwen4_precision",
+            "name": "Max Precision",
+            "badge": "Near-BF16",
+            "model_id": "qwen4-ista-iq3xxs",
+            "detail": "GSQ-RCO 3.25-bit + Q8_0 PLE + MTP: beats standard Q4 quants without SSD spill.",
+            "patch": {
+                "autotune_mode": "balanced",
+                "backend": "auto",
+                "context_size": 0,
+                "kv_cache": "q8_0/q8_0" if total_gib >= 27.5 else "auto",
+                "qwen4_profile": "coding-agents" if prec_slots > 1 else "coding",
+                "slots": prec_slots,
+                "main_first": prec_slots > 1,
+                "vision": total_gib >= 22.0,
+                "spec_enabled": True,
+            },
+        }
+
+    # 4. Deep Reasoning (Looped-Qwen4 T=2 where supported, else Max Context 1M)
+    if blackwell and total_gib >= 27.5 and ram_ge_32:
+        deep_def = {
+            "id": "qwen4_deep",
+            "name": "Deep Loop",
+            "badge": "Loop T=2",
+            "model_id": "qwen4-basalt",
+            "detail": "Looped-Qwen4 T=2 on Basalt NVFP4: 2 recurrent passes for hard coding & math.",
+            "patch": {
+                "autotune_mode": "balanced",
+                "context_size": 1_048_576,
+                "slots": 1,
+                "main_first": False,
+                "spec_enabled": True,
+                "basalt_kv": "nvfp4",
+                "basalt_loop": "t2",
+                "basalt_memory": "auto",
+                "basalt_conversation_cache_gib": -1,
+            },
+        }
+    elif strata_ok:
+        if total_gib >= 27.5 and ram_ge_48:
+            deep_mid = "qwen4-strata-ultra"
+        elif total_gib >= 22.0 and ram_ge_48:
+            deep_mid = "qwen4-strata-balanced"
+        else:
+            deep_mid = "qwen4-strata-compact"
+        tight_gpu = total_gib < 18.0
+        deep_def = {
+            "id": "qwen4_deep",
+            "name": "Deep Loop",
+            "badge": "Loop T=2",
+            "model_id": deep_mid,
+            "detail": "2-pass Looped-Qwen4 (~½ tok/s, MTP off, auto-bypasses when Effort=Off).",
+            "patch": {
+                "autotune_mode": "max_speed" if tight_gpu else "balanced",
+                "backend": "auto",
+                "context_size": 0,
+                "slots": 1,
+                "main_first": False,
+                "vision": False,
+                "spec_enabled": False,
+                "strata_kv": "auto",
+                "strata_ple": "auto",
+                "strata_loop": "t2",
+                "strata_vram_reserve_mib": tight_reserve if tight_gpu else -1,
+            },
+        }
+    else:
+        deep_def = {
+            "id": "qwen4_deep",
+            "name": "Long Context",
+            "badge": "Max Context",
+            "model_id": "qwen4-ista-iq3xxs",
+            "detail": "Stretches GSQ-RCO IQ3_XXS up to 1M context via dynamic CPU MoE.",
+            "patch": {
+                "autotune_mode": "max_context",
+                "backend": "auto",
+                "context_size": 0,
+                "kv_cache": "auto",
+                "qwen4_profile": "coding",
+                "slots": 1,
+                "main_first": False,
+                "vision": False,
+                "spec_enabled": True,
+            },
+        }
+
+    cat_by_id = {item["id"]: item for item in (catalog_items or []) if isinstance(item, dict) and item.get("id")}
+    profiles: list[dict] = []
+    for raw in (fast_def, bal_def, prec_def, deep_def):
+        mid = raw["model_id"]
+        spec = catalog.get_model(mid, library) or {}
+        engine = str(spec.get("engine") or "")
+        cand = copy.deepcopy(config)
+        for k, v in raw["patch"].items():
+            setattr(cand, k, v)
+        cand.model = mid
+        cand.validate()
+        plan_sec = sec if cand.second_gpu else None
+        plan = vram.plan_fit(
+            cand, mid, card,
+            host_ram_gib=host_ram_gib,
+            avail_ram_gib=avail_ram_gib,
+            second_card=plan_sec,
+            library=library,
+        )
+        cat_item = cat_by_id.get(mid)
+        badge = raw["badge"]
+        if raw["id"] == "qwen4_fast" and engine == "strata" and plan.get("ok"):
+            pct = int(plan.get("strata_expert_gpu_pct") or 100)
+            badge = "100% VRAM" if pct >= 99 else f"{pct}% GPU"
+        profiles.append({
+            "id": raw["id"],
+            "name": raw["name"],
+            "badge": badge,
+            "recommended": raw["id"] == rec_preset,
+            "active": _profile_matches_config(config, active_model_id, mid, raw["patch"]),
+            "model_id": mid,
+            "model_short": spec.get("short", mid),
+            "model_title": spec.get("title", mid),
+            "engine": engine,
+            "engine_short": _profile_engine_short(engine, plan),
+            "summary": _profile_plan_line(engine, plan),
+            "detail": raw["detail"],
+            "ok": bool(plan.get("ok")),
+            "ready": bool(cat_item.get("ready")) if cat_item else None,
+            "missing_gb": float(cat_item.get("missing_gb") or 0.0) if cat_item else None,
+            "patch": dict(raw["patch"]),
+            "plan": plan,
+        })
+    return profiles
+
+
+def get_qwen4_profile(
+    preset_id: str,
+    config: Config,
+    card: dict | None,
+    *,
+    active_model_id: str = "",
+    host: dict | None = None,
+    all_gpus: list[dict] | None = None,
+    catalog_items: list[dict] | None = None,
+    library: LocalLibrary | None = None,
+    plat: str | None = None,
+) -> dict | None:
+    key = str(preset_id or "").strip().lower()
+    for prof in build_qwen4_profiles(
+        config, card,
+        active_model_id=active_model_id,
+        host=host,
+        all_gpus=all_gpus,
+        catalog_items=catalog_items,
+        library=library,
+        plat=plat,
+    ):
+        if prof["id"] == key:
+            return prof
+    return None

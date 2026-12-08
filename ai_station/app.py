@@ -57,7 +57,7 @@ LIFECYCLE_PROTOCOL_VERSION = 1
 LOG = logging.getLogger("ai-station")
 
 _PUBLIC_GET_PATHS = frozenset({"/", "/index.html", "/api/ping"})
-_REMOTE_UNAUTH_GET_PATHS = frozenset({"/api/ping", "/api/state", "/api/catalog", "/api/lifecycle/status"})
+_REMOTE_UNAUTH_GET_PATHS = frozenset({"/api/ping", "/api/state", "/api/catalog", "/api/presets", "/api/lifecycle/status"})
 _REMOTE_UNAUTH_POST_PATHS = frozenset({
     "/api/plan",
     "/api/lifecycle/unload",
@@ -220,7 +220,24 @@ class Station:
             else:
                 self.active_model_id = self.recommendation()["model_id"]
         else:
-            self.active_model_id = self.recommendation()["model_id"]
+            rec = self.recommendation()
+            self.active_model_id = rec["model_id"]
+            # On a fresh install (no saved ai-station.json), apply the hardware-ideal Qwen4 default profile
+            # in-memory for fields still at Config defaults (never clobbers explicit CLI flags).
+            preset_id = rec.get("recommended_preset")
+            if preset_id and self.active_model_id.startswith("qwen4-") and not config.save_path().is_file():
+                card, rows = self.planning_cards()
+                prof = autotune_mod.get_qwen4_profile(
+                    preset_id, self.config, card,
+                    active_model_id=self.active_model_id,
+                    host=self.gpu_monitor.host, all_gpus=rows, library=self.library,
+                )
+                if prof and prof.get("ok") and prof["model_id"] == self.active_model_id:
+                    defaults = Config()
+                    for k, v in prof["patch"].items():
+                        if hasattr(self.config, k) and getattr(self.config, k) == getattr(defaults, k):
+                            setattr(self.config, k, v)
+                    self.config.validate()
 
     def get_library(self) -> gguf_meta.LocalLibrary:
         return self.library
@@ -348,6 +365,70 @@ class Station:
             mode=mode,
             library=self.library,
         )
+
+    def qwen4_profiles(self, *, include_catalog: bool = True) -> list[dict]:
+        card, rows = self.planning_cards()
+        cat_items = self.get_catalog(force=False) if include_catalog else None
+        return autotune_mod.build_qwen4_profiles(
+            self.config, card,
+            active_model_id=self.active_model_id,
+            host=self.gpu_monitor.host,
+            all_gpus=rows,
+            catalog_items=cat_items,
+            library=self.library,
+        )
+
+    def apply_preset(
+        self,
+        preset_id: str,
+        *,
+        persist: bool = True,
+        load: bool = True,
+        auto_download: bool = True,
+    ) -> dict:
+        card, rows = self.planning_cards()
+        prof = autotune_mod.get_qwen4_profile(
+            preset_id, self.config, card,
+            active_model_id=self.active_model_id,
+            host=self.gpu_monitor.host,
+            all_gpus=rows,
+            catalog_items=self.get_catalog(force=False),
+            library=self.library,
+        )
+        if prof is None:
+            return {"ok": False, "error": f"Unknown preset: {preset_id}"}
+        if not prof.get("ok"):
+            return {"ok": False, "error": prof.get("summary") or "Preset does not fit this GPU", "profile": prof}
+        patch = {**prof["patch"], "model": prof["model_id"]}
+        res = settings_mod.apply_settings(self.config, patch, persist=persist)
+        self.active_model_id = prof["model_id"]
+        self.config.model = prof["model_id"]
+        self.config.model_explicit = True
+        self.invalidate_catalog()
+        loaded = False
+        msg = f"Applied Qwen4 {prof['name']} profile ({prof['model_short']})"
+        if load:
+            ok, load_msg = self.switch_model(
+                prof["model_id"],
+                auto_download=auto_download,
+                persist=persist,
+                async_start=not self.config.mock,
+            )
+            loaded = ok
+            if load_msg:
+                msg = f"{prof['name']}: {load_msg}"
+        return {
+            "ok": True,
+            "preset": prof["id"],
+            "name": prof["name"],
+            "model_id": prof["model_id"],
+            "model_short": prof["model_short"],
+            "summary": prof["summary"],
+            "changed": res["changed"],
+            "loaded": loaded,
+            "message": msg,
+            "profile": prof,
+        }
 
     def apply_autotune(
         self,
@@ -1040,6 +1121,7 @@ class Station:
                 "alternate_free_gpu": (self.gpu_monitor.selection or {}).get("alternate_free_gpu"),
             },
             "recommendation": rec,
+            "qwen4_profiles": self.qwen4_profiles(include_catalog=True),
             "active_model_id": self.active_model_id,
             "active_model": active_spec,
             "families": catalog.FAMILIES,
@@ -1192,6 +1274,13 @@ def make_http_server(station: Station, on_quit=None) -> ThreadingHTTPServer:
             if path == "/api/autotune":
                 self._send_json(200, station.preview_autotune())
                 return
+            if path == "/api/presets":
+                self._send_json(200, {
+                    "ok": True,
+                    "qwen4_profiles": station.qwen4_profiles(include_catalog=True),
+                    "recommendation": station.recommendation(),
+                })
+                return
             self._send_json(404, {"error": f"Unknown endpoint: {path}"})
 
         def do_POST(self) -> None:
@@ -1274,6 +1363,28 @@ def make_http_server(station: Station, on_quit=None) -> ThreadingHTTPServer:
                     self._send_json(200, station.preview_plan(body))
                 except ValueError as exc:
                     self._send_json(400, {"ok": False, "error": str(exc)})
+                return
+            if path == "/api/preset":
+                preset_id = str(body.get("preset") or "").strip()
+                if not preset_id:
+                    self._send_json(400, {"ok": False, "error": "Missing 'preset'"})
+                    return
+                try:
+                    load_flag = _opt_bool(body, "load", True)
+                    auto_dl = _opt_bool(body, "auto_download", not unauth_remote)
+                except ValueError as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                    return
+                if unauth_remote:
+                    self._send_json(403, {"ok": False, "error": "forbidden", "message": "Applying presets remotely requires an API key"})
+                    return
+                res = station.apply_preset(
+                    preset_id,
+                    persist=True,
+                    load=load_flag,
+                    auto_download=auto_dl,
+                )
+                self._send_json(200 if res.get("ok") else 400, res)
                 return
             if path == "/api/autotune":
                 try:

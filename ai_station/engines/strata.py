@@ -756,7 +756,7 @@ def effective_vram_reserve_mib(
             return 512
         if desktop_used_mib is not None and desktop_used_mib >= 2_500 and free_mib is not None and free_mib >= 13_500:
             return 1024
-        if free_mib is not None and free_mib < 13_500:
+        if free_mib is not None and free_mib < 15_000:
             return 768
         return 1024
     if free_mib is not None and free_mib < 11_000:
@@ -938,7 +938,15 @@ def plan_strata(
         kv_mode = req_kv
     else:
         kv_mode = "q4_0"
-        min_exp_ratio = 0.85 if at_mode == "max_speed" else (0.50 if at_mode == "max_context" else 0.70)
+        if at_mode == "max_speed":
+            min_exp_ratio = 0.90
+        elif at_mode == "max_context":
+            min_exp_ratio = 0.50
+        elif model_id == "qwen4-strata-compact" and 13.0 <= usable_vram_gib < 16.0:
+            # 16 GB cards (e.g. RX 6800 XT, ~14 GiB free): prefer K8V4 at 256K to hold ~85–90% GPU experts
+            min_exp_ratio = 0.80
+        else:
+            min_exp_ratio = 0.70
         max_kv_share = 0.58 if at_mode == "max_context" else 0.28
         # 1) Prefer highest-precision KV that keeps the entire build 100% VRAM resident
         chosen_kv = None

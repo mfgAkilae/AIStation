@@ -217,99 +217,150 @@ def recommend_for_hardware(
         ):
             gemma_32g_pick = "artemis-v1.2-q5ks-32g"
 
+    recommended_preset = "qwen4_balanced"
+
     if mem_total >= 28_000 and blackwell:
         if host_ram_gib <= 0 or host_ram_gib >= 32.0:
             model_id = "qwen4-basalt"
+            recommended_preset = "qwen4_balanced"
             placement = "RAM-cached" if (host_ram_gib <= 0 or host_ram_gib >= 48.0) else "SSD-streamed"
             headline = f"Ideal for {gpu_name} ({vram_text}, {ram_text})"
             reason = (
                 f"32 GB Blackwell GPU + {ram_text}: Qwen4 35B A3B on native Basalt NVFP4 ({placement}) "
                 "delivers full 1M context, 4 slots, and optional Looped-Qwen4 depth. "
-                "Qwen3.8 27B (500+ tok/s), Gemma 4 31B, and Inkling 2 Mini NVFP4 are also 1 click away."
+                "Qwen3.8 27B (500+ tok/s) and Inkling 2 Mini NVFP4 are 1 click away; Gemma 4 31B is available for chat & prose."
             )
         else:
             model_id = "qwen38-gittensor"
+            recommended_preset = "qwen4_precision"
             headline = f"Ideal for {gpu_name} ({vram_text}, {ram_text})"
             reason = (
                 f"32 GB Blackwell GPU with {ram_text} (< 32 GiB): Qwen3.8 27B on native q27 NVFP4 + DSpine "
-                "fits 100% in VRAM at 500+ tok/s with full 262K context and minimal host RAM usage."
+                "fits 100% in VRAM at 500+ tok/s with full 262K context, alongside Qwen4 ISTA IQ3_XXS (100% VRAM 1M)."
             )
         family_picks = {
             "qwen4": "qwen4-basalt" if (host_ram_gib <= 0 or host_ram_gib >= 32.0) else "qwen4-ista-iq3xxs",
             "qwen38": "qwen38-gittensor",
-            "gemma4": gemma_32g_pick,
             "inkling": "nvfp4-dflash2-32g",
+            "gemma4": gemma_32g_pick,
         }
     elif mem_total >= 28_000:
-        model_id = "gemma4-31b-q4xl-32g"
+        if not nvidia and strata_ok and (host_ram_gib <= 0 or host_ram_gib >= 48.0):
+            model_id = "qwen4-strata-ultra"
+            recommended_preset = "qwen4_precision"
+            reason = (
+                f"32 GB AMD GPU ({ram_text}): Qwen4 35B A3B Strata Ultra (97.6% BF16 match) runs via native AMD HIP "
+                "with MTP drafting and optional Loop T=2. Qwen4 ISTA IQ3_XXS (100% VRAM 1M) and Inkling 2 Mini are also 1 click away."
+            )
+        else:
+            model_id = "qwen4-ista-iq3xxs"
+            recommended_preset = "qwen4_precision"
+            reason = (
+                f"32 GB GPU: Qwen4 35B A3B ISTA GSQ-RCO IQ3_XXS fits 40/40 layers 100% in VRAM with near-BF16 accuracy, "
+                "1M context, Q8_0 KV, and embedded MTP. Inkling 2 Mini Q4_K_XL is 1 click away; Gemma 4 31B for chat & prose."
+            )
         headline = f"Ideal for {gpu_name} ({vram_text}, {ram_text})"
-        reason = (
-            f"32 GB GPU: Gemma 4 31B UD-Q4_K_XL + MTP Q8 runs completely in VRAM with up to 256K context "
-            "and high speculative decode speed. Inkling 2 Mini Q4_K_XL and Qwen4 llama.cpp / Strata are also available."
-        )
         family_picks = {
-            "qwen4": "qwen4-q4" if nvidia else ("qwen4-strata-ultra" if strata_ok else "qwen4-ista-iq3xxs"),
+            "qwen4": model_id,
             "qwen38": None,
-            "gemma4": gemma_32g_pick,
             "inkling": "q4xl-dflash2-32g",
+            "gemma4": gemma_32g_pick,
         }
     elif mem_total >= 22_000:
-        model_id = "gemma4-26b-a4b-q4xl-24g"
+        if not nvidia and strata_ok and (host_ram_gib <= 0 or host_ram_gib >= 48.0):
+            model_id = "qwen4-strata-balanced"
+            recommended_preset = "qwen4_balanced"
+            reason = (
+                f"24 GB AMD GPU ({ram_text}): Qwen4 35B A3B Strata Balanced (96.8% BF16 match) via native AMD HIP + MTP "
+                "and optional Loop T=2. Qwen4 ISTA IQ3_XXS (near-BF16) and Inkling 2 Mini IQ4_XS are also 1 click away."
+            )
+        else:
+            model_id = "qwen4-ista-iq3xxs"
+            recommended_preset = "qwen4_balanced"
+            reason = (
+                f"24 GB GPU: Qwen4 35B A3B ISTA GSQ-RCO IQ3_XXS (14.0 GB GPU, near-BF16) fits ~95–100% in VRAM with "
+                "Q8_0 PLE (0 GiB VRAM) and embedded MTP. Inkling 2 Mini IQ4_XS (262K) is 1 click away; Gemma 4 26B for chat & prose."
+            )
         headline = f"Ideal for {gpu_name} ({vram_text}, {ram_text})"
-        reason = (
-            f"24 GB GPU: Gemma 4 26B-A4B MoE (4B active) UD-Q4_K_XL + MTP Q8 fits comfortably with exact F16 KV "
-            "and full 256K context. Inkling 2 Mini IQ4_XS (262K), Qwen4 Strata Balanced, and ISTA GSQ-RCO IQ3_XXS are also 1 click away."
-        )
         family_picks = {
-            "qwen4": (
-                "qwen4-q4"
-                if (nvidia and (host_ram_gib <= 0 or host_ram_gib >= 48.0))
-                else ("qwen4-strata-balanced" if strata_ok else "qwen4-ista-iq3xxs")
-            ),
+            "qwen4": model_id,
             "qwen38": None,
-            "gemma4": "gemma4-26b-a4b-q4xl-24g",
             "inkling": "iq4xs-dflash2-24g",
+            "gemma4": "gemma4-26b-a4b-q4xl-24g",
         }
     elif mem_total >= 14_500:
-        model_id = "iq3-dflash2"
         headline = f"Ideal for {gpu_name} ({vram_text}, {ram_text})"
-        reason = (
-            f"16 GB GPU: Inkling 2 Mini UD-IQ3_XXS + DFlash2 Q4 keeps 26.4B Looped MoE coding + 64K context "
-            "100% on-GPU without paging. Qwen4 35B A3B via "
-            + ("ISTA GSQ-RCO IQ3_XXS (14 GB GPU, near-BF16 accuracy)" if nvidia else "Strata Compact (native AMD HIP + Q8_0 PLE) or ISTA GSQ-RCO Vulkan")
-            + " and Gemma 4 12B Q8_0 (128K) are also 1 click away."
-        )
+        if not nvidia and strata_ok:
+            model_id = "qwen4-strata-compact"
+            recommended_preset = "qwen4_fast"
+            reason = (
+                f"16 GB AMD GPU ({gpu_name}): Qwen4 35B A3B via native AMD HIP Strata Compact fits 100% in VRAM "
+                "(128K Speed / 256K Balanced + MTP + optional Loop T=2). Switch to ISTA GSQ-RCO IQ2_S/IQ3_XXS for peak Qwen4 accuracy "
+                "or Inkling 2 Mini UD-IQ3_XXS (100% VRAM coding); Gemma 4 12B Q8_0 for chat & prose."
+            )
+        elif nvidia:
+            model_id = "qwen4-ista-iq3xxs"
+            recommended_preset = "qwen4_balanced"
+            reason = (
+                f"16 GB NVIDIA GPU: Qwen4 35B A3B ISTA GSQ-RCO IQ3_XXS (14.0 GB GPU, near-BF16) on CUDA 13.5 + Dec 7 MTP "
+                "and Q8_0 PLE (0 GiB VRAM). Qwen4 Strata Compact (100% VRAM + Loop) and Inkling 2 Mini UD-IQ3_XXS are 1 click away."
+            )
+        else:
+            model_id = "qwen4-ista-iq2s"
+            recommended_preset = "qwen4_balanced"
+            reason = (
+                f"16 GB GPU: Qwen4 35B A3B ISTA GSQ-RCO IQ2_S (11.9 GB GPU) via Vulkan + Q8_0 PLE and embedded MTP. "
+                "Inkling 2 Mini UD-IQ3_XXS (100% VRAM coding) is also 1 click away."
+            )
         family_picks = {
-            "qwen4": "qwen4-ista-iq3xxs" if nvidia else ("qwen4-strata-compact" if strata_ok else "qwen4-ista-iq3xxs"),
+            "qwen4": model_id,
             "qwen38": None,
-            "gemma4": "gemma4-12b-q8-16g",
             "inkling": "iq3-dflash2",
+            "gemma4": "gemma4-12b-q8-16g",
         }
     elif mem_total >= 10_500:
-        model_id = "gemma4-12b-q4xl-12g"
         headline = f"Ideal for {gpu_name} ({vram_text}, {ram_text})"
-        reason = (
-            f"12 GB GPU: Gemma 4 12B UD-Q4_K_XL + MTP Q8 uses ~7.8 GiB weights + drafter, leaving generous headroom "
-            "for 128K F16 context without spilling to system RAM. Qwen4 ISTA GSQ-RCO IQ3_XXS is also 1 click away."
-        )
+        if not nvidia and strata_ok and (host_ram_gib <= 0 or host_ram_gib >= 24.0):
+            model_id = "qwen4-strata-compact"
+            recommended_preset = "qwen4_fast"
+            reason = (
+                f"12 GB AMD GPU: Qwen4 35B A3B Strata Compact via native AMD HIP + dynamic GPU expert cache + MTP. "
+                "Qwen4 ISTA IQ2_S (Vulkan) and Inkling 2 Mini UD-Q2_K_XL are 1 click away; Gemma 4 12B for chat & prose."
+            )
+        else:
+            model_id = "qwen4-ista-iq2s"
+            recommended_preset = "qwen4_balanced"
+            reason = (
+                f"12 GB GPU: Qwen4 35B A3B ISTA GSQ-RCO IQ2_S (11.9 GB GPU) keeps ~80% of experts on-GPU with dynamic CPU MoE, "
+                "Q8_0 PLE (0 GiB VRAM), and embedded MTP. Inkling 2 Mini UD-Q2_K_XL is 1 click away; Gemma 4 12B for chat & prose."
+            )
         family_picks = {
-            "qwen4": "qwen4-ista-iq3xxs" if nvidia else ("qwen4-strata-compact" if strata_ok else "qwen4-ista-iq3xxs"),
+            "qwen4": model_id,
             "qwen38": None,
-            "gemma4": "gemma4-12b-q4xl-12g",
             "inkling": "q2xl-dflash2-12g",
+            "gemma4": "gemma4-12b-q4xl-12g",
         }
     else:
-        model_id = "gemma4-e4b-q8-12g"
         headline = f"Ideal for {gpu_name} ({vram_text}, {ram_text})"
-        reason = (
-            "8–10 GB GPU: Gemma 4 E4B Q8_0 + MTP Q8 keeps per-layer embeddings in host RAM so only ~4.8 GiB VRAM "
-            "is needed for weights, leaving room for 131K context. Qwen4 ISTA GSQ-RCO IQ2_S also fits at 256K via dynamic CPU MoE."
-        )
+        if host_ram_gib <= 0 or host_ram_gib >= 24.0:
+            model_id = "qwen4-ista-iq2s"
+            recommended_preset = "qwen4_balanced"
+            reason = (
+                "8–10 GB GPU: Qwen4 35B A3B ISTA GSQ-RCO IQ2_S runs 256K context via dynamic --n-cpu-moe with "
+                "0-VRAM Q8_0 PLE and embedded MTP. Gemma 4 E4B Q8_0 (~4.8 GiB VRAM) is available for lightweight chat & prose."
+            )
+        else:
+            model_id = "gemma4-e4b-q8-12g"
+            recommended_preset = "qwen4_balanced"
+            reason = (
+                "8–10 GB GPU (< 24 GiB RAM): Gemma 4 E4B Q8_0 + MTP Q8 uses only ~4.8 GiB VRAM for lightweight chat & prose. "
+                "Qwen4 ISTA GSQ-RCO IQ2_S is also available via dynamic CPU MoE."
+            )
         family_picks = {
-            "qwen4": "qwen4-ista-iq2s" if nvidia else ("qwen4-strata-compact" if (strata_ok and (host_ram_gib <= 0 or host_ram_gib >= 24.0)) else "qwen4-ista-iq2s"),
+            "qwen4": "qwen4-ista-iq2s",
             "qwen38": None,
-            "gemma4": "gemma4-e4b-q8-12g",
             "inkling": None,
+            "gemma4": "gemma4-e4b-q8-12g",
         }
 
     spec = catalog.get_model(model_id, library) or {}
@@ -323,6 +374,7 @@ def recommend_for_hardware(
         "headline": headline,
         "reason": reason,
         "family_picks": family_picks,
+        "recommended_preset": recommended_preset,
         "gpu_summary": f"{gpu_name} · {vram_text}",
         "ram_summary": ram_text,
         "avail_ram_gib": avail_ram_gib,

@@ -4,7 +4,7 @@
 
 One unified desktop app and CLI for **Qwen4 35B A3B**, **Qwen3.8 27B**, **Gemma 4**, **Inkling 2 Mini**, and arbitrary **Local GGUFs** across **Basalt**, **Strata** (AMD HIP / NVIDIA CUDA), **q27**, and **llama.cpp** (CUDA / Vulkan / ROCm) — **no Docker, no WSL, no ROCm toolkit, no Python install, and no admin rights required**.
 
-**[Download AI Station v1.1.3](https://github.com/mfgAkilae/AIStation/releases/latest)** — per-user Windows installer (`.exe`) and Linux x86_64 `.AppImage` with verified SHA-256 1-click self-updates.
+**[Download AI Station v1.1.4](https://github.com/mfgAkilae/AIStation/releases/latest)** — per-user Windows installer (`.exe`) and Linux x86_64 `.AppImage` with verified SHA-256 1-click self-updates.
 
 ---
 
@@ -45,25 +45,25 @@ See [MODELS.md](MODELS.md) for the complete catalog across all families.
 | :--- | :--- | :--- |
 | **32 GB Blackwell** (RTX 5090, RAM >= 32 GiB) | **`qwen4-basalt`** — Qwen4 35B A3B Basalt NVFP4 (1M ctx, 4 slots, auto RAM/SSD + optional Looped-Qwen4) | `qwen38-gittensor` (500+ tok/s), `gemma4-31b-q4xl-32g` / `artemis-v1.2-q5ks-32g`, `nvfp4-dflash2-32g` |
 | **32 GB Blackwell** (RTX 5090, RAM < 32 GiB) | **`qwen38-gittensor`** — Qwen3.8 27B q27 NVFP4 + DSpine (500+ tok/s, 262K, 100% VRAM) | `qwen4-ista-iq3xxs` (100% VRAM 1M Qwen4), `gemma4-31b-q4xl-32g`, `nvfp4-dflash2-32g`, `qwen4-basalt` (SSD mode) |
-| **32 GB Non-Blackwell** (RTX 6000 Ada, R9700, etc.) | **`gemma4-31b-q4xl-32g`** — Gemma 4 31B UD-Q4_K_XL + MTP Q8 (256K) | `q4xl-dflash2-32g`, `qwen4-q4` (NVIDIA), `qwen4-strata-ultra` (AMD), `qwen4-ista-iq3xxs` (100% VRAM 1M) |
-| **24 GB GPU** (RTX 4090 / 3090 / RX 7900 XTX) | **`gemma4-26b-a4b-q4xl-24g`** — Gemma 4 26B-A4B MoE UD-Q4_K_XL + MTP Q8 (256K F16 KV) | `iq4xs-dflash2-24g`, `qwen4-strata-balanced` (AMD & CUDA), `qwen4-ista-iq3xxs`, `qwen4-q4` (NVIDIA) |
-| **16 GB GPU** (RX 6800 XT / RTX 4080 / 5070 Ti / 5080) | **`iq3-dflash2`** — Inkling 2 Mini UD-IQ3_XXS + DFlash2 Q4 (64K) | `qwen4-strata-compact` (AMD HIP + Q8_0 PLE), `qwen4-ista-iq3xxs` (14 GB GPU, CUDA/Vulkan), `gemma4-12b-q8-16g` |
-| **12 GB GPU** (RTX 3080 Ti / RTX 4070 / RX 6700 XT) | **`gemma4-12b-q4xl-12g`** — Gemma 4 12B UD-Q4_K_XL + MTP Q8 (128K F16 KV) | `qwen4-ista-iq3xxs` / `qwen4-ista-iq2s`, `qwen4-strata-compact`, `q2xl-dflash2-12g` |
-| **8–10 GB GPU** | **`gemma4-e4b-q8-12g`** — Gemma 4 E4B Q8_0 + MTP Q8 (131K, ~4.8 GiB VRAM) | `qwen4-ista-iq2s` (256K via dynamic CPU MoE), Local GGUFs |
+| **32 GB Non-Blackwell** (RTX 6000 Ada, R9700, etc.) | **`qwen4-ista-iq3xxs`** (NVIDIA/Vulkan, 100% VRAM 1M) / **`qwen4-strata-ultra`** (AMD HIP, 97.6% match) | `q4xl-dflash2-32g` (Inkling), `gemma4-31b-q4xl-32g` (chat & prose) |
+| **24 GB GPU** (RTX 4090 / 3090 / RX 7900 XTX) | **`qwen4-ista-iq3xxs`** (near-BF16, ~95–100% GPU) / **`qwen4-strata-balanced`** (AMD >= 48 GB RAM) | `iq4xs-dflash2-24g` (Inkling 262K), `gemma4-26b-a4b-q4xl-24g` (chat & prose) |
+| **16 GB GPU** (RX 6800 XT / RTX 4080 / 5070 Ti / 5080) | **`qwen4-strata-compact`** (AMD HIP, 100% VRAM Speed profile) / **`qwen4-ista-iq3xxs`** (NVIDIA CUDA) | `qwen4-ista-iq2s` / `qwen4-ista-iq3xxs`, `iq3-dflash2` (Inkling 100% VRAM), `gemma4-12b-q8-16g` (chat & prose) |
+| **12 GB GPU** (RTX 3080 Ti / RTX 4070 / RX 6700 XT) | **`qwen4-ista-iq2s`** (NVIDIA/Vulkan) / **`qwen4-strata-compact`** (AMD HIP) | `q2xl-dflash2-12g` (Inkling), `gemma4-12b-q4xl-12g` (chat & prose) |
+| **8–10 GB GPU** | **`qwen4-ista-iq2s`** (>= 24 GB RAM, 256K via dynamic CPU MoE) / `gemma4-e4b-q8-12g` (< 24 GB RAM) | Local GGUFs, `gemma4-e4b-q8-12g` (chat & prose) |
 
 ---
 
 ## Install on Windows
 
-Download **`AI-Station-Setup-1.1.3.exe`** (plus its `.sha256` checksum) from the [latest GitHub Release](https://github.com/mfgAkilae/AIStation/releases/latest) and run it. No Python install or admin rights required — the Inno Setup installer installs cleanly into `%LOCALAPPDATA%\Programs\AI Station` with Start Menu and Desktop shortcuts and supports verified 1-click silent self-updates.
+Download **`AI-Station-Setup-1.1.4.exe`** (plus its `.sha256` checksum) from the [latest GitHub Release](https://github.com/mfgAkilae/AIStation/releases/latest) and run it. No Python install or admin rights required — the Inno Setup installer installs cleanly into `%LOCALAPPDATA%\Programs\AI Station` with Start Menu and Desktop shortcuts and supports verified 1-click silent self-updates.
 
 ## Install on Linux
 
-Download **`AI-Station-1.1.3-x86_64.AppImage`** (plus `.sha256`) from the [latest GitHub Release](https://github.com/mfgAkilae/AIStation/releases/latest):
+Download **`AI-Station-1.1.4-x86_64.AppImage`** (plus `.sha256`) from the [latest GitHub Release](https://github.com/mfgAkilae/AIStation/releases/latest):
 
 ```bash
-chmod +x AI-Station-1.1.3-x86_64.AppImage
-./AI-Station-1.1.3-x86_64.AppImage
+chmod +x AI-Station-1.1.4-x86_64.AppImage
+./AI-Station-1.1.4-x86_64.AppImage
 ```
 
 On first run it self-installs into `~/.local/share/ai-station/app` with a `~/.local/bin/ai-station` launcher and desktop menu entry.

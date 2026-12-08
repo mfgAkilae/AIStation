@@ -286,7 +286,7 @@ class StrataEngineTests(unittest.TestCase):
         self.assertTrue(p_1m_q4["ok"])
         self.assertEqual(p_1m_q4["context"], 1_048_576)
 
-        # 14 GiB free (~2 GB desktop taken) at 64K ctx -> auto KV steps int8 -> k8v4 to fit 100% resident in VRAM!
+        # 14 GiB free (~2 GB desktop taken) at 64K ctx -> 768 MiB reserve fits 100% resident in VRAM with full INT8 KV!
         p_compact_2gb_64k = strata_engine.plan_strata(
             Config(model="qwen4-strata-compact", context_size=65_536),
             "qwen4-strata-compact",
@@ -295,11 +295,10 @@ class StrataEngineTests(unittest.TestCase):
             plat="windows",
         )
         self.assertTrue(p_compact_2gb_64k["ok"])
-        self.assertEqual(p_compact_2gb_64k["strata_vram_reserve_mib"], 1024)
+        self.assertEqual(p_compact_2gb_64k["strata_vram_reserve_mib"], 768)
         self.assertEqual(p_compact_2gb_64k["strata_placement"], "resident")
         self.assertEqual(p_compact_2gb_64k["strata_expert_gpu_pct"], 100)
-        self.assertTrue(p_compact_2gb_64k["kv_downgraded"])
-        self.assertEqual(p_compact_2gb_64k["kv_k"], "k8v4")
+        self.assertEqual(p_compact_2gb_64k["kv_k"], "int8")
         self.assertIn("100% VRAM", vram.describe_plan(p_compact_2gb_64k))
 
         # Balanced on RX 6800 XT (13 GiB free) with 48 GiB RAM -> Hybrid GPU + RAM
@@ -643,8 +642,10 @@ strata:last_hit_rate{model_name="qwen4-35b-a3b-compact"} 0.945
     def test_hardware_recommendations_and_mock_http_strata_flow(self) -> None:
         # Hardware family picks for Qwen4 across AMD & NVIDIA tiers
         rec_6800 = hardware.recommend_for_hardware(RX_6800_XT_DESKTOP_3GB, host_ram_gib=32.0)
-        self.assertEqual(rec_6800["model_id"], "iq3-dflash2")
+        self.assertEqual(rec_6800["model_id"], "qwen4-strata-compact")
+        self.assertEqual(rec_6800["recommended_preset"], "qwen4_fast")
         self.assertEqual(rec_6800["family_picks"]["qwen4"], "qwen4-strata-compact")
+        self.assertEqual(rec_6800["family_picks"]["inkling"], "iq3-dflash2")
 
         rx7900 = {"index": 0, "name": "AMD Radeon RX 7900 XTX", "vendor": "amd", "mem_total": 24576.0, "mem_free": 23000.0}
         rec_7900 = hardware.recommend_for_hardware(rx7900, host_ram_gib=64.0)
@@ -995,6 +996,92 @@ strata:last_hit_rate{model_name="qwen4-35b-a3b-compact"} 0.945
             )
             self.assertIn("tokenizer is missing", err)
             self.assertIn("vocab.json", hint)
+
+    def test_qwen4_default_profiles_for_rx6800xt_rtx5090_and_http_preset_api(self) -> None:
+        # 1. RX 6800 XT (14.2 GiB free, 31.9 GiB RAM): all 4 Qwen4 profiles match tuned recommendations
+        rx6800_real = {
+            "index": 0, "name": "AMD Radeon RX 6800 XT", "vendor": "amd",
+            "mem_total": 16384.0, "mem_free": 14541.0, "mem_used": 1843.0,
+        }
+        host_32 = {"ram_total_gib": 31.9, "ram_avail_gib": 20.9, "cpu_cores": 24}
+        profs_6800 = autotune.build_qwen4_profiles(Config(), rx6800_real, host=host_32, plat="windows")
+        by_id = {p["id"]: p for p in profs_6800}
+        self.assertEqual(list(by_id.keys()), list(autotune.QWEN4_DEFAULT_PROFILE_IDS))
+
+        self.assertTrue(by_id["qwen4_fast"]["recommended"])
+        self.assertEqual(by_id["qwen4_fast"]["model_id"], "qwen4-strata-compact")
+        self.assertEqual(by_id["qwen4_fast"]["plan"]["strata_expert_gpu_pct"], 100)
+        self.assertIn("100% VRAM", by_id["qwen4_fast"]["summary"])
+
+        self.assertEqual(by_id["qwen4_balanced"]["model_id"], "qwen4-ista-iq2s")
+        self.assertEqual(by_id["qwen4_balanced"]["plan"]["runtime_backend"], "vulkan")
+        self.assertGreaterEqual(by_id["qwen4_balanced"]["plan"]["gpu_expert_pct"], 80)
+
+        self.assertEqual(by_id["qwen4_precision"]["model_id"], "qwen4-ista-iq3xxs")
+        self.assertEqual(by_id["qwen4_precision"]["plan"]["runtime_backend"], "vulkan")
+        self.assertGreaterEqual(by_id["qwen4_precision"]["plan"]["gpu_expert_pct"], 60)
+
+        self.assertEqual(by_id["qwen4_deep"]["model_id"], "qwen4-strata-compact")
+        self.assertEqual(by_id["qwen4_deep"]["patch"]["strata_loop"], "t2")
+        self.assertEqual(by_id["qwen4_deep"]["plan"]["strata_expert_gpu_pct"], 100)
+        self.assertIn("Loop T=2", by_id["qwen4_deep"]["summary"])
+
+        # 2. RTX 5090 (32 GB Blackwell, 128 GiB RAM): Basalt Allrounder recommended, ISTA 100% VRAM Precision, Basalt Loop T=2
+        rtx5090 = {"index": 0, "name": "NVIDIA GeForce RTX 5090", "vendor": "nvidia", "mem_total": 32607.0, "mem_free": 30200.0}
+        host_128 = {"ram_total_gib": 128.0, "ram_avail_gib": 96.0, "cpu_cores": 24}
+        profs_5090 = {p["id"]: p for p in autotune.build_qwen4_profiles(Config(), rtx5090, host=host_128, plat="windows")}
+        self.assertTrue(profs_5090["qwen4_balanced"]["recommended"])
+        self.assertEqual(profs_5090["qwen4_balanced"]["model_id"], "qwen4-basalt")
+        self.assertEqual(profs_5090["qwen4_balanced"]["patch"]["slots"], 4)
+        self.assertEqual(profs_5090["qwen4_fast"]["patch"]["slots"], 1)
+        self.assertEqual(profs_5090["qwen4_precision"]["model_id"], "qwen4-ista-iq3xxs")
+        self.assertEqual(profs_5090["qwen4_precision"]["plan"]["cpu_layers"], 0)
+        self.assertEqual(profs_5090["qwen4_deep"]["patch"]["basalt_loop"], "t2")
+
+        # 3. Fresh Station on RX 6800 XT defaults to Qwen4 Strata Compact + RX 6800 XT optimized Speed settings,
+        #    and /api/presets + /api/preset switch profiles cleanly in 1 click!
+        with isolated_env():
+            cfg = Config(mock=True, gpu_match="6800 XT", station_port=0, api_port=8003, open_window=False, scan_dirs=[])
+            station = app.Station(cfg)
+            self.assertEqual(station.active_model_id, "qwen4-strata-compact")
+            self.assertEqual(station.config.autotune_mode, "max_speed")
+            self.assertEqual(station.config.slots, 1)
+            self.assertFalse(station.config.vision)
+
+            httpd = app.make_http_server(station)
+            port = httpd.server_address[1]
+            threading.Thread(target=httpd.serve_forever, daemon=True).start()
+            base = f"http://127.0.0.1:{port}"
+            try:
+                code, html = _http_req(f"{base}/")
+                self.assertEqual(code, 200)
+                self.assertIn("qwen4ProfilesPanel", html)
+                self.assertIn("qwen4ProfilesGrid", html)
+
+                code, pres_raw = _http_req(f"{base}/api/presets")
+                self.assertEqual(code, 200)
+                pres = json.loads(pres_raw)
+                self.assertEqual(len(pres["qwen4_profiles"]), 4)
+
+                code, ap_raw = _http_req(f"{base}/api/preset", {"preset": "qwen4_deep", "load": True})
+                self.assertEqual(code, 200)
+                ap = json.loads(ap_raw)
+                self.assertTrue(ap["ok"])
+                self.assertEqual(ap["model_id"], "qwen4-strata-compact")
+                self.assertEqual(station.config.strata_loop, "t2")
+                self.assertFalse(station.config.spec_enabled)
+
+                code, ap2_raw = _http_req(f"{base}/api/preset", {"preset": "qwen4_precision", "load": False})
+                self.assertEqual(code, 200)
+                self.assertEqual(json.loads(ap2_raw)["model_id"], "qwen4-ista-iq3xxs")
+                self.assertEqual(station.active_model_id, "qwen4-ista-iq3xxs")
+
+                code_bad, _ = _http_req(f"{base}/api/preset", {"preset": "nonexistent"})
+                self.assertEqual(code_bad, 400)
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+                station.shutdown()
 
 
 if __name__ == "__main__":

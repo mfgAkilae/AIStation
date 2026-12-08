@@ -33,7 +33,7 @@ FAMILIES: dict[str, dict] = {
         "label": "Gemma 4",
         "short": "Gemma 4",
         "engine_label": "llama.cpp b12910 (CUDA / Vulkan / ROCm)",
-        "tagline": "31B dense, 26B-A4B MoE, 12B & E4B — official, Artemis v1.2, Sprinkle Vanilla & Heretic + MTP.",
+        "tagline": "Chat & prose specialist (31B, 26B-A4B, 12B, E4B — official, Artemis v1.2, Sprinkle Vanilla & Heretic + MTP).",
         "tone": "sub",
     },
     "inkling": {
@@ -53,7 +53,7 @@ FAMILIES: dict[str, dict] = {
         "tone": "accent",
     },
 }
-FAMILY_ORDER: tuple[str, ...] = ("qwen4", "qwen38", "gemma4", "inkling", "local")
+FAMILY_ORDER: tuple[str, ...] = ("qwen4", "qwen38", "inkling", "gemma4", "local")
 
 CATEGORY_LABELS: dict[str, str] = {
     "standard": "Standard",
