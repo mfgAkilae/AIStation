@@ -52,11 +52,49 @@ def _http_req(url: str, body: dict | None = None):
             exc.close()
 
 
+class _FakeExactFiles:
+    """Create 1-byte stub files while reporting exact multi-GB st_size via Path.stat (0 disk bloat on NTFS/CI)."""
+
+    def __init__(self) -> None:
+        self._sizes: dict[str, int] = {}
+        self._patcher = None
+
+    def touch(self, path: Path, size: int) -> Path:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"\0")
+        key = os.path.normcase(os.path.realpath(str(path)))
+        self._sizes[key] = int(size)
+        return path
+
+    def __enter__(self) -> "_FakeExactFiles":
+        orig_stat = Path.stat
+        sizes = self._sizes
+
+        def _fake_stat(p: Path, *args, **kwargs):
+            st = orig_stat(p, *args, **kwargs)
+            key = os.path.normcase(os.path.realpath(str(p)))
+            if key in sizes:
+                vals = list(st)
+                vals[6] = sizes[key]  # st_size
+                return os.stat_result(vals)
+            return st
+
+        self._patcher = mock.patch.object(Path, "stat", _fake_stat)
+        self._patcher.start()
+        return self
+
+    def __exit__(self, *args) -> bool:
+        if self._patcher is not None:
+            self._patcher.stop()
+        return False
+
+
 def _create_fake_strata_install(
     work_dir: Path,
     models_dir: Path,
     pkg: dict,
     *,
+    fake_files: _FakeExactFiles,
     build_id: str = "qwen4-strata-compact",
     ple_kind: str = "q4",
     include_mtp: bool = True,
@@ -64,7 +102,7 @@ def _create_fake_strata_install(
     include_vision: bool = False,
     sibling_root: Path | None = None,
 ) -> dict[str, Path]:
-    """Populate minimal fake Strata Control, shape engine, and exact-size sparse model files."""
+    """Populate minimal fake Strata Control, shape engine, and 1-byte exact-size model stubs."""
     if sibling_root is not None:
         ctrl = sibling_root / "terminal" / strata_engine.CONTROL_VERSION
         comp = sibling_root / "components"
@@ -91,25 +129,18 @@ def _create_fake_strata_install(
 
     mdir.mkdir(parents=True, exist_ok=True)
 
-    def _touch_exact(path: Path, size: int) -> None:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with open(path, "wb") as fh:
-            if size > 0:
-                fh.seek(size - 1)
-                fh.write(b"\0")
-
     pack_name = strata_engine.BUILDS[build_id]["file"]
-    _touch_exact(mdir / pack_name, strata_engine.FILES[pack_name][1])
+    fake_files.touch(mdir / pack_name, strata_engine.FILES[pack_name][1])
     ple_name = strata_engine.PLE_FILES[ple_kind]
-    _touch_exact(mdir / ple_name, strata_engine.FILES[ple_name][1])
+    fake_files.touch(mdir / ple_name, strata_engine.FILES[ple_name][1])
     for tname, (_, tsize, _) in strata_engine.TOKENIZER_FILES.items():
-        _touch_exact(mdir / "tokenizer" / tname, tsize)
+        fake_files.touch(mdir / "tokenizer" / tname, tsize)
     if include_mtp:
-        _touch_exact(mdir / strata_engine.MTP_FILE, strata_engine.FILES[strata_engine.MTP_FILE][1])
+        fake_files.touch(mdir / strata_engine.MTP_FILE, strata_engine.FILES[strata_engine.MTP_FILE][1])
     if include_loop:
-        _touch_exact(mdir / strata_engine.LOOP_FILE, strata_engine.FILES[strata_engine.LOOP_FILE][1])
+        fake_files.touch(mdir / strata_engine.LOOP_FILE, strata_engine.FILES[strata_engine.LOOP_FILE][1])
     if include_vision:
-        _touch_exact(mdir / strata_engine.VISION_FILE, strata_engine.FILES[strata_engine.VISION_FILE][1])
+        fake_files.touch(mdir / strata_engine.VISION_FILE, strata_engine.FILES[strata_engine.VISION_FILE][1])
 
     return {"control": ctrl, "engine": eng, "comp": comp, "models": mdir}
 
@@ -305,12 +336,9 @@ class StrataEngineTests(unittest.TestCase):
         self.assertEqual(p_64["strata_ple"], "q8")
 
         # On-disk PLE reuse: if PLE-Q8_0 is already present, auto reuses it even on 32 GiB RAM
-        with isolated_env() as tmp_root:
+        with isolated_env() as tmp_root, _FakeExactFiles() as ff:
             q8_path = tmp_root / "models" / strata_engine.MODEL_DIR / strata_engine.PLE_FILES["q8"]
-            q8_path.parent.mkdir(parents=True, exist_ok=True)
-            with open(q8_path, "wb") as fh:
-                fh.seek(strata_engine.FILES[strata_engine.PLE_FILES["q8"]][1] - 1)
-                fh.write(b"\0")
+            ff.touch(q8_path, strata_engine.FILES[strata_engine.PLE_FILES["q8"]][1])
             p_reuse = strata_engine.plan_strata(
                 Config(model="qwen4-strata-compact"),
                 "qwen4-strata-compact",
@@ -352,13 +380,15 @@ class StrataEngineTests(unittest.TestCase):
         self.assertFalse(p_tiny["ok"])
 
     def test_command_builder_and_launch_spec_for_amd_hip_and_cuda(self) -> None:
-        with isolated_env() as root:
+        with isolated_env() as root, _FakeExactFiles() as ff:
             work = root / "work"
             models = root / "models"
             plat = strata_engine.current_platform()
             hip_pkg = strata_engine.select_engine_package(RX_6800_XT_DESKTOP_3GB, plat)
             assert hip_pkg is not None
-            _create_fake_strata_install(work, models, hip_pkg, include_mtp=True, include_loop=True, include_vision=True)
+            _create_fake_strata_install(
+                work, models, hip_pkg, fake_files=ff, include_mtp=True, include_loop=True, include_vision=True,
+            )
 
             cfg = Config(
                 model="qwen4-strata-compact",
@@ -433,7 +463,7 @@ class StrataEngineTests(unittest.TestCase):
             rtx4090 = {"index": 1, "name": "NVIDIA GeForce RTX 4090", "vendor": "nvidia", "mem_total": 24576.0, "mem_free": 23000.0}
             cuda_pkg = strata_engine.select_engine_package(rtx4090, plat)
             assert cuda_pkg is not None
-            _create_fake_strata_install(work, models, cuda_pkg, build_id="qwen4-strata-balanced", ple_kind="q4")
+            _create_fake_strata_install(work, models, cuda_pkg, fake_files=ff, build_id="qwen4-strata-balanced", ple_kind="q4")
             cfg_nv = Config(model="qwen4-strata-balanced", storage_dir=str(work), models_dir=str(models), strata_kv="fp8")
             launch_nv = sup_mod.build_launch_spec(cfg_nv, "qwen4-strata-balanced", "cuda", rtx4090, host_ram_gib=32.0)
             self.assertTrue(launch_nv["ok"], launch_nv.get("error"))
@@ -442,7 +472,7 @@ class StrataEngineTests(unittest.TestCase):
             self.assertEqual(launch_nv["run_config"]["args"][launch_nv["run_config"]["args"].index("--kv") + 1], "fp8")
 
     def test_provision_zero_copy_sibling_reuse_and_missing_bytes(self) -> None:
-        with isolated_env() as root:
+        with isolated_env() as root, _FakeExactFiles() as ff:
             work = root / "work"
             models = root / "models"
             plat = strata_engine.current_platform()
@@ -459,7 +489,7 @@ class StrataEngineTests(unittest.TestCase):
 
             # Populate sibling Strata installation via STRATA_DATA_DIR -> zero-copy reuse!
             sib = root / "Strata"
-            _create_fake_strata_install(work, models, pkg, sibling_root=sib)
+            _create_fake_strata_install(work, models, pkg, fake_files=ff, sibling_root=sib)
             with mock.patch.dict(os.environ, {"STRATA_DATA_DIR": str(sib)}):
                 st1 = provision.check_installation(
                     cfg, "qwen4-strata-compact", "vulkan", card=RX_6800_XT_DESKTOP_3GB, host_ram_gib=32.0,
