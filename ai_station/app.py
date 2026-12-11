@@ -486,7 +486,10 @@ class Station:
         mid = catalog.resolve_model_id(model_id or self.active_model_id)
         if catalog.get_model(mid, self.library) is None:
             return False, f"Unknown model: {mid}"
+        prev_mid = self.active_model_id
         self.active_model_id = mid
+        if prev_mid and prev_mid != mid:
+            self.vram_guard.clear_event()
         self.config.sync_active_model(mid)
         model_cfg = self.config.for_model(mid)
         card, rows = self.planning_cards()
@@ -610,7 +613,10 @@ class Station:
         mid = catalog.resolve_model_id(model_id)
         if catalog.get_model(mid, self.library) is None:
             return False, f"Unknown model: {model_id}"
+        prev_mid = self.active_model_id
         self.active_model_id = mid
+        if prev_mid and prev_mid != mid:
+            self.vram_guard.clear_event()
         self.config.sync_active_model(mid)
         self.config.model_explicit = True
         if persist:
@@ -713,6 +719,8 @@ class Station:
         )
         if not watched:
             guard.end_run()
+            if snap.get("engine") and snap.get("engine") != "llama_qwen4":
+                guard.event = None
             return
         usage = wddm.process_memory(snap.get("pid"))
         card = gpu if isinstance(gpu, dict) else (getattr(self, "gpu_monitor", None).latest if hasattr(self, "gpu_monitor") else None)
@@ -1222,6 +1230,16 @@ class Station:
         rec = self.recommendation()
         active_spec = catalog.get_model(self.active_model_id, self.library) or {}
         sup = self.supervisor.snapshot()
+        sup_plan = sup.get("plan") if isinstance(sup.get("plan"), dict) else {}
+        guard_applies = (
+            (sup.get("engine") == "llama_qwen4" and sup_plan.get("runtime_backend") == "vulkan")
+            or (not sup.get("engine") and active_spec.get("engine") == "llama_qwen4")
+        )
+        vram_guard_snap = (
+            self.vram_guard.snapshot()
+            if guard_applies
+            else {"tripped": False, "restart_pending": False, "spill_mib": 0, "at": 0.0, "message": ""}
+        )
         return {
             "version": __version__,
             "app_title": APP_TITLE,
@@ -1235,7 +1253,7 @@ class Station:
             "host": self.gpu_monitor.host,
             "gpu": card,
             "all_gpus": self.gpu_monitor.all_gpus,
-            "vram_guard": self.vram_guard.snapshot(),
+            "vram_guard": vram_guard_snap,
             "gpu_selection": {
                 "auto": (self.gpu_monitor.selection or {}).get("auto", True),
                 "backend": self.effective_backend(card),

@@ -2489,9 +2489,10 @@
         const expMain = engInfo.expert_total
           ? `${fmtTok(engInfo.expert_slots || 0)}/${fmtTok(engInfo.expert_total)}`
           : (engInfo.expert_hit_rate_pct != null ? `${engInfo.expert_hit_rate_pct}% hit rate` : (srv.plan && srv.plan.strata_expert_gpu_pct != null ? `~${srv.plan.strata_expert_gpu_pct}% GPU` : "Dynamic"));
+        const strataBe = (srv.plan && srv.plan.strata_backend) ? String(srv.plan.strata_backend).toUpperCase() : "";
         const expSub = engInfo.expert_cache_mib
           ? `${(engInfo.expert_cache_mib / 1024).toFixed(1)} GiB VRAM${engInfo.expert_hit_rate_pct != null ? ` · ${engInfo.expert_hit_rate_pct}% hit` : ""}`
-          : (engInfo.backend ? engInfo.backend.toUpperCase() : "HIP / CUDA");
+          : (strataBe || (engInfo.backend ? engInfo.backend.toUpperCase() : "HIP / CUDA"));
         internals.push(["Expert Cache (GPU)", expMain, expSub]);
         internals.push(["Host / PLE (RAM)", engInfo.ram_experts_mib ? `${(engInfo.ram_experts_mib / 1024).toFixed(1)} GiB experts` : `PLE-${((srv.plan && srv.plan.strata_ple) || "q4").toUpperCase()}`, (srv.plan && srv.plan.strata_placement) ? srv.plan.strata_placement : "host memory"]);
         internals.push(["Speculative / KV", `${engInfo.mtp_max ? "MTP-" + engInfo.mtp_max : "MTP off"} · ${engInfo.kv_dtype || "INT8"}`, `${engInfo.batch_slots || (srv.plan && srv.plan.slots) || 1} slot${(engInfo.batch_slots || 1) === 1 ? "" : "s"}`]);

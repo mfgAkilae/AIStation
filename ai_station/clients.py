@@ -398,6 +398,13 @@ def _opencode_model(entry: dict, m: dict, compat: dict) -> None:
         m_opts = _child(entry, "options")
         if m_opts.get("reasoningEffort") not in valid_wire:
             m_opts["reasoningEffort"] = compat["default_effort"]
+        if compat["family"] == "qwen4":
+            # Official Qwen4 thinking-mode sampling defaults: sending them explicitly in OpenCode's
+            # request body prevents clients/engines from falling back to greedy 0.0 (which causes endless loops).
+            m_opts.setdefault("temperature", 1.0)
+            m_opts.setdefault("top_p", 0.95)
+            m_opts.setdefault("top_k", 20)
+            m_opts.setdefault("min_p", 0.0)
 
         existing_variants = entry.get("variants") if isinstance(entry.get("variants"), dict) else {}
         ordered: dict = {}

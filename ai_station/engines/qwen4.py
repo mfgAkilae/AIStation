@@ -671,7 +671,7 @@ def plan_ista(
             else:
                 l128 = ram_layers(131_072, dflash2=dflash2)
                 l256 = ram_layers(262_144, dflash2=dflash2)
-                if l256 <= ISTA_VK_BALANCED_CPU_LAYERS and not (l128 <= 3 and l256 >= l128 + 4):
+                if l256 <= ISTA_VK_BALANCED_CPU_LAYERS and not (l128 <= 5 and l256 >= l128 + 4):
                     ctx = 262_144
                 else:
                     ctx = 131_072

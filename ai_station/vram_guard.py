@@ -68,6 +68,11 @@ class VramGuard:
         self.restart_pending = False
         self.idle_since = None
 
+    def clear_event(self) -> None:
+        """Clear both run state and the sticky dashboard notice (e.g. when switching models/engines)."""
+        self.end_run()
+        self.event = None
+
     def observe(self, shared_mib: float | None, *, now: float | None = None) -> bool:
         if shared_mib is None or self.tripped:
             return False

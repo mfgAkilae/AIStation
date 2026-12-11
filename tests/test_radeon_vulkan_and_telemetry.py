@@ -787,6 +787,50 @@ class DashboardLayoutAndSpecTests(unittest.TestCase):
         ng = autotune._profile_plan_line("llama_qwen4", {"ok": True, "context": 1_048_576, "kv_k": "q4_0", "spec_type": "ngram-mod", "gpu_expert_pct": 10})
         self.assertIn("n-gram", ng)
 
+    def test_iq2s_allrounder_stays_monotonic_down_to_13_2_gib_free(self) -> None:
+        prev_cpu = -1
+        for free in (14.4, 14.2, 14.0, 13.8, 13.5, 13.2):
+            plan = _plan(IQ2, _radeon(free))
+            self.assertEqual(plan["context"], 131_072, f"unexpected context jump at {free} GiB")
+            self.assertGreaterEqual(plan["cpu_layers"], prev_cpu)
+            self.assertLessEqual(plan["cpu_layers"], 6)
+            prev_cpu = plan["cpu_layers"]
+
+    def test_vram_guard_banner_clears_when_switching_to_strata(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as td:
+            cfg = Config(mock=True, gpu_match="6800 XT", scan_dirs=[], config_path=str(Path(td) / "ai-station.json"))
+            station = app.Station(cfg)
+            station.active_model_id = IQ3
+            station.vram_guard.event = {"at": 1.0, "spill_mib": 1843, "action": "The engine was restarted in flat VRAM mode."}
+            station.switch_model("qwen4-strata-compact", auto_download=False, persist=False, async_start=False)
+            self.assertIsNone(station.vram_guard.event)
+            self.assertFalse(station.state_payload()["vram_guard"]["tripped"])
+            self.assertEqual(station.state_payload()["vram_guard"]["message"], "")
+
+    def test_opencode_writes_explicit_qwen4_thinking_sampling_options(self) -> None:
+        import json
+        import tempfile
+        from ai_station import catalog, clients
+
+        with tempfile.TemporaryDirectory() as td:
+            oc_file = Path(td) / "opencode.json"
+            cfg = Config(agents=["opencode"])
+            clients.sync_agents(cfg, "qwen4-strata-compact", 131_072, opencode_file=oc_file)
+            doc = json.loads(oc_file.read_text(encoding="utf-8"))
+            api_id = catalog.model_api_id("qwen4-strata-compact")
+            opts = doc["provider"]["ai-station"]["models"][api_id]["options"]
+            self.assertEqual(opts["reasoningEffort"], "high")
+            self.assertEqual(opts["temperature"], 1.0)
+            self.assertEqual(opts["top_p"], 0.95)
+            self.assertEqual(opts["top_k"], 20)
+            self.assertEqual(opts["min_p"], 0.0)
+
+    def test_dashboard_prefers_strata_backend_over_engine_cuda_alias(self) -> None:
+        html = (Path(__file__).resolve().parent.parent / "ai_station" / "dashboard.html").read_text(encoding="utf-8")
+        self.assertIn("srv.plan && srv.plan.strata_backend", html)
+
 
 if __name__ == "__main__":
     unittest.main()
