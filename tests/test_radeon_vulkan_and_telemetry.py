@@ -137,7 +137,8 @@ class RadeonPlanTests(unittest.TestCase):
             args, env = qwen4.build_command(cfg, IQ3, Path("llama-server.exe"), Path("M"), plan=plan, card=card, backend="vulkan")
             plain_args, plain_env = qwen4.build_command(Config(), IQ3, Path("llama-server.exe"), Path("M"), plan=plan, card=card, backend="vulkan")
         self.assertEqual(env.get("GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM"), "1")
-        self.assertIn("--no-op-offload", args)
+        # Never pass --no-op-offload (it collapses hybrid GPU prefill from ~1500 to ~175 tok/s on RX 6800 XT)
+        self.assertNotIn("--no-op-offload", args)
         self.assertNotIn("GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM", plain_env)
         self.assertNotIn("--no-op-offload", plain_args)
 
@@ -566,7 +567,10 @@ class VramGuardTests(unittest.TestCase):
         with mock.patch.object(app, "save_settings") as save:
             self._tick(station, 1400.0, vram_guard.SPILL_SAMPLES)
             self.assertTrue(station.config.vulkan_flat_vram)
-            save.assert_called_once_with({"vulkan_flat_vram": True}, path=Path("settings.json"))
+            save.assert_called_once_with(
+                {"vulkan_flat_vram": True, "vram_guard_version": 2},
+                path=Path("settings.json"),
+            )
             station.start_model.assert_not_called()  # never in the middle of an answer
             station.tracker.activity = "idle"
             with mock.patch.object(app.threading, "Thread") as thread, mock.patch.object(vram_guard.time, "monotonic") as clock:
@@ -598,26 +602,50 @@ class VramGuardTests(unittest.TestCase):
         save.assert_not_called()
         self.assertFalse(station.config.vulkan_flat_vram)
 
-    def test_overflow_in_flat_mode_adds_vram_cushion_and_restarts(self) -> None:
-        station = self._station(flat=True)
-        station.config.vulkan_vram_cushion_mib = 0
-        with mock.patch.object(app, "save_settings") as save, self.assertLogs("ai-station", level="WARNING"):
-            self._tick(station, 3072.0, vram_guard.SPILL_SAMPLES)
-        self.assertGreaterEqual(station.config.vulkan_vram_cushion_mib, 3072)
-        save.assert_called_once_with(
-            {"vulkan_vram_cushion_mib": station.config.vulkan_vram_cushion_mib},
-            path=Path("settings.json"),
-        )
-        self.assertTrue(station.vram_guard.restart_pending)
-        self.assertIn("VRAM cushion", station.vram_guard.snapshot()["message"])
-        # Cushion reduces planned GPU layers to pull buffers back into dedicated VRAM
-        base_plan = _plan(IQ3, _radeon(14.0))
-        cushioned = _plan(IQ3, _radeon(14.0), vulkan_vram_cushion_mib=station.config.vulkan_vram_cushion_mib)
-        self.assertGreater(cushioned["cpu_layers"], base_plan["cpu_layers"])
+    def test_cpu_moe_host_memory_and_unfilled_vram_never_trip_guard(self) -> None:
+        # Reproduce RX 6800 XT v1.1.8: 29 CPU layers (~7.8 GiB offload_mib), 7.5 GiB shared, 11.0/16.0 GiB VRAM
+        station = self._station(flat=False)
+        snap_29 = dict(self.SNAP, plan={"runtime_backend": "vulkan", "offload_mib": 7800.0})
+        gpu_not_full = {"mem_used": 11264.0, "mem_total": 16368.0, "mem_budget": 15200.0}
+        with mock.patch.object(app, "save_settings") as save, \
+                mock.patch.object(wddm, "process_memory", return_value={"dedicated": 9500.0, "shared": 7680.0}):
+            for _ in range(10):
+                app.Station._vram_guard_tick(station, snap_29, gpu_not_full)
+        save.assert_not_called()
+        self.assertFalse(station.config.vulkan_flat_vram)
 
-    def test_overflow_at_max_cushion_only_warns(self) -> None:
+        # Reproduce RX 6800 XT v1.1.7: 8 CPU layers (1976 MiB offload) + staging -> 3.0 GiB shared is NOT a spill
+        snap_8 = dict(self.SNAP, plan={"runtime_backend": "vulkan", "offload_mib": 1976.0})
+        gpu_tight = {"mem_used": 15667.0, "mem_total": 16368.0, "mem_budget": 15200.0}
+        with mock.patch.object(app, "save_settings") as save, \
+                mock.patch.object(wddm, "process_memory", return_value={"dedicated": 13500.0, "shared": 3072.0}):
+            for _ in range(10):
+                app.Station._vram_guard_tick(station, snap_8, gpu_tight)
+        save.assert_not_called()
+        self.assertFalse(station.config.vulkan_flat_vram)
+
+    def test_load_config_clears_stale_v118_vram_guard_flags(self) -> None:
+        import json
+        import tempfile
+        from ai_station.config import load_config
+
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = Path(td) / "ai-station.json"
+            cfg_path.write_text(
+                json.dumps({"vulkan_flat_vram": True, "vulkan_vram_cushion_mib": 6144}),
+                encoding="utf-8",
+            )
+            loaded = load_config(str(cfg_path))
+            self.assertFalse(loaded.vulkan_flat_vram)
+            self.assertEqual(loaded.vulkan_vram_cushion_mib, 0)
+            self.assertEqual(loaded.vram_guard_version, 2)
+            persisted = json.loads(cfg_path.read_text(encoding="utf-8"))
+            self.assertFalse(persisted["vulkan_flat_vram"])
+            self.assertEqual(persisted["vulkan_vram_cushion_mib"], 0)
+            self.assertEqual(persisted["vram_guard_version"], 2)
+
+    def test_overflow_in_flat_mode_only_warns(self) -> None:
         station = self._station(flat=True)
-        station.config.vulkan_vram_cushion_mib = 6144
         with mock.patch.object(app, "save_settings") as save, self.assertLogs("ai-station", level="WARNING"):
             self._tick(station, 1400.0, vram_guard.SPILL_SAMPLES + 2)
         save.assert_not_called()
@@ -633,7 +661,8 @@ class DashboardLayoutAndSpecTests(unittest.TestCase):
         self.assertEqual(trimmed[0], 10.0)
 
     def test_trim_per_pos_drops_trailing_zero_percent_noise(self) -> None:
-        raw = {0: 2260.0, 1: 1153.0, 40: 1.0}
+        # Both 0.02% (0%) and 0.06% (<1%) trailing single-hit noise are trimmed; real >=1% stays.
+        raw = {0: 2260.0, 1: 1153.0, 36: 2.0, 40: 1.0}
         trimmed = metrics._trim_per_pos(raw, 4612.0)
         self.assertEqual(trimmed, [49.0, 25.0])
 

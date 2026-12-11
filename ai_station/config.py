@@ -380,6 +380,7 @@ class Config:
     # Set by the VRAM guard after it saw the Vulkan engine overflow into shared memory (see app.VramGuard).
     vulkan_flat_vram: bool = False
     vulkan_vram_cushion_mib: int = 0
+    vram_guard_version: int = 2
 
     # Qwen4 / Basalt / Strata options
     qwen4_profile: str = "coding"
@@ -747,6 +748,7 @@ _FILE_KEYS: dict[str, type | tuple[type, ...]] = {
     "second_gpu": bool,
     "vulkan_flat_vram": bool,
     "vulkan_vram_cushion_mib": int,
+    "vram_guard_version": int,
     "qwen4_profile": str,
     "basalt_memory": str,
     "basalt_loop": str,
@@ -884,6 +886,25 @@ def load_config(explicit_path: str | None = None, overrides: dict | None = None)
         if key not in file_values:
             continue
         setattr(config, key, _coerce_loaded_field(path, key, file_values[key]))
+    # v1.1.6-v1.1.8 counted intentional --n-cpu-moe host buffers as WDDM shared-memory spillover,
+    # falsely setting vulkan_flat_vram=True (with --no-op-offload) and spiraling vulkan_vram_cushion_mib.
+    # Auto-clear those stale guard flags once on upgrade so affected cards recover automatically.
+    if file_values and (
+        int(file_values.get("vram_guard_version") or 0) < 2
+        or int(config.vulkan_vram_cushion_mib or 0) > 0
+    ):
+        had_stale = bool(config.vulkan_flat_vram or config.vulkan_vram_cushion_mib)
+        config.vulkan_flat_vram = False
+        config.vulkan_vram_cushion_mib = 0
+        config.vram_guard_version = 2
+        if had_stale and path.is_file():
+            try:
+                save_settings(
+                    {"vulkan_flat_vram": False, "vulkan_vram_cushion_mib": 0, "vram_guard_version": 2},
+                    path=path,
+                )
+            except OSError:
+                pass
     if "model_settings" in file_values:
         raw_ms = file_values["model_settings"]
         if not isinstance(raw_ms, dict):

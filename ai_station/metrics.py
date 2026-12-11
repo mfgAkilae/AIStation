@@ -238,8 +238,8 @@ def _trim_per_pos(per_pos: dict[int, float], drafts: float, max_positions: int =
     if last_nz < 0:
         return []
     pcts = [round(min(100.0, max(0.0, 100.0 * per_pos.get(pos, 0.0) / drafts)), 1) for pos in range(last_nz + 1)]
-    # Drop trailing positions that round to 0.0% (e.g. a single 1/5000 n-gram hit at P41).
-    while pcts and pcts[-1] < 0.1:
+    # Drop trailing positions below 0.5% (which only display as "<1%" noise from rare one-off n-gram hits).
+    while pcts and pcts[-1] < 0.5:
         pcts.pop()
     return pcts
 

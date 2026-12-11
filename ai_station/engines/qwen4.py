@@ -599,11 +599,6 @@ def plan_ista(
         if budget_gib < usable_gib:
             usable_gib = budget_gib
             os_reserve_gib = max(0.0, free_gib - usable_gib)
-    cushion_mib = max(0, min(6144, int(getattr(config, "vulkan_vram_cushion_mib", 0) or 0))) if calibrated else 0
-    if cushion_mib > 0 and card is not None:
-        usable_gib = max(min(usable_gib, 4.5), usable_gib - cushion_mib / 1024.0)
-        os_reserve_gib = max(0.0, free_gib - usable_gib)
-        notes.append(f"Vulkan VRAM cushion active: -{cushion_mib / 1024.0:.1f} GiB (auto-calibrated after WDDM spill)")
 
     # Slots
     max_slots = 4 if (q4_mode == "coding-agents" or total_gib >= 22.0) else tuning.max_slots
@@ -852,6 +847,7 @@ def plan_ista(
         "needed_gib": round(used_vram_gib + os_reserve_gib, 1),
         "free_gib": round(free_gib, 2),
         "cpu_layers": cpu_layers,
+        "offload_mib": round(sol["offload_mib"], 1),
         "gpu_expert_pct": int(round(100.0 * gpu_layers / EXPERT_LAYERS)),
         "ple_in_ram": ple_in_ram,
         "runtime_backend": rt_backend,
@@ -990,8 +986,6 @@ def build_command(
                  "--timeout", str(CODING_TIMEOUT_SECONDS)]
     if cpu_layers:
         args += ["--n-cpu-moe", str(cpu_layers)]
-        if is_ista and rt_backend == "vulkan" and bool(getattr(config, "vulkan_flat_vram", False)):
-            args.append("--no-op-offload")  # measured together with the flat VRAM mode: +70 MiB on a long prompt
     if tuning.threads and (cpu_layers > 0 or not is_ista):
         args += ["--threads", str(min(tuning.threads, os.cpu_count() or 1))]
     spec_on = bool(config.spec_enabled and tuning.draft_tokens)

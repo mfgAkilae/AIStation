@@ -14,9 +14,41 @@ from __future__ import annotations
 
 import time
 
-SPILL_MIB = 900.0   # the engine's legitimate staging buffers stay below ~500 MiB of shared memory
+SPILL_MIB = 900.0   # excess shared memory beyond CPU-offloaded MoE weights + legitimate Vulkan staging
 SPILL_SAMPLES = 4   # consecutive samples: a spike while buffers are being moved is not an overflow
 RESTART_IDLE_S = 20.0  # clients talk to the engine directly: a restart between two turns of an agent would drop the next one
+HYBRID_STAGING_MIB = 450.0  # normal Vulkan host-mapped staging alongside --n-cpu-moe host tensors
+
+
+def real_spill_mib(
+    shared_mib: float | None,
+    *,
+    offload_mib: float = 0.0,
+    dedicated_used_mib: float | None = None,
+    dedicated_total_mib: float | None = None,
+    proc_dedicated_mib: float | None = None,
+    budget_mib: float | None = None,
+) -> float | None:
+    """Estimate genuine WDDM dedicated->shared spillover (excluding intentional --n-cpu-moe host memory).
+
+    On Windows Vulkan, `--n-cpu-moe` places CPU-offloaded MoE weights in host-pinned Vulkan memory, which
+    WDDM reports inside `\\GPU Process Memory(*)\\Shared Usage`. That is expected host memory, not VRAM
+    overflow — and a real WDDM eviction only happens when dedicated VRAM or the DXGI process budget is tight.
+    """
+    if shared_mib is None:
+        return None
+    adapter_known = dedicated_used_mib is not None and dedicated_total_mib is not None and dedicated_total_mib > 0
+    adapter_tight = (not adapter_known) or ((float(dedicated_total_mib) - float(dedicated_used_mib)) <= 1024.0)
+    budget_tight = (
+        proc_dedicated_mib is not None
+        and budget_mib is not None
+        and budget_mib > 0
+        and float(proc_dedicated_mib) >= float(budget_mib) - 512.0
+    )
+    if adapter_known and not adapter_tight and not budget_tight:
+        return 0.0
+    expected_host = (float(offload_mib) + HYBRID_STAGING_MIB) if offload_mib > 0 else 0.0
+    return max(0.0, float(shared_mib) - expected_host)
 
 
 class VramGuard:

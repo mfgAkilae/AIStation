@@ -515,6 +515,14 @@ class _Adl:
         for fn in (d.ADL2_Main_Control_Create, d.ADL2_Main_Control_Destroy, d.ADL2_Adapter_NumberOfAdapters_Get,
                    d.ADL2_Adapter_AdapterInfo_Get, d.ADL2_New_QueryPMLogData_Get):
             fn.restype = ctypes.c_int
+        self._active_get = getattr(d, "ADL2_Adapter_Active_Get", None)
+        if self._active_get is not None:
+            self._active_get.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(ctypes.c_int)]
+            self._active_get.restype = ctypes.c_int
+        self._od6_power = getattr(d, "ADL2_Overdrive6_CurrentPower_Get", None)
+        if self._od6_power is not None:
+            self._od6_power.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_int)]
+            self._od6_power.restype = ctypes.c_int
         self._ctx = ctypes.c_void_p()
         if d.ADL2_Main_Control_Create(self._malloc, 1, ctypes.byref(self._ctx)) != 0:
             raise OSError("ADL2_Main_Control_Create failed")
@@ -527,45 +535,80 @@ class _Adl:
         del self._buffers[:-64]
         return ctypes.addressof(buf)
 
+    def _is_active(self, index: int) -> int:
+        if self._active_get is None:
+            return 0
+        flag = ctypes.c_int(0)
+        return 1 if (self._active_get(self._ctx, index, ctypes.byref(flag)) == 0 and flag.value) else 0
+
     def _list_adapters(self) -> list[dict]:
-        """name, ADL index and PnP id once per physical AMD card; ADL lists one entry per display output."""
+        """name, ordered ADL connector indices, and PnP id once per physical AMD card."""
         count = ctypes.c_int(0)
         if self._dll.ADL2_Adapter_NumberOfAdapters_Get(self._ctx, ctypes.byref(count)) != 0 or count.value <= 0:
             return []
         infos = (_AdlAdapterInfo * count.value)()
         if self._dll.ADL2_Adapter_AdapterInfo_Get(self._ctx, infos, ctypes.sizeof(infos)) != 0:
             return []
-        by_bus: dict[tuple[int, int], tuple[int, dict]] = {}
+        grouped: dict[tuple[int, int], list[tuple[tuple[int, int, int], int, str, str]]] = {}
         for info in infos:
             if info.iVendorID not in (ADL_VENDOR_AMD, VENDOR_AMD) or (not info.iPresent and not info.iExist):
                 continue
             bus_key = (int(info.iBusNumber), int(info.iDeviceNumber))
-            score = (2 if info.iPresent else 0) + (1 if info.iExist else 0)
-            prev = by_bus.get(bus_key)
-            if prev is not None and prev[0] >= score:
-                continue
-            by_bus[bus_key] = (
-                score,
-                {
-                    "name": info.strAdapterName.decode("mbcs", "replace").strip(),
-                    "index": int(info.iAdapterIndex),
-                    "pnp": info.strPNPString.decode("mbcs", "replace").strip(),
-                },
-            )
-        return [entry for _, entry in by_bus.values()]
+            idx = int(info.iAdapterIndex)
+            rank = (self._is_active(idx), 1 if info.iPresent else 0, 1 if info.iExist else 0)
+            name = info.strAdapterName.decode("mbcs", "replace").strip()
+            pnp = info.strPNPString.decode("mbcs", "replace").strip()
+            grouped.setdefault(bus_key, []).append((rank, idx, name, pnp))
+        out: list[dict] = []
+        for entries in grouped.values():
+            entries.sort(key=lambda item: item[0], reverse=True)
+            indices = [item[1] for item in entries]
+            best_name = next((item[2] for item in entries if item[2]), "")
+            best_pnp = next((item[3] for item in entries if item[3]), "")
+            out.append({"name": best_name, "index": indices[0], "indices": indices, "pnp": best_pnp})
+        return out
+
+    def _read_od6_power(self, index: int) -> float | None:
+        if self._od6_power is None:
+            return None
+        raw = ctypes.c_int(0)
+        if self._od6_power(self._ctx, index, 0, ctypes.byref(raw)) == 0:
+            watts = raw.value / 256.0
+            if 0.0 < watts < 1_000.0:
+                return round(watts, 1)
+        return None
 
     def read(self, name: str, device_id: int, twins: int = 1) -> dict:
         """Sensors of the AMD card DXGI calls `name`; empty when ADL cannot be mapped to it with certainty."""
         index = pick_adl_adapter(self._adapters, name=name, device_id=device_id, twins=twins)
         if index is None:
             return {}
-        data = _AdlPmLogData()
-        if self._dll.ADL2_New_QueryPMLogData_Get(self._ctx, index, ctypes.byref(data)) != 0:
-            self.failures += 1
-            return {}
-        self.failures = 0
-        sensors = {i: int(data.sensors[i].value) for i in range(ADL_PMLOG_MAX_SENSORS) if data.sensors[i].supported}
-        return decode_pmlog(sensors)
+        card = next((a for a in self._adapters if a["index"] == index), None)
+        candidates = list(card.get("indices") or [index]) if card else [index]
+        for idx in candidates:
+            data = _AdlPmLogData()
+            if self._dll.ADL2_New_QueryPMLogData_Get(self._ctx, idx, ctypes.byref(data)) != 0:
+                continue
+            sensors = {i: int(data.sensors[i].value) for i in range(ADL_PMLOG_MAX_SENSORS) if data.sensors[i].supported}
+            decoded = decode_pmlog(sensors)
+            if "power" not in decoded:
+                pwr = self._read_od6_power(idx)
+                if pwr is not None:
+                    decoded["power"] = pwr
+            if decoded:
+                self.failures = 0
+                if card is not None and candidates[0] != idx:
+                    card["indices"] = [idx, *(c for c in candidates if c != idx)]
+                    card["index"] = idx
+                return decoded
+        # Last resort: Overdrive6 power even if PMLog returned unsupported
+        for idx in candidates:
+            pwr = self._read_od6_power(idx)
+            if pwr is not None:
+                self.failures = 0
+                return {"power": pwr}
+        self.failures += 1
+        return {}
 
 
 class WddmSampler:
