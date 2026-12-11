@@ -557,7 +557,7 @@ def build_qwen4_profiles(
             "name": "Allrounder",
             "badge": "Fast + Precise",
             "model_id": "qwen4-ista-iq2s",
-            "detail": "GSQ-RCO 2.75-bit + Q8_0 PLE + MTP: much sharper than Compact, ~70–85% on GPU.",
+            "detail": "GSQ-RCO 2.75-bit + Q8_0 PLE + lossless n-gram drafting: fits 100% GPU at 192K–256K on 16 GB.",
             "patch": {
                 "autotune_mode": "balanced",
                 "backend": "auto",

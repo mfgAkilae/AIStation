@@ -11,7 +11,7 @@ import threading
 import time
 from pathlib import Path
 
-from . import catalog, vram
+from . import catalog, vram, wddm
 from .config import is_blackwell, resolve_backend
 from .engines import strata as strata_engine
 from .gguf_meta import LocalLibrary
@@ -548,7 +548,31 @@ def parse_windows_payload(payload: dict) -> list[dict]:
     return rows
 
 
+def _query_wddm() -> list[dict]:
+    """In-process sample (DXGI + PDH + D3DKMT + AMD ADL): milliseconds, no child process."""
+    rows = [row for row in wddm.sample() if not _VIRTUAL_RE.search(row.get("name") or "")]
+    for row in rows:
+        # On an APU the ASIC sensor is the whole SoC package; the graphics rail is the GPU's own draw.
+        gfx_power = row.pop("power_gfx", None)
+        if gfx_power is not None and (row.get("power") is None or _INTEGRATED_RE.search(row["name"])):
+            row["power"] = gfx_power
+    return rows
+
+
 def _query_windows(timeout: float = 12.0) -> list[dict]:
+    try:
+        rows = _query_wddm()
+        # The planner sizes the model from mem_total/mem_free: a row without them (the dedicated-usage
+        # counter has no instance for that adapter yet) must not pass as "0 GiB free".
+        sized = [row for row in rows if row.get("mem_total")]
+        if sized and all(row.get("mem_free") is not None for row in sized):
+            return rows
+    except Exception:
+        pass  # counters or DXGI unavailable (Server Core, RDP session, old driver): fall back to PowerShell/WMI
+    return _query_windows_powershell(timeout)
+
+
+def _query_windows_powershell(timeout: float = 12.0) -> list[dict]:
     result = subprocess.run(
         ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", _WIN_GPU_QUERY],
         capture_output=True, text=True, timeout=timeout, creationflags=NO_WINDOW,

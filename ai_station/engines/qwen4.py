@@ -73,6 +73,33 @@ ISTA_KV_BYTES_PER_TOKEN: dict[str, int] = {
 ISTA_GDN_STATE_GIB = (30 * 32 * 128 * 128 * 4) / GIB  # ~0.058 GiB per slot
 ISTA_MTP_GIB = 0.46  # 0.49 GB embedded Q4_K MTP layer (Dec 7 updated weights)
 
+# --- Vulkan VRAM model, measured on llama.cpp b13083 (peak dedicated VRAM after prefill + decode, ubatch 512) ---
+# The generic estimate above overshoots the Vulkan backend by ~2.5 GiB, which parked 10+ expert layers in
+# RAM for nothing on 12-16 GB cards; each of those layers costs decode speed. Benchmarks: RTX 3080 Ti
+# (Vulkan, IQ2_S) 41 tok/s with 18 layers in RAM, 56 with 13, 63 with 9, 70 with 6, 79 with 4.
+ISTA_VK_RUNTIME_MIB = 496                 # compute graph, scratch and recurrent state beyond weights + KV
+ISTA_VK_RESIDENT_OVERHEAD_MIB = 150       # single-graph GPU scratch when all 40 expert layers stay on GPU (ncm=0)
+ISTA_VK_SLOT_MIB = 64                     # every extra slot
+ISTA_VK_KV_BYTES_PER_TOKEN: dict[str, int] = {"q4_0": 8_352, "q8_0": 15_080, "f16": 27_715}
+ISTA_VK_KV_LONG_FACTOR = 1.17             # tokens past 131,072 cost ~16% more (measured at 262K, 524K and 1M)
+ISTA_VK_MTP_MIB = 575                     # MTP head weights + draft context
+ISTA_VK_MTP_KV_SHARE = 0.344              # draft KV grows with the main KV
+ISTA_VK_RESERVE_GIB = {"windows": 0.60, "linux": 0.40}
+# Balanced keeps 256K while at most this many expert layers have to leave the GPU. Measured decode cost of
+# RAM layers (12 GB card, IQ2_S): 4 -> -5%, 7 -> -15%, 9 -> -23%, 13 -> -35%, 18 -> -50%.
+ISTA_VK_BALANCED_CPU_LAYERS = 12
+ISTA_VK_BUDGET_MARGIN_MIB = 128           # distance kept to the per-process WDDM budget
+# Expert tensor bytes per transformer block (MiB), read from the pinned GGUF headers. GSQ-RCO mixes bit
+# widths per block, so the first blocks `--n-cpu-moe` moves to RAM are smaller than the average.
+ISTA_IQ3_EXPERT_LAYERS_MIB = (
+    242, 178, 206, 246, 242, 258, 274, 330, 262, 242, 262, 274, 230, 306, 242, 330, 330, 274, 274, 330,
+    330, 330, 258, 330, 330, 330, 246, 330, 246, 330, 330, 330, 330, 274, 306, 302, 330, 294, 330, 330,
+)
+ISTA_IQ2_EXPERT_LAYERS_MIB = (
+    186, 166, 178, 242, 182, 166, 222, 206, 242, 206, 258, 206, 214, 206, 214, 258, 294, 258, 194, 274,
+    330, 258, 206, 214, 242, 258, 246, 222, 246, 242, 242, 214, 318, 330, 214, 274, 294, 258, 302, 330,
+)
+
 BASE = "Qwen4-35B-A3B-Q4_K_M.gguf"
 MTP = "mtp-" + BASE
 VISION = "mmproj-Qwen4-35B-A3B-BF16.gguf"
@@ -166,6 +193,8 @@ def _ista_profile(
     expert_layer_mib: int,
     bpw: float,
     recovery_pct: float,
+    vk_weights_mib: int,
+    expert_layers_mib: tuple[int, ...],
 ) -> dict:
     file_names = (base_name, ISTA_PLE_Q8, ISTA_VISION)
     files = {name: ISTA_FILE_META[name][1] for name in file_names}
@@ -211,6 +240,9 @@ def _ista_profile(
             "throughput": throughput,
         },
         "expert_layer_mib": expert_layer_mib,
+        # GPU-resident weights on Vulkan (token embedding and the MTP block's experts stay off the GPU)
+        "vk_weights_mib": vk_weights_mib,
+        "expert_layers_mib": expert_layers_mib,
     }
 
 
@@ -218,10 +250,12 @@ GGUF_PROFILES: dict[str, dict] = {
     "qwen4-ista-iq3xxs": _ista_profile(
         "IQ3_XXS", "-ista-iq3xxs", ISTA_IQ3_BASE,
         gpu_gib=14.0, trunk_gib=2.68, expert_layer_mib=290, bpw=3.25, recovery_pct=100.2,
+        vk_weights_mib=13_256, expert_layers_mib=ISTA_IQ3_EXPERT_LAYERS_MIB,
     ),
     "qwen4-ista-iq2s": _ista_profile(
         "IQ2_S", "-ista-iq2s", ISTA_IQ2_BASE,
         gpu_gib=12.0, trunk_gib=2.82, expert_layer_mib=235, bpw=2.75, recovery_pct=95.3,
+        vk_weights_mib=11_354, expert_layers_mib=ISTA_IQ2_EXPERT_LAYERS_MIB,
     ),
     "qwen4-nvfp4": _profile(
         "NVFP4", "-nvfp4", None, source=NVFP4, coding_layers=17, ram_layers=14, expert_layer_mib=432,
@@ -396,6 +430,56 @@ def ista_kv_gib(context: int, slots: int, kv_k: str, kv_v: str, *, checkpoints: 
     return (max(8_192, int(context)) * bpt) / GIB + gdn_gib
 
 
+def ista_vulkan_kv_mib(context: int, kv_k: str, kv_v: str) -> float:
+    """Measured Vulkan KV cost in MiB for the whole context pool (K and V may differ in precision)."""
+    table = ISTA_VK_KV_BYTES_PER_TOKEN
+    bpt = (table.get(kv_k, table["q4_0"]) + table.get(kv_v, table["q4_0"])) / 2.0
+    tokens = max(8_192, int(context))
+    weighted = min(tokens, 131_072) + max(0, tokens - 131_072) * ISTA_VK_KV_LONG_FACTOR
+    return weighted * bpt / (1 << 20)
+
+
+def ista_vulkan_peak_mib(
+    key: str,
+    context: int,
+    kv_k: str = "q4_0",
+    kv_v: str = "q4_0",
+    *,
+    cpu_layers: int = 0,
+    mtp: bool = False,
+    slots: int = 1,
+) -> float:
+    """Predicted peak dedicated VRAM (MiB) of an ISTA profile on Vulkan; 60-250 MiB above every measured run."""
+    prof = GGUF_PROFILES[key]
+    kv_mib = ista_vulkan_kv_mib(context, kv_k, kv_v)
+    mtp_mib = (ISTA_VK_MTP_MIB + ISTA_VK_MTP_KV_SHARE * kv_mib) if mtp else 0.0
+    offload_mib = sum(prof["expert_layers_mib"][:max(0, int(cpu_layers))])
+    resident_mib = ISTA_VK_RESIDENT_OVERHEAD_MIB if int(cpu_layers) <= 0 else 0
+    return (
+        prof["vk_weights_mib"] + ISTA_VK_RUNTIME_MIB + resident_mib + ISTA_VK_SLOT_MIB * (max(1, int(slots)) - 1)
+        + kv_mib + mtp_mib - offload_mib
+    )
+
+
+def cpu_layers_to_free(layers_mib: tuple[int, ...], deficit_mib: float) -> int:
+    """How many leading expert blocks must move to RAM (`--n-cpu-moe N`) to free `deficit_mib` of VRAM."""
+    if deficit_mib <= 0:
+        return 0
+    freed = 0.0
+    for count, size in enumerate(layers_mib, start=1):
+        freed += size
+        if freed >= deficit_mib:
+            return count
+    return len(layers_mib)
+
+
+def _is_amd_card(card: dict | None) -> bool:
+    if not card:
+        return False
+    name = str(card.get("name") or "").lower()
+    return card.get("vendor") == "amd" or "radeon" in name or name.startswith("amd ")
+
+
 def _sanitize_ista_kv(raw: str) -> tuple[str, str]:
     txt = str(raw or "auto").strip().lower()
     if "/" not in txt:
@@ -439,9 +523,20 @@ def plan_ista(
             "spec_type": "none", "split": False, "notes": notes, "warnings": [err], "error": err,
         }
 
+    # The Vulkan backend has a measured VRAM model (exact expert block sizes, real KV and MTP cost).
+    calibrated = rt_backend == "vulkan" and bool(prof.get("vk_weights_mib"))
+    layers_mib: tuple[int, ...] = tuple(prof.get("expert_layers_mib") or ())
+
     # Desktop VRAM headroom (keeps Windows WDDM well away from silent PCIe Sysmem Fallback)
     if at_mode == "max_context" and free_gib < 13.0:
         os_reserve_gib = 0.55 if is_win else 0.35
+    elif calibrated:
+        # One step for the whole 8-16 GB class: a reserve that grows with free VRAM would move layers to RAM
+        # exactly when the desktop frees memory. Past 20 GiB the larger 24 GB-class reserve phases in without
+        # ever lowering usable VRAM (19.4 GiB usable at both 20.0 and 20.9 GiB free).
+        small = ISTA_VK_RESERVE_GIB["windows" if is_win else "linux"]
+        large = 1.50 if is_win else 0.80
+        os_reserve_gib = free_gib - max(free_gib - large, min(free_gib, 20.0) - small)
     elif free_gib < 14.5:
         os_reserve_gib = 0.85 if is_win else 0.50
     elif free_gib >= 20.0:
@@ -449,6 +544,15 @@ def plan_ista(
     else:
         os_reserve_gib = 1.15 if is_win else 0.65
     usable_gib = max(0.0, free_gib - os_reserve_gib) if card else 28.0
+    budget_mib = float(card.get("mem_budget") or 0.0) if card else 0.0
+    if calibrated and is_win and 0.0 < budget_mib <= total_mib:
+        # Windows grants one process less dedicated VRAM than the card has (768 MiB less on the cards
+        # measured), even when the card is idle. Past that budget it moves the engine's buffers into
+        # shared system memory and decode speed collapses (measured 72 -> 10-47 tok/s).
+        budget_gib = max(0.0, budget_mib - ISTA_VK_BUDGET_MARGIN_MIB) / 1024.0
+        if budget_gib < usable_gib:
+            usable_gib = budget_gib
+            os_reserve_gib = max(0.0, free_gib - usable_gib)
 
     # Slots
     max_slots = 4 if (q4_mode == "coding-agents" or total_gib >= 22.0) else tuning.max_slots
@@ -457,62 +561,144 @@ def plan_ista(
         slots = 1
     checkpoints = 4 if slots == 1 else 2
 
-    # Context window (explicit > 0 respected; Auto keeps fast 256K Balanced / 128K Max Speed to avoid WDDM spill)
     explicit_ctx = int(getattr(config, "context_size", 0) or 0) > 0
-    if explicit_ctx:
-        ctx = max(8_192, min(NATIVE_CONTEXT, int(config.context_size)))
-    elif at_mode == "max_speed" or q4_mode == "throughput":
-        if usable_gib >= 9.5:
-            ctx = 131_072
-        else:
-            ctx = 65_536
-    elif at_mode == "max_context":
-        if usable_gib >= 10.2:
-            ctx = NATIVE_CONTEXT
-        elif usable_gib >= 6.8:
-            ctx = 524_288
-        else:
-            ctx = 262_144
-    else:
-        # Balanced: 256K sweet spot on 12-32 GB GPUs (zero WDDM spill on RTX 5090, 8+ GiB VRAM margin!)
-        ctx = 262_144 if usable_gib >= 9.5 else 131_072
-
-    mtp_on = bool(getattr(config, "spec_enabled", True))
-    # Account for CUDA/Vulkan runtime, FlashAttn workspace, compute graph, and long-context mask scratch
-    ctx_scratch_gib = 1.10 if ctx >= 1_000_000 else (0.55 if ctx >= 524_288 else 0.0)
-    runtime_gib = (1.85 if rt_backend == "cuda" else 1.95) + ctx_scratch_gib
-    fixed_full_gib = prof["gpu_gib"] + (ISTA_MTP_GIB if mtp_on else 0.0) + runtime_gib
-    trunk_min_gib = prof["trunk_gib"] + (ISTA_MTP_GIB if mtp_on else 0.0) + runtime_gib
-
-    # KV precision: Q8_0 only when 40/40 layers fit cleanly in VRAM with headroom (never risk WDDM spillover)
     req_kv = str(getattr(config, "kv_cache", "auto") or "auto").strip().lower()
-    kv_downgraded = False
-    if req_kv != "auto" and "/" in req_kv:
-        kv_k, kv_v = _sanitize_ista_kv(req_kv)
-        if "nvfp4" in req_kv:
-            notes.append("Stock llama.cpp b13083 uses Q4_0 KV instead of custom NVFP4 KV")
-    else:
-        q8_kv = ista_kv_gib(ctx, slots, "q8_0", "q8_0", checkpoints=checkpoints)
-        q8_margin = 1.0 if ctx >= 524_288 else 0.25
-        if fixed_full_gib + q8_kv + q8_margin <= usable_gib:
-            kv_k, kv_v = ("q8_0", "q8_0")
+
+    def costs(c: int, k: str, v: str, mtp: bool) -> tuple[float, float, float]:
+        """GiB for (everything but KV with all 40 expert layers on GPU, the same with none of them, KV)."""
+        if calibrated:
+            # Measured up to 1M tokens (524K: 18,586 MiB, 1M: 23,374 MiB with IQ3_XXS fully on the GPU): the
+            # long-context cost is all in the KV term, there is no separate mask scratch on Vulkan.
+            kv_mib = ista_vulkan_kv_mib(c, k, v)
+            full = (ista_vulkan_peak_mib(key, c, k, v, mtp=mtp, slots=slots) - kv_mib) / 1024.0
+            trunk = (ista_vulkan_peak_mib(key, c, k, v, cpu_layers=EXPERT_LAYERS, mtp=mtp, slots=slots) - kv_mib) / 1024.0
+            return full, trunk, kv_mib / 1024.0
+        # Long-context mask scratch
+        scratch_gib = 1.10 if c >= 1_000_000 else (0.55 if c >= 524_288 else 0.0)
+        # Account for CUDA/Vulkan runtime, FlashAttn workspace, compute graph, and long-context mask scratch
+        runtime_gib = (1.85 if rt_backend == "cuda" else 1.95) + scratch_gib
+        mtp_gib = ISTA_MTP_GIB if mtp else 0.0
+        return (
+            prof["gpu_gib"] + mtp_gib + runtime_gib,
+            prof["trunk_gib"] + mtp_gib + runtime_gib,
+            ista_kv_gib(c, slots, k, v, checkpoints=checkpoints),
+        )
+
+    def ram_layers(c: int) -> int:
+        """Expert layers that leave the GPU at context `c` (Q4_0 KV, no MTP head)."""
+        full, _, kv = costs(c, "q4_0", "q4_0", False)
+        deficit_mib = (full + kv - usable_gib) * 1024.0
+        if deficit_mib <= 0:
+            return 0
+        split_deficit = deficit_mib - (ISTA_VK_RESIDENT_OVERHEAD_MIB if calibrated else 0.0)
+        return max(1, cpu_layers_to_free(layers_mib, split_deficit))
+
+    def resident(c: int) -> bool:
+        return ram_layers(c) == 0
+
+    def solve(mtp: bool) -> dict:
+        # Context window (explicit > 0 respected; Auto keeps fast 256K Balanced / 128K Max Speed to avoid WDDM spill)
+        if explicit_ctx:
+            ctx = max(8_192, min(NATIVE_CONTEXT, int(config.context_size)))
+        elif at_mode == "max_speed" or q4_mode == "throughput":
+            if calibrated:
+                ctx = 131_072 if resident(131_072) else 65_536
+            else:
+                ctx = 131_072 if usable_gib >= 9.5 else 65_536
+        elif at_mode == "max_context":
+            if usable_gib >= 10.2:
+                ctx = NATIVE_CONTEXT
+            elif usable_gib >= 6.8:
+                ctx = 524_288
+            else:
+                ctx = 262_144
+        elif calibrated:
+            # Balanced: if all 40 expert layers fit on the GPU at 128K, take the widest clean 32K step up to
+            # 256K that stays 100% GPU-resident (zero CPU handover, ~3x faster prompt processing, no wasted VRAM).
+            # Otherwise keep 256K while at most ISTA_VK_BALANCED_CPU_LAYERS leave the GPU, else 128K.
+            if resident(131_072):
+                ctx = next(
+                    (c for c in (262_144, 229_376, 196_608, 163_840) if resident(c)),
+                    131_072,
+                )
+            elif ram_layers(262_144) <= ISTA_VK_BALANCED_CPU_LAYERS:
+                ctx = 262_144
+            else:
+                ctx = 131_072
         else:
-            kv_k, kv_v = ("q4_0", "q4_0")
-            if usable_gib >= 18.0:
-                kv_downgraded = True
+            # Balanced: 256K sweet spot on 12-32 GB GPUs (zero WDDM spill on RTX 5090, 8+ GiB VRAM margin!)
+            ctx = 262_144 if usable_gib >= 9.5 else 131_072
 
-    kv_gib = ista_kv_gib(ctx, slots, kv_k, kv_v, checkpoints=checkpoints)
-    # In auto mode, step context down if even with all 40 experts on CPU trunk + KV wouldn't fit
-    if not explicit_ctx:
-        while ctx > 32_768 and (trunk_min_gib + kv_gib > usable_gib):
-            ctx //= 2
-            ctx_scratch_gib = 1.10 if ctx >= 1_000_000 else (0.55 if ctx >= 524_288 else 0.0)
-            runtime_gib = (1.85 if rt_backend == "cuda" else 1.95) + ctx_scratch_gib
-            fixed_full_gib = prof["gpu_gib"] + (ISTA_MTP_GIB if mtp_on else 0.0) + runtime_gib
-            trunk_min_gib = prof["trunk_gib"] + (ISTA_MTP_GIB if mtp_on else 0.0) + runtime_gib
-            kv_gib = ista_kv_gib(ctx, slots, kv_k, kv_v, checkpoints=checkpoints)
+        # KV precision: Q8_0 only when 40/40 layers fit cleanly in VRAM with headroom (never risk WDDM spillover)
+        sol_notes: list[str] = []
+        kv_downgraded = False
+        if req_kv != "auto" and "/" in req_kv:
+            kv_k, kv_v = _sanitize_ista_kv(req_kv)
+            if "nvfp4" in req_kv:
+                sol_notes.append("Stock llama.cpp b13083 uses Q4_0 KV instead of custom NVFP4 KV")
+        else:
+            q8_full, _, q8_kv = costs(ctx, "q8_0", "q8_0", mtp)
+            q8_margin = 1.0 if ctx >= 524_288 else 0.25
+            if q8_full + q8_kv + q8_margin <= usable_gib:
+                kv_k, kv_v = ("q8_0", "q8_0")
+            else:
+                kv_k, kv_v = ("q4_0", "q4_0")
+                if usable_gib >= 18.0:
+                    kv_downgraded = True
 
-    if card is not None and (trunk_min_gib + kv_gib > usable_gib):
+        fixed_full_gib, trunk_min_gib, kv_gib = costs(ctx, kv_k, kv_v, mtp)
+        # In auto mode, step context down if even with all 40 experts on CPU trunk + KV wouldn't fit
+        if not explicit_ctx:
+            while ctx > 32_768 and (trunk_min_gib + kv_gib > usable_gib):
+                ctx //= 2
+                fixed_full_gib, trunk_min_gib, kv_gib = costs(ctx, kv_k, kv_v, mtp)
+
+        full_need_gib = fixed_full_gib + kv_gib
+        if full_need_gib <= usable_gib:
+            cpu_layers = 0
+        elif calibrated:
+            split_deficit = (full_need_gib - usable_gib) * 1024.0 - ISTA_VK_RESIDENT_OVERHEAD_MIB
+            cpu_layers = max(1, cpu_layers_to_free(layers_mib, split_deficit))
+        else:
+            deficit_mib = (full_need_gib - usable_gib) * 1024.0
+            cpu_layers = min(EXPERT_LAYERS, max(1, math.ceil(deficit_mib / prof["expert_layer_mib"])))
+        offload_mib = float(sum(layers_mib[:cpu_layers])) if calibrated else cpu_layers * prof["expert_layer_mib"]
+        return {
+            "ctx": ctx, "kv_k": kv_k, "kv_v": kv_v, "kv_gib": kv_gib, "kv_downgraded": kv_downgraded,
+            "fixed_full_gib": fixed_full_gib, "trunk_min_gib": trunk_min_gib, "full_need_gib": full_need_gib,
+            "cpu_layers": cpu_layers, "offload_mib": offload_mib, "notes": sol_notes,
+            "fits": card is None or trunk_min_gib + kv_gib <= usable_gib,
+        }
+
+    spec_requested = bool(getattr(config, "spec_enabled", True))
+    mtp_on = spec_requested
+    mtp_note = ""
+    if calibrated and mtp_on and _is_amd_card(card):
+        mtp_on = False
+        mtp_note = "MTP drafting off: public benchmarks show it slower on AMD Radeon via Vulkan"
+    sol = solve(mtp_on)
+    if calibrated and mtp_on and (sol["cpu_layers"] > 0 or not sol["fits"]):
+        # Measured at equal VRAM: 13 layers in RAM + MTP 51-57 tok/s, 9 layers in RAM without MTP 63-65 tok/s.
+        mtp_on = False
+        mtp_note = "MTP drafting off: its VRAM keeps more expert layers on the GPU, which is faster on Vulkan"
+        sol = solve(False)
+
+    # Without MTP the Vulkan path drafts from n-grams of the context instead: no VRAM, verified by the
+    # model like any draft (identical output), and +30% on edit-style output that repeats existing text
+    # (measured 70 -> 91 tok/s, 89% of drafted tokens accepted; plain generation unchanged).
+    if mtp_on:
+        spec_type = "draft-mtp"
+    elif calibrated and spec_requested:
+        spec_type = "ngram-mod"
+    else:
+        spec_type = "none"
+
+    ctx, kv_k, kv_v, kv_gib = sol["ctx"], sol["kv_k"], sol["kv_v"], sol["kv_gib"]
+    kv_downgraded = sol["kv_downgraded"]
+    trunk_min_gib, full_need_gib, cpu_layers = sol["trunk_min_gib"], sol["full_need_gib"], sol["cpu_layers"]
+    notes.extend(sol["notes"])
+
+    if not sol["fits"]:
         # Last check: if MTP pushes 12 GB 1M just over the edge, advise disabling MTP or lowering ctx
         need_min = trunk_min_gib + kv_gib
         err = (
@@ -526,29 +712,29 @@ def plan_ista(
             "kv_downgraded": kv_downgraded, "fixed_gib": round(trunk_min_gib, 2),
             "kv_gib": round(kv_gib, 2), "needed_gib": round(need_min + os_reserve_gib, 1),
             "free_gib": round(free_gib, 2), "cpu_layers": EXPERT_LAYERS,
-            "spec_type": "draft-mtp" if mtp_on else "none", "split": False,
+            "spec_type": spec_type, "split": False,
             "notes": notes, "warnings": [err], "error": err,
         }
 
-    full_need_gib = fixed_full_gib + kv_gib
-    if full_need_gib <= usable_gib:
-        cpu_layers = 0
-    else:
-        deficit_mib = (full_need_gib - usable_gib) * 1024.0
-        cpu_layers = min(EXPERT_LAYERS, max(1, math.ceil(deficit_mib / prof["expert_layer_mib"])))
-
     gpu_layers = EXPERT_LAYERS - cpu_layers
-    est_ram_experts_gib = round(cpu_layers * prof["expert_layer_mib"] / 1024.0, 1)
-    used_vram_gib = min(usable_gib, full_need_gib - (cpu_layers * prof["expert_layer_mib"] / 1024.0))
+    est_ram_experts_gib = round(sol["offload_mib"] / 1024.0, 1)
+    if calibrated:
+        used_vram_gib = min(
+            usable_gib,
+            ista_vulkan_peak_mib(key, ctx, kv_k, kv_v, cpu_layers=cpu_layers, mtp=mtp_on, slots=slots) / 1024.0,
+        )
+    else:
+        used_vram_gib = min(usable_gib, full_need_gib - sol["offload_mib"] / 1024.0)
     kv_label = kv_k.upper() if kv_k == kv_v else f"{kv_k.upper()} K / {kv_v.upper()} V"
     # On >= 48 GiB RAM machines (with >= 26 GiB free) and 0 CPU layers, keep the 21.8 GB Q8_0 PLE resident in RAM
-    # (--lazy-mode off --load-mode none) to eliminate per-token disk seeks during prefill & decode!
+    # (--lazy-mode off) to eliminate per-token disk seeks; otherwise --lazy-mode on keeps PLE lazy on SSD while
+    # --load-mode none still repacks CPU-offloaded MoE weights for SIMD (~2x prefill, 3x less working-set RAM).
     ple_in_ram = bool(
         cpu_layers == 0
         and host_ram_gib >= 48.0
         and (avail_ram_gib <= 0.0 or avail_ram_gib >= 26.0)
     )
-    ple_note = "PLE Q8_0 resident in RAM (0 GiB VRAM)" if ple_in_ram else "PLE Q8_0 via SSD mmap (0 GiB VRAM)"
+    ple_note = "PLE Q8_0 resident in RAM (0 GiB VRAM)" if ple_in_ram else "PLE Q8_0 lazy on SSD (0 GiB VRAM)"
 
     notes.append(f"{engine_label_for(key, rt_backend, card)} · ISTA GSQ-RCO {prof['bpw']:.2f}-bit ({prof['recovery_pct']:.1f}% BF16 avg)")
     if cpu_layers == 0:
@@ -564,6 +750,13 @@ def plan_ista(
             )
     if mtp_on:
         notes.append("Embedded Dec 7 MTP layer active (--spec-type draft-mtp --spec-draft-n-max 3)")
+    elif mtp_note:
+        notes.append(mtp_note)
+    if spec_type == "ngram-mod":
+        notes.append("n-gram drafting active (--spec-type ngram-mod, 0 GiB VRAM, output unchanged)")
+    flat_vram = bool(calibrated and getattr(config, "vulkan_flat_vram", False))
+    if flat_vram:
+        notes.append("Flat VRAM mode on: an earlier run overflowed into shared memory (vulkan_flat_vram in the settings file)")
     notes.append(f"Profile: {q4_mode} · {ctx:,} ctx · {slots} slot(s) · {kv_label} KV")
 
     return {
@@ -586,7 +779,8 @@ def plan_ista(
         "gpu_expert_pct": int(round(100.0 * gpu_layers / EXPERT_LAYERS)),
         "ple_in_ram": ple_in_ram,
         "runtime_backend": rt_backend,
-        "spec_type": "draft-mtp" if mtp_on else "none",
+        "spec_type": spec_type,
+        "flat_vram": flat_vram,
         "split": False,
         "notes": notes,
         "warnings": warnings,
@@ -687,9 +881,10 @@ def build_command(
     if profile["ple"]:
         args += ["--ple", str(_fpath(profile["ple"]))]
     if is_ista:
-        # Keep the Q8_0 n-gram table resident in RAM on >= 48 GiB RAM machines (zero disk seeks),
-        # or mmap from SSD on 16-32 GiB RAM machines (0 GiB VRAM in both cases).
-        args += ["--load-mode", "none" if ple_in_ram else "mmap", "-ot", "per_layer_token_embd=CPU"]
+        # `--load-mode none` lets llama.cpp repack CPU-offloaded MoE experts for AVX2/AVX-512 SIMD and avoids
+        # mapping the entire 13-15 GB base GGUF into the host working set (measured: ~2x prefill 1.56k -> 3.02k
+        # tok/s, +5-14% decode, 3-8x lower working-set RAM), while `--lazy-mode on` keeps the 21.8 GB PLE lazy.
+        args += ["--load-mode", "none", "-ot", "per_layer_token_embd=CPU"]
     elif ram or profile["ple"]:
         args += ["--load-mode", "none" if ram else "mmap", "-ot", "per_layer_token_embd=CPU"]
     if ram and not is_ista:
@@ -697,7 +892,9 @@ def build_command(
     if is_ista:
         if cpu_layers == EXPERT_LAYERS:
             batch_sz, ubatch = 1024, 128
-        elif cpu_layers > 0 or pool_ctx >= 524_288:
+        elif cpu_layers > 0 or pool_ctx >= 524_288 or rt_backend == "vulkan":
+            # Vulkan: the VRAM model behind the plan was measured at ubatch 512; a larger compute buffer
+            # would eat the margin of a plan that keeps all 40 expert layers on the GPU.
             batch_sz, ubatch = 2048, 512
         else:
             batch_sz, ubatch = 4096, 1024
@@ -715,9 +912,17 @@ def build_command(
                  "--timeout", str(CODING_TIMEOUT_SECONDS)]
     if cpu_layers:
         args += ["--n-cpu-moe", str(cpu_layers)]
+        if is_ista and rt_backend == "vulkan" and bool(getattr(config, "vulkan_flat_vram", False)):
+            args.append("--no-op-offload")  # measured together with the flat VRAM mode: +70 MiB on a long prompt
     if tuning.threads and (cpu_layers > 0 or not is_ista):
         args += ["--threads", str(min(tuning.threads, os.cpu_count() or 1))]
-    if config.spec_enabled and tuning.draft_tokens:
+    spec_on = bool(config.spec_enabled and tuning.draft_tokens)
+    planned_spec = str(plan.get("spec_type") or "") if (is_ista and plan) else ""
+    if planned_spec in ("none", "ngram-mod"):
+        spec_on = False  # the planner traded MTP for GPU expert layers (or the backend runs slower with it)
+    if planned_spec == "ngram-mod" and config.spec_enabled:
+        args += ["--spec-type", "ngram-mod"]
+    if spec_on:
         args += ["--spec-type", "draft-mtp", "--spec-draft-n-max", str(tuning.draft_tokens),
                  "--spec-draft-type-k", kv_k, "--spec-draft-type-v", kv_v]
         if profile["mtp"]:
@@ -743,6 +948,10 @@ def build_command(
         env.setdefault("GGML_CUDA_GRAPH_CHUNK_SIZE", "4096")
     elif sys.platform == "win32":
         env.setdefault("VK_LOADER_LAYERS_DISABLE", "~implicit~")
+    if is_ista and rt_backend == "vulkan" and bool(getattr(config, "vulkan_flat_vram", False)):
+        # Flat VRAM mode: no host-visible (ReBAR-mapped) VRAM. With expert layers in RAM the mapped buffers
+        # make dedicated usage grow by 1.1-1.7 GiB during long prompts (measured); this keeps it level.
+        env["GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM"] = "1"
     if config.api_key:
         env["LLAMA_API_KEY"] = config.api_key
     else:

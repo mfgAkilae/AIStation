@@ -1160,6 +1160,7 @@ class Supervisor:
             uptime = round(time.time() - self.ready_at, 1) if (self.state in ("running", "sleeping") and self.ready_at) else 0.0
             return {
                 "state": self.state,
+                "pid": self._proc.pid if self._proc is not None else self._adopted_pid,
                 "model_id": self.model_id,
                 "api_model_id": self.api_model_id,
                 "engine": self.engine,

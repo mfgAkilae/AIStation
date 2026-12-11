@@ -1,0 +1,566 @@
+"""Tests for the measured Vulkan VRAM planner (RX 6800 XT class cards) and the hardened telemetry path."""
+
+from __future__ import annotations
+
+import types
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from ai_station import app, hardware, metrics, vram_guard, wddm
+from ai_station.config import Config
+from ai_station.engines import qwen4
+
+IQ3 = "qwen4-ista-iq3xxs"
+IQ2 = "qwen4-ista-iq2s"
+
+
+def _radeon(free_gib: float) -> dict:
+    return {"index": 0, "name": "AMD Radeon RX 6800 XT", "vendor": "amd", "mem_total": 16368.0, "mem_free": free_gib * 1024.0}
+
+
+def _plan(key: str, card: dict, **overrides) -> dict:
+    cfg = Config()
+    for name, value in overrides.items():
+        setattr(cfg, name, value)
+    return qwen4.plan_ista(cfg, key, card, host_ram_gib=31.9, avail_ram_gib=20.0, plat="windows")
+
+
+class VulkanVramModelTests(unittest.TestCase):
+    # (profile, context, expert layers in RAM, MTP, peak dedicated VRAM in MiB) measured on llama.cpp b13083 Vulkan
+    MEASURED = (
+        (IQ2, 131_072, 18, False, 8_807), (IQ2, 131_072, 13, False, 10_053), (IQ2, 131_072, 9, False, 11_029),
+        (IQ2, 131_072, 7, False, 11_488), (IQ2, 32_768, 13, False, 9_362), (IQ2, 32_768, 9, False, 10_246),
+        (IQ2, 32_768, 6, False, 10_951), (IQ2, 32_768, 4, False, 11_258), (IQ2, 262_144, 18, False, 10_004),
+        (IQ2, 131_072, 18, True, 9_863), (IQ2, 131_072, 13, True, 10_995), (IQ2, 32_768, 13, True, 9_943),
+        (IQ2, 131_072, 0, False, 13_043), (IQ2, 229_376, 0, False, 13_949), (IQ2, 262_144, 0, False, 14_235),
+        (IQ3, 131_072, 0, False, 14_946), (IQ3, 131_072, 0, True, 15_858), (IQ3, 131_072, 4, False, 13_901),
+        (IQ3, 524_288, 0, False, 18_586), (IQ3, 1_048_576, 0, False, 23_374),
+    )
+
+    def test_model_never_undershoots_a_measured_run_and_stays_close(self) -> None:
+        for key, ctx, layers, mtp, measured in self.MEASURED:
+            with self.subTest(key=key, ctx=ctx, layers=layers, mtp=mtp):
+                predicted = qwen4.ista_vulkan_peak_mib(key, ctx, cpu_layers=layers, mtp=mtp)
+                self.assertGreaterEqual(predicted, measured)
+                self.assertLess(predicted - measured, 260)
+
+    def test_expert_layer_tables_cover_all_forty_blocks(self) -> None:
+        for key in (IQ3, IQ2):
+            layers = qwen4.GGUF_PROFILES[key]["expert_layers_mib"]
+            self.assertEqual(len(layers), qwen4.EXPERT_LAYERS)
+            self.assertLess(sum(layers), qwen4.GGUF_PROFILES[key]["vk_weights_mib"])
+
+    def test_cpu_layers_to_free_uses_real_block_sizes(self) -> None:
+        layers = qwen4.ISTA_IQ3_EXPERT_LAYERS_MIB
+        self.assertEqual(qwen4.cpu_layers_to_free(layers, 0), 0)
+        self.assertEqual(qwen4.cpu_layers_to_free(layers, 1), 1)
+        self.assertEqual(qwen4.cpu_layers_to_free(layers, 242), 1)
+        self.assertEqual(qwen4.cpu_layers_to_free(layers, 243), 2)
+        self.assertEqual(qwen4.cpu_layers_to_free(layers, 10**9), 40)
+
+    def test_kv_cost_grows_faster_past_131k(self) -> None:
+        base = qwen4.ista_vulkan_kv_mib(131_072, "q4_0", "q4_0")
+        self.assertAlmostEqual(base, 1_044, delta=1)
+        self.assertAlmostEqual(qwen4.ista_vulkan_kv_mib(262_144, "q4_0", "q4_0"), base * 2.17, delta=1)
+        self.assertGreater(qwen4.ista_vulkan_kv_mib(131_072, "q8_0", "q8_0"), base * 1.7)
+
+
+class RadeonPlanTests(unittest.TestCase):
+    def test_balanced_keeps_most_experts_on_a_16gb_radeon(self) -> None:
+        plan = _plan(IQ3, _radeon(14.2))
+        self.assertTrue(plan["ok"])
+        self.assertEqual(plan["context"], 262_144)
+        self.assertEqual(plan["cpu_layers"], 9)  # the generic model parked 18 layers in RAM here, plus MTP
+        self.assertGreaterEqual(plan["gpu_expert_pct"], 75)
+        self.assertEqual(plan["spec_type"], "ngram-mod")
+        self.assertLessEqual(plan["needed_gib"], 14.2)
+        predicted = qwen4.ista_vulkan_peak_mib(IQ3, 262_144, cpu_layers=9)
+        self.assertLessEqual(predicted, 14.2 * 1024 - qwen4.ISTA_VK_RESERVE_GIB["windows"] * 1024)
+
+    def test_balanced_drops_to_128k_when_256k_would_park_too_many_layers(self) -> None:
+        plan = _plan(IQ3, _radeon(13.2))
+        self.assertEqual(plan["context"], 131_072)
+        self.assertLessEqual(plan["cpu_layers"], qwen4.ISTA_VK_BALANCED_CPU_LAYERS)
+        wide = _plan(IQ3, _radeon(13.2), context_size=262_144)
+        self.assertGreater(wide["cpu_layers"], qwen4.ISTA_VK_BALANCED_CPU_LAYERS)
+
+    def test_context_ladder_on_a_16gb_radeon(self) -> None:
+        layers = [_plan(IQ3, _radeon(14.2), context_size=ctx)["cpu_layers"] for ctx in (65_536, 131_072, 262_144, 524_288)]
+        self.assertEqual(layers, [2, 4, 9, 18])  # 512K now costs what 256K cost under the generic model
+
+    def test_windows_process_budget_caps_the_plan(self) -> None:
+        # Idle 12 GB card: 12.0 GiB look free, but Windows grants one process 11,316 MiB.
+        free = {"index": 0, "name": "AMD Radeon RX 6700 XT", "vendor": "amd", "mem_total": 12288.0, "mem_free": 12270.0}
+        capped = dict(free, mem_budget=11316.0)
+        loose, tight = _plan(IQ2, free, context_size=131_072), _plan(IQ2, capped, context_size=131_072)
+        self.assertGreater(tight["cpu_layers"], loose["cpu_layers"])
+        peak = qwen4.ista_vulkan_peak_mib(IQ2, 131_072, cpu_layers=tight["cpu_layers"])
+        self.assertLessEqual(peak, 11316.0 - qwen4.ISTA_VK_BUDGET_MARGIN_MIB)
+        # A budget above the card size (shared-memory adapters report system RAM) is ignored.
+        self.assertEqual(_plan(IQ2, dict(free, mem_budget=210288.0), context_size=131_072)["cpu_layers"], loose["cpu_layers"])
+
+    def test_more_free_vram_never_parks_more_layers_across_the_20gb_line(self) -> None:
+        previous = 99
+        for free in (19.0, 19.6, 19.9, 20.0, 20.4, 21.0, 22.0):
+            card = {"index": 0, "name": "AMD Radeon RX 7900 XTX", "vendor": "amd", "mem_total": 24560.0, "mem_free": free * 1024.0}
+            layers = _plan(IQ3, card, context_size=524_288, kv_cache="f16/f16")["cpu_layers"]
+            with self.subTest(free=free):
+                self.assertLessEqual(layers, previous)
+            previous = layers
+
+    def test_flat_vram_mode_reaches_the_engine(self) -> None:
+        card = _radeon(14.2)
+        cfg = Config()
+        cfg.vulkan_flat_vram = True
+        plan = qwen4.plan_ista(cfg, IQ3, card, host_ram_gib=31.9, avail_ram_gib=20.0, plat="windows")
+        self.assertTrue(plan["flat_vram"])
+        self.assertTrue(any("Flat VRAM mode" in note for note in plan["notes"]))
+        with mock.patch.object(qwen4.llamacpp_engine, "resolve_ggml_device", return_value="Vulkan0"):
+            args, env = qwen4.build_command(cfg, IQ3, Path("llama-server.exe"), Path("M"), plan=plan, card=card, backend="vulkan")
+            plain_args, plain_env = qwen4.build_command(Config(), IQ3, Path("llama-server.exe"), Path("M"), plan=plan, card=card, backend="vulkan")
+        self.assertEqual(env.get("GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM"), "1")
+        self.assertIn("--no-op-offload", args)
+        self.assertNotIn("GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM", plain_env)
+        self.assertNotIn("--no-op-offload", plain_args)
+
+    def test_vulkan_always_launches_with_the_calibrated_batch_size(self) -> None:
+        roomy = {"index": 0, "name": "AMD Radeon RX 7900 XTX", "vendor": "amd", "mem_total": 24560.0, "mem_free": 23500.0}
+        cfg = Config()
+        plan = qwen4.plan_ista(cfg, IQ3, roomy, host_ram_gib=63.9, avail_ram_gib=20.0, plat="windows")
+        self.assertEqual(plan["cpu_layers"], 0)
+        with mock.patch.object(qwen4.llamacpp_engine, "resolve_ggml_device", return_value="Vulkan0"):
+            args, _env = qwen4.build_command(cfg, IQ3, Path("llama-server.exe"), Path("M"), plan=plan, card=roomy, backend="vulkan")
+        self.assertEqual((args[args.index("--batch-size") + 1], args[args.index("--ubatch-size") + 1]), ("2048", "512"))
+
+    def test_less_free_vram_moves_more_layers_but_never_overcommits(self) -> None:
+        previous = -1
+        for free in (14.6, 14.2, 13.8, 13.2, 12.4, 11.0):
+            with self.subTest(free=free):
+                plan = _plan(IQ3, _radeon(free), context_size=131_072)
+                self.assertTrue(plan["ok"])
+                self.assertGreaterEqual(plan["cpu_layers"], previous)
+                previous = plan["cpu_layers"]
+                peak = qwen4.ista_vulkan_peak_mib(IQ3, plan["context"], cpu_layers=plan["cpu_layers"])
+                self.assertLess(peak, free * 1024)
+
+    def test_max_speed_trades_context_for_layers_and_max_context_keeps_1m(self) -> None:
+        balanced = _plan(IQ3, _radeon(14.2))
+        fast = _plan(IQ3, _radeon(14.2), autotune_mode="max_speed")
+        self.assertEqual(fast["context"], 65_536)
+        self.assertLess(fast["cpu_layers"], balanced["cpu_layers"])
+        wide = _plan(IQ3, _radeon(14.2), autotune_mode="max_context")
+        self.assertEqual(wide["context"], qwen4.NATIVE_CONTEXT)
+
+    def test_iq2s_runs_fully_resident_on_16gb(self) -> None:
+        plan = _plan(IQ2, _radeon(14.2))
+        self.assertEqual(plan["cpu_layers"], 0)
+        self.assertEqual(plan["gpu_expert_pct"], 100)
+        self.assertEqual(plan["context"], 196_608)  # widest 32K step that stays 100% GPU-resident
+        self.assertEqual(_plan(IQ2, _radeon(14.5))["context"], 229_376)
+        self.assertEqual(_plan(IQ2, _radeon(14.5))["cpu_layers"], 0)
+        self.assertEqual(_plan(IQ2, _radeon(14.8))["context"], 262_144)  # full 256K fits 100% on GPU
+        self.assertEqual(_plan(IQ2, _radeon(14.8))["cpu_layers"], 0)
+
+    def test_explicit_context_and_spec_switch_are_respected(self) -> None:
+        plan = _plan(IQ3, _radeon(14.2), context_size=262_144)
+        self.assertEqual(plan["context"], 262_144)
+        self.assertGreater(plan["cpu_layers"], 5)
+        off = _plan(IQ3, _radeon(14.2), spec_enabled=False)
+        self.assertEqual(off["spec_type"], "none")
+
+    def test_mtp_stays_on_other_vulkan_cards_only_while_everything_fits(self) -> None:
+        roomy = {"index": 0, "name": "Intel(R) Arc(TM) Pro B60", "vendor": "intel", "mem_total": 24480.0, "mem_free": 23500.0}
+        plan = _plan(IQ3, roomy, backend="vulkan")
+        self.assertEqual(plan["cpu_layers"], 0)
+        self.assertEqual(plan["spec_type"], "draft-mtp")
+        tight = {"index": 0, "name": "Intel(R) Arc(TM) A770", "vendor": "intel", "mem_total": 16288.0, "mem_free": 14900.0}
+        plan = _plan(IQ3, tight, backend="vulkan")
+        self.assertEqual(plan["spec_type"], "ngram-mod")
+        self.assertTrue(any("MTP drafting off" in note for note in plan["notes"]))
+
+    def test_cuda_plan_keeps_the_generic_model_and_mtp(self) -> None:
+        card = {"index": 0, "name": "NVIDIA GeForce RTX 5080", "vendor": "nvidia", "mem_total": 16303.0, "mem_free": 14900.0,
+                "source": "nvidia-smi"}
+        plan = _plan(IQ3, card)
+        self.assertEqual(plan["runtime_backend"], "cuda")
+        self.assertEqual(plan["context"], 262_144)
+        self.assertEqual(plan["spec_type"], "draft-mtp")
+
+    def test_command_follows_the_plan(self) -> None:
+        card = _radeon(14.2)
+        cfg = Config()
+        plan = qwen4.plan_ista(cfg, IQ3, card, host_ram_gib=31.9, avail_ram_gib=20.0, plat="windows")
+        with mock.patch.object(qwen4.llamacpp_engine, "resolve_ggml_device", return_value="Vulkan0"):
+            args, _env = qwen4.build_command(cfg, IQ3, Path("llama-server.exe"), Path("M"), plan=plan, card=card, backend="vulkan")
+        self.assertEqual(args[args.index("--n-cpu-moe") + 1], "9")
+        self.assertEqual(args[args.index("--ctx-size") + 1], "262144")
+        self.assertEqual(args[args.index("--spec-type") + 1], "ngram-mod")
+        self.assertEqual(args[args.index("--load-mode") + 1], "none")
+        self.assertEqual(args[args.index("--lazy-mode") + 1], "on")
+        self.assertNotIn("draft-mtp", args)
+        self.assertNotIn("--spec-draft-n-max", args)
+
+        cfg.spec_enabled = False
+        plan = qwen4.plan_ista(cfg, IQ3, card, host_ram_gib=31.9, avail_ram_gib=20.0, plat="windows")
+        with mock.patch.object(qwen4.llamacpp_engine, "resolve_ggml_device", return_value="Vulkan0"):
+            args, _env = qwen4.build_command(cfg, IQ3, Path("llama-server.exe"), Path("M"), plan=plan, card=card, backend="vulkan")
+        self.assertNotIn("--spec-type", args)
+
+
+class WddmDecodeTests(unittest.TestCase):
+    LUID = "luid_0x00000000_0x000184d0"
+
+    def test_luid_key_matches_counter_instance_names(self) -> None:
+        self.assertEqual(wddm.luid_key(0, 0x184D0), self.LUID)
+
+    def test_engine_util_sums_processes_and_takes_busiest_engine(self) -> None:
+        items = [
+            ("pid_10_luid_0x00000000_0x000184D0_phys_0_eng_0_engtype_3D", 20.0),
+            ("pid_11_luid_0x00000000_0x000184D0_phys_0_eng_0_engtype_3D", 35.0),
+            ("pid_10_luid_0x00000000_0x000184D0_phys_0_eng_5_engtype_Compute", 91.5),
+            ("pid_12_luid_0x00000000_0x000184D0_phys_0_eng_5_engtype_Compute", 30.0),
+            ("pid_10_luid_0x00000000_0x0001D07D_phys_0_eng_0_engtype_3D", 4.0),
+            ("no luid here", 99.0),
+            ("pid_9_luid_0x00000000_0x0001D07D_phys_0_eng_1_engtype_Copy", float("nan")),
+        ]
+        util = wddm.aggregate_engine_util(items)
+        self.assertEqual(util[self.LUID], 100.0)  # 121.5 on the compute engine, capped
+        self.assertEqual(util["luid_0x00000000_0x0001d07d"], 4.0)
+
+    def test_adapter_memory_in_mib(self) -> None:
+        mem = wddm.aggregate_adapter_memory([("luid_0x00000000_0x000184D0_phys_0", 14.0 * 1024 ** 3)])
+        self.assertEqual(mem[self.LUID], 14_336.0)
+
+    def test_pmlog_maps_radeon_sensors_and_drops_nonsense(self) -> None:
+        row = wddm.decode_pmlog({
+            wddm.PMLOG_TEMPERATURE_EDGE: 71, wddm.PMLOG_TEMPERATURE_HOTSPOT: 88, wddm.PMLOG_FAN_PERCENTAGE: 46,
+            wddm.PMLOG_FAN_RPM: 1480, wddm.PMLOG_ASIC_POWER: 233, wddm.PMLOG_CLK_GFXCLK: 2310,
+            wddm.PMLOG_CLK_MEMCLK: 1990, wddm.PMLOG_INFO_ACTIVITY_GFX: 97, wddm.PMLOG_BUS_SPEED: 4, wddm.PMLOG_BUS_LANES: 16,
+        })
+        self.assertEqual(row, {
+            "temp": 71.0, "fan": 46.0, "fan_rpm": 1480, "power": 233.0, "sm_clock": 2310, "mem_clock": 1990,
+            "util": 97.0, "pcie_gen": 4, "pcie_width": 16,
+        })
+        self.assertEqual(wddm.decode_pmlog({wddm.PMLOG_TEMPERATURE_EDGE: 0, wddm.PMLOG_ASIC_POWER: 65535}), {})
+        self.assertEqual(wddm.decode_pmlog({wddm.PMLOG_TEMPERATURE_GFX: 52, wddm.PMLOG_GFX_POWER: 31}),
+                         {"temp": 52.0, "power_gfx": 31.0})
+
+    def test_kmt_perf_data_units(self) -> None:
+        row = wddm.decode_kmt(
+            {"Temperature": 705, "FanRPM": 1500, "MemoryFrequency": 7_001_000_000},
+            {"MaxFanRPM": 3000}, {"Frequency": 2_310_000_000},
+        )
+        self.assertEqual(row, {"temp": 70.5, "fan": 50.0, "fan_rpm": 1500, "mem_clock": 7001, "sm_clock": 2310})
+        self.assertEqual(wddm.decode_kmt({"Temperature": 0, "FanRPM": 0, "MemoryFrequency": 0}, None, None), {})
+
+
+class AdlMappingTests(unittest.TestCase):
+    XT = {"name": "AMD Radeon RX 6800 XT", "index": 0, "pnp": "PCI\\VEN_1002&DEV_73BF&SUBSYS_E3A1174B&REV_C1"}
+    APU = {"name": "AMD Radeon(TM) Graphics", "index": 8, "pnp": "PCI\\VEN_1002&DEV_164E&SUBSYS_88771043&REV_C1"}
+
+    def test_card_is_matched_by_pci_device_id(self) -> None:
+        self.assertEqual(wddm.pick_adl_adapter([self.APU, self.XT], name="Radeon RX 6800 XT", device_id=0x73BF), 0)
+        self.assertEqual(wddm.pick_adl_adapter([self.APU, self.XT], name="AMD Radeon(TM) Graphics", device_id=0x164E), 8)
+
+    def test_a_card_adl_does_not_list_never_borrows_the_other_cards_sensors(self) -> None:
+        self.assertIsNone(wddm.pick_adl_adapter([self.APU], name="AMD Radeon RX 6800 XT", device_id=0x73BF))
+
+    def test_two_identical_cards_stay_without_adl_sensors(self) -> None:
+        twin = dict(self.XT, index=3)
+        self.assertIsNone(wddm.pick_adl_adapter([self.XT, twin], name=self.XT["name"], device_id=0x73BF, twins=2))
+        self.assertIsNone(wddm.pick_adl_adapter([self.XT, twin], name=self.XT["name"], device_id=0x73BF))
+
+    def test_name_is_the_fallback_when_adl_has_no_pnp_id(self) -> None:
+        bare = [{"name": "AMD Radeon RX 6800 XT", "index": 2, "pnp": ""}]
+        self.assertEqual(wddm.pick_adl_adapter(bare, name="amd radeon rx 6800 xt", device_id=0x73BF), 2)
+        self.assertIsNone(wddm.pick_adl_adapter(bare, name="AMD Radeon RX 7900 XT", device_id=0x744C))
+
+
+class WindowsQueryTests(unittest.TestCase):
+    def test_in_process_rows_win_and_powershell_is_only_the_fallback(self) -> None:
+        rows = [
+            {"index": 0, "name": "AMD Radeon RX 6800 XT", "vendor": "amd", "util": 96.0, "mem_used": 14000.0,
+             "mem_total": 16368.0, "mem_free": 2368.0, "power": 233.0, "power_gfx": 190.0, "temp": 71.0, "source": "windows-wddm"},
+            {"index": 1, "name": "AMD Radeon(TM) Graphics", "vendor": "amd", "util": 1.0, "mem_used": 200.0,
+             "mem_total": 512.0, "mem_free": 312.0, "power": 150.0, "power_gfx": 9.0, "temp": 50.0, "source": "windows-wddm"},
+            {"index": 2, "name": "Parsec Virtual Display Adapter", "vendor": "unknown", "util": 0.0, "mem_used": 0.0,
+             "mem_total": 0.0, "mem_free": 0.0, "source": "windows-wddm"},
+        ]
+        with mock.patch.object(wddm, "sample", return_value=[dict(r) for r in rows]), \
+                mock.patch.object(hardware, "_query_windows_powershell") as powershell:
+            out = hardware._query_windows()
+        powershell.assert_not_called()
+        self.assertEqual([r["name"] for r in out], ["AMD Radeon RX 6800 XT", "AMD Radeon(TM) Graphics"])
+        self.assertEqual(out[0]["power"], 233.0)  # discrete card: whole-ASIC power
+        self.assertEqual(out[1]["power"], 9.0)    # APU: graphics rail, not the SoC package
+        self.assertNotIn("power_gfx", out[0])
+
+        with mock.patch.object(wddm, "sample", side_effect=OSError("no counters")), \
+                mock.patch.object(hardware, "_query_windows_powershell", return_value=[{"name": "fallback"}]) as powershell:
+            self.assertEqual(hardware._query_windows(), [{"name": "fallback"}])
+        powershell.assert_called_once()
+
+    def test_a_row_without_memory_usage_falls_back_instead_of_reading_as_zero_free(self) -> None:
+        partial = [{"index": 0, "name": "AMD Radeon RX 6800 XT", "vendor": "amd", "util": None, "mem_used": None,
+                    "mem_total": 16368.0, "mem_free": None, "source": "windows-wddm"}]
+        full = [{"index": 0, "name": "AMD Radeon RX 6800 XT", "mem_total": 16368.0, "mem_free": 14500.0}]
+        with mock.patch.object(wddm, "sample", return_value=partial), \
+                mock.patch.object(hardware, "_query_windows_powershell", return_value=full) as powershell:
+            self.assertEqual(hardware._query_windows(), full)
+        powershell.assert_called_once()
+
+    def test_an_adapter_without_dedicated_memory_does_not_force_the_fallback(self) -> None:
+        rows = [
+            {"index": 0, "name": "AMD Radeon RX 6800 XT", "mem_used": 1800.0, "mem_total": 16368.0, "mem_free": 14568.0},
+            {"index": 1, "name": "Some UMA Graphics", "mem_used": None, "mem_total": None, "mem_free": None},
+        ]
+        with mock.patch.object(wddm, "sample", return_value=[dict(r) for r in rows]), \
+                mock.patch.object(hardware, "_query_windows_powershell") as powershell:
+            self.assertEqual(len(hardware._query_windows()), 2)
+        powershell.assert_not_called()
+
+
+class StrataIngestHardeningTests(unittest.TestCase):
+    def test_text_in_numeric_engine_fields_does_not_raise(self) -> None:
+        tracker = metrics.Tracker()
+        tracker.ingest_strata("", json_metrics={
+            "engine": {"spec": "mtp", "max_context": "262144", "parallel": "auto", "expert_slots": None},
+            "live": {"running": "1", "state": "generating", "tok_s": "55.5", "queued": "x"},
+            "totals": {"requests": "2", "output_tokens": 300, "prompt_ms": "n/a"},
+            "requests": [{"id": "a", "prompt_tokens": "100", "reused": None, "output_tokens": 200, "prompt_ms": "bad",
+                          "first_engine_token_s": 0.42, "duration_s": 4.4, "finish": "length", "slot": "0"}],
+        })
+        snap = tracker.snapshot()
+        self.assertEqual(snap["engine_info"]["mtp_max"], 0)
+        self.assertEqual(snap["live"]["kv_capacity"], 262_144)
+        self.assertEqual(snap["live"]["gen_tps"], 55.5)
+        request = snap["requests"][-1]
+        self.assertEqual(request["ttft_s"], 0.42)          # Strata names it first_engine_token_s
+        self.assertEqual(request["gen_tps"], 50.0)          # wall clock after the first token: 199 tokens / 3.98 s
+        self.assertEqual(snap["totals"]["avg_gen_tps"], 50.0)
+        # two requests counted, one described: the other one's finish reason is unknown, not "stop"
+        self.assertEqual(snap["totals"]["finish_reasons"], {"length": 1})
+
+    def test_decode_rate_needs_a_timer_or_a_ttft(self) -> None:
+        tracker = metrics.Tracker()
+        tracker.ingest_strata("", json_metrics={
+            "totals": {"requests": 1, "output_tokens": 200},
+            "requests": [{"id": "a", "prompt_tokens": 9000, "output_tokens": 200, "duration_s": 30.0, "finish": "stop"}],
+        })
+        request = tracker.snapshot()["requests"][-1]
+        self.assertIsNone(request["gen_tps"])  # 30 s include the prefill: 200 / 30 would understate decode
+
+    def test_finish_reasons_restart_with_the_engine(self) -> None:
+        tracker = metrics.Tracker()
+        first = {"totals": {"requests": 2, "output_tokens": 500},
+                 "requests": [{"id": "a", "output_tokens": 250, "finish": "length"}, {"id": "b", "output_tokens": 250, "finish": "stop"}]}
+        tracker.ingest_strata("", json_metrics=first)
+        self.assertEqual(tracker.snapshot()["totals"]["finish_reasons"], {"length": 1, "stop": 1})
+        restarted = {"totals": {"requests": 1, "output_tokens": 40}, "requests": [{"id": "c", "output_tokens": 40, "finish": "stop"}]}
+        tracker.ingest_strata("", json_metrics=restarted)
+        self.assertEqual(tracker.snapshot()["totals"]["finish_reasons"], {"stop": 1})
+
+    def test_text_in_engine_hardware_fields_is_skipped_field_by_field(self) -> None:
+        tracker = metrics.Tracker()
+        tracker.ingest_strata("", json_metrics={
+            "live": {"state": "generating", "tok_s": 61},
+            "hardware": {"gpu_util": 97, "gpu_mem_used": "N/A", "gpu_mem_total": 17163091968, "gpu_temp": "hot",
+                         "gpu_power": 231.5, "cpu": "n/a", "ram_total": "?", "disk_read_mb": None},
+        })
+        snap = tracker.snapshot()
+        self.assertEqual(snap["live"]["gen_tps"], 61.0)  # the engine sample survives
+        gpu = snap["hardware_ext"]["gpu"]
+        self.assertEqual((gpu["util"], gpu["power"], gpu["mem_total_mib"]), (97, 231.5, 16368.0))
+        self.assertNotIn("temp", gpu)
+        self.assertNotIn("mem_used_mib", gpu)
+
+    def test_slots_join_capacity_with_live_state(self) -> None:
+        merged = metrics.merge_strata_slots(
+            [{"id": 0, "n_ctx": 262_144, "n_prompt_tokens": 100, "is_processing": False},
+             {"id": 1, "n_ctx": 262_144, "n_prompt_tokens": 0, "is_processing": False}],
+            [{"slot": 0, "state": "decoding", "generated": 12, "tok_s": 55.5, "prompt_read": None},
+             {"slot": 1, "state": "idle", "held_tokens": 4_000}],
+        )
+        self.assertEqual(merged[0]["n_ctx"], 262_144)
+        self.assertEqual(merged[0]["state"], "decoding")
+        self.assertNotIn("prompt_read", merged[0])
+        self.assertEqual(metrics.merge_strata_slots(None, [{"slot": 0}]), [{"slot": 0}])
+        self.assertEqual(metrics.merge_strata_slots([{"id": 0}], None), [{"id": 0}])
+
+        tracker = metrics.Tracker()
+        tracker.ingest_strata("", merged, json_metrics={"engine": {"max_context": 524_288}, "live": {"state": "generating"}})
+        seqs = tracker.snapshot()["seqs"]
+        self.assertEqual((seqs[0]["state"], seqs[0]["out"], seqs[0]["tok_s"], seqs[0]["n_ctx"]), ("running", 12, 55.5, 262_144))
+        self.assertEqual((seqs[1]["state"], seqs[1]["ctx_used"]), ("warm", 4_000))
+
+    def test_safe_number_helpers(self) -> None:
+        self.assertEqual(metrics.to_int("mtp"), 0)
+        self.assertEqual(metrics.to_int("12.7"), 12)
+        self.assertEqual(metrics.to_int(None, 3), 3)
+        self.assertEqual(metrics.to_float("nan", 1.5), 1.5)
+        self.assertEqual(metrics.to_float("2.5"), 2.5)
+
+
+class PollerResilienceTests(unittest.TestCase):
+    GPU = {"name": "AMD Radeon RX 6800 XT", "util": 96.0, "temp": 71.0, "power": 233.0, "mem_used": 14000.0, "mem_total": 16368.0}
+
+    def _station(self, engine_state: str, poll_engine) -> types.SimpleNamespace:
+        station = types.SimpleNamespace(
+            supervisor=types.SimpleNamespace(poll_adopted=lambda: None, snapshot=lambda: {"state": engine_state, "engine": "strata"}),
+            gpu_monitor=types.SimpleNamespace(latest=self.GPU, host={"ram_total_gib": 31.9, "ram_avail_gib": 5.6, "cpu_cores": 24}),
+            tracker=metrics.Tracker(),
+        )
+        station._poll_engine = poll_engine
+        station._vram_guard_tick = lambda snap: None
+        return station
+
+    def test_hardware_history_survives_a_failing_engine_sample(self) -> None:
+        def boom(snap, gpu, host):
+            raise ValueError("invalid literal for int() with base 10: 'mtp'")
+
+        station = self._station("running", boom)
+        with self.assertRaises(ValueError):
+            app.Station._poll_metrics_once(station)
+        history = station.tracker.snapshot()["history"]
+        self.assertEqual(len(history), 1)
+        self.assertEqual((history[0]["util"], history[0]["temp"], history[0]["power"]), (96.0, 71.0, 233.0))
+
+    def test_hardware_tick_fills_in_when_the_engine_returns_nothing(self) -> None:
+        station = self._station("running", lambda snap, gpu, host: None)
+        app.Station._poll_metrics_once(station)
+        app.Station._poll_metrics_once(station)
+        self.assertEqual(len(station.tracker.snapshot()["history"]), 2)
+
+    def test_engine_sample_is_not_doubled_by_a_hardware_tick(self) -> None:
+        def ingest(snap, gpu, host):
+            station.tracker.ingest_strata("", json_metrics={"live": {"state": "generating", "tok_s": 60}}, gpu=gpu, host=host)
+
+        station = self._station("running", ingest)
+        app.Station._poll_metrics_once(station)
+        history = station.tracker.snapshot()["history"]
+        self.assertEqual(len(history), 1)
+        self.assertEqual(history[0]["gen"], 60.0)
+
+    def test_host_only_sample_still_reaches_the_history(self) -> None:
+        station = self._station("stopped", lambda snap, gpu, host: None)
+        station.gpu_monitor.latest = None
+        app.Station._poll_metrics_once(station)
+        self.assertEqual(len(station.tracker.snapshot()["history"]), 1)
+
+    def test_hardware_tick_survives_a_failing_supervisor(self) -> None:
+        station = self._station("running", lambda snap, gpu, host: None)
+        station.supervisor.poll_adopted = mock.Mock(side_effect=OSError("process gone"))
+        with self.assertRaises(OSError):
+            app.Station._poll_metrics_once(station)
+        self.assertEqual(len(station.tracker.snapshot()["history"]), 1)
+
+    def test_loop_keeps_running_after_an_exception(self) -> None:
+        calls = []
+        stop = mock.Mock()
+        stop.is_set.side_effect = [False, False, False, True]
+        stop.wait.return_value = None
+
+        def once():
+            calls.append(1)
+            if len(calls) == 1:
+                raise ValueError("bad sample")
+
+        station = types.SimpleNamespace(
+            _stop=stop, config=types.SimpleNamespace(mock=False), _poll_metrics_once=once,
+            updates=types.SimpleNamespace(maybe_check_periodic=lambda: None),
+        )
+        with self.assertLogs("ai-station", level="ERROR"):
+            app.Station._poll_metrics_loop(station)
+        self.assertEqual(len(calls), 3)
+
+
+class VramGuardTests(unittest.TestCase):
+    def test_process_memory_sums_one_pid_over_adapters(self) -> None:
+        items = [
+            ("pid_4120_luid_0x00000000_0x000184D0_phys_0", 1024.0 * 1024 * 1400),
+            ("pid_4120_luid_0x00000000_0x00011111_phys_0", 1024.0 * 1024 * 20),
+            ("pid_41200_luid_0x00000000_0x000184D0_phys_0", 1024.0 * 1024 * 999),
+        ]
+        self.assertEqual(wddm.process_memory_mib(items, 4120), 1420.0)
+        self.assertEqual(wddm.process_memory_mib(items, 7), 0.0)
+
+    def test_guard_needs_a_sustained_overflow(self) -> None:
+        guard = vram_guard.VramGuard()
+        for shared in (120.0, 480.0, 1500.0, 300.0, 1300.0, 1300.0, 1300.0):
+            self.assertFalse(guard.observe(shared))  # staging buffers and a short spike are not an overflow
+        self.assertTrue(guard.observe(1393.0, now=1000.0))
+        self.assertFalse(guard.observe(2000.0))  # trips once per engine run
+        self.assertEqual(guard.snapshot()["spill_mib"], 1393)
+        guard.restart_pending = True
+        self.assertFalse(guard.restart_due(True, now=100.0))
+        guard.end_run()
+        self.assertFalse(guard.tripped)
+        self.assertFalse(guard.restart_pending)
+        self.assertIsNone(guard.idle_since)
+        self.assertTrue(guard.snapshot()["tripped"])  # the event stays visible on the dashboard
+
+    def _station(self, *, flat: bool, activity: str = "idle"):
+        config = types.SimpleNamespace(vulkan_flat_vram=flat, save_path=lambda: Path("settings.json"))
+        station = types.SimpleNamespace(
+            config=config, vram_guard=vram_guard.VramGuard(), active_model_id=IQ3,
+            tracker=types.SimpleNamespace(activity=activity), start_model=mock.Mock(return_value=(True, "ok")),
+        )
+        station._vram_guard_restart = lambda: app.Station._vram_guard_restart(station)
+        return station
+
+    SNAP = {"state": "running", "engine": "llama_qwen4", "pid": 4120, "external": False, "plan": {"runtime_backend": "vulkan"}}
+
+    def _tick(self, station, shared: float, times: int, snap: dict | None = None) -> None:
+        with mock.patch.object(wddm, "process_memory", return_value={"dedicated": 11000.0, "shared": shared}):
+            for _ in range(times):
+                app.Station._vram_guard_tick(station, snap or self.SNAP)
+
+    def test_overflow_switches_to_flat_vram_and_restarts_when_idle(self) -> None:
+        station = self._station(flat=False, activity="generating")
+        with mock.patch.object(app, "save_settings") as save:
+            self._tick(station, 1400.0, vram_guard.SPILL_SAMPLES)
+            self.assertTrue(station.config.vulkan_flat_vram)
+            save.assert_called_once_with({"vulkan_flat_vram": True}, path=Path("settings.json"))
+            station.start_model.assert_not_called()  # never in the middle of an answer
+            station.tracker.activity = "idle"
+            with mock.patch.object(app.threading, "Thread") as thread, mock.patch.object(vram_guard.time, "monotonic") as clock:
+                clock.return_value = 100.0
+                self._tick(station, 1400.0, 1)
+                clock.return_value = 100.0 + vram_guard.RESTART_IDLE_S - 1
+                self._tick(station, 1400.0, 1)
+                thread.assert_not_called()  # an agent's next turn may be milliseconds away
+                station.tracker.activity = "generating"
+                self._tick(station, 1400.0, 1)
+                station.tracker.activity = "idle"
+                clock.return_value = 200.0
+                self._tick(station, 1400.0, 1)
+                thread.assert_not_called()  # the quiet period starts over after every request
+                clock.return_value = 200.0 + vram_guard.RESTART_IDLE_S
+                self._tick(station, 1400.0, 1)
+            thread.assert_called_once()
+            thread.call_args.kwargs["target"]()
+        station.start_model.assert_called_once_with(IQ3)
+        self.assertIn("flat VRAM mode", station.vram_guard.snapshot()["message"])
+
+    def test_quiet_engine_cuda_and_external_engines_are_left_alone(self) -> None:
+        station = self._station(flat=False)
+        with mock.patch.object(app, "save_settings") as save:
+            self._tick(station, 300.0, 20)
+            self._tick(station, 5000.0, 20, dict(self.SNAP, plan={"runtime_backend": "cuda"}))
+            self._tick(station, 5000.0, 20, dict(self.SNAP, external=True))
+            self._tick(station, 5000.0, 20, dict(self.SNAP, engine="strata"))
+        save.assert_not_called()
+        self.assertFalse(station.config.vulkan_flat_vram)
+
+    def test_overflow_in_flat_mode_only_warns(self) -> None:
+        station = self._station(flat=True)
+        with mock.patch.object(app, "save_settings") as save, self.assertLogs("ai-station", level="WARNING"):
+            self._tick(station, 1400.0, vram_guard.SPILL_SAMPLES + 2)
+        save.assert_not_called()
+        station.start_model.assert_not_called()
+        self.assertIn("lower the context", station.vram_guard.snapshot()["message"])
+
+
+if __name__ == "__main__":
+    unittest.main()

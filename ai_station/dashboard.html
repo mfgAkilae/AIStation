@@ -2398,7 +2398,8 @@
       $("hostRamSub").textContent = ramUsed != null && ramTot ? `${Math.round(100 * ramUsed / ramTot)}% used` : "System RAM";
       $("hostCpuVal").textContent = hwHost.cpu_pct != null ? `${hwHost.cpu_pct.toFixed(0)}% CPU` : (d.host && d.host.cpu_cores ? `${d.host.cpu_cores} cores` : "—");
       $("hostIoSub").textContent = hwHost.disk_read_mb != null ? `Disk ${hwHost.disk_read_mb.toFixed(1)} MB/s` : (d.host && d.host.cpu_cores ? `${d.host.cpu_cores} CPU cores` : "—");
-      $("planSummaryLine").textContent = srv.plan_text ? `Active plan: ${srv.plan_text}` : "Server stopped — pick a model or click Start.";
+      const guardMsg = (d.vram_guard && d.vram_guard.message) ? ` · ⚠ ${d.vram_guard.message}` : "";
+      $("planSummaryLine").textContent = (srv.plan_text ? `Active plan: ${srv.plan_text}` : "Server stopped — pick a model or click Start.") + guardMsg;
 
       // Charts
       const hist = m.history || [];

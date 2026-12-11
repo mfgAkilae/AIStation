@@ -39,6 +39,8 @@ from . import (
     supervisor as sup_mod,
     updater,
     vram,
+    vram_guard,
+    wddm,
 )
 from .config import (
     ANY_HOST,
@@ -184,6 +186,7 @@ class Station:
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self.tracker = metrics.Tracker()
+        self.vram_guard = vram_guard.VramGuard()
         self.library = config.scan_library()
         self.setup = setup_mod.SetupManager(config)
         self.updates = updater.UpdateChecker(enabled=config.check_updates and not config.mock, config=config)
@@ -670,79 +673,140 @@ class Station:
                 self.start_model(self.active_model_id, auto_download=False)
 
     def _poll_metrics_loop(self) -> None:
+        """Poll engine + GPU telemetry once per second. One bad sample must never end the thread."""
+        failures = 0
         while not self._stop.is_set():
-            if not self.config.mock:
-                self.supervisor.poll_adopted()
-                snap = self.supervisor.snapshot()
-                gpu = self.gpu_monitor.latest
-                host = self.gpu_monitor.host
-                if snap["state"] == "running":
-                    base = f"http://{self.config.local_host}:{self.config.api_port}"
-                    key = self.config.api_key
-                    eng = snap["engine"]
-                    if eng == "basalt":
-                        jmetrics = _http_get_json(f"{base}/metrics", api_key=key)
-                        prom = _http_get_text(f"{base}/metrics?format=prometheus", api_key=key, accept="text/plain") or ""
-                        slots = _http_get_json(f"{base}/slots", api_key=key)
-                        if prom or isinstance(jmetrics, dict) or isinstance(slots, list):
-                            self.tracker.ingest_basalt(
-                                prom, slots, json_metrics=jmetrics if isinstance(jmetrics, dict) else None,
-                                gpu=gpu, host=host,
-                            )
-                    elif eng == "strata":
-                        jmetrics = _http_get_json(f"{base}/metrics", api_key=key)
-                        prom = _http_get_text(f"{base}/metrics?format=prometheus", api_key=key, accept="text/plain") or ""
-                        live_dict = jmetrics.get("live") if isinstance(jmetrics, dict) and isinstance(jmetrics.get("live"), dict) else {}
-                        strata_active = (
-                            live_dict.get("state") in ("reading", "generating")
-                            or int(live_dict.get("running") or 0) > 0
-                        )
-                        slots = None
-                        if self.config.idle_unload_minutes == 0 or strata_active:
-                            slots = _http_get_json(f"{base}/slots", api_key=key)
-                        if prom or isinstance(jmetrics, dict) or isinstance(slots, list):
-                            self.tracker.ingest_strata(
-                                prom, slots, json_metrics=jmetrics if isinstance(jmetrics, dict) else None,
-                                gpu=gpu, host=host,
-                            )
-                    elif eng == "q27":
-                        prom = _http_get_text(f"{base}/metrics", api_key=key, accept="text/plain") or ""
-                        ui_state = _http_get_json(f"{base}/ui/state", api_key=key)
-                        if prom or isinstance(ui_state, dict):
-                            self.tracker.ingest_q27(prom, ui_state, gpu=gpu, host=host)
-                    else:
-                        prom = _http_get_text(f"{base}/metrics", api_key=key, accept="text/plain") or ""
-                        # Auto-detect adopted Basalt / Strata / q27 if engine was unknown
-                        if not eng and prom and "basalt_generation_tokens_total" in prom:
-                            jmetrics = _http_get_json(f"{base}/metrics", api_key=key)
-                            slots = _http_get_json(f"{base}/slots", api_key=key)
-                            self.tracker.ingest_basalt(
-                                prom, slots, json_metrics=jmetrics if isinstance(jmetrics, dict) else None,
-                                gpu=gpu, host=host,
-                            )
-                        elif not eng and prom and ("strata:" in prom or "vllm:generation_tokens_total" in prom):
-                            jmetrics = _http_get_json(f"{base}/metrics", api_key=key)
-                            slots = _http_get_json(f"{base}/slots", api_key=key)
-                            self.tracker.ingest_strata(
-                                prom, slots, json_metrics=jmetrics if isinstance(jmetrics, dict) else None,
-                                gpu=gpu, host=host,
-                            )
-                        elif not eng and prom and "q27:" in prom:
-                            ui_state = _http_get_json(f"{base}/ui/state", api_key=key)
-                            self.tracker.ingest_q27(prom, ui_state, gpu=gpu, host=host)
-                        elif prom:
-                            # Respect idle unload: NEVER hit /slots when idle_unload_minutes > 0 unless actively processing!
-                            parsed = metrics.parse_prometheus(prom)
-                            active_reqs = int(parsed.get("llamacpp:requests_processing", 0))
-                            slots = None
-                            if self.config.idle_unload_minutes == 0 or active_reqs > 0:
-                                slots = _http_get_json(f"{base}/slots", api_key=key)
-                            ctx_cap = int((snap.get("plan") or {}).get("context") or 0)
-                            self.tracker.ingest_llamacpp(prom, slots, context_cap=ctx_cap, gpu=gpu, host=host)
-                elif gpu:
-                    self.tracker.record_hardware_tick(gpu=gpu, host=host)
-            self.updates.maybe_check_periodic()
+            try:
+                if not self.config.mock:
+                    self._poll_metrics_once()
+                self.updates.maybe_check_periodic()
+                failures = 0
+            except Exception:
+                failures += 1
+                if failures <= 3 or failures % 60 == 0:
+                    LOG.exception("metrics poll failed (%d in a row)", failures)
             self._stop.wait(1.0)
+
+    def _poll_metrics_once(self) -> None:
+        gpu = self.gpu_monitor.latest
+        host = self.gpu_monitor.host
+        seq = self.tracker.history_seq
+        try:
+            self.supervisor.poll_adopted()
+            snap = self.supervisor.snapshot()
+            self._vram_guard_tick(snap)
+            if snap["state"] == "running":
+                self._poll_engine(snap, gpu, host)
+        finally:
+            # GPU/host charts must keep moving while the engine loads, answers slowly or returns bad data,
+            # and when only the host sample is available (GPU query still warming up or failing).
+            if (gpu or host) and self.tracker.history_seq == seq:
+                self.tracker.record_hardware_tick(gpu=gpu, host=host)
+
+    def _vram_guard_tick(self, snap: dict) -> None:
+        """Watch the Vulkan engine for an overflow into shared memory; switch it to flat VRAM mode once."""
+        guard = self.vram_guard
+        plan = snap.get("plan") or {}
+        watched = (
+            snap.get("state") == "running" and snap.get("engine") == "llama_qwen4"
+            and plan.get("runtime_backend") == "vulkan" and not snap.get("external")
+        )
+        if not watched:
+            guard.end_run()
+            return
+        usage = wddm.process_memory(snap.get("pid"))
+        if guard.observe(usage.get("shared") if usage else None):
+            if self.config.vulkan_flat_vram:
+                guard.describe("Flat VRAM mode is already on: lower the context size or close other apps that use the GPU.")
+                LOG.warning("VRAM guard: engine still overflows into shared memory (%s MiB) in flat VRAM mode", guard.event["spill_mib"])
+            else:
+                self.config.vulkan_flat_vram = True
+                try:
+                    save_settings({"vulkan_flat_vram": True}, path=self.config.save_path())
+                except OSError:
+                    LOG.exception("VRAM guard: could not save vulkan_flat_vram")
+                guard.restart_pending = True
+                guard.describe("The engine restarts in flat VRAM mode once it has been idle for a moment.")
+                LOG.warning("VRAM guard: %s MiB of the engine in shared memory; switching to flat VRAM mode", guard.event["spill_mib"])
+        if guard.restart_due(self.tracker.activity == "idle"):
+            guard.restart_pending = False
+            guard.describe("Restarting the engine in flat VRAM mode...")
+            threading.Thread(target=self._vram_guard_restart, name="vram-guard-restart", daemon=True).start()
+
+    def _vram_guard_restart(self) -> None:
+        try:
+            ok, msg = self.start_model(self.active_model_id)
+            if ok:
+                self.vram_guard.describe("The engine was restarted in flat VRAM mode.")
+            else:
+                self.vram_guard.describe(f"Restart in flat VRAM mode failed: {msg}")
+                LOG.warning("VRAM guard: restart failed: %s", msg)
+        except Exception:
+            LOG.exception("VRAM guard: restart failed")
+
+    def _poll_engine(self, snap: dict, gpu: dict | None, host: dict | None) -> None:
+        base = f"http://{self.config.local_host}:{self.config.api_port}"
+        key = self.config.api_key
+        eng = snap["engine"]
+        if eng == "basalt":
+            jmetrics = _http_get_json(f"{base}/metrics", api_key=key)
+            prom = _http_get_text(f"{base}/metrics?format=prometheus", api_key=key, accept="text/plain") or ""
+            slots = _http_get_json(f"{base}/slots", api_key=key)
+            if prom or isinstance(jmetrics, dict) or isinstance(slots, list):
+                self.tracker.ingest_basalt(
+                    prom, slots, json_metrics=jmetrics if isinstance(jmetrics, dict) else None,
+                    gpu=gpu, host=host,
+                )
+        elif eng == "strata":
+            jmetrics = _http_get_json(f"{base}/metrics", api_key=key)
+            prom = _http_get_text(f"{base}/metrics?format=prometheus", api_key=key, accept="text/plain") or ""
+            live_dict = jmetrics.get("live") if isinstance(jmetrics, dict) and isinstance(jmetrics.get("live"), dict) else {}
+            strata_active = (
+                live_dict.get("state") in ("reading", "generating")
+                or metrics.to_int(live_dict.get("running")) > 0
+            )
+            slots = None
+            if self.config.idle_unload_minutes == 0 or strata_active:
+                slots = _http_get_json(f"{base}/slots", api_key=key)
+            if prom or isinstance(jmetrics, dict) or isinstance(slots, list):
+                self.tracker.ingest_strata(
+                    prom, slots, json_metrics=jmetrics if isinstance(jmetrics, dict) else None,
+                    gpu=gpu, host=host,
+                )
+        elif eng == "q27":
+            prom = _http_get_text(f"{base}/metrics", api_key=key, accept="text/plain") or ""
+            ui_state = _http_get_json(f"{base}/ui/state", api_key=key)
+            if prom or isinstance(ui_state, dict):
+                self.tracker.ingest_q27(prom, ui_state, gpu=gpu, host=host)
+        else:
+            prom = _http_get_text(f"{base}/metrics", api_key=key, accept="text/plain") or ""
+            # Auto-detect adopted Basalt / Strata / q27 if engine was unknown
+            if not eng and prom and "basalt_generation_tokens_total" in prom:
+                jmetrics = _http_get_json(f"{base}/metrics", api_key=key)
+                slots = _http_get_json(f"{base}/slots", api_key=key)
+                self.tracker.ingest_basalt(
+                    prom, slots, json_metrics=jmetrics if isinstance(jmetrics, dict) else None,
+                    gpu=gpu, host=host,
+                )
+            elif not eng and prom and ("strata:" in prom or "vllm:generation_tokens_total" in prom):
+                jmetrics = _http_get_json(f"{base}/metrics", api_key=key)
+                slots = _http_get_json(f"{base}/slots", api_key=key)
+                self.tracker.ingest_strata(
+                    prom, slots, json_metrics=jmetrics if isinstance(jmetrics, dict) else None,
+                    gpu=gpu, host=host,
+                )
+            elif not eng and prom and "q27:" in prom:
+                ui_state = _http_get_json(f"{base}/ui/state", api_key=key)
+                self.tracker.ingest_q27(prom, ui_state, gpu=gpu, host=host)
+            elif prom:
+                # Respect idle unload: NEVER hit /slots when idle_unload_minutes > 0 unless actively processing!
+                parsed = metrics.parse_prometheus(prom)
+                active_reqs = int(parsed.get("llamacpp:requests_processing", 0))
+                slots = None
+                if self.config.idle_unload_minutes == 0 or active_reqs > 0:
+                    slots = _http_get_json(f"{base}/slots", api_key=key)
+                ctx_cap = int((snap.get("plan") or {}).get("context") or 0)
+                self.tracker.ingest_llamacpp(prom, slots, context_cap=ctx_cap, gpu=gpu, host=host)
 
     def shutdown(self, keep_model: bool = False) -> None:
         self._stop.set()
@@ -1138,6 +1202,7 @@ class Station:
             "host": self.gpu_monitor.host,
             "gpu": card,
             "all_gpus": self.gpu_monitor.all_gpus,
+            "vram_guard": self.vram_guard.snapshot(),
             "gpu_selection": {
                 "auto": (self.gpu_monitor.selection or {}).get("auto", True),
                 "backend": self.effective_backend(card),

@@ -377,6 +377,8 @@ class Config:
     checkpoint_min_step: int = 8192
     idle_unload_minutes: int = 0
     second_gpu: bool = False
+    # Set by the VRAM guard after it saw the Vulkan engine overflow into shared memory (see app.VramGuard).
+    vulkan_flat_vram: bool = False
 
     # Qwen4 / Basalt / Strata options
     qwen4_profile: str = "coding"
@@ -742,6 +744,7 @@ _FILE_KEYS: dict[str, type | tuple[type, ...]] = {
     "checkpoint_min_step": int,
     "idle_unload_minutes": int,
     "second_gpu": bool,
+    "vulkan_flat_vram": bool,
     "qwen4_profile": str,
     "basalt_memory": str,
     "basalt_loop": str,
