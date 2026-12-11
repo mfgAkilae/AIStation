@@ -716,21 +716,49 @@ class Station:
             return
         usage = wddm.process_memory(snap.get("pid"))
         if guard.observe(usage.get("shared") if usage else None):
-            if self.config.vulkan_flat_vram:
-                guard.describe("Flat VRAM mode is already on: lower the context size or close other apps that use the GPU.")
-                LOG.warning("VRAM guard: engine still overflows into shared memory (%s MiB) in flat VRAM mode", guard.event["spill_mib"])
-            else:
+            spill = int(guard.event["spill_mib"])
+            updates: dict = {}
+            cur_cushion = max(0, int(getattr(self.config, "vulkan_vram_cushion_mib", 0) or 0))
+            max_cushion = 6144
+            if not self.config.vulkan_flat_vram:
                 self.config.vulkan_flat_vram = True
+                updates["vulkan_flat_vram"] = True
+                # A spill > 1.8 GiB is larger than host-visible vidmem growth alone; add an initial cushion too.
+                if spill >= 1800 and cur_cushion < max_cushion:
+                    new_cushion = min(max_cushion, max(cur_cushion, spill - 1024))
+                    if new_cushion > cur_cushion:
+                        self.config.vulkan_vram_cushion_mib = new_cushion
+                        updates["vulkan_vram_cushion_mib"] = new_cushion
+            elif cur_cushion < max_cushion:
+                step = max(512, min(4096, spill + 384))
+                new_cushion = min(max_cushion, cur_cushion + step)
+                self.config.vulkan_vram_cushion_mib = new_cushion
+                updates["vulkan_vram_cushion_mib"] = new_cushion
+
+            if updates:
                 try:
-                    save_settings({"vulkan_flat_vram": True}, path=self.config.save_path())
+                    save_settings(updates, path=self.config.save_path())
                 except OSError:
-                    LOG.exception("VRAM guard: could not save vulkan_flat_vram")
+                    LOG.exception("VRAM guard: could not save Vulkan guard settings")
                 guard.restart_pending = True
-                guard.describe("The engine restarts in flat VRAM mode once it has been idle for a moment.")
-                LOG.warning("VRAM guard: %s MiB of the engine in shared memory; switching to flat VRAM mode", guard.event["spill_mib"])
+                if "vulkan_vram_cushion_mib" in updates:
+                    c_gib = updates["vulkan_vram_cushion_mib"] / 1024.0
+                    guard.describe(
+                        f"Adding a {c_gib:.1f} GiB Vulkan VRAM cushion and restarting once idle so buffers stay in dedicated VRAM."
+                    )
+                    LOG.warning(
+                        "VRAM guard: %s MiB in shared memory; setting vulkan_vram_cushion_mib=%s and scheduling idle restart",
+                        spill, updates["vulkan_vram_cushion_mib"],
+                    )
+                else:
+                    guard.describe("The engine restarts in flat VRAM mode once it has been idle for a moment.")
+                    LOG.warning("VRAM guard: %s MiB of the engine in shared memory; switching to flat VRAM mode", spill)
+            else:
+                guard.describe("Flat VRAM mode and max VRAM cushion are already on: lower the context size or close other apps that use the GPU.")
+                LOG.warning("VRAM guard: engine still overflows into shared memory (%s MiB) at max cushion", spill)
         if guard.restart_due(self.tracker.activity == "idle"):
             guard.restart_pending = False
-            guard.describe("Restarting the engine in flat VRAM mode...")
+            guard.describe("Restarting the engine with updated Vulkan VRAM guard settings...")
             threading.Thread(target=self._vram_guard_restart, name="vram-guard-restart", daemon=True).start()
 
     def _vram_guard_restart(self) -> None:
@@ -1184,6 +1212,28 @@ class Station:
                 "state": self.supervisor.snapshot()["state"],
             }
 
+    def sync_enabled_agents(self, model_id: str | None = None) -> list[dict]:
+        """Write/update config files for all opted-in coding agents right now (even if model is stopped)."""
+        if not self.config.register_clients or not self.config.agents:
+            self.supervisor.agent_results = []
+            return []
+        mid = str(model_id or self.active_model_id or self.config.model or "").strip()
+        if not mid:
+            return []
+        plan = self.supervisor.plan if (self.supervisor.state == "running" and isinstance(self.supervisor.plan, dict)) else None
+        if not plan or not plan.get("context"):
+            try:
+                plan = self.preview_plan({"model": mid}).get("plan") or {}
+            except Exception:
+                plan = {}
+        ctx = int((plan or {}).get("context") or 131_072)
+        sub_ctx = int((plan or {}).get("subagent_context") or 0)
+        results = clients.sync_agents(
+            self.config, mid, ctx, library=self.library, subagent_ctx=sub_ctx,
+        )
+        self.supervisor.agent_results = results
+        return results
+
     def state_payload(self) -> dict:
         card = self.current_card()
         rec = self.recommendation()
@@ -1218,7 +1268,7 @@ class Station:
             "server": sup,
             "setup": self.setup.snapshot(),
             "metrics": self.tracker.snapshot(),
-            "agents": clients.agent_status(self.config),
+            "agents": clients.agent_status(self.config, results=getattr(self.supervisor, "agent_results", None)),
             "update": self.updates.snapshot(),
             "settings": settings_mod.export_settings(self.config, active_model_id=self.active_model_id),
             "library": {
@@ -1589,6 +1639,9 @@ def make_http_server(station: Station, on_quit=None) -> ThreadingHTTPServer:
                     station.config.sync_active_model(station.active_model_id)
                 if "gpu_match" in res["changed"]:
                     station.gpu_monitor.set_match(station.config.gpu_match)
+                    if station.config.vulkan_vram_cushion_mib:
+                        station.config.vulkan_vram_cushion_mib = 0
+                        save_settings({"vulkan_vram_cushion_mib": 0}, path=station.config.save_path())
                 if "check_updates" in res["changed"]:
                     station.updates.enabled = bool(station.config.check_updates and not station.config.mock)
                     if station.updates.enabled:
@@ -1611,12 +1664,6 @@ def make_http_server(station: Station, on_quit=None) -> ThreadingHTTPServer:
                         else:
                             ok, restart_msg = station.start_model(station.active_model_id, auto_download=True)
                     restarted = ok
-                elif not res["needs_restart"] and "agents" in res["changed"] and station.supervisor.state == "running":
-                    plan = station.supervisor.plan or {}
-                    station.supervisor.agent_results = clients.sync_agents(
-                        station.config, station.active_model_id, int(plan.get("context") or 131_072),
-                        library=station.library, subagent_ctx=int(plan.get("subagent_context") or 0),
-                    )
                 elif res["needs_restart"] and station.setup.state != "running":
                     card = station.current_card()
                     host_ram = float(station.gpu_monitor.host.get("ram_total_gib") or 0.0)
@@ -1624,10 +1671,29 @@ def make_http_server(station: Station, on_quit=None) -> ThreadingHTTPServer:
                         station.active_model_id, station.effective_backend(card),
                         library=station.library, card=card, host_ram_gib=host_ram,
                     )
+
+                # Always write opted-in agent configs immediately on Save whenever agents/API settings changed
+                # (or if agents are enabled and haven't been synced yet), even if the model is stopped or
+                # another setting also marked needs_restart.
+                agent_keys = {"agents", "register_clients", "api_port", "api_key", "api_host", "lan"}
+                if not restarted:
+                    if not station.config.agents or not station.config.register_clients:
+                        if "agents" in res["changed"] or "register_clients" in res["changed"]:
+                            station.supervisor.agent_results = []
+                    elif (
+                        any(k in res["changed"] for k in agent_keys)
+                        or not station.supervisor.agent_results
+                    ):
+                        station.sync_enabled_agents()
+                res["agent_results"] = list(getattr(station.supervisor, "agent_results", []) or [])
                 res["restarted"] = restarted
                 if restart_msg:
                     res["message"] = restart_msg
                 self._send_json(200, res)
+                return
+            if path == "/api/agents/sync":
+                results = station.sync_enabled_agents()
+                self._send_json(200, {"ok": True, "agents": results})
                 return
             if path == "/api/setup/start":
                 mid = str(body.get("model") or station.active_model_id)

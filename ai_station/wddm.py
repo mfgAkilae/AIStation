@@ -245,7 +245,9 @@ def pick_adl_adapter(adl_adapters: list[dict], *, name: str, device_id: int, twi
     dev = f"dev_{device_id & 0xFFFF:04x}"
     found = [a for a in adl_adapters if dev in str(a.get("pnp") or "").lower()]
     if not found:
-        found = [a for a in adl_adapters if str(a.get("name") or "").lower() == name.lower()]
+        norm = lambda s: str(s or "").strip().lower().removeprefix("amd ").strip()
+        target = norm(name)
+        found = [a for a in adl_adapters if norm(a.get("name")) == target]
     return int(found[0]["index"]) if len(found) == 1 else None
 
 
@@ -533,18 +535,24 @@ class _Adl:
         infos = (_AdlAdapterInfo * count.value)()
         if self._dll.ADL2_Adapter_AdapterInfo_Get(self._ctx, infos, ctypes.sizeof(infos)) != 0:
             return []
-        seen: set[int] = set()
-        out: list[dict] = []
+        by_bus: dict[tuple[int, int], tuple[int, dict]] = {}
         for info in infos:
-            if info.iVendorID != ADL_VENDOR_AMD or not info.iPresent or info.iBusNumber in seen:
+            if info.iVendorID not in (ADL_VENDOR_AMD, VENDOR_AMD) or (not info.iPresent and not info.iExist):
                 continue
-            seen.add(info.iBusNumber)
-            out.append({
-                "name": info.strAdapterName.decode("mbcs", "replace").strip(),
-                "index": int(info.iAdapterIndex),
-                "pnp": info.strPNPString.decode("mbcs", "replace").strip(),
-            })
-        return out
+            bus_key = (int(info.iBusNumber), int(info.iDeviceNumber))
+            score = (2 if info.iPresent else 0) + (1 if info.iExist else 0)
+            prev = by_bus.get(bus_key)
+            if prev is not None and prev[0] >= score:
+                continue
+            by_bus[bus_key] = (
+                score,
+                {
+                    "name": info.strAdapterName.decode("mbcs", "replace").strip(),
+                    "index": int(info.iAdapterIndex),
+                    "pnp": info.strPNPString.decode("mbcs", "replace").strip(),
+                },
+            )
+        return [entry for _, entry in by_bus.values()]
 
     def read(self, name: str, device_id: int, twins: int = 1) -> dict:
         """Sensors of the AMD card DXGI calls `name`; empty when ADL cannot be mapped to it with certainty."""

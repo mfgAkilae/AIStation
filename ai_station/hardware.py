@@ -562,10 +562,17 @@ def _query_wddm() -> list[dict]:
 def _query_windows(timeout: float = 12.0) -> list[dict]:
     try:
         rows = _query_wddm()
-        # The planner sizes the model from mem_total/mem_free: a row without them (the dedicated-usage
-        # counter has no instance for that adapter yet) must not pass as "0 GiB free".
+        # The planner sizes the model from mem_total/mem_free: fall back to PowerShell only if PDH
+        # returned no dedicated-usage reading for *any* sized adapter. An idle secondary/integrated GPU
+        # (e.g. an AM5 Ryzen iGPU with no monitor attached) often has no PDH instance while the discrete
+        # Radeon/NVIDIA card has full telemetry; treat that idle adapter as 0 MiB used instead of
+        # discarding the discrete card's DXGI budget, ADL power/temp/clocks, and utilization.
         sized = [row for row in rows if row.get("mem_total")]
-        if sized and all(row.get("mem_free") is not None for row in sized):
+        if sized and any(row.get("mem_free") is not None for row in sized):
+            for row in sized:
+                if row.get("mem_free") is None:
+                    row["mem_used"] = 0.0
+                    row["mem_free"] = float(row["mem_total"])
             return rows
     except Exception:
         pass  # counters or DXGI unavailable (Server Core, RDP session, old driver): fall back to PowerShell/WMI

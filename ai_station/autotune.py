@@ -376,8 +376,14 @@ def _profile_plan_line(engine: str, plan: dict) -> str:
         else:
             bits.append("Solo Peak")
     elif engine == "llama_qwen4":
-        if plan.get("spec_type") and plan.get("spec_type") != "none":
-            bits.append("MTP")
+        spec = str(plan.get("spec_type") or "")
+        if spec and spec != "none":
+            if "dflash2" in spec:
+                bits.append("DFlash-2")
+            elif "mtp" in spec:
+                bits.append("MTP")
+            else:
+                bits.append("n-gram")
         pct = int(plan.get("gpu_expert_pct") if plan.get("gpu_expert_pct") is not None else 100)
         bits.append("100% VRAM" if pct >= 99 else f"{pct}% GPU")
     return " · ".join(bits)
@@ -599,7 +605,11 @@ def build_qwen4_profiles(
             "name": "Max Precision",
             "badge": "Near-BF16",
             "model_id": "qwen4-ista-iq3xxs",
-            "detail": "GSQ-RCO 3.25-bit + Q8_0 PLE + MTP: beats standard Q4 quants without SSD spill.",
+            "detail": (
+                "GSQ-RCO 3.25-bit + Q8_0 PLE + MTP: beats standard Q4 quants without SSD spill."
+                if nvidia
+                else "GSQ-RCO 3.25-bit + Q8_0 PLE + DFlash-2 parallel drafter: beats standard Q4 quants without SSD spill."
+            ),
             "patch": {
                 "autotune_mode": "balanced",
                 "backend": "auto",

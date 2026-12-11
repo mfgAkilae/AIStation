@@ -231,13 +231,17 @@ def merge_strata_slots(slots_data, live_slots) -> list[dict]:
     return list(merged.values())
 
 
-def _trim_per_pos(per_pos: dict[int, float], drafts: float) -> list[float]:
+def _trim_per_pos(per_pos: dict[int, float], drafts: float, max_positions: int = 64) -> list[float]:
     if drafts <= 0 or not per_pos:
         return []
-    last_nz = max((pos for pos, val in per_pos.items() if val > 0), default=-1)
+    last_nz = max((pos for pos, val in per_pos.items() if val > 0 and pos < max_positions), default=-1)
     if last_nz < 0:
         return []
-    return [round(min(100.0, max(0.0, 100.0 * per_pos.get(pos, 0.0) / drafts)), 1) for pos in range(last_nz + 1)]
+    pcts = [round(min(100.0, max(0.0, 100.0 * per_pos.get(pos, 0.0) / drafts)), 1) for pos in range(last_nz + 1)]
+    # Drop trailing positions that round to 0.0% (e.g. a single 1/5000 n-gram hit at P41).
+    while pcts and pcts[-1] < 0.1:
+        pcts.pop()
+    return pcts
 
 
 class Tracker:

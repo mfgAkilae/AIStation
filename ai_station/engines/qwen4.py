@@ -599,6 +599,11 @@ def plan_ista(
         if budget_gib < usable_gib:
             usable_gib = budget_gib
             os_reserve_gib = max(0.0, free_gib - usable_gib)
+    cushion_mib = max(0, min(6144, int(getattr(config, "vulkan_vram_cushion_mib", 0) or 0))) if calibrated else 0
+    if cushion_mib > 0 and card is not None:
+        usable_gib = max(min(usable_gib, 4.5), usable_gib - cushion_mib / 1024.0)
+        os_reserve_gib = max(0.0, free_gib - usable_gib)
+        notes.append(f"Vulkan VRAM cushion active: -{cushion_mib / 1024.0:.1f} GiB (auto-calibrated after WDDM spill)")
 
     # Slots
     max_slots = 4 if (q4_mode == "coding-agents" or total_gib >= 22.0) else tuning.max_slots
@@ -661,16 +666,20 @@ def plan_ista(
         elif calibrated:
             # Balanced: if all 40 expert layers fit on the GPU at 128K, take the widest clean 32K step up to
             # 256K that stays 100% GPU-resident (zero CPU handover, ~3x faster prompt processing, no wasted VRAM).
-            # Otherwise keep 256K while at most ISTA_VK_BALANCED_CPU_LAYERS leave the GPU, else 128K.
+            # Otherwise avoid a sudden cliff (e.g. IQ2_S jumping from 1-3 CPU layers at 128K to 7-8 at 256K)
+            # while still keeping 256K for already-hybrid configs up to ISTA_VK_BALANCED_CPU_LAYERS.
             if resident(131_072, dflash2=dflash2):
                 ctx = next(
                     (c for c in (262_144, 229_376, 196_608, 163_840) if resident(c, dflash2=dflash2)),
                     131_072,
                 )
-            elif ram_layers(262_144, dflash2=dflash2) <= ISTA_VK_BALANCED_CPU_LAYERS:
-                ctx = 262_144
             else:
-                ctx = 131_072
+                l128 = ram_layers(131_072, dflash2=dflash2)
+                l256 = ram_layers(262_144, dflash2=dflash2)
+                if l256 <= ISTA_VK_BALANCED_CPU_LAYERS and not (l128 <= 3 and l256 >= l128 + 4):
+                    ctx = 262_144
+                else:
+                    ctx = 131_072
         else:
             # Balanced: 256K sweet spot on 12-32 GB GPUs (zero WDDM spill on RTX 5090, 8+ GiB VRAM margin!)
             ctx = 262_144 if usable_gib >= 9.5 else 131_072
@@ -927,12 +936,13 @@ def build_command(
         "--model", str(_fpath(profile["base"])), "--alias", profile["model_id"],
         "--host", config.bind_host, "--port", str(config.api_port),
     ]
+    vk_dev = ""
     if rt_backend == "cuda":
         args += ["--device", "CUDA0"]
     else:
-        dev = llamacpp_engine.resolve_ggml_device(server_bin, card, "vulkan")
-        if dev:
-            args += ["--device", dev]
+        vk_dev = llamacpp_engine.resolve_ggml_device(server_bin, card, "vulkan") or ""
+        if vk_dev:
+            args += ["--device", vk_dev]
     args += [
         "--gpu-layers", "all", "--flash-attn", "on",
         "--ctx-size", str(pool_ctx),
@@ -998,6 +1008,8 @@ def build_command(
                 "--spec-draft-n-max", str(draft_n),
                 "--spec-draft-p-min", "0",
             ]
+            if vk_dev:
+                args += ["--spec-draft-device", vk_dev]
             if cpu_layers > 0:
                 args += ["--spec-draft-type-k", "q4_0", "--spec-draft-type-v", "q4_0"]
         else:

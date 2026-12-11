@@ -73,18 +73,20 @@ AGENT_META: dict[str, dict] = {
 
 
 def _home() -> Path:
-    return Path(os.environ.get("USERPROFILE") or os.environ.get("HOME") or str(Path.home()))
+    raw = os.environ.get("USERPROFILE") or os.environ.get("HOME")
+    return Path(raw).expanduser() if raw else Path.home()
 
 
 def opencode_path() -> Path:
-    base = Path(os.environ.get("XDG_CONFIG_HOME") or (_home() / ".config"))
+    raw = os.environ.get("XDG_CONFIG_HOME")
+    base = Path(raw).expanduser() if raw else (_home() / ".config")
     return base / "opencode" / "opencode.json"
 
 
 def pi_path() -> Path:
     agent_dir = os.environ.get("PI_CODING_AGENT_DIR")
     if agent_dir:
-        return Path(agent_dir) / "models.json"
+        return Path(agent_dir).expanduser() / "models.json"
     return _home() / ".pi" / "agent" / "models.json"
 
 
@@ -93,7 +95,7 @@ def t3_home() -> Path:
 
 
 def deepseek_home() -> Path:
-    return Path(os.environ["DSH_HOME"]) if os.environ.get("DSH_HOME") else _home() / ".dsh"
+    return Path(os.environ["DSH_HOME"]).expanduser() if os.environ.get("DSH_HOME") else _home() / ".dsh"
 
 
 def deepseek_path(home: Path | None = None) -> Path:
@@ -102,11 +104,13 @@ def deepseek_path(home: Path | None = None) -> Path:
 
 def copilot_dirs() -> list[Path]:
     if sys.platform == "win32":
-        base = Path(os.environ.get("APPDATA") or (_home() / "AppData" / "Roaming"))
+        raw = os.environ.get("APPDATA")
+        base = Path(raw).expanduser() if raw else (_home() / "AppData" / "Roaming")
     elif sys.platform == "darwin":
         base = _home() / "Library" / "Application Support"
     else:
-        base = Path(os.environ.get("XDG_CONFIG_HOME") or (_home() / ".config"))
+        raw = os.environ.get("XDG_CONFIG_HOME")
+        base = Path(raw).expanduser() if raw else (_home() / ".config")
     return [base / name / "User" for name in ("Code", "Code - Insiders") if (base / name / "User").is_dir()]
 
 
@@ -983,8 +987,8 @@ def sync_agents(
     return [by_id[aid] for aid in AGENT_IDS if aid in by_id]
 
 
-def agent_status(config: Config) -> list[dict]:
-    """Read-only status summary of supported coding agents."""
+def agent_status(config: Config, results: list[dict] | None = None) -> list[dict]:
+    """Read-only status summary of supported coding agents, enriched with the latest sync result."""
     cp_dirs = copilot_dirs()
     paths = {
         "t3code": (t3_home(), t3_home().is_dir()),
@@ -996,16 +1000,21 @@ def agent_status(config: Config) -> list[dict]:
             bool(cp_dirs),
         ),
     }
+    by_id = {str(r.get("id")): r for r in (results or []) if isinstance(r, dict) and r.get("id")}
     out = []
     for aid in AGENT_IDS:
         meta = AGENT_META[aid]
         p, exists = paths[aid]
+        res = by_id.get(aid) or {}
         out.append({
             "id": aid,
             "label": meta["label"],
             "note": meta["note"],
             "enabled": aid in config.agents,
             "config_exists": exists,
-            "path": str(p),
+            "path": str(res.get("path") or p),
+            "sync_status": str(res.get("status") or ""),
+            "sync_detail": str(res.get("detail") or ""),
+            "sync_error": str(res.get("error") or ""),
         })
     return out

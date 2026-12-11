@@ -598,13 +598,165 @@ class VramGuardTests(unittest.TestCase):
         save.assert_not_called()
         self.assertFalse(station.config.vulkan_flat_vram)
 
-    def test_overflow_in_flat_mode_only_warns(self) -> None:
+    def test_overflow_in_flat_mode_adds_vram_cushion_and_restarts(self) -> None:
         station = self._station(flat=True)
+        station.config.vulkan_vram_cushion_mib = 0
+        with mock.patch.object(app, "save_settings") as save, self.assertLogs("ai-station", level="WARNING"):
+            self._tick(station, 3072.0, vram_guard.SPILL_SAMPLES)
+        self.assertGreaterEqual(station.config.vulkan_vram_cushion_mib, 3072)
+        save.assert_called_once_with(
+            {"vulkan_vram_cushion_mib": station.config.vulkan_vram_cushion_mib},
+            path=Path("settings.json"),
+        )
+        self.assertTrue(station.vram_guard.restart_pending)
+        self.assertIn("VRAM cushion", station.vram_guard.snapshot()["message"])
+        # Cushion reduces planned GPU layers to pull buffers back into dedicated VRAM
+        base_plan = _plan(IQ3, _radeon(14.0))
+        cushioned = _plan(IQ3, _radeon(14.0), vulkan_vram_cushion_mib=station.config.vulkan_vram_cushion_mib)
+        self.assertGreater(cushioned["cpu_layers"], base_plan["cpu_layers"])
+
+    def test_overflow_at_max_cushion_only_warns(self) -> None:
+        station = self._station(flat=True)
+        station.config.vulkan_vram_cushion_mib = 6144
         with mock.patch.object(app, "save_settings") as save, self.assertLogs("ai-station", level="WARNING"):
             self._tick(station, 1400.0, vram_guard.SPILL_SAMPLES + 2)
         save.assert_not_called()
         station.start_model.assert_not_called()
         self.assertIn("lower the context", station.vram_guard.snapshot()["message"])
+
+
+class DashboardLayoutAndSpecTests(unittest.TestCase):
+    def test_trim_per_pos_keeps_up_to_64_positions_and_caps_runaway(self) -> None:
+        raw = {i: 10.0 for i in range(80)}
+        trimmed = metrics._trim_per_pos(raw, 100.0)
+        self.assertEqual(len(trimmed), 64)
+        self.assertEqual(trimmed[0], 10.0)
+
+    def test_trim_per_pos_drops_trailing_zero_percent_noise(self) -> None:
+        raw = {0: 2260.0, 1: 1153.0, 40: 1.0}
+        trimmed = metrics._trim_per_pos(raw, 4612.0)
+        self.assertEqual(trimmed, [49.0, 25.0])
+
+    def test_idle_igpu_without_pdh_dedicated_instance_does_not_discard_discrete_radeon(self) -> None:
+        rows = [
+            {
+                "index": 0, "name": "AMD Radeon RX 6800 XT", "vendor": "amd",
+                "util": 88.0, "mem_used": 14000.0, "mem_total": 16368.0, "mem_free": 2368.0,
+                "mem_budget": 14800.0, "power": 235.0, "temp": 68.0, "sm_clock": 2300,
+                "source": "windows-wddm",
+            },
+            {
+                "index": 1, "name": "AMD Radeon(TM) Graphics", "vendor": "amd",
+                "util": 0.0, "mem_used": None, "mem_total": 512.0, "mem_free": None,
+                "source": "windows-wddm",
+            },
+        ]
+        with mock.patch.object(wddm, "sample", return_value=[dict(r) for r in rows]), \
+                mock.patch.object(hardware, "_query_windows_powershell") as powershell:
+            out = hardware._query_windows()
+        powershell.assert_not_called()
+        self.assertEqual(out[0]["power"], 235.0)
+        self.assertEqual(out[0]["temp"], 68.0)
+        self.assertEqual(out[0]["mem_budget"], 14800.0)
+        self.assertEqual(out[1]["mem_used"], 0.0)
+        self.assertEqual(out[1]["mem_free"], 512.0)
+
+    def test_iq2s_balanced_avoids_cpu_layer_cliff_at_14_gib_free(self) -> None:
+        plan = _plan(IQ2, _radeon(14.0))
+        self.assertTrue(plan["ok"])
+        self.assertEqual(plan["context"], 131_072)
+        self.assertLessEqual(plan["cpu_layers"], 2)
+
+    def test_build_command_pins_spec_draft_device_on_vulkan(self) -> None:
+        plan = _plan(IQ2, _radeon(14.2))
+        cfg = Config()
+        with mock.patch.object(qwen4.llamacpp_engine, "resolve_ggml_device", return_value="Vulkan1"):
+            args, _ = qwen4.build_command(
+                cfg, IQ2, Path("llama-server.exe"), Path("models"),
+                plan=plan, card=_radeon(14.2), backend="vulkan",
+                file_paths={qwen4.ISTA_DFLASH2_Q4: Path("models") / qwen4.ISTA_DFLASH2_Q4},
+            )
+        self.assertIn("--device", args)
+        self.assertEqual(args[args.index("--device") + 1], "Vulkan1")
+        self.assertIn("--spec-draft-device", args)
+        self.assertEqual(args[args.index("--spec-draft-device") + 1], "Vulkan1")
+
+    def test_agents_sync_immediately_on_settings_save_even_when_stopped_or_needs_restart(self) -> None:
+        import json
+        import os
+        import tempfile
+        import threading
+        import urllib.request
+        from ai_station import clients
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            oc_file = root / ".config" / "opencode" / "opencode.json"
+            cfg = Config(
+                mock=True,
+                gpu_match="6800 XT",
+                station_port=0,
+                api_port=8003,
+                open_window=False,
+                scan_dirs=[],
+                config_path=str(root / "ai-station.json"),
+            )
+            with mock.patch.dict(os.environ, {"USERPROFILE": str(root), "HOME": str(root), "XDG_CONFIG_HOME": "~/.config"}):
+                self.assertEqual(clients.opencode_path(), oc_file)
+                station = app.Station(cfg)
+                self.assertEqual(station.supervisor.state, "stopped")
+                httpd = app.make_http_server(station)
+                port = httpd.server_address[1]
+                t = threading.Thread(target=httpd.serve_forever, daemon=True)
+                t.start()
+                try:
+                    # Enable opencode AND change context_size (needs_restart=True) while engine is stopped!
+                    req = urllib.request.Request(
+                        f"http://127.0.0.1:{port}/api/settings",
+                        data=json.dumps({"agents": ["opencode"], "context_size": 131_072, "restart": False}).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(req, timeout=5) as resp:
+                        body = json.loads(resp.read().decode("utf-8"))
+                    self.assertTrue(body["ok"])
+                    self.assertTrue(oc_file.is_file())
+                    self.assertEqual(body["agent_results"][0]["id"], "opencode")
+                    self.assertTrue(body["agent_results"][0]["ok"])
+
+                    # Explicit /api/agents/sync also works on demand
+                    req2 = urllib.request.Request(
+                        f"http://127.0.0.1:{port}/api/agents/sync",
+                        data=b"{}",
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(req2, timeout=5) as resp2:
+                        body2 = json.loads(resp2.read().decode("utf-8"))
+                    self.assertTrue(body2["ok"])
+                    self.assertEqual(body2["agents"][0]["status"], "ok")
+                finally:
+                    httpd.shutdown()
+                    httpd.server_close()
+
+    def test_dashboard_prevents_wide_per_pos_chart_from_crushing_slots_panel(self) -> None:
+        html = (Path(__file__).resolve().parent.parent / "ai_station" / "dashboard.html").read_text(encoding="utf-8")
+        self.assertIn(".grid-2-eq { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);", html)
+        self.assertIn(".grid-2 { display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);", html)
+        self.assertIn("min-width: 0;", html)
+        self.assertIn("tail grouped", html)
+        self.assertIn("[[8, 16], [16, 32], [32, 64]", html)
+
+    def test_profile_plan_line_labels_dflash2_mtp_and_ngram_accurately(self) -> None:
+        from ai_station import autotune
+
+        df = autotune._profile_plan_line("llama_qwen4", {"ok": True, "context": 131_072, "kv_k": "q4_0", "spec_type": "ngram-mod,draft-dflash2", "gpu_expert_pct": 100})
+        self.assertIn("DFlash-2", df)
+        self.assertNotIn("MTP", df)
+        mtp = autotune._profile_plan_line("llama_qwen4", {"ok": True, "context": 262_144, "kv_k": "q8_0", "spec_type": "draft-mtp", "gpu_expert_pct": 100})
+        self.assertIn("MTP", mtp)
+        ng = autotune._profile_plan_line("llama_qwen4", {"ok": True, "context": 1_048_576, "kv_k": "q4_0", "spec_type": "ngram-mod", "gpu_expert_pct": 10})
+        self.assertIn("n-gram", ng)
 
 
 if __name__ == "__main__":

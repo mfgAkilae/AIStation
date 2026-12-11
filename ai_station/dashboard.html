@@ -195,12 +195,13 @@
        ========================================================================= */
     .panel {
       background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius);
-      padding: 15px 16px;
+      padding: 15px 16px; min-width: 0;
     }
+    .panel > * { min-width: 0; }
     .panel-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 12px; flex-wrap: wrap; }
     .panel-title { font-weight: 700; font-size: 14px; display: flex; align-items: center; gap: 8px; }
-    .grid-2 { display: grid; grid-template-columns: 1.35fr 1fr; gap: 14px; }
-    .grid-2-eq { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+    .grid-2 { display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr); gap: 14px; }
+    .grid-2-eq { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 14px; }
     @media (max-width: 980px) { .grid-2, .grid-2-eq { grid-template-columns: 1fr; } }
     .kpi-grid { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 10px; }
     @media (max-width: 1200px) { .kpi-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
@@ -244,15 +245,17 @@
     .stat-mini .v { font-size: 14.5px; font-weight: 700; font-family: var(--font-mono); margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .stat-mini .s { font-size: 11px; color: var(--dim); margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
-    .slot-list { display: flex; flex-direction: column; gap: 8px; }
-    .slot-card { background: var(--panel2); border: 1px solid var(--border); border-radius: 9px; padding: 10px 12px; display: flex; flex-direction: column; gap: 6px; }
+    .slot-list { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+    .slot-card { background: var(--panel2); border: 1px solid var(--border); border-radius: 9px; padding: 10px 12px; display: flex; flex-direction: column; gap: 6px; min-width: 0; }
     .slot-card.active { border-color: color-mix(in srgb, var(--data) 55%, var(--border)); }
     .slot-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
-    .pos-bars { display: flex; align-items: flex-end; gap: 6px; height: 92px; padding: 8px 6px 2px; background: var(--bg2); border: 1px solid var(--border); border-radius: 9px; }
-    .pos-col { flex: 1; display: flex; flex-direction: column; align-items: center; gap: 4px; height: 100%; justify-content: flex-end; min-width: 0; }
-    .pos-pct { font-size: 10.5px; font-family: var(--font-mono); color: var(--text); font-weight: 700; }
-    .pos-fill { width: 100%; max-width: 34px; border-radius: 4px 4px 2px 2px; background: linear-gradient(180deg, var(--data), var(--good)); transition: height .25s; min-height: 2px; }
-    .pos-lbl { font-size: 10px; color: var(--muted); font-family: var(--font-mono); }
+    .pos-bars { display: flex; align-items: flex-end; gap: 6px; height: 98px; padding: 8px 8px 4px; background: var(--bg2); border: 1px solid var(--border); border-radius: 9px; overflow-x: auto; max-width: 100%; }
+    .pos-col { flex: 1 1 0; display: flex; flex-direction: column; align-items: center; gap: 4px; height: 100%; justify-content: flex-end; min-width: 28px; }
+    .pos-col.grouped { flex: 1.3 1 0; min-width: 42px; }
+    .pos-pct { font-size: 10.5px; font-family: var(--font-mono); color: var(--text); font-weight: 700; white-space: nowrap; }
+    .pos-fill { width: 100%; max-width: 34px; border-radius: 4px 4px 2px 2px; background: linear-gradient(180deg, var(--data), var(--good)); transition: height .25s; min-height: 3px; }
+    .pos-col.grouped .pos-fill { opacity: .74; }
+    .pos-lbl { font-size: 10px; color: var(--muted); font-family: var(--font-mono); white-space: nowrap; }
 
     table.tbl { width: 100%; border-collapse: collapse; font-size: 12.5px; }
     table.tbl th { text-align: left; color: var(--muted); font-weight: 600; border-bottom: 1px solid var(--border); padding: 6px 8px; font-size: 11.5px; }
@@ -548,7 +551,7 @@
 
     .detail-notes { display: flex; flex-direction: column; gap: 10px; }
     .detail-note-text { font-size: 13px; color: var(--muted); line-height: 1.55; margin: 0; }
-    .pros-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+    .pros-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 10px; }
     @media (max-width: 600px) { .pros-grid { grid-template-columns: 1fr; } }
     .pros-box {
       background: var(--bg2); border: 1px solid var(--border); border-radius: 9px;
@@ -1068,7 +1071,10 @@
             <span class="pill good" id="specRatePill">—</span>
           </div>
           <div>
-            <div class="detail-label" style="margin-bottom:6px">Draft Acceptance by Position</div>
+            <div class="detail-label" style="margin-bottom:6px;display:flex;justify-content:space-between;align-items:center;gap:8px">
+              <span>Draft Acceptance by Position</span>
+              <span id="perPosNote" class="mono" style="font-size:10.5px;font-weight:500;text-transform:none;letter-spacing:0;color:var(--dim)"></span>
+            </div>
             <div class="pos-bars" id="perPosBars">
               <div style="margin:auto;color:var(--dim);font-size:12px">Waiting for speculative decode telemetry…</div>
             </div>
@@ -1122,7 +1128,10 @@
         <div class="panel">
           <div class="panel-head">
             <div class="panel-title">Connected Coding Agents</div>
-            <button class="btn sm" id="btnAgentsSettings">Configure</button>
+            <div style="display:flex;gap:6px">
+              <button class="btn sm" id="btnSyncAgents">Sync Now</button>
+              <button class="btn sm" id="btnAgentsSettings">Configure</button>
+            </div>
           </div>
           <div id="agentsList" style="display:flex;flex-direction:column;gap:6px"></div>
         </div>
@@ -1449,7 +1458,10 @@
           </div>
 
           <div class="s-section">
-            <div class="s-section-head"><h3>Coding Agents (Opt-In)</h3></div>
+            <div class="s-section-head">
+              <h3>Coding Agents (Opt-In)</h3>
+              <button type="button" class="btn sm" id="btnSyncAgentsModal">Write Configs Now</button>
+            </div>
             <div class="s-card" id="agentCheckboxes"></div>
           </div>
         </div>
@@ -2096,11 +2108,18 @@
           else if (m.ready) statusHtml = `<span class="m-status is-ready"><span class="sdot"></span>Ready</span>`;
           else if (m.installed) statusHtml = `<span class="m-status"><span class="sdot" style="background:var(--data)"></span>On disk</span>`;
 
+          const livePlan = running && state.data && state.data.server ? state.data.server.plan : null;
+          const rowVram = (livePlan && livePlan.needed_gib != null)
+            ? Number(livePlan.needed_gib).toFixed(1)
+            : (m.fits_now && m.vram_gib_now != null ? m.vram_gib_now : m.vram_gib);
+          const rowCtx = (livePlan && livePlan.context)
+            ? livePlan.context
+            : (m.fits_now && m.context_fit_now > 0 ? m.context_fit_now : m.context_fit_gpu);
           const meta = [
             esc(m.family_label),
             esc(m.category_label),
-            `<span class="mono">${m.vram_gib} GiB</span>`,
-            `<span class="mono">${fmtCtx(m.context_fit_gpu)}</span>`,
+            `<span class="mono">${rowVram} GiB</span>`,
+            `<span class="mono">${fmtCtx(rowCtx)}</span>`,
           ];
           if (m.is_default) meta.push(`<span class="m-hl good">Recommended</span>`);
           else if (m.is_family_pick) meta.push(`<span class="m-hl">Top pick</span>`);
@@ -2133,8 +2152,26 @@
         return;
       }
       const gpuTot = m.gpu_total_gib || 32;
-      const pctModel = Math.min(100, Math.round((Math.max(0, m.vram_gib - m.kv_gib) / gpuTot) * 100));
-      const pctKv = Math.min(100 - pctModel, Math.round((m.kv_gib / gpuTot) * 100));
+      const activeRunning = state.data && state.data.active_model_id === m.id && state.data.server.state === "running";
+      const livePlan = activeRunning && state.data && state.data.server ? state.data.server.plan : null;
+      const dispVram = Number(
+        (livePlan && livePlan.needed_gib != null)
+          ? livePlan.needed_gib
+          : (m.fits_now && m.vram_gib_now != null ? m.vram_gib_now : m.vram_gib)
+      );
+      const dispKv = Number(
+        (livePlan && livePlan.kv_gib != null)
+          ? livePlan.kv_gib
+          : (m.fits_now && m.kv_gib_now != null ? m.kv_gib_now : m.kv_gib)
+      );
+      const dispCtx = (livePlan && livePlan.context)
+        ? livePlan.context
+        : (m.fits_now && m.context_fit_now > 0 ? m.context_fit_now : m.context_fit_gpu);
+      const dispKvLabel = (livePlan && livePlan.kv_label)
+        ? livePlan.kv_label
+        : ((m.fits_now && m.kv_label_now) ? m.kv_label_now : (m.kv_label || "auto"));
+      const pctModel = Math.min(100, Math.round((Math.max(0, dispVram - dispKv) / gpuTot) * 100));
+      const pctKv = Math.min(100 - pctModel, Math.round((dispKv / gpuTot) * 100));
       const fileRows = (m.files || []).map((f) => {
         const st = f.present
           ? (f.reused_from ? `<span class="pill accent">Reused (${esc(f.reused_from)})</span>` : '<span class="pill good">Installed</span>')
@@ -2143,7 +2180,6 @@
       }).join("");
 
       const actionLabel = m.ready ? "Load Model" : (m.missing_gb > 0 ? `Download (${m.missing_gb} GB) & Load` : "Install Engine & Load");
-      const activeRunning = state.data && state.data.active_model_id === m.id && state.data.server.state === "running";
       const storageLabel = m.ready
         ? (m.reused_gb > 0 ? "Ready · Reused" : "Ready on disk")
         : (m.missing_gb > 0 ? `${m.missing_gb} GB to download` : "Engine setup needed");
@@ -2174,13 +2210,13 @@
         <div class="detail-stats">
           <div class="detail-stat">
             <div class="k">VRAM Footprint</div>
-            <div class="v">${m.vram_gib} / ${gpuTot} GiB</div>
-            <div class="s">${esc(m.kv_label || "auto")} KV</div>
+            <div class="v">${dispVram.toFixed(1)} / ${gpuTot} GiB</div>
+            <div class="s">${esc(dispKvLabel)} KV</div>
           </div>
           <div class="detail-stat">
-            <div class="k">Context on GPU</div>
-            <div class="v">${fmtCtx(m.context_fit_gpu)}</div>
-            <div class="s">KV ~${m.kv_gib} GiB</div>
+            <div class="k">${activeRunning ? "Active Context" : "Context on GPU"}</div>
+            <div class="v">${fmtCtx(dispCtx)}</div>
+            <div class="s">KV ~${dispKv.toFixed(1)} GiB</div>
           </div>
           <div class="detail-stat">
             <div class="k">Storage</div>
@@ -2195,8 +2231,8 @@
             <div class="vram-seg-kv" style="width:${pctKv}%"></div>
           </div>
           <div class="chart-legend" style="margin-top:0">
-            <span class="leg-item"><i class="leg-dot" style="background:var(--data)"></i>Weights &amp; runtime (${Math.max(0, m.vram_gib - m.kv_gib).toFixed(1)} GiB)</span>
-            <span class="leg-item"><i class="leg-dot" style="background:var(--sub)"></i>KV cache (${m.kv_gib} GiB)</span>
+            <span class="leg-item"><i class="leg-dot" style="background:var(--data)"></i>Weights &amp; runtime (${Math.max(0, dispVram - dispKv).toFixed(1)} GiB)</span>
+            <span class="leg-item"><i class="leg-dot" style="background:var(--sub)"></i>KV cache (${dispKv.toFixed(1)} GiB)</span>
           </div>
         </div>
 
@@ -2425,7 +2461,7 @@
             if (s.draft_len) metaBits.push(`${s.draft_len} tok/step${s.accept_pct != null ? ` (${s.accept_pct}%)` : ""}`);
             return `<div class="slot-card ${isRun ? "active" : ""}">
               <div class="slot-head">
-                <div style="display:flex;align-items:center;gap:6px">
+                <div style="display:flex;align-items:center;gap:6px;white-space:nowrap">
                   <strong class="mono">${esc(s.rid || ("Slot " + ((s.id || 0) + 1)))}</strong>
                   <span class="pill ${isRun ? "good" : (ctxUsed > 0 ? "sub" : "")}">${esc(s.phase || s.state || "idle")}</span>
                 </div>
@@ -2435,7 +2471,7 @@
                 <div class="vram-seg-good" style="width:${pCache.toFixed(1)}%"></div>
                 <div class="vram-seg-model" style="width:${pNew.toFixed(1)}%"></div>
               </div>
-              <div style="display:flex;justify-content:space-between;font-size:11px;color:var(--dim)" class="mono">
+              <div style="display:flex;justify-content:space-between;flex-wrap:wrap;gap:2px 10px;font-size:11px;color:var(--dim)" class="mono">
                 <span>Ctx ${fmtTok(ctxUsed)} / ${fmtTok(ctxMax)} (${(100 * ctxUsed / ctxMax).toFixed(1)}%)</span>
                 <span>${cached ? `${fmtTok(cached)} cached + ${fmtTok(newTok)} new` : `${fmtTok(newTok)} tokens`}</span>
               </div>
@@ -2472,16 +2508,62 @@
         `<div class="stat-mini"><div class="k">${esc(k)}</div><div class="v">${esc(v)}</div><div class="s">${esc(s)}</div></div>`
       ).join("");
 
-      // Per-Position Draft Acceptance Bars
+      // Per-Position Draft Acceptance Bars (groups long n-gram tails past P8 when > 12 positions)
       const perPos = m.per_pos || [];
       $("specRatePill").textContent = tot.drafted ? `${(tot.accept_pct || 0).toFixed(1)}% · ${meanAcc ? meanAcc.toFixed(2) + " tok/step" : ""}` : "No drafts yet";
-      $("perPosBars").innerHTML = perPos.length
-        ? perPos.map((pct, i) => {
-            const h = Math.max(4, Math.min(100, Number(pct) || 0));
-            return `<div class="pos-col">
-              <div class="pos-pct">${Math.round(pct)}%</div>
-              <div class="pos-fill" style="height:${(h * 0.62).toFixed(0)}px"></div>
-              <div class="pos-lbl">P${i + 1}</div>
+      const posBars = [];
+      if (perPos.length <= 12) {
+        for (let i = 0; i < perPos.length; i++) {
+          const val = Math.max(0, Math.min(100, Number(perPos[i]) || 0));
+          posBars.push({
+            label: `P${i + 1}`,
+            pct: val,
+            pctText: val > 0 && val < 0.5 ? "<1%" : `${Math.round(val)}%`,
+            grouped: false,
+            title: `Position ${i + 1}: ${val.toFixed(1)}% accepted`,
+          });
+        }
+        if ($("perPosNote")) $("perPosNote").textContent = "";
+      } else {
+        for (let i = 0; i < 8; i++) {
+          const val = Math.max(0, Math.min(100, Number(perPos[i]) || 0));
+          posBars.push({
+            label: `P${i + 1}`,
+            pct: val,
+            pctText: val > 0 && val < 0.5 ? "<1%" : `${Math.round(val)}%`,
+            grouped: false,
+            title: `Position ${i + 1}: ${val.toFixed(1)}% accepted`,
+          });
+        }
+        const ranges = [[8, 16], [16, 32], [32, 64], [64, perPos.length]];
+        for (const [start, end] of ranges) {
+          if (start >= perPos.length) break;
+          const hi = Math.min(end, perPos.length);
+          const vals = perPos.slice(start, hi).map((x) => Math.max(0, Math.min(100, Number(x) || 0)));
+          if (!vals.length) continue;
+          const avg = vals.reduce((a, b) => a + b, 0) / vals.length;
+          const mx = Math.max(...vals);
+          const single = hi - start === 1;
+          const label = single ? `P${start + 1}` : `P${start + 1}–${hi}`;
+          posBars.push({
+            label,
+            pct: avg,
+            pctText: avg > 0 && avg < 0.5 ? "<1%" : `${Math.round(avg)}%`,
+            grouped: !single,
+            title: single
+              ? `Position ${start + 1}: ${avg.toFixed(1)}% accepted`
+              : `${label} (${vals.length} pos): avg ${avg.toFixed(1)}% · max ${mx.toFixed(1)}%`,
+          });
+        }
+        if ($("perPosNote")) $("perPosNote").textContent = `${perPos.length} pos · tail grouped`;
+      }
+      $("perPosBars").innerHTML = posBars.length
+        ? posBars.map((b) => {
+            const h = Math.max(4, Math.min(100, b.pct));
+            return `<div class="pos-col${b.grouped ? " grouped" : ""}" title="${esc(b.title)}">
+              <div class="pos-pct">${esc(b.pctText)}</div>
+              <div class="pos-fill" style="height:${(h * 0.54).toFixed(0)}px"></div>
+              <div class="pos-lbl">${esc(b.label)}</div>
             </div>`;
           }).join("")
         : `<div style="margin:auto;color:var(--dim);font-size:12px">Waiting for speculative draft position stats…</div>`;
@@ -2536,11 +2618,30 @@
 
       // Agents list
       const agents = d.agents || [];
-      $("agentsList").innerHTML = agents.map((a) => `
-        <div style="display:flex;justify-content:space-between;align-items:center;padding:7px 10px;border-radius:8px;background:var(--panel2);border:1px solid var(--border)">
-          <div><strong>${esc(a.label)}</strong><div style="font-size:11.5px;color:var(--muted)">${esc(a.note)}</div></div>
-          <span class="pill ${a.enabled ? "good" : ""}">${a.enabled ? "Opted In" : "Off"}</span>
-        </div>`).join("");
+      $("agentsList").innerHTML = agents.map((a) => {
+        let pillCls = "";
+        let pillTxt = "Off";
+        if (a.enabled) {
+          if (a.sync_status === "ok") { pillCls = "good"; pillTxt = a.sync_detail ? `Synced` : "Synced"; }
+          else if (a.sync_status === "error") { pillCls = "bad"; pillTxt = "Error"; }
+          else if (a.sync_status === "missing") { pillCls = "warn"; pillTxt = "Not set up"; }
+          else { pillCls = "accent"; pillTxt = "Opted In"; }
+        }
+        const subLine = a.enabled && a.sync_error
+          ? `<div style="font-size:11px;color:var(--bad);margin-top:2px">${esc(a.sync_error)}</div>`
+          : (a.enabled && a.sync_detail
+              ? `<div style="font-size:11px;color:var(--good);margin-top:2px">${esc(a.sync_detail)}</div>`
+              : "");
+        return `
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;padding:7px 10px;border-radius:8px;background:var(--panel2);border:1px solid var(--border)">
+          <div style="min-width:0">
+            <strong>${esc(a.label)}</strong>
+            <div class="mono" style="font-size:11px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(a.path || a.note)}">${esc(a.path || a.note)}</div>
+            ${subLine}
+          </div>
+          <span class="pill ${pillCls}" style="flex-shrink:0">${esc(pillTxt)}</span>
+        </div>`;
+      }).join("");
 
       // Log
       const lf = $("logFilter").value.trim().toLowerCase();
@@ -3095,11 +3196,17 @@
       $("otherFamiliesDisclosure").open = false;
 
       const enabledAgents = new Set(v.agents || []);
-      $("agentCheckboxes").innerHTML = (state.data.agents || []).map((a) => `
+      $("agentCheckboxes").innerHTML = (state.data.agents || []).map((a) => {
+        const pathText = a.path || a.note;
+        const statusBit = enabledAgents.has(a.id)
+          ? (a.sync_error ? ` · ⚠ ${a.sync_error}` : (a.sync_detail ? ` · ✓ ${a.sync_detail}` : ""))
+          : "";
+        return `
         <label class="switch-row">
-          <span class="switch-copy"><strong>${esc(a.label)}</strong><span>${esc(a.note)}</span></span>
+          <span class="switch-copy"><strong>${esc(a.label)}</strong><span class="mono" style="font-size:11px;word-break:break-all">${esc(pathText)}${esc(statusBit)}</span></span>
           <input class="switch" type="checkbox" role="switch" data-agent="${esc(a.id)}" ${enabledAgents.has(a.id) ? "checked" : ""}/>
-        </label>`).join("");
+        </label>`;
+      }).join("");
 
       syncQuickPills();
       switchSettingsTab(tab);
@@ -3258,6 +3365,39 @@
     }
     settingsModal.addEventListener("change", schedulePlanPreview);
 
+    async function syncAgentsNow(saveFirst = false) {
+      try {
+        if (saveFirst) {
+          const payload = collectSettingsPayload();
+          if (state.settingsModelId) payload.target_model = state.settingsModelId;
+          payload.restart = false;
+          await api("/api/settings", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload),
+          });
+        }
+        const res = await api("/api/agents/sync", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+        const list = res.agents || [];
+        await pollState();
+        if (settingsModal.open) openSettings("api", state.settingsModelId);
+        if (!list.length) {
+          toast("No coding agents opted in — toggle an agent on first", "warn");
+          return;
+        }
+        const bad = list.filter((r) => !r.ok);
+        if (bad.length) {
+          toast(`Agent sync issue: ${bad.map((r) => `${r.id} (${r.error || r.status})`).join("; ")}`, "warn");
+        } else {
+          toast(`Synced ${list.length} agent config${list.length === 1 ? "" : "s"} (${list.map((r) => r.id).join(", ")})`, "good");
+        }
+      } catch (e) {
+        toast("Agent sync failed: " + e.message, "bad");
+      }
+    }
+    $("btnSyncAgents").onclick = () => syncAgentsNow(false);
+    $("btnSyncAgentsModal").onclick = () => syncAgentsNow(true);
+
     async function saveSettings(restart) {
       try {
         const payload = collectSettingsPayload();
@@ -3271,11 +3411,17 @@
           body: JSON.stringify(payload),
         });
         settingsModal.close();
-        if (res.restarted) {
+        const agRes = res.agent_results || [];
+        const agBad = agRes.filter((r) => !r.ok);
+        if (agBad.length) {
+          toast(`Saved for ${modelShort}, but agent config failed: ${agBad.map((r) => `${r.id}: ${r.error || r.status}`).join("; ")}`, "warn");
+        } else if (res.restarted) {
           toast(res.message === "Started" ? `Saved for ${modelShort} — downloading required files & starting…` : `Saved for ${modelShort} & starting…`, "good");
           setView("telemetry");
         } else if (restart && res.message) {
           toast(`Saved for ${modelShort} — ${res.message}`, "good");
+        } else if (agRes.some((r) => r.changed)) {
+          toast(`Saved settings & wrote agent configs (${agRes.filter((r) => r.ok).map((r) => r.id).join(", ")})`, "good");
         } else {
           toast(`Saved settings for ${modelShort}`, "good");
         }

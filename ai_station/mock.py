@@ -163,6 +163,7 @@ class MockSupervisor:
         self.external: bool = False
         self.ready_at: float = 0.0
         self.free_before: dict[str, float] = {}
+        self.agent_results: list[dict] = []
         self.log: deque[str] = deque(maxlen=200)
         self._stop_sim = threading.Event()
         self._sim_gen = 0.0
@@ -468,6 +469,6 @@ class MockSupervisor:
                 "hint": self.hint,
                 "external": self.external,
                 "uptime": uptime,
-                "agents": [],
+                "agents": list(self.agent_results),
                 "log": list(self.log),
             }
