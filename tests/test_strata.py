@@ -864,8 +864,9 @@ strata:last_hit_rate{model_name="qwen4-35b-a3b-compact"} 0.945
         p_rad_iq2 = vram.plan_fit(Config(model="qwen4-ista-iq2s"), "qwen4-ista-iq2s", RX_6800_XT_DESKTOP_3GB, host_ram_gib=32.0)
         self.assertTrue(p_rad_iq2["ok"], p_rad_iq2.get("error"))
         self.assertEqual(p_rad_iq2["runtime_backend"], "vulkan")
-        self.assertEqual(p_rad_iq2["context"], 262_144)  # 12 of 40 layers in RAM: within the Balanced limit of 12
-        self.assertGreaterEqual(p_rad_iq2["gpu_expert_pct"], 70)
+        # Stays at 128K (5-6 CPU layers = 85-88% GPU) instead of jumping to 256K with 11-12 CPU layers
+        self.assertEqual(p_rad_iq2["context"], 131_072)
+        self.assertGreaterEqual(p_rad_iq2["gpu_expert_pct"], 85)
 
         # AMD Radeon AI PRO R9700 (32 GB): 100% GPU resident on Vulkan (256K Balanced / 1M Max Context)!
         r9700 = {"index": 0, "name": "AMD Radeon AI PRO R9700", "vendor": "amd", "mem_total": 32768.0, "mem_free": 31000.0}
