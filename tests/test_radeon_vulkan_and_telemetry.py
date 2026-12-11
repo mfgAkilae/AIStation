@@ -59,6 +59,20 @@ class VulkanVramModelTests(unittest.TestCase):
         self.assertEqual(qwen4.cpu_layers_to_free(layers, 243), 2)
         self.assertEqual(qwen4.cpu_layers_to_free(layers, 10**9), 40)
 
+    def test_dflash2_vulkan_vram_model_matches_b13171_measurements(self) -> None:
+        # Measured on llama.cpp b13171 Vulkan with dflash2-Qwen4-35B-A3B-Q4_K_M.gguf (load MiB)
+        cases = (
+            (IQ2, 196_608, 0, 14_272),
+            (IQ2, 163_840, 0, 13_974),
+            (IQ3, 262_144, 9, 14_440),
+            (IQ3, 262_144, 12, 13_662),
+        )
+        for key, ctx, layers, measured_load in cases:
+            with self.subTest(key=key, ctx=ctx, layers=layers):
+                predicted = qwen4.ista_vulkan_peak_mib(key, ctx, cpu_layers=layers, dflash2=True)
+                self.assertGreaterEqual(predicted, measured_load)
+                self.assertLess(predicted - measured_load, 280)
+
     def test_kv_cost_grows_faster_past_131k(self) -> None:
         base = qwen4.ista_vulkan_kv_mib(131_072, "q4_0", "q4_0")
         self.assertAlmostEqual(base, 1_044, delta=1)
@@ -71,11 +85,12 @@ class RadeonPlanTests(unittest.TestCase):
         plan = _plan(IQ3, _radeon(14.2))
         self.assertTrue(plan["ok"])
         self.assertEqual(plan["context"], 262_144)
-        self.assertEqual(plan["cpu_layers"], 9)  # the generic model parked 18 layers in RAM here, plus MTP
-        self.assertGreaterEqual(plan["gpu_expert_pct"], 75)
-        self.assertEqual(plan["spec_type"], "ngram-mod")
+        self.assertEqual(plan["cpu_layers"], 12)  # 256K + DFlash-2 Q4_K_M within the 12-layer Balanced cap
+        self.assertGreaterEqual(plan["gpu_expert_pct"], 70)
+        self.assertEqual(plan["spec_type"], "ngram-mod,draft-dflash2")
+        self.assertEqual(plan["draft_max"], 2)
         self.assertLessEqual(plan["needed_gib"], 14.2)
-        predicted = qwen4.ista_vulkan_peak_mib(IQ3, 262_144, cpu_layers=9)
+        predicted = qwen4.ista_vulkan_peak_mib(IQ3, 262_144, cpu_layers=12, dflash2=True)
         self.assertLessEqual(predicted, 14.2 * 1024 - qwen4.ISTA_VK_RESERVE_GIB["windows"] * 1024)
 
     def test_balanced_drops_to_128k_when_256k_would_park_too_many_layers(self) -> None:
@@ -87,7 +102,9 @@ class RadeonPlanTests(unittest.TestCase):
 
     def test_context_ladder_on_a_16gb_radeon(self) -> None:
         layers = [_plan(IQ3, _radeon(14.2), context_size=ctx)["cpu_layers"] for ctx in (65_536, 131_072, 262_144, 524_288)]
-        self.assertEqual(layers, [2, 4, 9, 18])  # 512K now costs what 256K cost under the generic model
+        self.assertEqual(layers, [6, 8, 12, 21])  # with DFlash-2 Q4_K_M active across the ladder
+        no_spec = [_plan(IQ3, _radeon(14.2), context_size=ctx, spec_enabled=False)["cpu_layers"] for ctx in (65_536, 131_072, 262_144, 524_288)]
+        self.assertEqual(no_spec, [2, 4, 9, 18])
 
     def test_windows_process_budget_caps_the_plan(self) -> None:
         # Idle 12 GB card: 12.0 GiB look free, but Windows grants one process 11,316 MiB.
@@ -156,11 +173,19 @@ class RadeonPlanTests(unittest.TestCase):
         plan = _plan(IQ2, _radeon(14.2))
         self.assertEqual(plan["cpu_layers"], 0)
         self.assertEqual(plan["gpu_expert_pct"], 100)
-        self.assertEqual(plan["context"], 196_608)  # widest 32K step that stays 100% GPU-resident
-        self.assertEqual(_plan(IQ2, _radeon(14.5))["context"], 229_376)
+        self.assertEqual(plan["context"], 131_072)  # 128K + DFlash-2 (n=3) 100% on GPU at 14.2 GiB free
+        self.assertEqual(plan["spec_type"], "ngram-mod,draft-dflash2")
+        self.assertEqual(plan["draft_max"], 3)
+        self.assertEqual(_plan(IQ2, _radeon(14.5))["context"], 163_840)
         self.assertEqual(_plan(IQ2, _radeon(14.5))["cpu_layers"], 0)
-        self.assertEqual(_plan(IQ2, _radeon(14.8))["context"], 262_144)  # full 256K fits 100% on GPU
+        self.assertEqual(_plan(IQ2, _radeon(14.8))["context"], 196_608)
         self.assertEqual(_plan(IQ2, _radeon(14.8))["cpu_layers"], 0)
+        self.assertEqual(_plan(IQ2, _radeon(15.4))["context"], 262_144)  # full 256K + DFlash-2 100% on GPU
+        self.assertEqual(_plan(IQ2, _radeon(15.4))["cpu_layers"], 0)
+        # Tight 1M max_context drops DFlash-2 to zero-VRAM ngram-mod rather than shrinking context to 512K
+        tight_1m = _plan(IQ2, _radeon(13.0), autotune_mode="max_context")
+        self.assertEqual(tight_1m["context"], qwen4.NATIVE_CONTEXT)
+        self.assertEqual(tight_1m["spec_type"], "ngram-mod")
 
     def test_explicit_context_and_spec_switch_are_respected(self) -> None:
         plan = _plan(IQ3, _radeon(14.2), context_size=262_144)
@@ -169,15 +194,16 @@ class RadeonPlanTests(unittest.TestCase):
         off = _plan(IQ3, _radeon(14.2), spec_enabled=False)
         self.assertEqual(off["spec_type"], "none")
 
-    def test_mtp_stays_on_other_vulkan_cards_only_while_everything_fits(self) -> None:
+    def test_vulkan_uses_dflash2_across_vendors_and_falls_back_when_tight(self) -> None:
         roomy = {"index": 0, "name": "Intel(R) Arc(TM) Pro B60", "vendor": "intel", "mem_total": 24480.0, "mem_free": 23500.0}
         plan = _plan(IQ3, roomy, backend="vulkan")
         self.assertEqual(plan["cpu_layers"], 0)
-        self.assertEqual(plan["spec_type"], "draft-mtp")
+        self.assertEqual(plan["spec_type"], "ngram-mod,draft-dflash2")
+        self.assertEqual(plan["draft_max"], 3)
         tight = {"index": 0, "name": "Intel(R) Arc(TM) A770", "vendor": "intel", "mem_total": 16288.0, "mem_free": 14900.0}
         plan = _plan(IQ3, tight, backend="vulkan")
-        self.assertEqual(plan["spec_type"], "ngram-mod")
-        self.assertTrue(any("MTP drafting off" in note for note in plan["notes"]))
+        self.assertEqual(plan["spec_type"], "ngram-mod,draft-dflash2")
+        self.assertEqual(plan["draft_max"], 2)
 
     def test_cuda_plan_keeps_the_generic_model_and_mtp(self) -> None:
         card = {"index": 0, "name": "NVIDIA GeForce RTX 5080", "vendor": "nvidia", "mem_total": 16303.0, "mem_free": 14900.0,
@@ -193,13 +219,32 @@ class RadeonPlanTests(unittest.TestCase):
         plan = qwen4.plan_ista(cfg, IQ3, card, host_ram_gib=31.9, avail_ram_gib=20.0, plat="windows")
         with mock.patch.object(qwen4.llamacpp_engine, "resolve_ggml_device", return_value="Vulkan0"):
             args, _env = qwen4.build_command(cfg, IQ3, Path("llama-server.exe"), Path("M"), plan=plan, card=card, backend="vulkan")
-        self.assertEqual(args[args.index("--n-cpu-moe") + 1], "9")
+        self.assertEqual(args[args.index("--n-cpu-moe") + 1], "12")
         self.assertEqual(args[args.index("--ctx-size") + 1], "262144")
-        self.assertEqual(args[args.index("--spec-type") + 1], "ngram-mod")
+        self.assertEqual(args[args.index("--spec-type") + 1], "ngram-mod,draft-dflash2")
+        self.assertEqual(args[args.index("--spec-draft-n-max") + 1], "2")
+        self.assertEqual(args[args.index("--spec-draft-p-min") + 1], "0")
+        self.assertEqual(args[args.index("--spec-draft-type-k") + 1], "q4_0")
+        self.assertTrue(args[args.index("-md") + 1].endswith(qwen4.ISTA_DFLASH2_Q4))
         self.assertEqual(args[args.index("--load-mode") + 1], "none")
         self.assertEqual(args[args.index("--lazy-mode") + 1], "on")
         self.assertNotIn("draft-mtp", args)
-        self.assertNotIn("--spec-draft-n-max", args)
+
+        # 100% GPU resident IQ2_S uses n_max=3 and keeps F16 draft KV (no --spec-draft-type-k q4_0)
+        plan_iq2 = qwen4.plan_ista(cfg, IQ2, card, host_ram_gib=31.9, avail_ram_gib=20.0, plat="windows")
+        with mock.patch.object(qwen4.llamacpp_engine, "resolve_ggml_device", return_value="Vulkan0"):
+            args_iq2, _ = qwen4.build_command(cfg, IQ2, Path("llama-server.exe"), Path("M"), plan=plan_iq2, card=card, backend="vulkan")
+        self.assertEqual(args_iq2[args_iq2.index("--spec-draft-n-max") + 1], "3")
+        self.assertNotIn("--spec-draft-type-k", args_iq2)
+
+        # Missing DFlash-2 file in explicit file_paths gracefully degrades to ngram-mod instead of crashing
+        with mock.patch.object(qwen4.llamacpp_engine, "resolve_ggml_device", return_value="Vulkan0"):
+            fallback_args, _ = qwen4.build_command(
+                cfg, IQ3, Path("llama-server.exe"), Path("M"), plan=plan, card=card, backend="vulkan",
+                file_paths={qwen4.ISTA_IQ3_BASE: Path("M") / qwen4.ISTA_IQ3_BASE},
+            )
+        self.assertEqual(fallback_args[fallback_args.index("--spec-type") + 1], "ngram-mod")
+        self.assertNotIn("-md", fallback_args)
 
         cfg.spec_enabled = False
         plan = qwen4.plan_ista(cfg, IQ3, card, host_ram_gib=31.9, avail_ram_gib=20.0, plat="windows")

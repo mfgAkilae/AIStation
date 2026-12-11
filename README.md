@@ -4,7 +4,7 @@
 
 One unified desktop app and CLI for **Qwen4 35B A3B**, **Qwen3.8 27B**, **Gemma 4**, **Inkling 2 Mini**, and arbitrary **Local GGUFs** across **Basalt**, **Strata** (AMD HIP / NVIDIA CUDA), **q27**, and **llama.cpp** (CUDA / Vulkan / ROCm) — **no Docker, no WSL, no ROCm toolkit, no Python install, and no admin rights required**.
 
-**[Download AI Station v1.1.6](https://github.com/mfgAkilae/AIStation/releases/latest)** — per-user Windows installer (`.exe`) and Linux x86_64 `.AppImage` with verified SHA-256 1-click self-updates.
+**[Download AI Station v1.1.7](https://github.com/mfgAkilae/AIStation/releases/latest)** — per-user Windows installer (`.exe`) and Linux x86_64 `.AppImage` with verified SHA-256 1-click self-updates.
 
 ---
 
@@ -12,7 +12,7 @@ One unified desktop app and CLI for **Qwen4 35B A3B**, **Qwen3.8 27B**, **Gemma 
 
 | Feature | What you get |
 | :--- | :--- |
-| **53 Curated Models + Any Local GGUF** | Switch between **Qwen4 35B A3B** (1M context on Blackwell Basalt, cross-vendor AMD HIP / CUDA Strata with Q8_0 PLE, or **ISTA GSQ-RCO 3.25-bit/2.75-bit** on `llama.cpp b13083` CUDA/Vulkan), **Qwen3.8 27B** (500+ tok/s), **Gemma 4** (31B / 26B-A4B / 12B / E4B + Artemis v1.2, Sprinkle Vanilla, Heretic), and **Inkling 2 Mini** (Standard, Cybersecurity, Unbound v3.1). Drop in any local `.gguf`: a built-in pure-Python GGUF v3 header parser computes exact VRAM/KV budgets and auto-pairs compatible MTP/DFlash drafters and vision `mmproj` projectors ([MODELS.md](MODELS.md)). |
+| **53 Curated Models + Any Local GGUF** | Switch between **Qwen4 35B A3B** (1M context on Blackwell Basalt, cross-vendor AMD HIP / CUDA Strata with Q8_0 PLE, or **ISTA GSQ-RCO 3.25-bit/2.75-bit** on `llama.cpp b13171` CUDA/Vulkan), **Qwen3.8 27B** (500+ tok/s), **Gemma 4** (31B / 26B-A4B / 12B / E4B + Artemis v1.2, Sprinkle Vanilla, Heretic), and **Inkling 2 Mini** (Standard, Cybersecurity, Unbound v3.1). Drop in any local `.gguf`: a built-in pure-Python GGUF v3 header parser computes exact VRAM/KV budgets and auto-pairs compatible MTP/DFlash drafters and vision `mmproj` projectors ([MODELS.md](MODELS.md)). |
 | **Hardware Auto-Tuning (`Balanced` / `Max Context` / `Max Speed`)** | Inspects your GPU(s) (NVIDIA CUDA & Blackwell `sm_120`, AMD HIP/RDNA2–4, Intel/AMD Vulkan), live free VRAM & desktop VRAM load, Host RAM, and CPU threads to auto-select the ideal model and 1-click tune context (256K–1M), KV cache, desktop VRAM reserve, slots, PLE table, and multi-GPU split for your exact PC. |
 | **Pre-Launch VRAM Planner & Engine Safeguards** | Computes exact weights + KV cache fit before loading, with a live start-plan preview inside Settings. Automatically applies battle-tested engine rules: **Basalt** auto INT8 batched KV for multi-slot (up to **283 tok/s** across 4 concurrent slots on RTX 5090) and NVFP4 solo, **Gemma 4** auto-KV that never picks FP8 (preserving full MTP acceptance), **Inkling** FP16 draft-KV pinning, and WDDM VRAM protection against shared-memory spill. |
 | **Deep Live Telemetry Dashboard** | Live decode/prefill/KV time-series charts (`5m` / `15m` / `30m`), 6 primary KPIs (Decode speed, TTFT & Prefill, Prefix Cache Hits, Speculative Decode, KV Cache Pool, Session Volume), multi-series GPU & host telemetry (Util, Power, Temp/Fan, Clocks, PCIe I/O, VRAM breakdown, Host RAM & CPU), active slot residency, engine internals, per-position draft acceptance bars, 12-cell session analytics, and a 12-column recent-requests table. |
@@ -29,7 +29,7 @@ One unified desktop app and CLI for **Qwen4 35B A3B**, **Qwen3.8 27B**, **Gemma 
 
 | Family | Curated Models | Engine(s) | Highlights |
 | :--- | :---: | :--- | :--- |
-| **Qwen4 35B A3B** | 10 | Basalt 0.6.2 / **Strata 0.2.29** (AMD HIP & CUDA) / llama.cpp `b13083` (CUDA/Vulkan) & `b12977` | Native **1M context**, Blackwell NVFP4, AMD Radeon HIP Strata (auto Q8_0 PLE), **ISTA GSQ-RCO `IQ3_XXS` (14 GB GPU, near-BF16)** & `IQ2_S` (11.9 GB GPU) with Dec 7 MTP |
+| **Qwen4 35B A3B** | 10 | Basalt 0.6.2 / **Strata 0.2.29** (AMD HIP & CUDA) / llama.cpp `b13171` (CUDA/Vulkan) & `b12977` | Native **1M context**, Blackwell NVFP4, AMD Radeon HIP Strata (auto Q8_0 PLE), **ISTA GSQ-RCO `IQ3_XXS` (14 GB GPU, near-BF16)** & `IQ2_S` (11.9 GB GPU) with Dec 7 MTP (CUDA) & **DFlash-2** parallel drafter (Vulkan) |
 | **Qwen3.8 27B** | 6 | `q27` 0.8.1 (native Blackwell) | **500+ tok/s** decode, DSpine Block 16 / DFlash2, 262K NVFP4 KV in 100% VRAM, 0-VRAM host-streamed vision, up to 8 slots, Cyber & Uncensored variants |
 | **Gemma 4** | 16 | llama.cpp `b12910` (CUDA / Vulkan / ROCm) | 31B, 26B-A4B MoE, 12B & E4B — Official, Google QAT, **Artemis v1.2**, **Sprinkle Vanilla**, **Heretic**, MTP drafters, 2026-07-09 canonical tool fix, optional 2nd-GPU split |
 | **Inkling 2 Mini** | 21 | llama.cpp `b12910` (CUDA / Vulkan / ROCm) | 26.4B Looped MoE up to **1M context**, stacked `ngram-mod` + DFlash2 / DSpark, Standard, Cybersecurity & **Unbound v3.1** (Prime anti-overthink) |

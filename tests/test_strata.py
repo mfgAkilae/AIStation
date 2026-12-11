@@ -806,8 +806,10 @@ strata:last_hit_rate{model_name="qwen4-35b-a3b-compact"} 0.945
                 station.shutdown()
 
     def test_ista_gsq_rco_planning_commands_and_hashes_for_rtx5090_and_radeon(self) -> None:
-        # 1. Verify pinned ISTA GGUF & llama.cpp b13083 CUDA/Vulkan SHA-256 digests
+        # 1. Verify pinned ISTA GGUF, DFlash-2 & llama.cpp b13171 CUDA/Vulkan SHA-256 digests
         sha_re = re.compile(r"^[0-9a-f]{64}$")
+        self.assertRegex(qwen4_engine.ISTA_DFLASH2_SHA256, sha_re)
+        self.assertGreater(qwen4_engine.ISTA_DFLASH2_SIZE, 200_000_000)
         for fname, (remote, size, sha) in qwen4_engine.ISTA_FILE_META.items():
             self.assertTrue(remote, fname)
             self.assertGreater(size, 500_000_000)
@@ -849,7 +851,7 @@ strata:last_hit_rate{model_name="qwen4-35b-a3b-compact"} 0.945
         self.assertEqual(at_5090["plan"]["cpu_layers"], 0)
         self.assertEqual(at_5090["plan"]["context"], 262_144)
 
-        # 3. AMD Radeon RX 6800 XT (16 GB, 13 GiB free, 32 GiB RAM): ISTA IQ3_XXS & IQ2_S run via b13083 Vulkan!
+        # 3. AMD Radeon RX 6800 XT (16 GB, 13 GiB free, 32 GiB RAM): ISTA IQ3_XXS & IQ2_S run via b13171 Vulkan + DFlash-2!
         p_rad_iq3 = vram.plan_fit(Config(model="qwen4-ista-iq3xxs"), "qwen4-ista-iq3xxs", RX_6800_XT_DESKTOP_3GB, host_ram_gib=32.0)
         self.assertTrue(p_rad_iq3["ok"], p_rad_iq3.get("error"))
         self.assertEqual(p_rad_iq3["runtime_backend"], "vulkan")
@@ -857,13 +859,13 @@ strata:last_hit_rate{model_name="qwen4-35b-a3b-compact"} 0.945
         self.assertEqual(p_rad_iq3["context"], 131_072)
         self.assertEqual(p_rad_iq3["kv_k"], "q4_0")
         self.assertGreaterEqual(p_rad_iq3["gpu_expert_pct"], 70)
-        self.assertEqual(p_rad_iq3["spec_type"], "ngram-mod")
+        self.assertEqual(p_rad_iq3["spec_type"], "ngram-mod,draft-dflash2")
 
         p_rad_iq2 = vram.plan_fit(Config(model="qwen4-ista-iq2s"), "qwen4-ista-iq2s", RX_6800_XT_DESKTOP_3GB, host_ram_gib=32.0)
         self.assertTrue(p_rad_iq2["ok"], p_rad_iq2.get("error"))
         self.assertEqual(p_rad_iq2["runtime_backend"], "vulkan")
-        self.assertEqual(p_rad_iq2["context"], 262_144)  # 8 of 40 layers in RAM: within the Balanced limit of 12
-        self.assertGreaterEqual(p_rad_iq2["gpu_expert_pct"], 75)
+        self.assertEqual(p_rad_iq2["context"], 262_144)  # 12 of 40 layers in RAM: within the Balanced limit of 12
+        self.assertGreaterEqual(p_rad_iq2["gpu_expert_pct"], 70)
 
         # AMD Radeon AI PRO R9700 (32 GB): 100% GPU resident on Vulkan (256K Balanced / 1M Max Context)!
         r9700 = {"index": 0, "name": "AMD Radeon AI PRO R9700", "vendor": "amd", "mem_total": 32768.0, "mem_free": 31000.0}
@@ -918,12 +920,19 @@ strata:last_hit_rate{model_name="qwen4-35b-a3b-compact"} 0.945
             self.assertEqual(launch_5090["env"].get("GGML_CUDA_GRAPH_OPT"), "1")
 
             cfg_rad = Config(model="qwen4-ista-iq3xxs", storage_dir=str(work), models_dir=str(models), slots=1)
+            # Vulkan requires the 240 MB DFlash-2 drafter (CUDA above succeeded without it!)
+            st_rad_missing = provision.check_installation(cfg_rad, "qwen4-ista-iq3xxs", "vulkan", card=RX_6800_XT_DESKTOP_3GB, host_ram_gib=32.0)
+            self.assertFalse(st_rad_missing["ready"])
+            self.assertEqual([m["name"] for m in st_rad_missing["missing"]], [qwen4_engine.ISTA_DFLASH2_Q4])
+            ff.touch(mdir / qwen4_engine.ISTA_DFLASH2_Q4, qwen4_engine.ISTA_DFLASH2_SIZE)
             with mock.patch.object(qwen4_engine.llamacpp_engine, "resolve_ggml_device", return_value="Vulkan0"):
                 launch_rad = sup_mod.build_launch_spec(cfg_rad, "qwen4-ista-iq3xxs", "vulkan", RX_6800_XT_DESKTOP_3GB, host_ram_gib=32.0)
             self.assertTrue(launch_rad["ok"], launch_rad.get("error"))
             cmdr = launch_rad["cmd"]
             self.assertEqual(cmdr[cmdr.index("--lazy-mode") + 1], "on")
             self.assertEqual(cmdr[cmdr.index("--load-mode") + 1], "none")
+            self.assertEqual(cmdr[cmdr.index("--spec-type") + 1], "ngram-mod,draft-dflash2")
+            self.assertIn("-md", cmdr)
             self.assertIn("--ple", cmdr)
             self.assertIn("--n-cpu-moe", cmdr)
             self.assertIn("Vulkan0", cmdr)

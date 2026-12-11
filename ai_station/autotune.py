@@ -349,7 +349,7 @@ def _profile_engine_short(engine: str, plan: dict) -> str:
         return f"Strata {be}" + (f" {var}" if var in ("RDNA2", "RDNA3") else "")
     if engine == "llama_qwen4":
         rt = str(plan.get("runtime_backend") or "cuda")
-        return "Vulkan b13083" if rt == "vulkan" else "CUDA b13083"
+        return f"Vulkan {qwen4_engine.ISTA_BUILD}" if rt == "vulkan" else f"CUDA {qwen4_engine.ISTA_BUILD}"
     return engine
 
 
@@ -557,7 +557,7 @@ def build_qwen4_profiles(
             "name": "Allrounder",
             "badge": "Fast + Precise",
             "model_id": "qwen4-ista-iq2s",
-            "detail": "GSQ-RCO 2.75-bit + Q8_0 PLE + lossless n-gram drafting: fits 100% GPU at 192K–256K on 16 GB.",
+            "detail": "GSQ-RCO 2.75-bit + Q8_0 PLE + DFlash-2 parallel drafter: 100% GPU on 16 GB cards.",
             "patch": {
                 "autotune_mode": "balanced",
                 "backend": "auto",

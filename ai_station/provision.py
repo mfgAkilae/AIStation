@@ -465,6 +465,39 @@ def resolve_model_assets(
                 "path": str(fpath) if fpath else "",
                 "reused_from": fsrc,
             })
+        want_dflash2 = bool(
+            qwen4_engine.is_ista_profile(mid)
+            and config.spec_enabled
+            and (
+                plan.get("spec_type") in ("ngram-mod,draft-dflash2", "draft-dflash2")
+                if (plan and "spec_type" in plan)
+                else rt_backend == "vulkan"
+            )
+        )
+        if want_dflash2:
+            df_name = qwen4_engine.ISTA_DFLASH2_Q4
+            df_bytes = qwen4_engine.ISTA_DFLASH2_SIZE
+            df_path = (mdir / df_name) if mdir and (mdir / df_name).is_file() else None
+            if df_path is not None:
+                try:
+                    if df_path.stat().st_size != df_bytes:
+                        df_path = None
+                except OSError:
+                    df_path = None
+            if df_path is None:
+                df_path = qwen4_engine.find_dflash2_file(own_models, library=library)
+            if df_path is not None:
+                file_paths[df_name] = str(df_path)
+            files.append({
+                "key": df_name,
+                "name": df_name,
+                "role": "drafter",
+                "bytes": df_bytes,
+                "gb": round(df_bytes / 1e9, 2),
+                "present": df_path is not None,
+                "path": str(df_path) if df_path else "",
+                "reused_from": _track_reuse(df_path),
+            })
         base_path = file_paths.get(prof["base"], "")
         resolved_dir = str(Path(base_path).parent) if base_path else (str(mdir) if mdir else "")
         return {
@@ -946,22 +979,42 @@ def provision_model(
         dest_dir.mkdir(parents=True, exist_ok=True)
         remote_map = prof.get("remote_paths") or {}
         sha_map = prof.get("sha256s") or {}
-        downloads: list[tuple[str, str, int, str]] = []
+        downloads: list[tuple[str, str, int, str, str, str]] = []
         for fname, fsize in prof["files"].items():
             if qwen4_engine.find_profile_file(own_models, mid, fname, library=library) is not None:
                 continue
-            downloads.append((fname, remote_map.get(fname, fname), int(fsize), str(sha_map.get(fname) or "")))
+            remote_path = remote_map.get(fname, fname)
+            url = f"https://huggingface.co/{prof['repo']}/resolve/{prof['rev']}/{remote_path}?download=true"
+            downloads.append((fname, url, int(fsize), str(sha_map.get(fname) or ""), prof["repo"], "model"))
+        rt_backend = (plan or {}).get("runtime_backend") or qwen4_engine.effective_runtime_backend(mid, backend, card)
+        want_dflash2 = bool(
+            qwen4_engine.is_ista_profile(mid)
+            and config.spec_enabled
+            and (
+                plan.get("spec_type") in ("ngram-mod,draft-dflash2", "draft-dflash2")
+                if (plan and "spec_type" in plan)
+                else rt_backend == "vulkan"
+            )
+        )
+        if want_dflash2 and qwen4_engine.find_dflash2_file(own_models, library=library) is None:
+            downloads.append((
+                qwen4_engine.ISTA_DFLASH2_Q4,
+                qwen4_engine.dflash2_download_url(),
+                qwen4_engine.ISTA_DFLASH2_SIZE,
+                qwen4_engine.ISTA_DFLASH2_SHA256,
+                qwen4_engine.ISTA_DFLASH2_REPO,
+                "drafter",
+            ))
         total_b = sum(row[2] for row in downloads)
         done_b = 0
-        for fname, remote_path, fsize, expected_sha in downloads:
+        for fname, url, fsize, expected_sha, repo_lbl, step_name in downloads:
             if cancelled():
                 raise DownloadCancelled("Cancelled")
             dest = dest_dir / fname
             if dest.is_file() and dest.stat().st_size == fsize:
                 done_b += fsize
                 continue
-            url = f"https://huggingface.co/{prof['repo']}/resolve/{prof['rev']}/{remote_path}?download=true"
-            log(f"Downloading {fname} ({fsize / 1e9:.2f} GB) from {prof['repo']}")
+            log(f"Downloading {fname} ({fsize / 1e9:.2f} GB) from {repo_lbl}")
             base = done_b
             try:
                 download_file_resumable(
@@ -969,7 +1022,7 @@ def provision_model(
                     expected_bytes=fsize,
                     expected_sha256=expected_sha or None,
                     progress=log,
-                    on_bytes=lambda d, _t, b=base, fn=fname: emit("model", b + d, total_b, fn),
+                    on_bytes=lambda d, _t, b=base, fn=fname, st=step_name: emit(st, b + d, total_b, fn),
                     cancel_event=cancel_event,
                     label=fname,
                 )

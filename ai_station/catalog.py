@@ -16,7 +16,7 @@ FAMILIES: dict[str, dict] = {
         "id": "qwen4",
         "label": "Qwen4 35B A3B",
         "short": "Qwen4",
-        "engine_label": "Basalt 0.6.2 / Strata 0.2.29 (HIP & CUDA) / llama.cpp b13083 & b12977",
+        "engine_label": "Basalt 0.6.2 / Strata 0.2.29 (HIP & CUDA) / llama.cpp b13171 & b12977",
         "tagline": "1M context hybrid MoE (35B / 3B active) on Basalt, Strata (AMD/NVIDIA), or llama.cpp (ISTA GSQ-RCO & Q4–Q8).",
         "tone": "accent",
     },
@@ -542,14 +542,14 @@ def _qwen4_models() -> dict[str, dict]:
     q4_meta = {
         "qwen4-ista-iq3xxs": (
             "Qwen4 ISTA IQ3_XXS", "Qwen4 35B A3B · ISTA GSQ-RCO IQ3_XXS", "ISTA 3.25-BIT", "14 GB GPU · 100% Avg",
-            "ISTA-DASLab non-uniform 3.25-bit GSQ-RCO GGUF (14.0 GB on GPU) + Q8_0 SSD-mmap n-gram table & embedded Dec 7 MTP on llama.cpp b13083 (CUDA & AMD/Intel Vulkan).",
+            "ISTA-DASLab non-uniform 3.25-bit GSQ-RCO GGUF (14.0 GB on GPU) + Q8_0 lazy PLE, embedded Dec 7 MTP (CUDA) & DFlash-2 parallel drafter (Vulkan) on llama.cpp b13171.",
             "Allocates per-tensor precision via gradient search (Q4_K–Q6_K attention, IQ2–IQ3_S experts) to match BF16 benchmark average at 14 GB GPU — fits 100% on-GPU with 1M context on RTX 5090 / R9700 / 24 GB cards and runs down to 8–16 GB GPUs via dynamic --n-cpu-moe.",
             "8–16 GB NVIDIA GPUs (RTX 5070 Ti / 3080 Ti / 3060), AMD Radeon Vulkan alternative to Strata, or RTX 5090 / 24–32 GB GPUs wanting 100% VRAM-resident 1M Qwen4 with zero expert streaming.",
             "38.2 GB total disk (15.5 GB weights + 21.8 GB Q8_0 n-gram table + 0.9 GB vision; table uses 0 GiB VRAM via SSD mmap).",
         ),
         "qwen4-ista-iq2s": (
             "Qwen4 ISTA IQ2_S", "Qwen4 35B A3B · ISTA GSQ-RCO IQ2_S", "ISTA 2.75-BIT", "11.9 GB GPU · Compact",
-            "ISTA-DASLab compact 2.75-bit GSQ-RCO GGUF (11.9 GB on GPU, 95.3% BF16 recovery) + shared Q8_0 n-gram table & embedded Dec 7 MTP on llama.cpp b13083 (CUDA & Vulkan).",
+            "ISTA-DASLab compact 2.75-bit GSQ-RCO GGUF (11.9 GB on GPU, 95.3% BF16 recovery) + shared Q8_0 lazy PLE & DFlash-2 parallel drafter (Vulkan) on llama.cpp b13171.",
             "Smallest high-accuracy Qwen4 GGUF: keeps 70–100% of experts on GPU on 12–16 GB cards (RX 6800 XT, RTX 3080 Ti / 4070 / 5070) and runs smoothly at 256K on 8 GB GPUs.",
             "8–12 GB NVIDIA & AMD Radeon GPUs or tight 16 GB desktop-VRAM systems wanting fast Qwen4 GGUF decode with minimal CPU MoE offload.",
             "Trades ~4.7% task average vs IQ3_XXS for 2.1 GB less VRAM; shares the same 21.8 GB Q8_0 n-gram table on disk.",
