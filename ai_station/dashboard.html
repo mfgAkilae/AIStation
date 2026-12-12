@@ -235,7 +235,20 @@
     .vram-seg-model { background: var(--data); height: 100%; transition: width .25s; }
     .vram-seg-kv { background: var(--sub); height: 100%; transition: width .25s; }
     .vram-seg-good { background: var(--good); height: 100%; transition: width .25s; }
+    .vram-seg-good.indeterminate { width: 32% !important; animation: prefillSlide 1.5s ease-in-out infinite; }
+    @keyframes prefillSlide { 0% { transform: translateX(-100%); } 100% { transform: translateX(350%); } }
     .vram-seg-warn { background: var(--warn); height: 100%; transition: width .25s; }
+    .prefill-strip {
+      display: flex; flex-direction: column; gap: 6px;
+      margin: 0 0 10px; padding: 9px 11px; border-radius: 9px;
+      background: color-mix(in srgb, var(--good) 8%, var(--bg2));
+      border: 1px solid color-mix(in srgb, var(--good) 35%, var(--border));
+    }
+    .prefill-strip-head {
+      display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+      font-size: 12px;
+    }
+    .prefill-strip-head strong { color: var(--good); font-family: var(--font-mono); }
     .stat-rows { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; margin-top: 10px; }
     .stat-grid-4 { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
     @media (max-width: 1180px) { .stat-grid-4 { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
@@ -956,8 +969,9 @@
           <div class="kpi-sub" id="kpiDecodeSub">Avg — · Peak —</div>
         </div>
         <div class="kpi">
-          <div class="kpi-label"><span>TTFT &amp; Prefill</span></div>
+          <div class="kpi-label"><span>TTFT &amp; Prefill</span><span id="kpiPrefillPct" class="mono" style="color:var(--good)"></span></div>
           <div class="kpi-val" id="kpiTtft">—</div>
+          <div class="vram-bar thin hidden" id="kpiPrefillTrack" style="margin:2px 0"><div class="vram-seg-good" id="kpiPrefillBar" style="width:0%"></div></div>
           <div class="kpi-sub" id="kpiTtftSub">Prefill avg —</div>
         </div>
         <div class="kpi">
@@ -1005,6 +1019,13 @@
             <div><span class="tps-big" id="liveGenTps">0.0</span><span class="tps-unit">tok/s decode</span></div>
             <div><span class="mono" style="font-size:18px;font-weight:700;color:var(--good)" id="livePromptTps">0.0</span><span class="tps-unit">tok/s prefill</span></div>
             <div><span class="mono" style="font-size:13px;color:var(--muted)">Avg <strong id="avgGenTps">—</strong> · Peak <strong id="peakTps">0.0</strong> · TPOT <strong id="tpotVal">—</strong></span></div>
+          </div>
+          <div class="prefill-strip hidden" id="prefillStrip" aria-live="polite">
+            <div class="prefill-strip-head">
+              <span><strong id="prefillStripPct">Prefill</strong> <span class="mono" style="color:var(--muted)" id="prefillStripTokens"></span></span>
+              <span class="mono" style="color:var(--muted)" id="prefillStripMeta"></span>
+            </div>
+            <div class="vram-bar thin"><div class="vram-seg-good" id="prefillStripBar" style="width:0%"></div></div>
           </div>
           <div class="chart-box" id="tpsChart"></div>
           <div class="chart-legend" id="tpsChartLegend"></div>
@@ -1732,8 +1753,15 @@
       $("verTag").textContent = "v" + d.version;
       $("mockTag").classList.toggle("hidden", !d.mock);
       const st = d.server.state || "stopped";
+      const topLive = (d.metrics && d.metrics.live) || {};
       $("statusDot").className = "dot " + st;
-      $("statusState").textContent = st;
+      let topStateTxt = st;
+      if (st === "running" && topLive.activity === "prefill") {
+        topStateTxt = topLive.prefill_progress != null
+          ? `prefill ${Math.round(Math.max(0, Math.min(1, topLive.prefill_progress)) * 100)}%`
+          : "prefill";
+      }
+      $("statusState").textContent = topStateTxt;
       $("statusModel").textContent = (d.active_model && d.active_model.short) || d.active_model_id || "—";
 
       const running = st === "running" || st === "starting" || st === "sleeping";
@@ -2320,10 +2348,25 @@
       const act = srv.state !== "running" ? (srv.state || "stopped") : (live.activity || "idle");
       const actPill = $("liveActivityPill");
       actPill.className = "pill " + (act === "decode" ? "good" : act === "prefill" ? "accent" : act === "starting" ? "warn" : "");
+      const pfPct = act === "prefill" && live.prefill_progress != null
+        ? Math.round(Math.max(0, Math.min(1, Number(live.prefill_progress))) * 100)
+        : null;
+      const pfTilde = live.prefill_total_approx ? "~" : "";
+      const pfTokText = live.prefill_done != null && live.prefill_total != null
+        ? `${fmtTok(live.prefill_done)} / ${pfTilde}${fmtTok(live.prefill_total)} tok`
+        : (live.prefill_done != null ? `${fmtTok(live.prefill_done)} tok` : "");
       let actLabel = act.toUpperCase();
-      if (act === "prefill" && live.prefill_progress != null) actLabel += ` ${Math.round(live.prefill_progress * 100)}%`;
+      if (pfPct != null) actLabel += ` ${pfPct}%`;
       actPill.textContent = actLabel;
-      $("livePhaseText").textContent = live.phase ? `· ${live.phase}` : "";
+      const phaseBits = [];
+      if (act === "prefill") {
+        if (pfTokText) phaseBits.push(pfTokText);
+        if (live.prefill_eta_s != null) phaseBits.push(`ETA ~${fmtSec(live.prefill_eta_s)}`);
+        if (!phaseBits.length && live.phase) phaseBits.push(live.phase);
+      } else if (live.phase) {
+        phaseBits.push(live.phase);
+      }
+      $("livePhaseText").textContent = phaseBits.length ? `· ${phaseBits.join(" · ")}` : "";
       $("uptimeText").textContent = srv.uptime ? `Up ${fmtSec(srv.uptime)}` : "";
 
       // 6 Primary KPI Cards
@@ -2333,16 +2376,62 @@
       $("kpiDecode").innerHTML = `${Number(decDisplay).toFixed(1)} <span style="font-size:12px;font-weight:600;color:var(--muted)">t/s</span>`;
       $("kpiDecodeSub").textContent = `Avg ${tot.avg_gen_tps != null ? tot.avg_gen_tps.toFixed(1) : "—"} · Peak ${(tot.peak_gen_tps || 0).toFixed(1)} t/s`;
 
-      if ((live.prompt_tps || 0) > 1 && act === "prefill") {
-        $("kpiTtft").textContent = `${Math.round(live.prompt_tps).toLocaleString()} t/s`;
+      const pfKpiPct = $("kpiPrefillPct");
+      const pfKpiTrack = $("kpiPrefillTrack");
+      const pfKpiBar = $("kpiPrefillBar");
+      const pfStrip = $("prefillStrip");
+      if (act === "prefill") {
+        const pfRate = (live.prompt_tps || 0) > 0.5 ? `${Math.round(live.prompt_tps).toLocaleString()} t/s` : "";
+        if (pfPct != null) {
+          pfKpiPct.textContent = `${pfPct}%`;
+          $("kpiTtft").innerHTML = pfRate
+            ? `${pfPct}% <span style="font-size:12px;font-weight:600;color:var(--muted)">${pfRate}</span>`
+            : `${pfPct}%`;
+          pfKpiTrack.classList.remove("hidden");
+          pfKpiBar.classList.remove("indeterminate");
+          pfKpiBar.style.width = `${pfPct}%`;
+        } else {
+          pfKpiPct.textContent = "LIVE";
+          $("kpiTtft").textContent = pfRate || "Prefilling…";
+          pfKpiTrack.classList.remove("hidden");
+          pfKpiBar.classList.add("indeterminate");
+        }
+        const pfSubBits = [];
+        if (pfTokText) pfSubBits.push(pfTokText);
+        if (live.prefill_eta_s != null) pfSubBits.push(`ETA ${fmtSec(live.prefill_eta_s)}`);
+        else if (live.prefill_elapsed_s != null && live.prefill_elapsed_s >= 0.5) pfSubBits.push(`${fmtSec(live.prefill_elapsed_s)} elapsed`);
+        if (!pfSubBits.length && tot.avg_prompt_tps != null) pfSubBits.push(`Avg ${Math.round(tot.avg_prompt_tps).toLocaleString()} t/s`);
+        $("kpiTtftSub").textContent = pfSubBits.join(" · ") || "Processing prompt…";
+
+        // Inline Prefill Progress Strip inside Inference Telemetry panel
+        pfStrip.classList.remove("hidden");
+        $("prefillStripPct").textContent = pfPct != null ? `Prefill ${pfPct}%` : "Prefilling prompt…";
+        $("prefillStripTokens").textContent = pfTokText ? `· ${pfTokText}` : "";
+        const stripMeta = [];
+        if (pfRate) stripMeta.push(pfRate);
+        if (live.prefill_elapsed_s != null && live.prefill_elapsed_s >= 0.5) stripMeta.push(`${fmtSec(live.prefill_elapsed_s)} elapsed`);
+        if (live.prefill_eta_s != null) stripMeta.push(`ETA ~${fmtSec(live.prefill_eta_s)}`);
+        $("prefillStripMeta").textContent = stripMeta.join(" · ");
+        const stripBar = $("prefillStripBar");
+        if (pfPct != null) {
+          stripBar.classList.remove("indeterminate");
+          stripBar.style.width = `${pfPct}%`;
+        } else {
+          stripBar.classList.add("indeterminate");
+        }
       } else {
+        pfKpiPct.textContent = "";
+        pfKpiTrack.classList.add("hidden");
+        pfKpiBar.classList.remove("indeterminate");
+        pfKpiBar.style.width = "0%";
+        pfStrip.classList.add("hidden");
         $("kpiTtft").textContent = tot.ttft_avg_s != null ? fmtSec(tot.ttft_avg_s) : (tot.avg_prompt_tps ? `${Math.round(tot.avg_prompt_tps).toLocaleString()} t/s` : "—");
+        const ttftBits = [];
+        if (tot.ttft_p50_s != null) ttftBits.push(`P50 ${fmtSec(tot.ttft_p50_s)}`);
+        if (tot.ttft_p95_s != null) ttftBits.push(`P95 ${fmtSec(tot.ttft_p95_s)}`);
+        if (tot.avg_prompt_tps != null) ttftBits.push(`Avg ${Math.round(tot.avg_prompt_tps).toLocaleString()} t/s`);
+        $("kpiTtftSub").textContent = ttftBits.join(" · ") || "Waiting for prefill";
       }
-      const ttftBits = [];
-      if (tot.ttft_p50_s != null) ttftBits.push(`P50 ${fmtSec(tot.ttft_p50_s)}`);
-      if (tot.ttft_p95_s != null) ttftBits.push(`P95 ${fmtSec(tot.ttft_p95_s)}`);
-      if (tot.avg_prompt_tps != null) ttftBits.push(`Avg ${Math.round(tot.avg_prompt_tps).toLocaleString()} t/s`);
-      $("kpiTtftSub").textContent = ttftBits.join(" · ") || "Waiting for prefill";
 
       $("kpiCacheHit").textContent = tot.prefix_hit_rate_pct != null ? `${tot.prefix_hit_rate_pct.toFixed(1)}%` : "—";
       $("kpiCacheSub").textContent = tot.cached_tokens
@@ -2448,6 +2537,11 @@
       $("slotList").innerHTML = seqs.length
         ? seqs.map((s) => {
             const isRun = s.state === "running";
+            const phaseLow = String(s.phase || "").toLowerCase();
+            const isSlotPrefill = isRun && ["prefill", "prefilling", "reading"].includes(phaseLow);
+            const slotPfPct = isSlotPrefill && s.prefill_progress != null
+              ? Math.round(Math.max(0, Math.min(1, Number(s.prefill_progress))) * 100)
+              : null;
             const ctxMax = s.n_ctx || kvp.total || 1;
             const ctxUsed = s.ctx_used || s.n_past || 0;
             const cached = Math.min(ctxUsed, s.cached || 0);
@@ -2455,18 +2549,33 @@
             const pCache = Math.min(100, (cached / ctxMax) * 100);
             const pNew = Math.min(100 - pCache, (newTok / ctxMax) * 100);
             const metaBits = [];
-            if (s.tok_s) metaBits.push(`<strong style="color:var(--data)">${s.tok_s} t/s</strong>`);
+            if (isSlotPrefill) {
+              if (slotPfPct != null) metaBits.push(`<strong style="color:var(--good)">${slotPfPct}%</strong>`);
+              if (s.prefill_tps) metaBits.push(`<strong style="color:var(--good)">${Math.round(s.prefill_tps).toLocaleString()} t/s</strong>`);
+              if (s.prefill_eta_s != null) metaBits.push(`ETA ${fmtSec(s.prefill_eta_s)}`);
+            } else if (s.tok_s) {
+              metaBits.push(`<strong style="color:var(--data)">${s.tok_s} t/s</strong>`);
+            }
             if (s.ttft_s != null) metaBits.push(`TTFT ${fmtSec(s.ttft_s)}`);
             if (s.out) metaBits.push(`${fmtTok(s.out)}${s.max_new ? "/" + fmtTok(s.max_new) : ""} out`);
             if (s.draft_len) metaBits.push(`${s.draft_len} tok/step${s.accept_pct != null ? ` (${s.accept_pct}%)` : ""}`);
+            const slotFallback = isRun ? (isSlotPrefill ? "Prefilling…" : "Running") : "Idle";
+            const slotPfBar = isSlotPrefill && slotPfPct != null
+              ? `<div style="display:flex;align-items:center;gap:8px;font-size:11px;color:var(--good)" class="mono">
+                  <span>Prefill ${slotPfPct}%</span>
+                  <div class="vram-bar thin" style="flex:1"><div class="vram-seg-good" style="width:${slotPfPct}%"></div></div>
+                  ${s.prefill_done != null && s.prefill_total != null ? `<span style="color:var(--muted)">${fmtTok(s.prefill_done)} / ${s.prefill_total_approx ? "~" : ""}${fmtTok(s.prefill_total)}</span>` : ""}
+                </div>`
+              : "";
             return `<div class="slot-card ${isRun ? "active" : ""}">
               <div class="slot-head">
                 <div style="display:flex;align-items:center;gap:6px;white-space:nowrap">
                   <strong class="mono">${esc(s.rid || ("Slot " + ((s.id || 0) + 1)))}</strong>
-                  <span class="pill ${isRun ? "good" : (ctxUsed > 0 ? "sub" : "")}">${esc(s.phase || s.state || "idle")}</span>
+                  <span class="pill ${isSlotPrefill ? "accent" : (isRun ? "good" : (ctxUsed > 0 ? "sub" : ""))}">${esc(slotPfPct != null ? `prefill ${slotPfPct}%` : (s.phase || s.state || "idle"))}</span>
                 </div>
-                <div class="mono" style="font-size:12px;color:var(--muted)">${metaBits.join(" · ") || "Idle"}</div>
+                <div class="mono" style="font-size:12px;color:var(--muted)">${metaBits.join(" · ") || slotFallback}</div>
               </div>
+              ${slotPfBar}
               <div class="vram-bar thin">
                 <div class="vram-seg-good" style="width:${pCache.toFixed(1)}%"></div>
                 <div class="vram-seg-model" style="width:${pNew.toFixed(1)}%"></div>

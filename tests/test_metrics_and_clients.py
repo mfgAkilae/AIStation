@@ -493,6 +493,259 @@ basalt_decode_gaps_over_bar_total 0
         self.assertEqual(hw_snap["hardware_ext"]["gpu"]["pcie_gen"], 5)
         self.assertEqual(hw_snap["hardware_ext"]["host"]["ram_used_gib"], 28.0)
 
+    def test_llamacpp_long_prefill_progress_matches_log_and_zero_1000_tps_spikes(self) -> None:
+        """Reproduce real llama-server long-context prefill (b13171):
+        - `/slots` `n_prompt_tokens` is `prompt.tokens.size()` (processed + in-flight 2048 batch), NOT total prompt!
+        - Batches take ~14-15s each (> 3s sliding window); previously caused 98%<->100% bounce & ~1007 tok/s spikes.
+        """
+        tr = metrics.Tracker()
+        prom = (
+            "llamacpp:prompt_tokens_total 0\n"
+            "llamacpp:prompt_tokens_cached_total 0\n"
+            "llamacpp:prompt_seconds_total 0\n"
+            "llamacpp:tokens_predicted_total 0\n"
+            "llamacpp:tokens_predicted_seconds_total 0\n"
+            "llamacpp:requests_processing 1\n"
+            "llamacpp:requests_deferred 0\n"
+            "llamacpp:n_tokens_max 131072\n"
+        )
+        # Exact sequence from real Engine Log (slot 0, task 174, ~90.2K prompt, batch=2048)
+        batches = [
+            (51464, 0.57, 230.51, 223.26),
+            (53512, 0.59, 246.21, 217.34),
+            (55560, 0.62, 260.63, 213.17),
+            (57608, 0.64, 275.20, 209.33),
+            (59656, 0.66, 288.20, 207.00),
+            (61704, 0.68, 303.47, 203.33),
+        ]
+        t_wall = 5000.0
+        for idx, (n_tok, prog, t_s, cum_tps) in enumerate(batches):
+            if idx > 0:
+                dt_batch = t_s - batches[idx - 1][2]
+                # Simulate 1-second `/slots` polls during the ~14-15s batch compute while `n_prompt_tokens`
+                # is already pushed +2048 ahead of `n_prompt_tokens_processed`!
+                prev_n = batches[idx - 1][0]
+                for step in range(1, int(dt_batch)):
+                    t_wall += 1.0
+                    tr.ingest_llamacpp(
+                        prom,
+                        [{
+                            "id": 0, "id_task": 174, "is_processing": True, "n_ctx": 131072,
+                            "n_prompt_tokens": prev_n + 2048,
+                            "n_prompt_tokens_processed": prev_n,
+                            "n_prompt_tokens_cache": 0,
+                            "next_token": [{"n_decoded": 0}],
+                        }],
+                        now=t_wall,
+                    )
+                    s_mid = tr.snapshot()
+                    self.assertEqual(s_mid["live"]["activity"], "prefill")
+                    # Progress must match the previous log line — NEVER jump to 97-100%!
+                    self.assertAlmostEqual(s_mid["live"]["prefill_progress"], batches[idx - 1][1], places=2)
+                    self.assertLess(s_mid["live"]["prompt_tps"], 250.0)
+                t_wall += dt_batch - int(dt_batch) + 1.0
+            # Batch completes: llama-server logs `slot print_timing` and updates `n_prompt_tokens_processed`
+            tr.ingest_log_line(
+                f"5.36.357.306 I slot print_timing: id 0 | task 174 | prompt processing, "
+                f"n_tokens = {n_tok}, progress = {prog:.2f}, t = {t_s:.2f} s / {cum_tps:.2f} tokens per second",
+                now=t_wall,
+            )
+            # Poll right at batch boundary where n_prompt_tokens == n_prompt_tokens_processed (old code jumped to 100%!)
+            tr.ingest_llamacpp(
+                prom,
+                [{
+                    "id": 0, "id_task": 174, "is_processing": True, "n_ctx": 131072,
+                    "n_prompt_tokens": n_tok,
+                    "n_prompt_tokens_processed": n_tok,
+                    "n_prompt_tokens_cache": 0,
+                    "next_token": [{"n_decoded": 0}],
+                }],
+                now=t_wall + 0.1,
+            )
+            snap = tr.snapshot()
+            self.assertEqual(snap["live"]["prefill_progress"], round(prog, 3))
+            self.assertEqual(snap["live"]["prefill_done"], n_tok)
+            self.assertTrue(snap["live"]["prefill_total_approx"])
+            self.assertGreater(snap["live"]["prefill_total"], 88_000)
+            self.assertLess(snap["live"]["prefill_total"], 92_000)
+            self.assertIsNotNone(snap["live"]["prefill_eta_s"])
+            self.assertGreater(snap["live"]["prefill_eta_s"], 50.0)
+            self.assertEqual(snap["seqs"][0]["prefill_progress"], round(prog, 3))
+
+        final_pf = tr.snapshot()
+        # Every history sample & peak must stay spike-free (real speed ~130-224 tok/s, NEVER ~1007 tok/s!)
+        pf_vals = [pt["prompt"] for pt in final_pf["history"] if pt["prompt"] > 0]
+        self.assertTrue(pf_vals)
+        self.assertLess(max(pf_vals), 250.0)
+        self.assertGreater(min(pf_vals), 100.0)
+        self.assertLess(final_pf["totals"]["peak_prompt_tps"], 250.0)
+        # Latest batch (61704 - 59656 = 2048 in 303.47 - 288.20 = 15.27s) -> ~134.1 tok/s
+        self.assertAlmostEqual(final_pf["live"]["prompt_tps"], 134.1, delta=1.0)
+        # Interval-refined total converges tightly around ~90,214
+        self.assertAlmostEqual(final_pf["live"]["prefill_total"], 90214, delta=300)
+
+        # Transition to decode clears all live prefill progress fields cleanly
+        tr.ingest_llamacpp(
+            prom,
+            [{
+                "id": 0, "id_task": 174, "is_processing": True, "n_ctx": 131072,
+                "n_prompt_tokens": 90214,
+                "n_prompt_tokens_processed": 90214,
+                "n_prompt_tokens_cache": 0,
+                "next_token": [{"n_decoded": 12}],
+            }],
+            now=t_wall + 1.1,
+        )
+        dec_snap = tr.snapshot()
+        self.assertEqual(dec_snap["live"]["activity"], "decode")
+        self.assertIsNone(dec_snap["live"]["prefill_progress"])
+        self.assertIsNone(dec_snap["live"]["prefill_done"])
+        self.assertIsNone(dec_snap["live"]["prefill_total"])
+        self.assertIsNone(dec_snap["live"]["prefill_eta_s"])
+
+    def test_llamacpp_slow_batch_without_logs_never_spikes_and_never_fakes_98_pct(self) -> None:
+        tr = metrics.Tracker()
+        prom_idle = "llamacpp:requests_processing 0\nllamacpp:n_tokens_max 131072\n"
+        prom_busy = "llamacpp:requests_processing 1\nllamacpp:n_tokens_max 131072\n"
+        # Start from idle at t=1000
+        tr.ingest_llamacpp(prom_idle, [{"id": 0, "is_processing": False, "n_ctx": 131072}], now=1000.0)
+        # Batch 1 runs from t=1001..1014 (processed=0, n_prompt_tokens=2048), finishes at t=1015 (+2048)
+        for t in range(1001, 1015):
+            tr.ingest_llamacpp(
+                prom_busy,
+                [{"id": 0, "id_task": 5, "is_processing": True, "n_ctx": 131072,
+                  "n_prompt_tokens": 2048, "n_prompt_tokens_processed": 0, "next_token": [{"n_decoded": 0}]}],
+                now=float(t),
+            )
+            self.assertIsNone(tr.snapshot()["live"]["prefill_progress"])
+        # Batch 1 completes at t=1015, Batch 2 runs t=1016..1029, completes at t=1030 (+2048 in 15s = 136.5 tok/s)
+        for t in range(1015, 1030):
+            tr.ingest_llamacpp(
+                prom_busy,
+                [{"id": 0, "id_task": 5, "is_processing": True, "n_ctx": 131072,
+                  "n_prompt_tokens": 4096 if t > 1015 else 2048,
+                  "n_prompt_tokens_processed": 2048, "next_token": [{"n_decoded": 0}]}],
+                now=float(t),
+            )
+        tr.ingest_llamacpp(
+            prom_busy,
+            [{"id": 0, "id_task": 5, "is_processing": True, "n_ctx": 131072,
+              "n_prompt_tokens": 4096, "n_prompt_tokens_processed": 4096, "next_token": [{"n_decoded": 0}]}],
+            now=1030.0,
+        )
+        snap = tr.snapshot()
+        # Never reports fake 98%/100% progress without real total from logs
+        self.assertIsNone(snap["live"]["prefill_progress"])
+        self.assertEqual(snap["live"]["prefill_done"], 4096)
+        # True batch speed is 2048 / 15s = 136.5 tok/s — zero ~1000 tok/s spikes!
+        self.assertAlmostEqual(snap["live"]["prompt_tps"], 136.5, delta=1.0)
+        self.assertLess(max(pt["prompt"] for pt in snap["history"]), 160.0)
+
+        # Attaching mid-prefill (fresh tracker, first poll sees 51464 already processed) must NOT spike to 51,464 tok/s!
+        tr2 = metrics.Tracker()
+        tr2.ingest_llamacpp(
+            prom_busy,
+            [{"id": 0, "id_task": 9, "is_processing": True, "n_ctx": 131072,
+              "n_prompt_tokens": 53512, "n_prompt_tokens_processed": 51464, "next_token": [{"n_decoded": 0}]}],
+            now=2000.0,
+        )
+        self.assertEqual(tr2.snapshot()["live"]["prompt_tps"], 0.0)
+        tr2.ingest_llamacpp(
+            prom_busy,
+            [{"id": 0, "id_task": 9, "is_processing": True, "n_ctx": 131072,
+              "n_prompt_tokens": 55560, "n_prompt_tokens_processed": 53512, "next_token": [{"n_decoded": 0}]}],
+            now=2015.0,
+        )
+        self.assertAlmostEqual(tr2.snapshot()["live"]["prompt_tps"], 136.5, delta=1.0)
+
+    def test_llamacpp_prefill_with_prefix_cache_and_slots_fallback(self) -> None:
+        tr = metrics.Tracker()
+        prom = "llamacpp:requests_processing 1\nllamacpp:n_tokens_max 131072\n"
+        # 60K cached + 10K newly processed = 70K / 90K = 0.78 progress
+        tr.ingest_log_line(
+            "1.00.000.000 I slot print_timing: id 0 | task 42 | prompt processing, "
+            "n_tokens = 10000, progress = 0.78, t = 40.00 s / 250.00 tokens per second",
+            now=3000.0,
+        )
+        tr.ingest_llamacpp(
+            prom,
+            [{"id": 0, "id_task": 42, "is_processing": True, "n_ctx": 131072,
+              "n_prompt_tokens": 72048, "n_prompt_tokens_processed": 10000, "n_prompt_tokens_cache": 60000,
+              "next_token": [{"n_decoded": 0}]}],
+            now=3000.5,
+        )
+        snap = tr.snapshot()
+        self.assertEqual(snap["live"]["prefill_progress"], 0.78)
+        self.assertEqual(snap["live"]["prefill_done"], 70000)
+        self.assertAlmostEqual(snap["live"]["prefill_total"], 89744, delta=600)
+        self.assertAlmostEqual(snap["live"]["prompt_tps"], 250.0, delta=0.5)
+        self.assertAlmostEqual(snap["live"]["prefill_eta_s"], 78.5, delta=4.0)
+
+        # Fallback when `/slots` is omitted (None) still exposes log progress & speed
+        tr.ingest_llamacpp(prom, None, now=3001.5)
+        snap2 = tr.snapshot()
+        self.assertEqual(snap2["live"]["activity"], "prefill")
+        self.assertEqual(snap2["live"]["prefill_progress"], 0.78)
+        self.assertAlmostEqual(snap2["live"]["prompt_tps"], 250.0, delta=0.5)
+
+    def test_basalt_strata_and_q27_prefill_progress_metadata_and_dashboard_elements(self) -> None:
+        # 1. Basalt active prefill
+        tr = metrics.Tracker()
+        tr.ingest_basalt(
+            "basalt_requests_running 1\nbasalt_prefill_tokens_per_second 2000\n",
+            [{"id": 0, "state": "prefill", "n_ctx": 262144, "prompt_tokens": 80000, "prefill_done": 40000, "reused": 10000, "generated": 0}],
+            now=100.0,
+        )
+        b_snap = tr.snapshot()
+        self.assertEqual(b_snap["live"]["activity"], "prefill")
+        self.assertEqual(b_snap["live"]["prefill_progress"], 0.5)
+        self.assertEqual(b_snap["live"]["prefill_done"], 40000)
+        self.assertEqual(b_snap["live"]["prefill_total"], 80000)
+        self.assertFalse(b_snap["live"]["prefill_total_approx"])
+        self.assertAlmostEqual(b_snap["live"]["prefill_eta_s"], 20.0, delta=0.5)
+        self.assertEqual(b_snap["seqs"][0]["prefill_progress"], 0.5)
+
+        # 2. Strata active prefill (reading state fallback without per-slot prompt_read)
+        tr.reset()
+        tr.ingest_strata(
+            "vllm:num_requests_running 1\nstrata:live_prefill_tok_s_mean 1000\n",
+            None,
+            json_metrics={"live": {"state": "reading", "prompt_tokens": 50000, "prompt_read": 34000, "prefill_tok_s_mean": 1000.0}},
+            now=200.0,
+        )
+        s_snap = tr.snapshot()
+        self.assertEqual(s_snap["live"]["activity"], "prefill")
+        self.assertEqual(s_snap["live"]["prefill_progress"], 0.68)
+        self.assertEqual(s_snap["live"]["prefill_done"], 34000)
+        self.assertEqual(s_snap["live"]["prefill_total"], 50000)
+        self.assertAlmostEqual(s_snap["live"]["prefill_eta_s"], 16.0, delta=0.5)
+
+        # 3. q27 active prefill from tick.seqs
+        tr.reset()
+        tr.ingest_q27(
+            "q27:num_requests_running 1\nq27:prefill_tokens_total 0\n",
+            {"tick": {"seqs": [{"rid": "req_1", "state": "running", "phase": "prefill", "prompt": 20000, "fed": 8000, "out": 0}]}},
+            now=300.0,
+        )
+        tr.ingest_q27(
+            "q27:num_requests_running 1\nq27:prefill_tokens_total 4000\n",
+            {"tick": {"seqs": [{"rid": "req_1", "state": "running", "phase": "prefill", "prompt": 20000, "fed": 12000, "out": 0}]}},
+            now=301.0,
+        )
+        q_snap = tr.snapshot()
+        self.assertEqual(q_snap["live"]["activity"], "prefill")
+        self.assertEqual(q_snap["live"]["prefill_progress"], 0.6)
+        self.assertEqual(q_snap["live"]["prefill_done"], 12000)
+        self.assertEqual(q_snap["live"]["prefill_total"], 20000)
+        self.assertAlmostEqual(q_snap["live"]["prompt_tps"], 4000.0, delta=1.0)
+        self.assertAlmostEqual(q_snap["live"]["prefill_eta_s"], 2.0, delta=0.2)
+        self.assertEqual(q_snap["seqs"][0]["prefill_progress"], 0.6)
+
+        # 4. Dashboard HTML contains dedicated live prefill progress UI elements
+        html = (Path(__file__).resolve().parent.parent / "ai_station" / "dashboard.html").read_text(encoding="utf-8")
+        for marker in ("id=\"prefillStrip\"", "id=\"kpiPrefillTrack\"", "id=\"kpiPrefillBar\"", "prefill_progress", "prefill_eta_s"):
+            self.assertIn(marker, html)
+
     def _setup_agent_dirs(self, root: Path) -> tuple[Path, Path, Path, Path, Path]:
         t3_dir = root / ".t3"
         t3_dir.mkdir(parents=True, exist_ok=True)

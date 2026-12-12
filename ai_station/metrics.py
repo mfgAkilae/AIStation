@@ -26,6 +26,22 @@ _PROMPT_TIMING = re.compile(
     r"prompt eval time\s*=\s*([\d.]+)\s*ms\s*/\s*(\d+)\s*tokens.*?\(\s*([\d.]+)\s*tokens per second\)",
     re.I,
 )
+_PROMPT_PROGRESS_TIMING = re.compile(
+    r"id\s+(\d+)\s*\|\s*task\s+(\d+)\s*\|\s*prompt processing,\s*"
+    r"n_tokens\s*=\s*(\d+),\s*progress\s*=\s*([\d.]+),\s*"
+    r"t\s*=\s*([\d.]+)\s*s\s*/\s*([\d.]+)\s*tokens per second",
+    re.I,
+)
+_PROMPT_PROGRESS_LEGACY = re.compile(
+    r"id\s+(\d+)\s*\|\s*task\s+(\d+)\s*\|\s*prompt processing progress,\s*"
+    r"n_past\s*=\s*(\d+),\s*n_tokens\s*=\s*(\d+),\s*progress\s*=\s*([\d.]+)",
+    re.I,
+)
+_PROMPT_TASK_TOTAL = re.compile(
+    r"id\s+(\d+)\s*\|\s*task\s+(\d+)\s*\|\s*new prompt,.*?task\.n_tokens\s*=\s*(\d+)",
+    re.I,
+)
+_SLOT_ID_TAG = re.compile(r"\bid\s+(\d+)\s*\|\s*task\s+(\d+)\b", re.I)
 _EVAL_TIMING = re.compile(
     r"(?<!prompt )eval time\s*=\s*([\d.]+)\s*ms\s*/\s*(\d+)\s*tokens.*?\(\s*([\d.]+)\s*tokens per second\)",
     re.I,
@@ -62,6 +78,50 @@ def _safe_prompt_tps(tokens: float, seconds: float) -> float | None:
     if tokens <= 0 or seconds < MIN_PROMPT_SECONDS:
         return None
     return _clamp_tps(tokens / seconds, MAX_PROMPT_TPS)
+
+
+def _estimate_prompt_total(
+    done_tokens: int,
+    progress: float,
+    prev_bounds: tuple[float, float] | None = None,
+    *,
+    precision_half: float = 0.0055,
+) -> tuple[int | None, tuple[float, float] | None]:
+    """Estimate total prompt tokens from (done_tokens, rounded progress) via interval intersection."""
+    if done_tokens <= 0 or progress <= 0.0 or progress > 1.0:
+        return None, prev_bounds
+    if progress >= 0.9999:
+        return done_tokens, (float(done_tokens), float(done_tokens))
+    p_lo = max(1e-4, progress - precision_half)
+    p_hi = min(1.0, progress + precision_half)
+    lo = max(float(done_tokens), done_tokens / p_hi)
+    hi = max(lo, done_tokens / p_lo)
+    if prev_bounds is not None:
+        ilo = max(prev_bounds[0], lo)
+        ihi = min(prev_bounds[1], hi)
+        if ilo <= ihi:
+            lo, hi = ilo, ihi
+    est = max(done_tokens, int(round(0.5 * (lo + hi))))
+    return est, (lo, hi)
+
+
+def _estimate_prefill_eta(
+    done_tokens: int | None,
+    total_tokens: int | None,
+    tps: float | None,
+    *,
+    elapsed_since_update: float = 0.0,
+) -> float | None:
+    """Estimate remaining prefill seconds from remaining tokens and current prefill rate."""
+    if done_tokens is None or total_tokens is None or not tps or tps <= 0.1:
+        return None
+    remaining = total_tokens - done_tokens
+    if remaining <= 0:
+        return None
+    raw_eta = remaining / float(tps)
+    if elapsed_since_update > 0.0:
+        raw_eta = max(1.0, raw_eta - min(elapsed_since_update, raw_eta * 0.8))
+    return round(raw_eta, 1)
 
 
 def parse_prometheus_samples(text: str) -> dict[str, list[tuple[dict[str, str], float]]]:
@@ -281,6 +341,8 @@ class Tracker:
         self._slot_prefill_window: deque[tuple[float, int]] = deque()
         self._slot_decode_start: float | None = None
         self._slot_prefill_start: float | None = None
+        self._slot_prefill_attached_midway: bool = False
+        self._llama_prefill_log: dict[int, dict] = {}
 
         # q27 sliding windows & request ledger
         self._q27_gen_win: deque[tuple[float, float]] = deque()
@@ -312,6 +374,11 @@ class Tracker:
             "activity_seconds": 0.0,
             "phase": "",
             "prefill_progress": None,
+            "prefill_done": None,
+            "prefill_total": None,
+            "prefill_total_approx": False,
+            "prefill_eta_s": None,
+            "prefill_elapsed_s": None,
             "kv_pct": 0.0,
             "kv_active_pct": 0.0,
             "kv_cache_pct": 0.0,
@@ -409,6 +476,7 @@ class Tracker:
         self._slot_prefill_window.clear()
         self._slot_decode_start = None
         self._slot_prefill_start = None
+        self._slot_prefill_attached_midway = False
 
     def _set_activity_locked(self, activity: str, now: float) -> None:
         if activity != self._activity:
@@ -640,6 +708,9 @@ class Tracker:
         slot_decoding = False
         slot_prefilling = False
         slot_prefill_prog: float | None = None
+        slot_prefill_done_sum = 0
+        slot_prefill_total_sum = 0
+        prefill_slot_indices: list[tuple[int, int, int, float | None]] = []
 
         max_ctx = int(
             eng_meta.get("elastic_kv_ceiling")
@@ -680,6 +751,12 @@ class Tracker:
                 if is_proc:
                     slot_running += 1
                     active_kv += min(n_ctx, max(0, ctx_used))
+                    s_pf_rate: float | None = None
+                    if s_pms and s_pms > 0 and pt > reused:
+                        pf_rate = _safe_prompt_tps(pt - reused, s_pms / 1000.0)
+                        if pf_rate is not None:
+                            slot_prefill_tps = max(slot_prefill_tps, pf_rate)
+                            s_pf_rate = pf_rate
                     if st_str in ("decode", "decoding", "generating") or gen > 0:
                         slot_decoding = True
                         if s_tps > 0:
@@ -687,11 +764,10 @@ class Tracker:
                     else:
                         slot_prefilling = True
                         if pt > 0:
-                            slot_prefill_prog = min(1.0, pf_done / pt)
-                    if s_pms and s_pms > 0 and pt > reused:
-                        pf_rate = _safe_prompt_tps(pt - reused, s_pms / 1000.0)
-                        if pf_rate is not None:
-                            slot_prefill_tps = max(slot_prefill_tps, pf_rate)
+                            slot_prefill_done_sum += pf_done
+                            slot_prefill_total_sum += pt
+                            slot_prefill_prog = min(1.0, slot_prefill_done_sum / slot_prefill_total_sum)
+                            prefill_slot_indices.append((len(seqs), pf_done, pt, s_pf_rate))
                     if s_dlen and s_dlen > 0:
                         live_draft_lens.append(s_dlen)
                 else:
@@ -771,6 +847,17 @@ class Tracker:
             activity = "idle"
             live_gen = 0.0
             live_prompt = 0.0
+
+        if prefill_slot_indices:
+            fallback_pf_tps = prom_prefill_gauge or slot_prefill_tps or jlive_pf
+            for seq_idx, s_done, s_pt, s_pf_rate in prefill_slot_indices:
+                rate_use = s_pf_rate or fallback_pf_tps
+                seqs[seq_idx]["prefill_progress"] = _r(min(1.0, s_done / s_pt), 3)
+                seqs[seq_idx]["prefill_done"] = int(s_done)
+                seqs[seq_idx]["prefill_total"] = int(s_pt)
+                seqs[seq_idx]["prefill_total_approx"] = False
+                seqs[seq_idx]["prefill_tps"] = _r(rate_use, 1) if rate_use and rate_use > 0 else None
+                seqs[seq_idx]["prefill_eta_s"] = _estimate_prefill_eta(s_done, s_pt, rate_use)
 
         # Session averages & latencies from exact server totals + histograms
         prompt_s = _num(samples, "basalt_prompt_seconds_total") or (float(jtotals.get("prompt_ms") or 0) / 1000.0)
@@ -976,7 +1063,14 @@ class Tracker:
                 "activity": activity,
                 "activity_seconds": round(now - self._activity_since, 1),
                 "phase": jlive_phase if running > 0 else "",
-                "prefill_progress": _r(slot_prefill_prog, 3),
+                "prefill_progress": _r(slot_prefill_prog, 3) if slot_prefilling else None,
+                "prefill_done": int(slot_prefill_done_sum) if (slot_prefilling and slot_prefill_total_sum > 0) else None,
+                "prefill_total": int(slot_prefill_total_sum) if (slot_prefilling and slot_prefill_total_sum > 0) else None,
+                "prefill_total_approx": False,
+                "prefill_eta_s": _estimate_prefill_eta(
+                    slot_prefill_done_sum, slot_prefill_total_sum, live_prompt or prom_prefill_gauge or jlive_pf
+                ) if (slot_prefilling and slot_prefill_total_sum > 0) else None,
+                "prefill_elapsed_s": round(now - self._activity_since, 1) if activity == "prefill" else None,
                 "kv_pct": round(kv_pct, 1),
                 "kv_active_pct": round(kv_active_pct, 1),
                 "kv_cache_pct": round(kv_cache_pct, 1),
@@ -1152,6 +1246,9 @@ class Tracker:
         slot_decoding = False
         slot_prefilling = False
         slot_prefill_prog: float | None = None
+        slot_prefill_done_sum = 0
+        slot_prefill_total_sum = 0
+        prefill_slot_indices: list[tuple[int, int, int, float | None]] = []
 
         for idx, s in enumerate(raw_slots):
             if not isinstance(s, dict):
@@ -1189,8 +1286,12 @@ class Tracker:
                         slot_decode_tps += s_tps
                 else:
                     slot_prefilling = True
-                    if pt > 0 and pf_done > 0:
-                        slot_prefill_prog = min(1.0, pf_done / pt)
+                    has_pf_done = (pf_done > 0) or (s.get("prompt_read") is not None) or (s.get("prefill_done") is not None)
+                    if pt > 0 and has_pf_done:
+                        slot_prefill_done_sum += pf_done
+                        slot_prefill_total_sum += pt
+                        slot_prefill_prog = min(1.0, slot_prefill_done_sum / slot_prefill_total_sum)
+                        prefill_slot_indices.append((len(seqs), pf_done, pt, None))
                 if s_dlen and s_dlen > 0:
                     live_draft_lens.append(s_dlen)
             else:
@@ -1233,6 +1334,9 @@ class Tracker:
             lpt = to_int(jlive.get("prompt_tokens") or 0)
             lpr = to_int(jlive.get("prompt_read") or _num(samples, "strata:live_prompt_read"))
             if lpt > 0 and lpr >= 0:
+                slot_prefilling = True
+                slot_prefill_done_sum = lpr
+                slot_prefill_total_sum = lpt
                 slot_prefill_prog = min(1.0, lpr / lpt)
 
         # KV pool usage
@@ -1275,6 +1379,16 @@ class Tracker:
             activity = "idle"
             live_gen = 0.0
             live_prompt = 0.0
+
+        if prefill_slot_indices:
+            strata_pf_rate = live_prompt or jlive_pf
+            for seq_idx, s_done, s_pt, _ in prefill_slot_indices:
+                seqs[seq_idx]["prefill_progress"] = _r(min(1.0, s_done / s_pt), 3)
+                seqs[seq_idx]["prefill_done"] = int(s_done)
+                seqs[seq_idx]["prefill_total"] = int(s_pt)
+                seqs[seq_idx]["prefill_total_approx"] = False
+                seqs[seq_idx]["prefill_tps"] = _r(strata_pf_rate, 1) if strata_pf_rate and strata_pf_rate > 0 else None
+                seqs[seq_idx]["prefill_eta_s"] = _estimate_prefill_eta(s_done, s_pt, strata_pf_rate)
 
         prompt_s = _num(samples, "strata:totals_prompt_seconds_total") or (to_float(jtotals.get("prompt_ms") or 0) / 1000.0)
         decode_s = _num(samples, "strata:totals_decode_seconds_total") or (to_float(jtotals.get("decode_ms") or 0) / 1000.0)
@@ -1443,7 +1557,14 @@ class Tracker:
                 "activity": activity,
                 "activity_seconds": round(now - self._activity_since, 1),
                 "phase": jlive_phase if running > 0 else "",
-                "prefill_progress": _r(slot_prefill_prog, 3),
+                "prefill_progress": _r(slot_prefill_prog, 3) if slot_prefilling else None,
+                "prefill_done": int(slot_prefill_done_sum) if (slot_prefilling and slot_prefill_total_sum > 0) else None,
+                "prefill_total": int(slot_prefill_total_sum) if (slot_prefilling and slot_prefill_total_sum > 0) else None,
+                "prefill_total_approx": False,
+                "prefill_eta_s": _estimate_prefill_eta(
+                    slot_prefill_done_sum, slot_prefill_total_sum, live_prompt or jlive_pf
+                ) if (slot_prefilling and slot_prefill_total_sum > 0) else None,
+                "prefill_elapsed_s": round(now - self._activity_since, 1) if activity == "prefill" else None,
                 "kv_pct": round(kv_pct, 1),
                 "kv_active_pct": round(kv_active_pct, 1),
                 "kv_cache_pct": round(kv_cache_pct, 1),
@@ -1593,10 +1714,10 @@ class Tracker:
 
         # Parse live /slots for zero-spike sliding-window tok/s and active/warm KV pool
         seqs: list[dict] = []
+        slot_meta: list[tuple[int, int, int | None, int, int, bool, bool]] = []
         slot_processing = 0
         slot_n_decoded = 0
         slot_pt_proc = 0
-        slot_pt_total = 0
         active_kv = 0
         cache_kv = 0
         slot_cap_sum = 0
@@ -1612,6 +1733,8 @@ class Tracker:
                 pt_tot = int(s.get("n_prompt_tokens") or 0)
                 pt_proc = int(s.get("n_prompt_tokens_processed") or 0)
                 pt_cache = int(s.get("n_prompt_tokens_cache") or 0)
+                raw_tid = s.get("id_task")
+                id_task = int(raw_tid) if isinstance(raw_tid, int) and not isinstance(raw_tid, bool) else None
                 next_list = s.get("next_token")
                 n_dec = 0
                 if isinstance(next_list, list) and next_list and isinstance(next_list[0], dict):
@@ -1625,14 +1748,14 @@ class Tracker:
                     slot_processing += 1
                     slot_n_decoded += max(0, n_dec)
                     slot_pt_proc += max(0, pt_proc)
-                    slot_pt_total += max(0, pt_tot, pt_proc + pt_cache)
                     active_kv += min(n_ctx, ctx_used) if n_ctx > 0 else ctx_used
-                    task_sig_list.append((sid, s.get("id_task")))
+                    task_sig_list.append((sid, id_task))
                     phase = "decode" if n_dec > 0 else "prefill"
                 else:
                     cache_kv += min(n_ctx, ctx_used) if n_ctx > 0 else ctx_used
                     phase = "cached" if ctx_used > 0 else "idle"
 
+                slot_meta.append((len(seqs), sid, id_task, max(0, pt_proc), max(0, pt_cache), is_proc, n_dec > 0))
                 seqs.append({
                     "id": sid,
                     "rid": f"Slot {sid + 1}",
@@ -1684,6 +1807,7 @@ class Tracker:
                 prev = None
                 self._llama_mark = None
                 self._reset_slot_windows_locked()
+                self._llama_prefill_log.clear()
                 self._was_running = False
                 self._saw_live_decode = False
                 self._llama_ttft_sum = 0.0
@@ -1691,10 +1815,24 @@ class Tracker:
             if prev is None or self._llama_mark is None:
                 self._llama_mark = dict(cur_snap)
 
-            # Live /slots sliding window speeds (zero spikes!)
+            # Prune stale log-derived prefill state for idle, decoding, or replaced tasks
+            for _seq_idx, sid, id_task, _pt_p, _pt_c, is_proc, is_dec in slot_meta:
+                if not is_proc or is_dec:
+                    self._llama_prefill_log.pop(sid, None)
+                elif id_task is not None:
+                    ent = self._llama_prefill_log.get(sid)
+                    if ent is not None and ent.get("task_id") is not None and ent["task_id"] != id_task:
+                        self._llama_prefill_log.pop(sid, None)
+
+            # Live /slots speeds (zero spikes even when batch duration > SPEED_WINDOW_SECONDS!)
             live_gen: float = 0.0
             live_prompt: float = 0.0
             prefill_progress: float | None = None
+            prefill_done: int | None = None
+            prefill_total: int | None = None
+            prefill_total_approx: bool = False
+            prefill_eta_s: float | None = None
+            prefill_elapsed_s: float | None = None
 
             if slot_processing > 0:
                 sig = tuple(task_sig_list)
@@ -1702,6 +1840,7 @@ class Tracker:
                     self._reset_slot_windows_locked()
                     self._slot_task_sig = sig
                     self._slot_prefill_start = self._last_t if self._last_t and (now - self._last_t) <= 2.5 else now
+                    self._slot_prefill_attached_midway = self._last_t == 0.0 and slot_pt_proc > 0
                 if slot_n_decoded > 0:
                     if self._slot_decode_start is None:
                         self._slot_decode_start = self._last_t if self._last_t and (now - self._last_t) <= 2.5 else now
@@ -1715,19 +1854,32 @@ class Tracker:
                     elif self._slot_decode_start is not None and now - self._slot_decode_start >= 0.25:
                         live_gen = _clamp_tps(slot_n_decoded / (now - self._slot_decode_start), MAX_DECODE_TPS) or 0.0
                 elif slot_pt_proc > 0:
-                    self._slot_prefill_window.append((now, slot_pt_proc))
-                    while len(self._slot_prefill_window) > 2 and now - self._slot_prefill_window[0][0] > self.SPEED_WINDOW_SECONDS:
-                        self._slot_prefill_window.popleft()
-                    dt_p = now - self._slot_prefill_window[0][0]
-                    dn_p = slot_pt_proc - self._slot_prefill_window[0][1]
-                    if dt_p >= 0.4 and dn_p > 0:
-                        live_prompt = _clamp_tps(dn_p / dt_p, MAX_PROMPT_TPS) or 0.0
-                    elif self._slot_prefill_start is not None and now - self._slot_prefill_start >= 0.25:
-                        live_prompt = _clamp_tps(slot_pt_proc / (now - self._slot_prefill_start), MAX_PROMPT_TPS) or 0.0
-                    if slot_pt_total > 0:
-                        prefill_progress = min(1.0, slot_pt_proc / slot_pt_total)
+                    # llama.cpp updates n_prompt_tokens_processed in discrete batches (e.g. +2048 every 15s at
+                    # long context). Tracking only change-point transitions measures the true batch duration
+                    # instead of dividing a 2048-token jump by the 2-3s polling window (~1000 tok/s fake spikes).
+                    if not self._slot_prefill_window:
+                        if (
+                            self._slot_prefill_start is not None
+                            and now - self._slot_prefill_start >= 0.25
+                            and not self._slot_prefill_attached_midway
+                        ):
+                            self._slot_prefill_window.append((self._slot_prefill_start, 0))
+                        self._slot_prefill_window.append((now, slot_pt_proc))
+                    elif slot_pt_proc > self._slot_prefill_window[-1][1]:
+                        self._slot_prefill_window.append((now, slot_pt_proc))
+                        while (
+                            len(self._slot_prefill_window) > 2
+                            and self._slot_prefill_window[-1][0] - self._slot_prefill_window[0][0] > self.SPEED_WINDOW_SECONDS
+                        ):
+                            self._slot_prefill_window.popleft()
+                    if len(self._slot_prefill_window) >= 2:
+                        dt_p = self._slot_prefill_window[-1][0] - self._slot_prefill_window[0][0]
+                        dn_p = self._slot_prefill_window[-1][1] - self._slot_prefill_window[0][1]
+                        if dt_p >= 0.25 and dn_p > 0:
+                            live_prompt = _clamp_tps(dn_p / dt_p, MAX_PROMPT_TPS) or 0.0
             elif running == 0:
                 self._reset_slot_windows_locked()
+                self._llama_prefill_log.clear()
 
             # Fallback when /slots was not polled (e.g. idle_unload guard or minimal test)
             d_gen_tick = max(0.0, gen_total - prev["gen_total"]) if prev else 0.0
@@ -1766,6 +1918,147 @@ class Tracker:
                 self._saw_live_decode = False
 
             self._set_activity_locked(activity, now)
+
+            # Fuse true llama.cpp prefill progress & exact microsecond-timed batch rate from
+            # `slot print_timing: ... prompt processing, n_tokens = ..., progress = ..., t = ... s / ... tok/s`.
+            # Note: llama.cpp `/slots` `n_prompt_tokens` is `prompt.tokens.size()` (tokens queued so far),
+            # NOT `task->n_tokens()`, so dividing by `/slots` `n_prompt_tokens` produces fake 98-100% bounces.
+            if activity == "prefill":
+                pf_slots = [m for m in slot_meta if m[5] and not m[6]]
+                log_tps_vals: list[float] = []
+                prog_entries: list[tuple[float, int, int | None, bool, float | None, float | None]] = []
+                done_sum = 0
+                if pf_slots:
+                    for seq_idx, sid, id_task, pt_proc_s, pt_cache_s, _is_proc, _is_dec in pf_slots:
+                        ent = self._llama_prefill_log.get(sid)
+                        matched = (
+                            ent is not None
+                            and (id_task is None or ent.get("task_id") is None or ent["task_id"] == id_task)
+                            and (now - float(ent.get("ts") or 0.0) <= 120.0)
+                        )
+                        if matched and ent is not None:
+                            if ent.get("done_override") is not None:
+                                done_at_log = int(ent["done_override"])
+                            else:
+                                done_at_log = int(ent.get("n_tokens") or 0) + pt_cache_s
+                            done_now = max(done_at_log, pt_proc_s + pt_cache_s)
+                            done_sum += done_now
+                            if ent.get("exact_total"):
+                                est_total: int | None = max(done_now, int(ent["exact_total"]))
+                                approx = False
+                            elif ent.get("progress") is not None and float(ent["progress"]) > 0.0:
+                                prev_bounds = ent.get("bounds") if ent.get("bounds_cache") == pt_cache_s else None
+                                if ent.get("bounds_n") != done_at_log or ent.get("bounds_cache") != pt_cache_s:
+                                    est_total, new_bounds = _estimate_prompt_total(
+                                        done_at_log, float(ent["progress"]), prev_bounds
+                                    )
+                                    ent["bounds"] = new_bounds
+                                    ent["bounds_cache"] = pt_cache_s
+                                    ent["bounds_n"] = done_at_log
+                                    ent["est_total"] = est_total
+                                else:
+                                    est_total = ent.get("est_total")
+                                if est_total is not None:
+                                    est_total = max(done_now, int(est_total))
+                                approx = True
+                            else:
+                                est_total = None
+                                approx = True
+
+                            s_prog = float(ent["progress"]) if ent.get("progress") is not None else None
+                            if (
+                                s_prog is not None
+                                and pt_proc_s > int(ent.get("n_tokens") or 0)
+                                and est_total
+                                and est_total > 0
+                            ):
+                                s_prog = max(s_prog, min(0.999, done_now / est_total))
+                            s_tps = ent.get("batch_tps") or ent.get("cum_tps")
+                            if s_tps and float(s_tps) > 0:
+                                log_tps_vals.append(float(s_tps))
+                            since_log = max(0.0, now - float(ent.get("ts") or now))
+                            s_elapsed = (float(ent["t_s"]) + since_log) if ent.get("t_s") is not None else None
+                            rate_for_eta = float(s_tps) if s_tps else (live_prompt if len(pf_slots) == 1 else 0.0)
+                            s_eta = _estimate_prefill_eta(done_now, est_total, rate_for_eta, elapsed_since_update=since_log)
+
+                            seqs[seq_idx]["prefill_progress"] = _r(s_prog, 3) if s_prog is not None else None
+                            seqs[seq_idx]["prefill_done"] = int(done_now) if done_now > 0 else None
+                            seqs[seq_idx]["prefill_total"] = int(est_total) if est_total is not None else None
+                            seqs[seq_idx]["prefill_total_approx"] = approx
+                            seqs[seq_idx]["prefill_tps"] = _r(rate_for_eta, 1) if rate_for_eta > 0 else None
+                            seqs[seq_idx]["prefill_eta_s"] = s_eta
+                            if s_prog is not None:
+                                prog_entries.append((s_prog, done_now, est_total, approx, s_eta, s_elapsed))
+                        else:
+                            done_now = pt_proc_s + pt_cache_s
+                            done_sum += done_now
+                            seqs[seq_idx]["prefill_progress"] = None
+                            seqs[seq_idx]["prefill_done"] = int(done_now) if done_now > 0 else None
+                            seqs[seq_idx]["prefill_total"] = None
+                            seqs[seq_idx]["prefill_total_approx"] = True
+                            seqs[seq_idx]["prefill_tps"] = _r(live_prompt, 1) if (live_prompt > 0 and len(pf_slots) == 1) else None
+                            seqs[seq_idx]["prefill_eta_s"] = None
+
+                    if len(log_tps_vals) == len(pf_slots) and log_tps_vals:
+                        live_prompt = _clamp_tps(sum(log_tps_vals), MAX_PROMPT_TPS) or live_prompt
+                else:
+                    # /slots not polled or unavailable: fall back to fresh `slot print_timing` log entries
+                    for ent in self._llama_prefill_log.values():
+                        if now - float(ent.get("ts") or 0.0) > 120.0:
+                            continue
+                        done_now = int(ent["done_override"]) if ent.get("done_override") is not None else int(ent.get("n_tokens") or 0)
+                        done_sum += done_now
+                        if ent.get("exact_total"):
+                            est_total = max(done_now, int(ent["exact_total"]))
+                            approx = False
+                        elif ent.get("progress") is not None and float(ent["progress"]) > 0.0:
+                            if ent.get("bounds_n") != done_now:
+                                est_total, new_bounds = _estimate_prompt_total(done_now, float(ent["progress"]), ent.get("bounds"))
+                                ent["bounds"] = new_bounds
+                                ent["bounds_n"] = done_now
+                                ent["est_total"] = est_total
+                            else:
+                                est_total = ent.get("est_total")
+                            approx = True
+                        else:
+                            est_total = None
+                            approx = True
+                        s_tps = ent.get("batch_tps") or ent.get("cum_tps")
+                        if s_tps and float(s_tps) > 0:
+                            log_tps_vals.append(float(s_tps))
+                        since_log = max(0.0, now - float(ent.get("ts") or now))
+                        s_elapsed = (float(ent["t_s"]) + since_log) if ent.get("t_s") is not None else None
+                        s_eta = _estimate_prefill_eta(done_now, est_total, float(s_tps) if s_tps else None, elapsed_since_update=since_log)
+                        if ent.get("progress") is not None:
+                            prog_entries.append((float(ent["progress"]), done_now, est_total, approx, s_eta, s_elapsed))
+                    if log_tps_vals:
+                        live_prompt = _clamp_tps(sum(log_tps_vals), MAX_PROMPT_TPS) or live_prompt
+
+                if prog_entries:
+                    if len(prog_entries) == 1:
+                        prefill_progress = prog_entries[0][0]
+                        prefill_total = prog_entries[0][2]
+                        prefill_total_approx = prog_entries[0][3]
+                    elif all(p[2] is not None and p[2] > 0 for p in prog_entries):
+                        tot_all = sum(int(p[2]) for p in prog_entries if p[2] is not None)
+                        done_all = sum(p[1] for p in prog_entries)
+                        prefill_progress = min(1.0, done_all / tot_all) if tot_all > 0 else None
+                        prefill_total = tot_all
+                        prefill_total_approx = any(p[3] for p in prog_entries)
+                    else:
+                        prefill_progress = sum(p[0] for p in prog_entries) / len(prog_entries)
+                        prefill_total = None
+                        prefill_total_approx = True
+                    etas = [p[4] for p in prog_entries if p[4] is not None]
+                    prefill_eta_s = round(max(etas), 1) if etas else None
+                    elapseds = [p[5] for p in prog_entries if p[5] is not None]
+                    prefill_elapsed_s = round(max(elapseds), 1) if elapseds else None
+
+                if done_sum > 0:
+                    prefill_done = int(done_sum)
+                if prefill_elapsed_s is None:
+                    start_ref = self._slot_prefill_start if self._slot_prefill_start is not None else self._activity_since
+                    prefill_elapsed_s = round(max(0.0, now - start_ref), 1)
 
             # Record completed request from /metrics counter delta when transitioning running -> idle
             mark = self._llama_mark
@@ -1861,6 +2154,11 @@ class Tracker:
                 "activity_seconds": round(now - self._activity_since, 1),
                 "phase": "decoding" if activity == "decode" else ("prefilling" if activity == "prefill" else ""),
                 "prefill_progress": _r(prefill_progress, 3),
+                "prefill_done": prefill_done,
+                "prefill_total": prefill_total,
+                "prefill_total_approx": prefill_total_approx,
+                "prefill_eta_s": prefill_eta_s,
+                "prefill_elapsed_s": prefill_elapsed_s,
                 "kv_pct": round(kv_pct, 1),
                 "kv_active_pct": round(kv_active_pct, 1),
                 "kv_cache_pct": round(kv_cache_pct, 1),
@@ -2004,6 +2302,7 @@ class Tracker:
 
         # Active sequences from tick.seqs or fallback ui_state["slots"]
         seqs: list[dict] = []
+        q27_prefill_slots: list[tuple[int, int, int]] = []
         raw_seqs = tick.get("seqs") if isinstance(tick.get("seqs"), list) else (ui.get("slots") or ui.get("seqs") or [])
         if isinstance(raw_seqs, list):
             for idx, s in enumerate(raw_seqs[:8]):
@@ -2014,12 +2313,16 @@ class Tracker:
                 fed = int(s.get("fed") or 0)
                 out_t = int(s.get("out") or 0)
                 n_ctx = int(s.get("max_tokens") or s.get("n_ctx") or kv_cap)
+                st_str = str(s.get("state") or "running")
+                phase_str = str(s.get("phase") or ("decode" if out_t > 0 else "prefill"))
+                if out_t == 0 and pt > 0 and phase_str.lower() in ("prefill", "prefilling", "reading"):
+                    q27_prefill_slots.append((len(seqs), fed, pt))
                 seqs.append({
                     "id": s.get("id", idx),
                     "rid": str(s.get("rid") or f"Slot {idx + 1}"),
                     "role": str(s.get("role") or "main"),
-                    "state": str(s.get("state") or "running"),
-                    "phase": str(s.get("phase") or ("decode" if out_t > 0 else "prefill")),
+                    "state": st_str,
+                    "phase": phase_str,
                     "n_ctx": n_ctx,
                     "n_past": fed + out_t if (fed or out_t) else int(s.get("pos") or s.get("n_past") or 0),
                     "ctx_used": fed + out_t if (fed or out_t) else int(s.get("pos") or s.get("n_past") or 0),
@@ -2135,11 +2438,19 @@ class Tracker:
             if ui.get("decode_tps") and live_gen <= 0.1:
                 live_gen = float(ui["decode_tps"])
 
-            self._q27_prefill_win.append((now, prefill_total))
-            while len(self._q27_prefill_win) > 2 and now - self._q27_prefill_win[0][0] > self.SPEED_WINDOW_SECONDS:
-                self._q27_prefill_win.popleft()
-            pspan = now - self._q27_prefill_win[0][0]
-            live_prompt = (prefill_total - self._q27_prefill_win[0][1]) / pspan if pspan > 0.1 else 0.0
+            if not self._q27_prefill_win or prefill_total > self._q27_prefill_win[-1][1]:
+                self._q27_prefill_win.append((now, prefill_total))
+                while (
+                    len(self._q27_prefill_win) > 2
+                    and self._q27_prefill_win[-1][0] - self._q27_prefill_win[0][0] > self.SPEED_WINDOW_SECONDS
+                ):
+                    self._q27_prefill_win.popleft()
+            if len(self._q27_prefill_win) >= 2:
+                pspan = self._q27_prefill_win[-1][0] - self._q27_prefill_win[0][0]
+                pdelta = self._q27_prefill_win[-1][1] - self._q27_prefill_win[0][1]
+                live_prompt = _clamp_tps(pdelta / pspan, MAX_PROMPT_TPS) or 0.0 if pspan >= 0.1 and pdelta > 0 else 0.0
+            else:
+                live_prompt = 0.0
 
             if running > 0:
                 activity = "decode" if live_gen > 0.5 else "prefill"
@@ -2147,7 +2458,28 @@ class Tracker:
                 activity = "idle"
                 live_gen = 0.0
                 live_prompt = 0.0
+                self._q27_prefill_win.clear()
             self._set_activity_locked(activity, now)
+
+            q27_pf_prog: float | None = None
+            q27_pf_done: int | None = None
+            q27_pf_total: int | None = None
+            q27_pf_eta: float | None = None
+            if q27_prefill_slots and running > 0:
+                done_sum = sum(d for _, d, _ in q27_prefill_slots)
+                tot_sum = sum(t for _, _, t in q27_prefill_slots)
+                if tot_sum > 0:
+                    q27_pf_done = int(done_sum)
+                    q27_pf_total = int(tot_sum)
+                    q27_pf_prog = min(1.0, done_sum / tot_sum)
+                    q27_pf_eta = _estimate_prefill_eta(q27_pf_done, q27_pf_total, live_prompt)
+                for seq_idx, s_done, s_pt in q27_prefill_slots:
+                    seqs[seq_idx]["prefill_progress"] = _r(min(1.0, s_done / s_pt), 3)
+                    seqs[seq_idx]["prefill_done"] = int(s_done)
+                    seqs[seq_idx]["prefill_total"] = int(s_pt)
+                    seqs[seq_idx]["prefill_total_approx"] = False
+                    seqs[seq_idx]["prefill_tps"] = _r(live_prompt, 1) if (live_prompt > 0 and len(q27_prefill_slots) == 1) else None
+                    seqs[seq_idx]["prefill_eta_s"] = _estimate_prefill_eta(s_done, s_pt, live_prompt)
 
             acc = self._q27_acc
             drafted = max(drafted_prom, float(acc["drafted"]))
@@ -2186,7 +2518,12 @@ class Tracker:
                 "activity": activity,
                 "activity_seconds": round(now - self._activity_since, 1),
                 "phase": "decoding" if activity == "decode" else ("prefilling" if activity == "prefill" else ""),
-                "prefill_progress": None,
+                "prefill_progress": _r(q27_pf_prog, 3) if activity == "prefill" else None,
+                "prefill_done": q27_pf_done if activity == "prefill" else None,
+                "prefill_total": q27_pf_total if activity == "prefill" else None,
+                "prefill_total_approx": False,
+                "prefill_eta_s": q27_pf_eta if activity == "prefill" else None,
+                "prefill_elapsed_s": round(now - self._activity_since, 1) if activity == "prefill" else None,
                 "kv_pct": round(kv_pct, 1),
                 "kv_active_pct": round(kv_active_pct, 1),
                 "kv_cache_pct": round(kv_cache_pct, 1),
@@ -2291,15 +2628,151 @@ class Tracker:
             )
 
     def ingest_log_line(self, line: str, *, now: float | None = None) -> None:
-        """Parse llama.cpp `slot print_timing` stdout lines into Recent Requests."""
+        """Parse llama.cpp `slot print_timing` stdout lines for live prefill progress and Recent Requests."""
+        tm = _PROMPT_TASK_TOTAL.search(line)
+        if tm:
+            sid, task_id, total_toks = int(tm.group(1)), int(tm.group(2)), int(tm.group(3))
+            ts = time.time() if now is None else now
+            if total_toks > 0:
+                with self._lock:
+                    prev = self._llama_prefill_log.get(sid)
+                    if prev and prev.get("task_id") == task_id:
+                        prev["exact_total"] = total_toks
+                        prev["ts"] = ts
+                    else:
+                        self._llama_prefill_log[sid] = {
+                            "slot_id": sid,
+                            "task_id": task_id,
+                            "n_tokens": 0,
+                            "progress": None,
+                            "t_s": None,
+                            "cum_tps": None,
+                            "batch_tps": None,
+                            "exact_total": total_toks,
+                            "bounds": None,
+                            "bounds_cache": None,
+                            "bounds_n": -1,
+                            "est_total": total_toks,
+                            "done_override": None,
+                            "ts": ts,
+                        }
+            return
+        ppm = _PROMPT_PROGRESS_TIMING.search(line)
+        if ppm:
+            sid = int(ppm.group(1))
+            task_id = int(ppm.group(2))
+            n_tokens = int(ppm.group(3))
+            prog = max(0.0, min(1.0, float(ppm.group(4))))
+            t_s = float(ppm.group(5))
+            raw_tps = float(ppm.group(6))
+            cum_tps = _clamp_tps(raw_tps, MAX_PROMPT_TPS) or _safe_prompt_tps(n_tokens, t_s)
+            ts = time.time() if now is None else now
+            with self._lock:
+                prev = self._llama_prefill_log.get(sid)
+                same_task = prev is not None and prev.get("task_id") == task_id
+                batch_tps: float | None = None
+                if same_task and prev is not None:
+                    prev_n = int(prev.get("n_tokens") or 0)
+                    prev_t = prev.get("t_s")
+                    dn = n_tokens - prev_n
+                    dt = (t_s - float(prev_t)) if prev_t is not None else 0.0
+                    if dn > 0 and dt >= 0.25:
+                        batch_tps = _clamp_tps(dn / dt, MAX_PROMPT_TPS)
+                    else:
+                        batch_tps = prev.get("batch_tps")
+                exact_total = prev.get("exact_total") if (same_task and prev is not None) else None
+                bounds = prev.get("bounds") if (same_task and prev is not None) else None
+                bounds_cache = prev.get("bounds_cache") if (same_task and prev is not None) else None
+                bounds_n = prev.get("bounds_n", -1) if (same_task and prev is not None) else -1
+                est_total = prev.get("est_total") if (same_task and prev is not None) else None
+                entry = {
+                    "slot_id": sid,
+                    "task_id": task_id,
+                    "n_tokens": n_tokens,
+                    "progress": prog,
+                    "t_s": t_s,
+                    "cum_tps": cum_tps,
+                    "batch_tps": batch_tps,
+                    "exact_total": exact_total,
+                    "bounds": bounds,
+                    "bounds_cache": bounds_cache,
+                    "bounds_n": bounds_n,
+                    "est_total": est_total,
+                    "done_override": None,
+                    "ts": ts,
+                }
+                self._llama_prefill_log[sid] = entry
+                if self._activity == "prefill" and (self._engine in ("", "llama.cpp")):
+                    rate_now = batch_tps or cum_tps
+                    self._live["prefill_progress"] = _r(prog, 3)
+                    if rate_now:
+                        self._live["prompt_tps"] = round(float(rate_now), 1)
+                    if t_s >= 0:
+                        self._live["prefill_elapsed_s"] = round(t_s, 1)
+                    # If single slot and we can update done/total immediately, do so cleanly
+                    if len(self._llama_prefill_log) == 1:
+                        cached_hint = int(bounds_cache) if bounds_cache is not None else 0
+                        done_est = n_tokens + cached_hint
+                        if exact_total:
+                            tot_est: int | None = max(done_est, int(exact_total))
+                            approx = False
+                        elif prog > 0.0:
+                            tot_est, new_bounds = _estimate_prompt_total(done_est, prog, bounds if bounds_cache == cached_hint else None)
+                            entry["bounds"] = new_bounds
+                            entry["bounds_cache"] = cached_hint
+                            entry["bounds_n"] = done_est
+                            entry["est_total"] = tot_est
+                            approx = True
+                        else:
+                            tot_est = None
+                            approx = True
+                        self._live["prefill_done"] = int(done_est) if done_est > 0 else None
+                        self._live["prefill_total"] = int(tot_est) if tot_est is not None else None
+                        self._live["prefill_total_approx"] = approx
+                        self._live["prefill_eta_s"] = _estimate_prefill_eta(done_est, tot_est, rate_now)
+            return
+        plm = _PROMPT_PROGRESS_LEGACY.search(line)
+        if plm:
+            sid = int(plm.group(1))
+            task_id = int(plm.group(2))
+            n_past = int(plm.group(3))
+            prog = max(0.0, min(1.0, float(plm.group(5))))
+            ts = time.time() if now is None else now
+            with self._lock:
+                prev = self._llama_prefill_log.get(sid)
+                same_task = prev is not None and prev.get("task_id") == task_id
+                self._llama_prefill_log[sid] = {
+                    "slot_id": sid,
+                    "task_id": task_id,
+                    "n_tokens": n_past,
+                    "progress": prog,
+                    "t_s": prev.get("t_s") if (same_task and prev is not None) else None,
+                    "cum_tps": prev.get("cum_tps") if (same_task and prev is not None) else None,
+                    "batch_tps": prev.get("batch_tps") if (same_task and prev is not None) else None,
+                    "exact_total": prev.get("exact_total") if (same_task and prev is not None) else None,
+                    "bounds": prev.get("bounds") if (same_task and prev is not None) else None,
+                    "bounds_cache": prev.get("bounds_cache") if (same_task and prev is not None) else None,
+                    "bounds_n": prev.get("bounds_n", -1) if (same_task and prev is not None) else -1,
+                    "est_total": prev.get("est_total") if (same_task and prev is not None) else None,
+                    "done_override": n_past,
+                    "ts": ts,
+                }
+                if self._activity == "prefill" and (self._engine in ("", "llama.cpp")):
+                    self._live["prefill_progress"] = _r(prog, 3)
+            return
         pm = _PROMPT_TIMING.search(line)
         if pm:
             p_ms, toks, tps = float(pm.group(1)), int(pm.group(2)), float(pm.group(3))
             valid_p_tps = _safe_prompt_tps(toks, p_ms / 1000.0) or (
                 _clamp_tps(tps, MAX_PROMPT_TPS) if p_ms >= MIN_PROMPT_SECONDS * 1000.0 else None
             )
+            tag = _SLOT_ID_TAG.search(line)
             with self._lock:
                 self._pending_prompt = (toks, valid_p_tps or 0.0)
+                if tag:
+                    self._llama_prefill_log.pop(int(tag.group(1)), None)
+                else:
+                    self._llama_prefill_log.clear()
             return
         em = _EVAL_TIMING.search(line)
         if em:
@@ -2308,7 +2781,12 @@ class Tracker:
             if valid_tps is None and ms >= MIN_DECODE_SECONDS * 1000.0 and not (toks <= 1 and ms < 5.0):
                 valid_tps = _clamp_tps(tps, MAX_DECODE_TPS)
             ts = time.time() if now is None else now
+            tag = _SLOT_ID_TAG.search(line)
             with self._lock:
+                if tag:
+                    self._llama_prefill_log.pop(int(tag.group(1)), None)
+                else:
+                    self._llama_prefill_log.clear()
                 p_toks, p_tps = self._pending_prompt or (0, 0.0)
                 self._pending_prompt = None
                 if valid_tps is not None:
