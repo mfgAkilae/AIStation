@@ -720,14 +720,16 @@ def plan_fit(
     notes: list[str] = []
     warnings: list[str] = []
 
-    # ---- 1. Qwen4 Basalt (NVFP4 & MXFP8) ----
+    # ---- 1. Qwen4 Basalt (NVFP4, MXFP8 & ISTA GSQ-RCO) ----
     if engine == "basalt":
         is_mxfp8 = basalt_engine.is_mxfp8(mid)
+        is_ista = basalt_engine.is_ista_basalt(mid)
+        spec_pack = basalt_engine.pack_spec(mid)
         blackwell = is_blackwell(card)
         if card and not blackwell:
             warnings.append("Basalt requires an RTX 50-series Blackwell GPU (sm_120).")
         mem_mode = config.basalt_memory
-        ram_thresh = 56.0 if is_mxfp8 else 48.0
+        ram_thresh = float(spec_pack.get("ram_thresh_gib", 56.0 if is_mxfp8 else 48.0))
         if mem_mode == "auto":
             effective_mem = "ram" if host_ram_gib >= ram_thresh else "ssd"
         else:
@@ -736,27 +738,39 @@ def plan_fit(
             warnings.append(
                 f"RAM placement selected with {host_ram_gib:.0f} GiB RAM; >= {ram_thresh:.0f} GiB recommended (use SSD mode if tight)."
             )
-        loop_mode = "off" if is_mxfp8 else config.basalt_loop
-        if is_mxfp8 and config.basalt_loop != "off":
-            notes.append("Looped-Qwen4 is only supported on Basalt NVFP4; running MXFP8 at base T=1.")
+        loop_mode = "off" if (is_mxfp8 or is_ista) else config.basalt_loop
+        if (is_mxfp8 or is_ista) and config.basalt_loop != "off":
+            notes.append("Looped-Qwen4 is only supported on Basalt NVFP4; running at base T=1.")
         is_v073 = loop_mode == "off"
         reserve_mib = 6656 if loop_mode != "off" else 6144
         cache_slots = (
             max(1, min(10240, (int(free_mib) - reserve_mib) * 16 // 27))
-            if (not is_mxfp8 and free_mib > reserve_mib)
+            if (not is_mxfp8 and not is_ista and free_mib > reserve_mib)
             else 0
         )
-        min_free_req = 12_000 if is_mxfp8 else 10_000
-        ok = (not card) or (blackwell and free_mib >= min_free_req and total_mib >= 28_000)
+        min_total_req = float(spec_pack.get("min_total_mib", 28_000))
+        min_free_req = float(spec_pack.get("min_free_mib", 12_000 if is_mxfp8 else 10_000))
+        ok = (not card) or (blackwell and free_mib >= min_free_req and total_mib >= min_total_req)
         slots = max(1, min(4, int(config.slots)))
         kv_mode = basalt_engine.effective_kv(config, slots, model_id=mid, is_v073=is_v073)
         batched = slots > 1 and (is_v073 or kv_mode == "int8")
         kv_note = f"{kv_mode.upper()} elastic" + (" batched" if batched else "")
-        pack_label = "MXFP8 8-bit" if is_mxfp8 else "NVFP4"
+        if is_mxfp8:
+            pack_label = "MXFP8 8-bit"
+        elif mid == basalt_engine.KEY_ISTA_IQ3:
+            pack_label = "ISTA IQ3_XXS"
+        elif mid == basalt_engine.KEY_ISTA_IQ2:
+            pack_label = "ISTA IQ2_S"
+        else:
+            pack_label = "NVFP4"
         eng_ver = "Basalt 0.7.3" if is_v073 else "Basalt 0.6.2"
         notes.append(f"{eng_ver} {pack_label} · placement: {effective_mem.upper()} · {slots} slot(s) · {kv_note} KV")
         if is_mxfp8:
             notes.append("8-bit MXFP8 experts (~86% GPU + adaptive RAM cache) + Q8_0 dense/PLE (KLD 0.039 · 95.4% Top-1)")
+        elif is_ista:
+            notes.append(
+                f"Native ISTA GSQ-RCO ({pack_label.replace('ISTA ', '')}) bit-identical routed experts + Q8_0 PLE + Dec-7 MTP"
+            )
         if not is_v073 and slots > 1 and kv_mode == "nvfp4":
             notes.append("Basalt 0.6.2 NVFP4 KV runs multi-slot requests sequentially; set Basalt KV to Auto or INT8 for batched multi-slot throughput.")
         if not is_v073 and cache_slots and cache_slots < 10240:
@@ -780,7 +794,8 @@ def plan_fit(
                          else "Conversation cache: off (not enough RAM beside the model)")
         basalt_ctx = basalt_engine.effective_context(config, model_id=mid)
         basalt_spec = basalt_engine.effective_drafter(config, model_id=mid, is_v073=is_v073)
-        est_need = 29.0 if is_mxfp8 else 26.5
+        est_need = float(spec_pack.get("est_vram_gib", 29.0 if is_mxfp8 else 26.5))
+        min_gib_lbl = "12 GB" if min_total_req <= 11_000 else ("16 GB" if min_total_req <= 15_000 else "32 GB")
         return {
             "ok": ok,
             "model_id": mid,
@@ -792,7 +807,7 @@ def plan_fit(
             "kv_v": kv_mode,
             "kv_label": kv_note,
             "kv_downgraded": False,
-            "fixed_gib": round(min(est_need, max(10.0, free_mib / 1024.0 - 0.7)), 1) if free_mib else est_need,
+            "fixed_gib": round(min(est_need, max(8.0, free_mib / 1024.0 - 0.7)), 1) if free_mib else est_need,
             "kv_gib": 0.0,
             "needed_gib": est_need,
             "free_gib": round(free_mib / 1024.0, 2),
@@ -806,7 +821,7 @@ def plan_fit(
             "split": False,
             "notes": notes,
             "warnings": warnings,
-            "error": "" if ok else ("Requires 32 GB RTX 50-series Blackwell GPU" if not blackwell or total_mib < 28_000 else f"Only {free_mib / 1024:.1f} GiB VRAM free"),
+            "error": "" if ok else (f"Requires {min_gib_lbl}+ RTX 50-series Blackwell GPU" if not blackwell or total_mib < min_total_req else f"Only {free_mib / 1024:.1f} GiB VRAM free"),
         }
 
     # ---- 1b. Qwen4 Strata (AMD HIP RDNA2/3/4/Halo & NVIDIA CUDA) ----

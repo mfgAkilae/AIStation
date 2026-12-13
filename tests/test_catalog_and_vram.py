@@ -1,4 +1,4 @@
-"""Tests for the unified 54-model catalog, aliases, and calibrated VRAM planning invariants."""
+"""Tests for the unified 56-model catalog, aliases, and calibrated VRAM planning invariants."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ from ai_station.config import Config
 
 class CatalogAndVramTests(unittest.TestCase):
     def test_catalog_completeness_and_uniqueness(self) -> None:
-        self.assertEqual(len(catalog.MODELS), 54)
+        self.assertEqual(len(catalog.MODELS), 56)
         fams = {m["family"] for m in catalog.MODELS.values()}
         self.assertEqual(fams, {"qwen4", "qwen38", "gemma4", "inkling"})
         for mid, spec in catalog.MODELS.items():
@@ -118,6 +118,24 @@ class CatalogAndVramTests(unittest.TestCase):
         )
         self.assertTrue(p_mxfp8_1m["ok"])
         self.assertEqual(p_mxfp8_1m["context"], 1_048_576)
+
+        # Basalt ISTA IQ3_XXS fits 16 GB+ Blackwell and IQ2_S fits 12 GB+ Blackwell (both reject non-Blackwell)
+        rtx5070ti = {"index": 0, "name": "NVIDIA GeForce RTX 5070 Ti", "vendor": "nvidia", "mem_total": 16303.0, "mem_free": 14800.0}
+        rtx5070 = {"index": 0, "name": "NVIDIA GeForce RTX 5070", "vendor": "nvidia", "mem_total": 12227.0, "mem_free": 11200.0}
+        rtx4090 = {"index": 0, "name": "NVIDIA GeForce RTX 4090", "vendor": "nvidia", "mem_total": 24576.0, "mem_free": 23000.0}
+        p_iq3_5070ti = vram.plan_fit(Config(model="qwen4-basalt-ista-iq3xxs"), "qwen4-basalt-ista-iq3xxs", rtx5070ti, host_ram_gib=64.0)
+        self.assertTrue(p_iq3_5070ti["ok"])
+        self.assertEqual(p_iq3_5070ti["basalt_kv_effective"], "nvfp4")
+        self.assertEqual(p_iq3_5070ti["spec_type"], "mtp")
+        self.assertEqual(p_iq3_5070ti["context"], 1_048_576)
+        self.assertFalse(vram.plan_fit(Config(model="qwen4-basalt-ista-iq3xxs"), "qwen4-basalt-ista-iq3xxs", rtx5070, host_ram_gib=64.0)["ok"])
+        self.assertFalse(vram.plan_fit(Config(model="qwen4-basalt-ista-iq3xxs"), "qwen4-basalt-ista-iq3xxs", rtx4090, host_ram_gib=64.0)["ok"])
+
+        p_iq2_5070 = vram.plan_fit(Config(model="qwen4-basalt-ista-iq2s"), "qwen4-basalt-ista-iq2s", rtx5070, host_ram_gib=64.0)
+        self.assertTrue(p_iq2_5070["ok"])
+        self.assertEqual(p_iq2_5070["basalt_kv_effective"], "nvfp4")
+        self.assertEqual(p_iq2_5070["spec_type"], "mtp")
+        self.assertFalse(vram.plan_fit(Config(model="qwen4-basalt-ista-iq2s"), "qwen4-basalt-ista-iq2s", rtx4090, host_ram_gib=64.0)["ok"])
         self.assertEqual(p_mxfp8_1m["basalt_kv_effective"], "nvfp4")
 
         p_mxfp8_low_ram = vram.plan_fit(Config(model="qwen4-basalt-mxfp8", slots=1), "qwen4-basalt-mxfp8", rtx5090, host_ram_gib=32.0)

@@ -129,6 +129,7 @@ $distDir = Join-Path $PSScriptRoot 'dist'
     --add-data "$(Join-Path $PSScriptRoot 'ai_station\setup-lan.ps1');ai_station" `
     --add-data "$(Join-Path $PSScriptRoot 'ai_station\templates\gemma4-canonical-2026-07-09.jinja');ai_station\templates" `
     --add-data "$(Join-Path $PSScriptRoot 'ai_station\engines\basalt_runner.py');ai_station\engines" `
+    --add-data "$(Join-Path $PSScriptRoot 'ai_station\engines\basalt_ista.py');ai_station\engines" `
     --add-data "$(Join-Path $PSScriptRoot 'ai_station\engines\strata_runner.py');ai_station\engines" `
     --add-data "$(Join-Path $PSScriptRoot 'ai_station\engines\q27_runner.py');ai_station\engines" `
     --distpath $distDir `

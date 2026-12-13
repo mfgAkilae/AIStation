@@ -165,10 +165,16 @@ def build_launch_spec(
         config, mid, backend, library=library, plan=plan, card=card, host_ram_gib=host_ram_gib,
     )
     if not inst.get("ready"):
+        miss_gb = float(inst.get("missing_gb") or 0.0)
+        needs_convert = any(f.get("key") == "basalt_ista_pack" for f in (inst.get("missing") or []))
+        if needs_convert and miss_gb == 0.0 and inst.get("engine_ready"):
+            err_msg = "ISTA -> Basalt pack needs one-time local conversion (~2 min, 0 GB download)."
+        else:
+            err_msg = f"Model/engine files missing ({miss_gb:.1f} GB to download)."
         return {
             "ok": False,
             "needs_setup": True,
-            "error": f"Model/engine files missing ({inst.get('missing_gb', 0):.1f} GB to download).",
+            "error": err_msg,
             "plan": plan,
             "install": inst,
         }

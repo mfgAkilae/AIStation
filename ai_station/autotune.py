@@ -151,6 +151,7 @@ def compute_autotune(
 
     elif engine == "basalt":
         is_mxfp8 = mid == "qwen4-basalt-mxfp8"
+        is_ista_b = mid in ("qwen4-basalt-ista-iq3xxs", "qwen4-basalt-ista-iq2s")
         patch["context_size"] = 0
         patch["spec_enabled"] = True
         patch["vision"] = False
@@ -180,6 +181,27 @@ def compute_autotune(
                     f"Balanced Max Precision on Basalt 0.7.3 MXFP8: 8-bit MXFP8 experts (KLD 0.039 / 95.4% Top-1) + "
                     f"near-lossless INT8 KV + Dec-7 MTP at 256K ctx (454 conv / 848 struct / 23K pp on 5090; choose Max Context for 1M) "
                     f"and auto conversation cache ({host_ram_gib:.0f} GiB RAM)."
+                )
+        elif is_ista_b:
+            q_lbl = "IQ3_XXS (3.25-bit)" if mid == "qwen4-basalt-ista-iq3xxs" else "IQ2_S (2.75-bit)"
+            if eff_mode == "max_speed":
+                patch["basalt_kv"] = "nvfp4"
+                reasons.append(
+                    f"Max Speed on Basalt 0.7.3 ISTA {q_lbl}: bit-identical ISTA GSQ-RCO experts + Q8_0 PLE, "
+                    "1M elastic NVFP4 tensor-core KV & Dec-7 MTP for >2× llama.cpp decode speed."
+                )
+            elif eff_mode == "max_context":
+                patch["context_size"] = 1_048_576
+                patch["basalt_kv"] = "nvfp4"
+                reasons.append(
+                    f"Max Context on Basalt 0.7.3 ISTA {q_lbl}: full 1M elastic context with NVFP4 KV, Dec-7 MTP, "
+                    "and auto RAM conversation cache."
+                )
+            else:
+                patch["basalt_kv"] = "auto"
+                reasons.append(
+                    f"Balanced on Basalt 0.7.3 ISTA {q_lbl}: bit-identical ISTA experts + Q8_0 PLE, "
+                    f"1M elastic NVFP4 KV + Dec-7 MTP, and auto conversation cache ({host_ram_gib:.0f} GiB RAM)."
                 )
         elif eff_mode == "max_speed":
             patch["basalt_kv"] = "nvfp4"
@@ -369,8 +391,13 @@ def _fmt_ctx_short(ctx: int) -> str:
 
 def _profile_engine_short(engine: str, plan: dict) -> str:
     if engine == "basalt":
-        if plan.get("model_id") == "qwen4-basalt-mxfp8":
+        mid = plan.get("model_id")
+        if mid == "qwen4-basalt-mxfp8":
             return "Basalt 0.7.3 MXFP8"
+        if mid == "qwen4-basalt-ista-iq3xxs":
+            return "Basalt 0.7.3 ISTA IQ3"
+        if mid == "qwen4-basalt-ista-iq2s":
+            return "Basalt 0.7.3 ISTA IQ2"
         if str(plan.get("basalt_loop") or "off") != "off":
             return "Basalt 0.6.2 Loop"
         return "Basalt 0.7.3 NVFP4"
@@ -412,6 +439,8 @@ def _profile_plan_line(engine: str, plan: dict) -> str:
                 bits.append(f"{plan['slots']} slots")
             elif plan.get("model_id") == "qwen4-basalt-mxfp8":
                 bits.append("8-Bit")
+            elif plan.get("model_id") in ("qwen4-basalt-ista-iq3xxs", "qwen4-basalt-ista-iq2s"):
+                bits.append("ISTA GSQ-RCO")
             else:
                 bits.append("Solo Peak")
     elif engine == "llama_qwen4":

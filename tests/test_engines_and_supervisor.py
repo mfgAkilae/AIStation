@@ -17,6 +17,7 @@ from unittest import mock
 from ai_station import supervisor as sup_mod
 from ai_station.config import Config
 from ai_station.engines import basalt as basalt_engine
+from ai_station.engines import basalt_ista
 from ai_station.engines import llamacpp as llamacpp_engine
 from ai_station.engines import q27 as q27_engine
 from ai_station.engines import qwen4 as qwen4_engine
@@ -118,6 +119,69 @@ class EngineCommandTests(unittest.TestCase):
                 model_id="qwen4-35b-a3b-basalt", free_mib=28000.0, gpu_index=0,
             )
             self.assertEqual(cmd_nvfp4[cmd_nvfp4.index("--kv") + 1], "nvfp4")
+
+    def test_basalt_ista_command_and_header_validation(self) -> None:
+        import struct
+
+        def _make_fake_basalt(path: Path, section_names: list[str]) -> None:
+            total = 65536 + 4096
+            buf = bytearray(total)
+            struct.pack_into("<8sIIQ", buf, 0, b"BASALTMF", 2, len(section_names), total)
+            for idx, sname in enumerate(section_names):
+                pos = 64 + idx * 128
+                raw = sname.encode("utf-8")[:63]
+                buf[pos:pos + len(raw)] = raw
+                struct.pack_into("<QQ", buf, pos + 64, 65536, 16)
+            path.write_bytes(bytes(buf))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            v073_rt = root / "basalt-0.7.3"
+            py_rt = root / "basalt-0.6.2-21e0661f-station3"
+            (py_rt / "vendor").mkdir(parents=True)
+            req = sorted(basalt_ista.REQUIRED_SECTIONS)
+            standalone_pack = root / basalt_engine.ISTA_IQ2_PACK
+            grafted_pack = root / basalt_engine.ISTA_IQ3_PACK
+            _make_fake_basalt(standalone_pack, req + ["mtp/dense", "mtp/experts"])
+            _make_fake_basalt(grafted_pack, req + ["mtp/dense", "mtp/experts", "dflash2", "vision/mmproj"])
+
+            self.assertTrue(basalt_ista.verify_pack_header(standalone_pack, min_bytes=65536))
+            self.assertFalse(basalt_ista.verify_pack_header(standalone_pack, min_bytes=1024 * 1024))
+            bad_pack = root / "corrupt.basalt"
+            _make_fake_basalt(bad_pack, ["meta", "dense"])
+            self.assertFalse(basalt_ista.verify_pack_header(bad_pack, min_bytes=65536))
+
+            # Auto settings on ISTA IQ3_XXS -> 1M ctx, NVFP4 KV, Dec-7 MTP, 32 GiB RAM min, loop disabled
+            cfg_iq3 = Config(model="qwen4-basalt-ista-iq3xxs", basalt_loop="t2", basalt_kv="auto", basalt_drafter="auto")
+            cmd_iq3, env_iq3 = basalt_engine.build_command(
+                cfg_iq3, v073_rt, root, root / "boot.py",
+                model_id="qwen4-35b-a3b-basalt-ista-iq3xxs", model_key="qwen4-basalt-ista-iq3xxs",
+                pack_path=grafted_pack, py_env_root=py_rt, free_mib=30000.0, gpu_index=0,
+            )
+            self.assertEqual(cmd_iq3[cmd_iq3.index("--kv") + 1], "nvfp4")
+            self.assertEqual(cmd_iq3[cmd_iq3.index("--max-context") + 1], "1048576")
+            self.assertEqual(cmd_iq3[cmd_iq3.index("--drafter") + 1], "mtp")
+            self.assertEqual(env_iq3.get("AI_STATION_BASALT_RAM_MIN_GIB"), "32")
+            self.assertNotIn("--loop-adapter", cmd_iq3)
+
+            # Explicit DFlash-2 works on grafted pack, but falls back cleanly to MTP on standalone pack without dflash2
+            cfg_df = Config(model="qwen4-basalt-ista-iq3xxs", basalt_drafter="dflash2", vision=True)
+            cmd_gr, _ = basalt_engine.build_command(
+                cfg_df, v073_rt, root, root / "boot.py",
+                model_id="qwen4-35b-a3b-basalt-ista-iq3xxs", model_key="qwen4-basalt-ista-iq3xxs",
+                pack_path=grafted_pack, py_env_root=py_rt, free_mib=30000.0, gpu_index=0,
+            )
+            self.assertEqual(cmd_gr[cmd_gr.index("--drafter") + 1], "dflash2")
+            self.assertEqual(cmd_gr[cmd_gr.index("--vision") + 1], "dynamic")
+
+            cmd_st, _ = basalt_engine.build_command(
+                Config(model="qwen4-basalt-ista-iq2s", basalt_drafter="dflash2", vision=True),
+                v073_rt, root, root / "boot.py",
+                model_id="qwen4-35b-a3b-basalt-ista-iq2s", model_key="qwen4-basalt-ista-iq2s",
+                pack_path=standalone_pack, py_env_root=py_rt, free_mib=14000.0, gpu_index=0,
+            )
+            self.assertEqual(cmd_st[cmd_st.index("--drafter") + 1], "mtp")
+            self.assertEqual(cmd_st[cmd_st.index("--vision") + 1], "off")
 
     def test_basalt_command_conversation_cache_flags(self) -> None:
         cfg = Config(model="qwen4-basalt", slots=4)

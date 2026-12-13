@@ -4,14 +4,16 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 import threading
 import time
 from pathlib import Path
 from typing import Callable
 
 from . import catalog, gguf_meta, hardware, vram
-from .config import Config, data_dir, discover_sibling_assets, is_blackwell
+from .config import Config, data_dir, discover_sibling_assets, is_blackwell, resource_path
 from .engines import basalt as basalt_engine
+from .engines import basalt_ista
 from .engines import llamacpp as llamacpp_engine
 from .engines import q27 as q27_engine
 from .engines import qwen4 as qwen4_engine
@@ -234,7 +236,7 @@ def resolve_model_assets(
             reused_sources.append(src)
         return src
 
-    # ---- Basalt (Qwen4 NVFP4 & MXFP8) ----
+    # ---- Basalt (Qwen4 NVFP4, MXFP8 & ISTA GSQ-RCO) ----
     if engine == "basalt":
         need_loop = basalt_engine.needs_loop_build(config, mid)
         rt = basalt_engine.find_runtime(own_work, need_loop=need_loop)
@@ -246,22 +248,62 @@ def resolve_model_assets(
             pack_path = None
         pack_src = _track_reuse(pack_path)
         mdir = pack_path.parent if pack_path is not None else None
-        expected_bytes = (
-            basalt_engine.LEGACY_PACK_SIZE
-            if (need_loop and not basalt_engine.is_mxfp8(mid))
-            else (pack_path.stat().st_size if (pack_path and pack_path.is_file()) else int(spec_pack["size"]))
-        )
-        files.append({
-            "key": "basalt_pack",
-            "name": spec_pack["file"],
-            "role": "target",
-            "bytes": expected_bytes,
-            "gb": round(expected_bytes / 1e9, 2),
-            "present": pack_path is not None,
-            "path": str(pack_path) if pack_path else "",
-            "reused_from": pack_src,
-        })
-        loop_mode = "off" if basalt_engine.is_mxfp8(mid) else config.basalt_loop
+        is_ista = basalt_engine.is_ista_basalt(mid)
+        base_pack_path: Path | None = None
+
+        if is_ista and pack_path is None:
+            src_key = basalt_engine.ista_source_key(mid)
+            prof = qwen4_engine.GGUF_PROFILES[src_key]
+            base_pack_path = basalt_engine.find_base_pack_for_graft(own_models)
+            base_has_vis = bool(
+                base_pack_path is not None
+                and "vision/mmproj" in basalt_ista.pack_sections(base_pack_path)
+            )
+            req_names = [prof["base"], prof["ple"]]
+            if config.vision and not base_has_vis and prof.get("vision"):
+                req_names.append(prof["vision"])
+            for fname in req_names:
+                fsize = int(prof["files"][fname])
+                fp = qwen4_engine.find_profile_file(own_models, src_key, fname, library=library)
+                fsrc = _track_reuse(fp)
+                role = "ple" if fname == prof.get("ple") else ("vision" if fname == prof.get("vision") else "target")
+                files.append({
+                    "key": f"ista_src_{fname}",
+                    "name": fname,
+                    "role": role,
+                    "bytes": fsize,
+                    "gb": round(fsize / 1e9, 2),
+                    "present": fp is not None,
+                    "path": str(fp) if fp else "",
+                    "reused_from": fsrc,
+                })
+            files.append({
+                "key": "basalt_ista_pack",
+                "name": f"{spec_pack['file']} (local convert ~2 min)",
+                "role": "target",
+                "bytes": 0,
+                "gb": 0.0,
+                "present": False,
+                "path": "",
+                "reused_from": "",
+            })
+        else:
+            expected_bytes = (
+                basalt_engine.LEGACY_PACK_SIZE
+                if (need_loop and not basalt_engine.is_mxfp8(mid) and not is_ista)
+                else (pack_path.stat().st_size if (pack_path and pack_path.is_file()) else int(spec_pack["size"]))
+            )
+            files.append({
+                "key": "basalt_pack",
+                "name": spec_pack["file"],
+                "role": "target",
+                "bytes": expected_bytes,
+                "gb": round(expected_bytes / 1e9, 2),
+                "present": pack_path is not None,
+                "path": str(pack_path) if pack_path else "",
+                "reused_from": pack_src,
+            })
+        loop_mode = "off" if (basalt_engine.is_mxfp8(mid) or is_ista) else config.basalt_loop
         loop_path = basalt_engine.find_loop_adapter_path(own_models, loop_mode) if loop_mode != "off" else None
         if loop_mode != "off":
             tier = basalt_engine.LOOP_PROFILES[loop_mode]["tier"]
@@ -290,6 +332,7 @@ def resolve_model_assets(
             "model_dir": str(mdir) if mdir else "",
             "target_path": str(pack_path) if pack_path else "",
             "pack_legacy": basalt_engine.is_legacy_nvfp4_pack(pack_path),
+            "graft_base_path": str(base_pack_path) if base_pack_path else "",
             "loop_adapter_path": str(loop_path) if loop_path else "",
             "installed": all(f["present"] for f in files),
             "files": files,
@@ -914,10 +957,99 @@ def provision_model(
     if engine == "basalt":
         need_loop = basalt_engine.needs_loop_build(config, mid)
         spec_pack = basalt_engine.pack_spec(mid)
+        is_ista = basalt_engine.is_ista_basalt(mid)
         existing = basalt_engine.find_model_file(own_models, mid, need_loop=need_loop)
         if need_loop and existing is not None and not basalt_engine.is_legacy_nvfp4_pack(existing):
             existing = None
-        if existing is None:
+        if existing is None and is_ista:
+            src_key = basalt_engine.ista_source_key(mid)
+            prof = qwen4_engine.GGUF_PROFILES[src_key]
+            base_pack = basalt_engine.find_base_pack_for_graft(own_models)
+            base_has_vis = bool(
+                base_pack is not None and "vision/mmproj" in basalt_ista.pack_sections(base_pack)
+            )
+            req_names = [prof["base"], prof["ple"]]
+            if config.vision and not base_has_vis and prof.get("vision"):
+                req_names.append(prof["vision"])
+
+            dest_src_dir = own_models / prof["dir"]
+            dest_src_dir.mkdir(parents=True, exist_ok=True)
+            remote_map = prof.get("remote_paths") or {}
+            sha_map = prof.get("sha256s") or {}
+            downloads: list[tuple[str, str, int, str]] = []
+            for fname in req_names:
+                if qwen4_engine.find_profile_file(own_models, src_key, fname, library=library) is not None:
+                    continue
+                remote_path = remote_map.get(fname, fname)
+                url = f"https://huggingface.co/{prof['repo']}/resolve/{prof['rev']}/{remote_path}?download=true"
+                downloads.append((fname, url, int(prof["files"][fname]), str(sha_map.get(fname) or "")))
+            total_b = sum(row[2] for row in downloads)
+            done_b = 0
+            for fname, url, fsize, expected_sha in downloads:
+                if cancelled():
+                    raise DownloadCancelled("Cancelled")
+                dest = dest_src_dir / fname
+                log(f"Downloading {fname} ({fsize / 1e9:.2f} GB) from {prof['repo']}")
+                base = done_b
+                try:
+                    download_file_resumable(
+                        url, dest,
+                        expected_bytes=fsize,
+                        expected_sha256=expected_sha or None,
+                        progress=log,
+                        on_bytes=lambda d, _t, b=base, fn=fname: emit("model", b + d, total_b, fn),
+                        cancel_event=cancel_event,
+                        label=fname,
+                    )
+                except TargetExists:
+                    if not (dest.is_file() and dest.stat().st_size == fsize):
+                        raise
+                done_b += fsize
+            if cancelled():
+                raise DownloadCancelled("Cancelled")
+
+            shard1 = qwen4_engine.find_profile_file(own_models, src_key, prof["base"], library=library)
+            shard2 = qwen4_engine.find_profile_file(own_models, src_key, prof["ple"], library=library)
+            mmproj = (
+                qwen4_engine.find_profile_file(own_models, src_key, prof["vision"], library=library)
+                if prof.get("vision")
+                else None
+            )
+            if shard1 is None or shard2 is None:
+                raise RuntimeError("Missing required ISTA GGUF source files for Basalt pack conversion.")
+            rt = basalt_engine.find_runtime(own_work, need_loop=False)
+            if rt is None:
+                raise RuntimeError("Basalt 0.7.3 runtime is required for ISTA pack conversion.")
+            py_env = basalt_engine.find_py_env(own_work, rt) or rt
+            if os.name == "nt":
+                py_exe = (rt / "python/python.exe") if (rt / "python/python.exe").is_file() else (py_env / "python/python.exe")
+            else:
+                py_exe = Path(sys.executable)
+            vendor_dir = (rt / "vendor") if (rt / "vendor").is_dir() else ((py_env / "vendor") if (py_env / "vendor").is_dir() else None)
+            out_dir = own_models / spec_pack["dir"]
+            out_dir.mkdir(parents=True, exist_ok=True)
+            out_pack = out_dir / spec_pack["file"]
+            log(
+                f"Converting {shard1.name} + {shard2.name} -> {out_pack.name}"
+                + (f" (grafting drafters/vision from {base_pack.name})" if base_pack is not None else " (standalone Dec-7 MTP)")
+            )
+            emit("model", 0, 100, f"Converting {out_pack.name}")
+            basalt_ista.convert_via_basalt_python(
+                py_exe,
+                vendor_dir,
+                rt,
+                shard1,
+                shard2,
+                out_pack,
+                name=out_pack.stem,
+                script_path=resource_path("engines/basalt_ista.py"),
+                base_pack=base_pack,
+                mmproj_path=mmproj,
+                progress_cb=lambda d, t, fn=out_pack.name: emit("model", d, t, f"Converting {fn}"),
+                cancel_event=cancel_event,
+                log_cb=log,
+            )
+        elif existing is None:
             if need_loop and not basalt_engine.is_mxfp8(mid):
                 dest_dir = own_models / basalt_engine.LEGACY_PACK_DIR
                 fname = basalt_engine.PACK
@@ -945,7 +1077,7 @@ def provision_model(
                 )
             except TargetExists:
                 pass
-        loop_mode = "off" if basalt_engine.is_mxfp8(mid) else config.basalt_loop
+        loop_mode = "off" if (basalt_engine.is_mxfp8(mid) or is_ista) else config.basalt_loop
         if loop_mode != "off" and not basalt_engine.loop_adapter_ready(own_models, loop_mode):
             basalt_engine.install_loop_adapter(
                 own_models, loop_mode,

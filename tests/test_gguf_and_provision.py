@@ -14,7 +14,9 @@ from unittest import mock
 from ai_station import catalog, gguf_meta, provision
 from ai_station.config import Config
 from ai_station.engines import basalt as basalt_engine
+from ai_station.engines import basalt_ista
 from ai_station.engines import q27 as q27_engine
+from ai_station.engines import qwen4 as qwen4_engine
 from ai_station.engines.runtime_download import (
     TargetExists,
     download_file_resumable,
@@ -186,6 +188,73 @@ class GgufAndProvisionTests(unittest.TestCase):
                 self.assertEqual(len(downloaded_urls), 2)
                 self.assertIn(basalt_engine.LOOP_BUILD, downloaded_urls[1])
                 self.assertEqual(basalt_engine.find_runtime(own, need_loop=True), installed_loop)
+
+    def test_basalt_ista_zero_copy_reuse_and_conversion_hook(self) -> None:
+        with isolated_env() as root:
+            own = root / "own"
+            rt073 = own / "engine" / basalt_engine.BUILD
+            (rt073 / "bin").mkdir(parents=True)
+            (rt073 / "serve").mkdir(parents=True)
+            (rt073 / "vendor" / "numpy").mkdir(parents=True)
+            (rt073 / "bin" / ("basalt.exe" if os.name == "nt" else "basalt")).write_bytes(b"bin")
+            (rt073 / "serve" / "server.py").write_text("# srv", encoding="utf-8")
+            (rt073 / "vendor" / "numpy" / "__init__.py").write_text("", encoding="utf-8")
+            if os.name == "nt":
+                (rt073 / "python").mkdir(parents=True)
+                (rt073 / "python" / "python.exe").write_bytes(b"py")
+
+            ista_dir = own / "models" / qwen4_engine.ISTA_DIR
+            ista_dir.mkdir(parents=True)
+            s1 = ista_dir / qwen4_engine.ISTA_IQ3_BASE
+            s2 = ista_dir / qwen4_engine.ISTA_PLE_Q8
+            mm = ista_dir / qwen4_engine.ISTA_VISION
+            s1.write_bytes(b"s1")
+            s2.write_bytes(b"s2")
+            mm.write_bytes(b"mm")
+            base_pack = own / "models" / basalt_engine.PACK_DIR / basalt_engine.MXFP8_PACK
+            base_pack.parent.mkdir(parents=True)
+            base_pack.write_bytes(b"mxfp8")
+
+            cfg = Config(storage_dir=str(own), scan_dirs=[], vision=False)
+            fake_sibs = {"qwen_prefixes": [], "llama_bin_roots": [], "model_dirs": []}
+            src_lookup = {qwen4_engine.ISTA_IQ3_BASE: s1, qwen4_engine.ISTA_PLE_Q8: s2, qwen4_engine.ISTA_VISION: mm}
+
+            def fake_find_prof(_own_models, _key, fname, library=None):
+                return src_lookup.get(fname)
+
+            converted_calls: list[dict] = []
+
+            def fake_convert(py_exe, vendor_dir, basalt_root, shard1, shard2, out_path, **kw):
+                converted_calls.append({
+                    "py_exe": py_exe, "vendor_dir": vendor_dir, "basalt_root": basalt_root,
+                    "shard1": shard1, "shard2": shard2, "out_path": out_path, **kw,
+                })
+                out_path.write_bytes(b"converted")
+                return out_path
+
+            with (
+                mock.patch.object(basalt_engine, "discover_sibling_assets", return_value=fake_sibs),
+                mock.patch.object(qwen4_engine, "find_profile_file", side_effect=fake_find_prof),
+                mock.patch.object(qwen4_engine, "find_executable", return_value=own / "engine" / "llama-server.exe"),
+                mock.patch.object(basalt_engine, "find_base_pack_for_graft", return_value=base_pack),
+                mock.patch.object(basalt_ista, "convert_via_basalt_python", side_effect=fake_convert),
+                mock.patch.object(provision, "download_file_resumable", side_effect=AssertionError("Should not download")),
+            ):
+                chk = provision.check_installation(cfg, "qwen4-basalt-ista-iq3xxs", "cuda")
+                self.assertFalse(chk["ready"])
+                self.assertTrue(chk["engine_ready"])
+                self.assertEqual(chk["missing_gb"], 0.0)
+                self.assertEqual([m["key"] for m in chk["missing"]], ["basalt_ista_pack"])
+
+                provision.provision_model(cfg, "qwen4-basalt-ista-iq3xxs", "cuda")
+                self.assertEqual(len(converted_calls), 1)
+                c = converted_calls[0]
+                self.assertEqual(c["shard1"], s1)
+                self.assertEqual(c["shard2"], s2)
+                self.assertEqual(c["mmproj_path"], mm)
+                self.assertEqual(c["base_pack"], base_pack)
+                self.assertTrue(str(c["script_path"]).endswith("basalt_ista.py"))
+                self.assertEqual(c["out_path"].name, basalt_engine.ISTA_IQ3_PACK)
 
     def test_q27_provision_uses_download_repo_and_two_arg_progress(self) -> None:
         with isolated_env() as root:

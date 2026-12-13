@@ -1,4 +1,4 @@
-"""Station-managed Basalt 0.7.3 runtime (NVFP4 + MXFP8) and Basalt 0.6.2 Looped-Qwen4 runtime."""
+"""Station-managed Basalt 0.7.3 runtime (NVFP4, MXFP8, ISTA GSQ-RCO) and Basalt 0.6.2 Looped-Qwen4 runtime."""
 
 from __future__ import annotations
 
@@ -12,11 +12,15 @@ import zipfile
 from pathlib import Path
 
 from ..config import discover_sibling_assets
+from . import basalt_ista
 from .runtime_download import download_verified, replace_dir_with_retry
 
 KEY = "qwen4-basalt"
 KEY_MXFP8 = "qwen4-basalt-mxfp8"
-KEYS = (KEY, KEY_MXFP8)
+KEY_ISTA_IQ3 = "qwen4-basalt-ista-iq3xxs"
+KEY_ISTA_IQ2 = "qwen4-basalt-ista-iq2s"
+ISTA_KEYS = (KEY_ISTA_IQ3, KEY_ISTA_IQ2)
+KEYS = (KEY, KEY_MXFP8, KEY_ISTA_IQ3, KEY_ISTA_IQ2)
 
 ENGINE = "Basalt 0.7.3"
 BUILD = "basalt-0.7.3"
@@ -60,6 +64,13 @@ LEGACY_PACK_REV = "82f9c4ad6810cf1fea32dc97f7853e3412e8e187"
 LEGACY_PACK_DIR = "Qwen4-35B-A3B-NVFP4-Basalt"
 LEGACY_PACK_SIZE = 45_371_275_429
 
+# Locally built ISTA GSQ-RCO native Basalt 0.7.3 packs (pure-Python + NumPy conversion from ISTA GGUFs):
+# bit-identical ISTA routed experts + Q8_0 PLE + Dec-7 MTP (+ grafted DFlash-2 & vision when available).
+ISTA_IQ3_PACK = "Qwen4-35B-A3B-ISTA-IQ3_XXS.basalt"
+ISTA_IQ3_EST_SIZE = 38_700_000_000
+ISTA_IQ2_PACK = "Qwen4-35B-A3B-ISTA-IQ2_S.basalt"
+ISTA_IQ2_EST_SIZE = 36_500_000_000
+
 PACKS: dict[str, dict] = {
     KEY: {
         "file": PACK,
@@ -75,6 +86,10 @@ PACKS: dict[str, dict] = {
         "placement_ram_gib": {"ram": 42.0, "ssd": 6.0},
         "vram_reserve_mib": 700,
         "default_kv": "nvfp4",
+        "min_total_mib": 28_000,
+        "min_free_mib": 10_000,
+        "est_vram_gib": 26.5,
+        "ram_thresh_gib": 48.0,
     },
     KEY_MXFP8: {
         "file": MXFP8_PACK,
@@ -92,6 +107,52 @@ PACKS: dict[str, dict] = {
         "default_kv": "int8",
         "default_context": 262_144,
         "default_drafter": "mtp",
+        "min_total_mib": 28_000,
+        "min_free_mib": 12_000,
+        "est_vram_gib": 29.0,
+        "ram_thresh_gib": 56.0,
+    },
+    KEY_ISTA_IQ3: {
+        "file": ISTA_IQ3_PACK,
+        "size": ISTA_IQ3_EST_SIZE,
+        "sha256": "",
+        "repo": "",
+        "rev": "",
+        "dir": PACK_DIR,
+        "legacy_sizes": (),
+        "legacy_dirs": (LEGACY_PACK_DIR,),
+        "source_ista_key": "qwen4-ista-iq3xxs",
+        "ram_min_gib": 32.0,
+        "legacy_ram_min_gib": 32.0,
+        "placement_ram_gib": {"ram": 26.0, "ssd": 6.0},
+        "vram_reserve_mib": 700,
+        "default_kv": "nvfp4",
+        "default_drafter": "mtp",
+        "min_total_mib": 14_500,
+        "min_free_mib": 10_000,
+        "est_vram_gib": 18.5,
+        "ram_thresh_gib": 36.0,
+    },
+    KEY_ISTA_IQ2: {
+        "file": ISTA_IQ2_PACK,
+        "size": ISTA_IQ2_EST_SIZE,
+        "sha256": "",
+        "repo": "",
+        "rev": "",
+        "dir": PACK_DIR,
+        "legacy_sizes": (),
+        "legacy_dirs": (LEGACY_PACK_DIR,),
+        "source_ista_key": "qwen4-ista-iq2s",
+        "ram_min_gib": 32.0,
+        "legacy_ram_min_gib": 32.0,
+        "placement_ram_gib": {"ram": 26.0, "ssd": 6.0},
+        "vram_reserve_mib": 700,
+        "default_kv": "nvfp4",
+        "default_drafter": "mtp",
+        "min_total_mib": 10_500,
+        "min_free_mib": 8_000,
+        "est_vram_gib": 16.0,
+        "ram_thresh_gib": 36.0,
     },
 }
 
@@ -144,8 +205,18 @@ def is_mxfp8(model_id: str | None) -> bool:
     return str(model_id or "").strip().lower() == KEY_MXFP8
 
 
+def is_ista_basalt(model_id: str | None) -> bool:
+    return str(model_id or "").strip().lower() in ISTA_KEYS
+
+
+def ista_source_key(model_id: str | None) -> str:
+    mid = str(model_id or "").strip().lower()
+    return str(PACKS.get(mid, {}).get("source_ista_key") or "")
+
+
 def pack_spec(model_id: str | None = None) -> dict:
-    return PACKS[KEY_MXFP8] if is_mxfp8(model_id) else PACKS[KEY]
+    mid = str(model_id or "").strip().lower()
+    return PACKS.get(mid, PACKS[KEY])
 
 
 def is_legacy_nvfp4_pack(path: Path | None) -> bool:
@@ -175,6 +246,8 @@ def effective_drafter(
     - On NVFP4 (100% experts in 32 GB VRAM): DFlash-2 delivers peak decode (up to 1,177 tok/s struct).
     - On MXFP8 (8-bit experts spill partially to RAM on 32 GB): Dec-7 MTP saves ~500 MiB VRAM over
       DFlash-2, keeping ~200 more 8-bit experts GPU-resident (+18-20% conv/prose decode on RTX 5090).
+    - On ISTA GSQ-RCO (IQ3_XXS / IQ2_S): Dec-7 MTP beats DFlash-2 across conv/struct/prose AND works
+      out-of-the-box in standalone conversions without needing a grafted base pack.
     """
     if not getattr(config, "spec_enabled", True):
         return "none"
@@ -186,7 +259,7 @@ def effective_drafter(
     if raw in ("dflash2", "mtp"):
         return raw
     mid = model_id or getattr(config, "model", KEY)
-    return "mtp" if is_mxfp8(mid) else "dflash2"
+    return "mtp" if (is_mxfp8(mid) or is_ista_basalt(mid)) else "dflash2"
 
 
 def effective_context(config, *, model_id: str | None = None) -> int:
@@ -267,7 +340,8 @@ def conversation_cache_slots(gib: int) -> int:
 
 def needs_loop_build(config, model_id: str | None = None) -> bool:
     """Return True when the Looped-Qwen4 Basalt 0.6.2-station3 runtime is required."""
-    if is_mxfp8(model_id or getattr(config, "model", "")):
+    mid = model_id or getattr(config, "model", "")
+    if is_mxfp8(mid) or is_ista_basalt(mid):
         return False
     return getattr(config, "basalt_loop", "off") != "off"
 
@@ -392,6 +466,12 @@ def find_model_file(
     spec = pack_spec(model_id)
     pack_name = spec["file"]
     dirs = _pack_search_dirs(own_models_dir, model_id)
+    if is_ista_basalt(model_id):
+        for folder in dirs:
+            pack = folder / pack_name
+            if basalt_ista.verify_pack_header(pack):
+                return pack
+        return None
     preferred_sizes = (
         (*spec["legacy_sizes"], spec["size"])
         if (need_loop and spec["legacy_sizes"])
@@ -405,6 +485,15 @@ def find_model_file(
                     return pack
             except OSError:
                 continue
+    return None
+
+
+def find_base_pack_for_graft(own_models_dir: Path) -> Path | None:
+    """Locate an existing official Basalt Qwen4 pack (MXFP8 or NVFP4) to graft DFlash-2 & vision from."""
+    for cand_key in (KEY_MXFP8, KEY):
+        found = find_model_file(own_models_dir, cand_key, need_loop=False)
+        if found is not None:
+            return found
     return None
 
 
@@ -588,7 +677,8 @@ def build_command(
 
     spec = pack_spec(model_key)
     resolved_pack = (pack_path or (model_folder / spec["file"])).resolve()
-    loop_mode = "off" if is_mxfp8(model_key) else getattr(config, "basalt_loop", "off")
+    ista_pack = is_ista_basalt(model_key)
+    loop_mode = "off" if (is_mxfp8(model_key) or ista_pack) else getattr(config, "basalt_loop", "off")
     loop_profile = LOOP_PROFILES.get(loop_mode) or LOOP_PROFILES["off"]
     adapter = find_loop_adapter_path(config.resolved_models_dir(), loop_mode) if loop_mode != "off" else None
     v073 = is_v073_runtime(root) and adapter is None
@@ -601,6 +691,7 @@ def build_command(
         if vram_reserve_mib is not None
         else (spec["vram_reserve_mib"] if v073 else 1024)
     )
+    pack_secs = basalt_ista.pack_sections(resolved_pack) if (ista_pack and resolved_pack.is_file()) else set()
 
     args = [
         str(python), "-I", "-B", "-u", str(bootstrap), str(root), config.basalt_memory,
@@ -615,14 +706,19 @@ def build_command(
     else:
         raw_drafter = str(getattr(config, "basalt_drafter", "auto") or "auto").strip().lower()
         eff_drafter = effective_drafter(config, model_id=model_key, is_v073=v073)
-        # Pass explicit --drafter when overridden OR on MXFP8 auto (MTP saves ~500 MiB VRAM for 8-bit experts);
+        if ista_pack and eff_drafter == "dflash2" and pack_secs and "dflash2" not in pack_secs:
+            eff_drafter = "mtp"
+        # Pass explicit --drafter when overridden OR on MXFP8 / ISTA auto (Dec-7 MTP delivers peak decode);
         # leave omitted for NVFP4 auto so Basalt 0.7.3 picks DFlash-2 on calibrated packs and MTP on legacy packs.
-        if raw_drafter in ("dflash2", "mtp") or (is_mxfp8(model_key) and eff_drafter == "mtp"):
+        if raw_drafter in ("dflash2", "mtp") or ((is_mxfp8(model_key) or ista_pack) and eff_drafter == "mtp"):
             args.extend(["--drafter", eff_drafter])
 
+    want_vision = bool(config.vision)
+    if ista_pack and want_vision and pack_secs and "vision/mmproj" not in pack_secs:
+        want_vision = False
     args.extend([
         "--kv", kv_mode,
-        "--vision", "dynamic" if config.vision else "off",
+        "--vision", "dynamic" if want_vision else "off",
         "--vram-reserve-mib", str(reserve_arg),
     ])
 

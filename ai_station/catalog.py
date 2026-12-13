@@ -543,6 +543,70 @@ def _qwen4_models() -> dict[str, dict]:
             "best_for": "RTX 5090 workstations (>= 64 GB RAM) demanding maximum 8-bit precision without sacrificing Blackwell speed.",
             "tradeoff": "61.9 GB pack; keeps ~86% of experts in 32 GB VRAM with ~14% adaptively cached in host RAM (no Looped-Qwen4).",
         },
+        "qwen4-basalt-ista-iq3xxs": {
+            "family": "qwen4",
+            "engine": "basalt",
+            "category": "standard",
+            "tone": "good",
+            "short": "Qwen4 Basalt ISTA IQ3",
+            "title": "Qwen4 35B A3B · Basalt ISTA IQ3_XXS",
+            "quant_badge": "BASALT ISTA 3.25-BIT",
+            "badge": "16–32 GB Blackwell · 1M",
+            "label": "[16-32 GB Blackwell] Qwen4 35B A3B Basalt ISTA IQ3_XXS (1M ctx, MTP, >2× llama.cpp)",
+            "tier": "16gb",
+            "min_vram_gib": 15,
+            "blackwell_required": True,
+            "recommended_ram_gib": 36,
+            "api_model_id": "qwen4-35b-a3b-basalt-ista-iq3xxs",
+            "context": 1_048_576,
+            "max_slots": 4,
+            "bytes": basalt_engine.ISTA_IQ3_EST_SIZE,
+            "vram_gib": 18.5,
+            "variant": "Qwen4 35B A3B Basalt ISTA IQ3_XXS",
+            "quality_label": "ISTA GSQ-RCO IQ3_XXS (3.25 bpw · 100% avg) + Q8_0 PLE · Basalt 0.7.3",
+            "tagline": (
+                "ISTA-DASLab 3.25-bit GSQ-RCO routed experts + Q8_0 PLE running natively on Basalt 0.7.3: "
+                "bit-identical ISTA weights, built-in Dec-7 MTP (and grafted DFlash-2 when available), 1M NVFP4/INT8 KV, and 1-click local conversion."
+            ),
+            "why_choose": (
+                "Combines ISTA GSQ-RCO's near-BF16 14 GB GPU footprint with Basalt 0.7.3's CUDA graphs, native IQ kernels, and Dec-7 MTP "
+                "(544 conv / 1,007 struct / 493 prose tok/s & 17K pp16k on RTX 5090 — >2× faster than llama.cpp CUDA!) while fitting 16 GB+ Blackwell GPUs."
+            ),
+            "best_for": "16–32 GB Blackwell GPUs (RTX 5060 Ti 16 GB / 5070 Ti / 5080 / 5090) wanting ISTA IQ3_XXS precision at Basalt 0.7.3 speed.",
+            "tradeoff": "One-time ~2 min local conversion from ISTA GGUFs (0 GB download if ISTA GGUFs are already on disk); requires Blackwell GPU.",
+        },
+        "qwen4-basalt-ista-iq2s": {
+            "family": "qwen4",
+            "engine": "basalt",
+            "category": "standard",
+            "tone": "accent",
+            "short": "Qwen4 Basalt ISTA IQ2",
+            "title": "Qwen4 35B A3B · Basalt ISTA IQ2_S",
+            "quant_badge": "BASALT ISTA 2.75-BIT",
+            "badge": "12–32 GB Blackwell · 1M",
+            "label": "[12-32 GB Blackwell] Qwen4 35B A3B Basalt ISTA IQ2_S (1M ctx, MTP, Compact)",
+            "tier": "12gb",
+            "min_vram_gib": 11,
+            "blackwell_required": True,
+            "recommended_ram_gib": 36,
+            "api_model_id": "qwen4-35b-a3b-basalt-ista-iq2s",
+            "context": 1_048_576,
+            "max_slots": 4,
+            "bytes": basalt_engine.ISTA_IQ2_EST_SIZE,
+            "vram_gib": 16.0,
+            "variant": "Qwen4 35B A3B Basalt ISTA IQ2_S",
+            "quality_label": "ISTA GSQ-RCO IQ2_S (2.75 bpw · 95.3% avg) + Q8_0 PLE · Basalt 0.7.3",
+            "tagline": (
+                "Compact ISTA-DASLab 2.75-bit GSQ-RCO routed experts (11.9 GB GPU) + Q8_0 PLE running natively on Basalt 0.7.3: "
+                "built-in Dec-7 MTP, 1M elastic NVFP4/INT8 KV, and 1-click zero-dependency local conversion."
+            ),
+            "why_choose": (
+                "Smallest native Basalt 0.7.3 Qwen4 pack (~11.9 GB weights): hits 562 conv / 1,096 struct / 502 prose tok/s & 16.9K pp16k on RTX 5090 "
+                "(17.6 GiB VRAM still free alongside ComfyUI) and brings Basalt 0.7.3 speed + 1M context down to 12–16 GB Blackwell GPUs (RTX 5070 / 5060 Ti 16 GB)."
+            ),
+            "best_for": "12–16 GB Blackwell GPUs (RTX 5070 / 5060 Ti / 5070 Ti) or RTX 5090 systems sharing VRAM with image/video models.",
+            "tradeoff": "One-time ~2 min local conversion from ISTA GGUFs (0 GB download if ISTA GGUFs are already on disk); trades ~4.7% avg vs IQ3_XXS.",
+        },
     }
     for key, sb in strata_engine.BUILDS.items():
         out[key] = {
@@ -1236,7 +1300,7 @@ def _inkling_models() -> dict[str, dict]:
     return raw
 
 
-# ---- Complete Unified Curated Model Dictionary (53 models) ----
+# ---- Complete Unified Curated Model Dictionary (56 models) ----
 MODELS: dict[str, dict] = {
     **_qwen4_models(),
     **_qwen38_models(),
@@ -1247,6 +1311,12 @@ MODELS: dict[str, dict] = {
 # ---- Legacy & Convenience Aliases ----
 MODEL_ALIASES: dict[str, str] = {
     "basalt": "qwen4-basalt",
+    "basalt-ista": "qwen4-basalt-ista-iq3xxs",
+    "basalt-ista-iq3": "qwen4-basalt-ista-iq3xxs",
+    "basalt-iq3": "qwen4-basalt-ista-iq3xxs",
+    "ista-basalt": "qwen4-basalt-ista-iq3xxs",
+    "basalt-ista-iq2": "qwen4-basalt-ista-iq2s",
+    "basalt-iq2": "qwen4-basalt-ista-iq2s",
     "strata": "qwen4-strata-compact",
     "qwen4-strata": "qwen4-strata-compact",
     "qwen4-amd": "qwen4-strata-compact",
