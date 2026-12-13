@@ -1,4 +1,4 @@
-"""Tests for the unified 53-model catalog, aliases, and calibrated VRAM planning invariants."""
+"""Tests for the unified 54-model catalog, aliases, and calibrated VRAM planning invariants."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ from ai_station.config import Config
 
 class CatalogAndVramTests(unittest.TestCase):
     def test_catalog_completeness_and_uniqueness(self) -> None:
-        self.assertEqual(len(catalog.MODELS), 53)
+        self.assertEqual(len(catalog.MODELS), 54)
         fams = {m["family"] for m in catalog.MODELS.values()}
         self.assertEqual(fams, {"qwen4", "qwen38", "gemma4", "inkling"})
         for mid, spec in catalog.MODELS.items():
@@ -93,12 +93,36 @@ class CatalogAndVramTests(unittest.TestCase):
         self.assertEqual(p_ram["kv_label"], "NVFP4 elastic")
 
         p_multi = vram.plan_fit(Config(model="qwen4-basalt", slots=4, basalt_kv="auto"), "qwen4-basalt", rtx5090, host_ram_gib=64.0)
-        self.assertEqual(p_multi["basalt_kv_effective"], "int8")
-        self.assertEqual(p_multi["kv_label"], "INT8 elastic batched")
+        self.assertEqual(p_multi["basalt_kv_effective"], "nvfp4")
+        self.assertEqual(p_multi["kv_label"], "NVFP4 elastic batched")
+
+        p_loop_multi = vram.plan_fit(Config(model="qwen4-basalt", slots=4, basalt_kv="auto", basalt_loop="t2"), "qwen4-basalt", rtx5090, host_ram_gib=64.0)
+        self.assertEqual(p_loop_multi["basalt_kv_effective"], "int8")
+        self.assertEqual(p_loop_multi["kv_label"], "INT8 elastic batched")
 
         p_nvfp4_multi = vram.plan_fit(Config(model="qwen4-basalt", slots=4, basalt_kv="nvfp4"), "qwen4-basalt", rtx5090, host_ram_gib=64.0)
         self.assertEqual(p_nvfp4_multi["basalt_kv_effective"], "nvfp4")
-        self.assertEqual(p_nvfp4_multi["kv_label"], "NVFP4 elastic")
+        self.assertEqual(p_nvfp4_multi["kv_label"], "NVFP4 elastic batched")
+
+        p_mxfp8 = vram.plan_fit(Config(model="qwen4-basalt-mxfp8", slots=1, basalt_kv="auto"), "qwen4-basalt-mxfp8", rtx5090, host_ram_gib=128.0)
+        self.assertTrue(p_mxfp8["ok"])
+        self.assertEqual(p_mxfp8["basalt_memory_effective"], "ram")
+        self.assertEqual(p_mxfp8["basalt_kv_effective"], "int8")
+        self.assertEqual(p_mxfp8["context"], 262_144)
+        self.assertEqual(p_mxfp8["spec_type"], "mtp")
+        self.assertGreater(p_mxfp8["basalt_conversation_cache_gib"], 0)
+
+        p_mxfp8_1m = vram.plan_fit(
+            Config(model="qwen4-basalt-mxfp8", autotune_mode="max_context", slots=1, basalt_kv="nvfp4"),
+            "qwen4-basalt-mxfp8", rtx5090, host_ram_gib=128.0,
+        )
+        self.assertTrue(p_mxfp8_1m["ok"])
+        self.assertEqual(p_mxfp8_1m["context"], 1_048_576)
+        self.assertEqual(p_mxfp8_1m["basalt_kv_effective"], "nvfp4")
+
+        p_mxfp8_low_ram = vram.plan_fit(Config(model="qwen4-basalt-mxfp8", slots=1), "qwen4-basalt-mxfp8", rtx5090, host_ram_gib=32.0)
+        self.assertTrue(p_mxfp8_low_ram["ok"])
+        self.assertEqual(p_mxfp8_low_ram["basalt_memory_effective"], "ssd")
 
     def test_basalt_conversation_cache_sized_from_total_ram(self) -> None:
         rtx5090 = {"index": 0, "name": "NVIDIA GeForce RTX 5090", "vendor": "nvidia", "mem_total": 32607.0, "mem_free": 30000.0}

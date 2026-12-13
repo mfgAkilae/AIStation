@@ -3,13 +3,21 @@
 from __future__ import annotations
 
 import copy
+import json
+import os
+import re
+import shutil
 import socket
+import subprocess
+import threading
+import time
 
 from . import catalog
 from .config import (
     AGENT_IDS,
     ANY_HOST,
     AUTOTUNE_MODES,
+    BASALT_DRAFTER_MODES,
     BASALT_KV_MODES,
     BASALT_LOOP_MODES,
     BASALT_MEMORY_MODES,
@@ -38,7 +46,7 @@ MODEL_KEYS: frozenset[str] = frozenset({
     "autotune_mode", "context_size", "kv_cache", "slots", "main_first", "subagent_context",
     "vision", "fit_context", "spec_enabled", "ram_cache_gib", "ctx_checkpoints",
     "checkpoint_min_step", "idle_unload_minutes", "second_gpu",
-    "qwen4_profile", "basalt_memory", "basalt_loop", "basalt_kv", "basalt_conversation_cache_gib",
+    "qwen4_profile", "basalt_memory", "basalt_loop", "basalt_kv", "basalt_drafter", "basalt_conversation_cache_gib",
     "strata_kv", "strata_ple", "strata_loop", "strata_vram_reserve_mib",
     "q27_spec", "q27_kv",
     "tuning_profile", "reasoning_mode", "reasoning_budget", "chat_template_mode",
@@ -74,25 +82,124 @@ _BOOL_FIELDS = frozenset({
 _LIST_FIELDS = frozenset({"agents", "scan_dirs", "custom_models"})
 
 
-def local_ipv4_addresses() -> list[str]:
-    ips: list[str] = []
-    try:
-        hostname = socket.gethostname()
-        for info in socket.getaddrinfo(hostname, None, socket.AF_INET):
-            ip = info[4][0]
-            if ip and not ip.startswith("127.") and ip not in ips:
-                ips.append(ip)
-    except OSError:
-        pass
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+_addr_lock = threading.Lock()
+_addr_cache: tuple[float, list[dict]] = (0.0, [])
+_addr_refreshing = False
+
+
+def primary_address() -> str:
+    """Outbound IPv4 address without sending any network packet."""
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-            s.connect(("1.1.1.1", 80))
+            s.connect(("192.0.2.1", 9))
             ip = s.getsockname()[0]
-            if ip and not ip.startswith("127.") and ip not in ips:
-                ips.insert(0, ip)
+            if ip and not ip.startswith(("127.", "0.")):
+                return ip
     except OSError:
         pass
-    return ips
+    return ""
+
+
+def _usable_ipv4(ip: str) -> bool:
+    return bool(ip) and not ip.startswith(("127.", "169.254.", "0."))
+
+
+def _quick_addresses() -> list[dict]:
+    found: set[str] = set()
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            ip = info[4][0]
+            if _usable_ipv4(ip):
+                found.add(ip)
+    except OSError:
+        pass
+    return [{"address": ip, "name": ""} for ip in sorted(found)]
+
+
+def _windows_addresses() -> list[dict]:
+    script = (
+        "Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.AddressState -eq 'Preferred' } | "
+        "ForEach-Object { [pscustomobject]@{ address = $_.IPAddress; name = $_.InterfaceAlias } } | "
+        "ConvertTo-Json -Compress"
+    )
+    res = subprocess.run(
+        ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
+        capture_output=True, text=True, timeout=15, creationflags=NO_WINDOW,
+    )
+    loaded = json.loads(res.stdout) if res.stdout.strip() else []
+    return loaded if isinstance(loaded, list) else [loaded]
+
+
+def _linux_addresses() -> list[dict]:
+    tool = shutil.which("ip")
+    if not tool:
+        return []
+    res = subprocess.run([tool, "-4", "-o", "addr", "show"], capture_output=True, text=True, timeout=10)
+    return [{"address": addr, "name": name} for name, addr in re.findall(r"^\d+:\s+(\S+)\s+inet\s+([\d.]+)/", res.stdout, re.M)]
+
+
+def _ordered_addresses(found: list[dict]) -> list[dict]:
+    primary = primary_address()
+    seen: set[str] = set()
+    rows: list[dict] = []
+    for row in found:
+        if not isinstance(row, dict):
+            continue
+        ip = str(row.get("address") or "").strip()
+        if not _usable_ipv4(ip) or ip in seen:
+            continue
+        seen.add(ip)
+        rows.append({"address": ip, "name": str(row.get("name") or "").strip()})
+    if primary and primary not in seen:
+        rows.append({"address": primary, "name": ""})
+    rows.sort(key=lambda r: r["address"] != primary)
+    return rows
+
+
+def refresh_addresses() -> list[dict]:
+    global _addr_cache
+    try:
+        found = _windows_addresses() if os.name == "nt" else _linux_addresses()
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        found = []
+    rows = _ordered_addresses(found or _quick_addresses())
+    with _addr_lock:
+        _addr_cache = (time.time(), rows)
+    return list(rows)
+
+
+def local_addresses(max_age: float = 45.0) -> list[dict]:
+    """Return local IPv4 addresses with interface names, refreshing asynchronously on Windows."""
+    global _addr_refreshing
+    with _addr_lock:
+        age, rows = time.time() - _addr_cache[0], list(_addr_cache[1])
+        stale = (not rows or age > max_age) and not _addr_refreshing
+        if stale and os.name == "nt":
+            _addr_refreshing = True
+    if stale and os.name != "nt":
+        return refresh_addresses()
+    if stale:
+        def _work() -> None:
+            global _addr_refreshing
+            try:
+                refresh_addresses()
+            finally:
+                _addr_refreshing = False
+        threading.Thread(target=_work, name="net-addrs", daemon=True).start()
+    return rows or _ordered_addresses(_quick_addresses())
+
+
+def network_url(config: Config) -> str:
+    """Reachable LAN URL when listening beyond loopback, else ''."""
+    if not config.shared:
+        return ""
+    host = primary_address() if config.bind_host == ANY_HOST else config.bind_host
+    return f"http://{host}:{config.api_port}/v1" if host else ""
+
+
+def local_ipv4_addresses() -> list[str]:
+    return [row["address"] for row in local_addresses()]
 
 
 def coerce_patch(raw: dict) -> dict:
@@ -274,6 +381,7 @@ def export_settings(
             "basalt_memory": list(BASALT_MEMORY_MODES),
             "basalt_loop": list(BASALT_LOOP_MODES),
             "basalt_kv": list(BASALT_KV_MODES),
+            "basalt_drafter": list(BASALT_DRAFTER_MODES),
             "strata_kv": list(STRATA_KV_MODES),
             "strata_ple": list(STRATA_PLE_MODES),
             "strata_loop": list(STRATA_LOOP_MODES),
@@ -286,5 +394,7 @@ def export_settings(
             "reasoning_efforts": list(VALID_REASONING_EFFORTS),
             "agents": list(AGENT_IDS),
             "local_ips": local_ipv4_addresses(),
+            "local_addresses": local_addresses(),
         },
+        "network_url": network_url(config),
     }

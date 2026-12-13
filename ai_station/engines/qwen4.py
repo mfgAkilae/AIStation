@@ -751,7 +751,7 @@ def plan_ista(
     if dflash2_on:
         spec_type = "ngram-mod,draft-dflash2"
     elif mtp_on:
-        spec_type = "draft-mtp"
+        spec_type = "ngram-mod,draft-mtp"
     elif calibrated and spec_requested:
         spec_type = "ngram-mod"
     else:
@@ -791,7 +791,11 @@ def plan_ista(
         )
     else:
         used_vram_gib = min(usable_gib, full_need_gib - sol["offload_mib"] / 1024.0)
-    draft_max = (3 if cpu_layers == 0 else 2) if dflash2_on else (tuning.draft_tokens if mtp_on else 0)
+    draft_max = (
+        (3 if cpu_layers == 0 else 2)
+        if dflash2_on
+        else ((4 if cpu_layers == 0 else tuning.draft_tokens) if mtp_on else 0)
+    )
     kv_label = kv_k.upper() if kv_k == kv_v else f"{kv_k.upper()} K / {kv_v.upper()} V"
     # On >= 48 GiB RAM machines (with >= 26 GiB free) and 0 CPU layers, keep the 21.8 GB Q8_0 PLE resident in RAM
     # (--lazy-mode off) to eliminate per-token disk seeks; otherwise --lazy-mode on keeps PLE lazy on SSD while
@@ -820,7 +824,10 @@ def plan_ista(
             f"DFlash-2 Q4_K_M + n-gram drafting active (--spec-type ngram-mod,draft-dflash2 --spec-draft-n-max {draft_max}, lossless)"
         )
     elif mtp_on:
-        notes.append("Embedded Dec 7 MTP layer active (--spec-type draft-mtp --spec-draft-n-max 3)")
+        cuda_note = " + GPU backend sampling" if (rt_backend == "cuda" and cpu_layers == 0) else ""
+        notes.append(
+            f"Embedded Dec 7 MTP + n-gram drafting active (--spec-type {spec_type} --spec-draft-n-max {draft_max}{cuda_note})"
+        )
     elif spec_note:
         notes.append(spec_note)
     if spec_type == "ngram-mod":
@@ -970,6 +977,16 @@ def build_command(
             # Vulkan: the VRAM model behind the plan was measured at ubatch 512; a larger compute buffer
             # would eat the margin of a plan that keeps all 40 expert layers on the GPU.
             batch_sz, ubatch = 2048, 512
+        elif (
+            rt_backend == "cuda"
+            and card is not None
+            and float(card.get("mem_total") or 0.0) >= 28_000.0
+            and (free_mib is None or free_mib >= 25_000.0)
+            and pool_ctx <= 262_144
+        ):
+            # 32 GB CUDA (RTX 5090) with ample free VRAM (+794 MiB vs ubatch 1024):
+            # measured +15.8% pp25k (8,700 -> 10,075 t/s) and +7.5% dec25k on llama.cpp b13171.
+            batch_sz, ubatch = 4096, 2048
         else:
             batch_sz, ubatch = 4096, 1024
         checkpoints = 4 if slots == 1 else 2
@@ -984,10 +1001,26 @@ def build_command(
         ubatch = min(tuning.ubatch, 128) if cpu_layers == EXPERT_LAYERS else tuning.ubatch
         args += ["--no-context-shift", "--ubatch-size", str(ubatch), "--ctx-checkpoints", "8",
                  "--timeout", str(CODING_TIMEOUT_SECONDS)]
+    extra_tokens = shlex.split(config.extra_args.strip(), posix=os.name != "nt") if config.extra_args.strip() else []
+    extra_flag_set = {tok for tok in extra_tokens if tok.startswith("-")}
+
     if cpu_layers:
         args += ["--n-cpu-moe", str(cpu_layers)]
     if tuning.threads and (cpu_layers > 0 or not is_ista):
         args += ["--threads", str(min(tuning.threads, os.cpu_count() or 1))]
+    elif is_ista and rt_backend == "cuda" and cpu_layers == 0:
+        # RTX 5090 / 100%-GPU CUDA tuning (measured on b13171: +13-17% decode):
+        # keep sampling on GPU (--backend-sampling) and trim idle CPU spin (--threads 4 --poll 0).
+        if not ({"--backend-sampling", "-bs"} & extra_flag_set):
+            args.append("--backend-sampling")
+        if "--samplers" not in extra_flag_set and "--sampler-seq" not in extra_flag_set and "--sampling-seq" not in extra_flag_set:
+            args += ["--samplers", "top_k;top_p;temperature"]
+        if "--repeat-penalty" not in extra_flag_set:
+            args += ["--repeat-penalty", "1.0"]
+        if not ({"--threads", "-t"} & extra_flag_set):
+            args += ["--threads", str(min(4, os.cpu_count() or 1))]
+        if "--poll" not in extra_flag_set:
+            args += ["--poll", "0"]
     spec_on = bool(config.spec_enabled and tuning.draft_tokens)
     planned_spec = str(plan.get("spec_type") or "") if (is_ista and plan) else ""
     if planned_spec in ("none", "ngram-mod", "ngram-mod,draft-dflash2", "draft-dflash2"):
@@ -1011,7 +1044,13 @@ def build_command(
     elif planned_spec == "ngram-mod" and config.spec_enabled:
         args += ["--spec-type", "ngram-mod"]
     if spec_on:
-        args += ["--spec-type", "draft-mtp", "--spec-draft-n-max", str(tuning.draft_tokens),
+        mtp_spec = (
+            planned_spec
+            if planned_spec in ("ngram-mod,draft-mtp", "draft-mtp")
+            else ("ngram-mod,draft-mtp" if is_ista else "draft-mtp")
+        )
+        mtp_n = int((plan or {}).get("draft_max") or (4 if (is_ista and cpu_layers == 0) else tuning.draft_tokens))
+        args += ["--spec-type", mtp_spec, "--spec-draft-n-max", str(mtp_n),
                  "--spec-draft-type-k", kv_k, "--spec-draft-type-v", kv_v]
         if profile["mtp"]:
             args += ["-md", str(_fpath(profile["mtp"]))]
@@ -1023,8 +1062,8 @@ def build_command(
         args.append("--no-mmproj")
     if config.idle_unload_minutes > 0:
         args += ["--sleep-idle-seconds", str(int(config.idle_unload_minutes) * 60)]
-    if config.extra_args.strip():
-        args += shlex.split(config.extra_args.strip(), posix=os.name != "nt")
+    if extra_tokens:
+        args += extra_tokens
 
     env = dict(os.environ)
     if rt_backend == "cuda":

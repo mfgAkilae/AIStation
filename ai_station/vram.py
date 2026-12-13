@@ -720,38 +720,55 @@ def plan_fit(
     notes: list[str] = []
     warnings: list[str] = []
 
-    # ---- 1. Qwen4 Basalt ----
+    # ---- 1. Qwen4 Basalt (NVFP4 & MXFP8) ----
     if engine == "basalt":
+        is_mxfp8 = basalt_engine.is_mxfp8(mid)
         blackwell = is_blackwell(card)
         if card and not blackwell:
-            warnings.append("Basalt NVFP4 requires an RTX 50-series Blackwell GPU (sm_120).")
+            warnings.append("Basalt requires an RTX 50-series Blackwell GPU (sm_120).")
         mem_mode = config.basalt_memory
+        ram_thresh = 56.0 if is_mxfp8 else 48.0
         if mem_mode == "auto":
-            effective_mem = "ram" if host_ram_gib >= 48.0 else "ssd"
+            effective_mem = "ram" if host_ram_gib >= ram_thresh else "ssd"
         else:
             effective_mem = mem_mode
-        if effective_mem == "ram" and host_ram_gib > 0 and host_ram_gib < 44.0:
-            warnings.append(f"RAM placement selected with {host_ram_gib:.0f} GiB RAM; >= 48 GiB recommended (use SSD mode if tight).")
-        loop_mode = config.basalt_loop
+        if effective_mem == "ram" and host_ram_gib > 0 and host_ram_gib < (ram_thresh - 4.0):
+            warnings.append(
+                f"RAM placement selected with {host_ram_gib:.0f} GiB RAM; >= {ram_thresh:.0f} GiB recommended (use SSD mode if tight)."
+            )
+        loop_mode = "off" if is_mxfp8 else config.basalt_loop
+        if is_mxfp8 and config.basalt_loop != "off":
+            notes.append("Looped-Qwen4 is only supported on Basalt NVFP4; running MXFP8 at base T=1.")
+        is_v073 = loop_mode == "off"
         reserve_mib = 6656 if loop_mode != "off" else 6144
-        cache_slots = max(1, min(10240, (int(free_mib) - reserve_mib) * 16 // 27)) if free_mib > reserve_mib else 0
-        ok = (not card) or (blackwell and free_mib >= 10_000 and total_mib >= 28_000)
+        cache_slots = (
+            max(1, min(10240, (int(free_mib) - reserve_mib) * 16 // 27))
+            if (not is_mxfp8 and free_mib > reserve_mib)
+            else 0
+        )
+        min_free_req = 12_000 if is_mxfp8 else 10_000
+        ok = (not card) or (blackwell and free_mib >= min_free_req and total_mib >= 28_000)
         slots = max(1, min(4, int(config.slots)))
-        kv_mode = basalt_engine.effective_kv(config, slots)
-        kv_note = f"{kv_mode.upper()} elastic" + (" batched" if slots > 1 and kv_mode == "int8" else "")
-        notes.append(f"Basalt 0.6.2 NVFP4 · placement: {effective_mem.upper()} · {slots} slot(s) · {kv_note} KV")
-        if slots > 1 and kv_mode == "nvfp4":
-            notes.append("NVFP4 KV runs multi-slot requests sequentially; set Basalt KV to Auto or INT8 for batched multi-slot throughput.")
-        if cache_slots and cache_slots < 10240:
+        kv_mode = basalt_engine.effective_kv(config, slots, model_id=mid, is_v073=is_v073)
+        batched = slots > 1 and (is_v073 or kv_mode == "int8")
+        kv_note = f"{kv_mode.upper()} elastic" + (" batched" if batched else "")
+        pack_label = "MXFP8 8-bit" if is_mxfp8 else "NVFP4"
+        eng_ver = "Basalt 0.7.3" if is_v073 else "Basalt 0.6.2"
+        notes.append(f"{eng_ver} {pack_label} · placement: {effective_mem.upper()} · {slots} slot(s) · {kv_note} KV")
+        if is_mxfp8:
+            notes.append("8-bit MXFP8 experts (~86% GPU + adaptive RAM cache) + Q8_0 dense/PLE (KLD 0.039 · 95.4% Top-1)")
+        if not is_v073 and slots > 1 and kv_mode == "nvfp4":
+            notes.append("Basalt 0.6.2 NVFP4 KV runs multi-slot requests sequentially; set Basalt KV to Auto or INT8 for batched multi-slot throughput.")
+        if not is_v073 and cache_slots and cache_slots < 10240:
             notes.append(f"Physical VRAM cap: --expert-cache {cache_slots} (prevents Windows WDDM spillover)")
         if loop_mode != "off":
             lp = basalt_engine.LOOP_PROFILES.get(loop_mode, {})
             notes.append(f"Looped-Qwen4 active: {lp.get('label', loop_mode)}")
-        conv_gib = basalt_engine.conversation_cache_gib(config, host_ram_gib, effective_mem)
+        conv_gib = basalt_engine.conversation_cache_gib(config, host_ram_gib, effective_mem, model_id=mid)
         if conv_gib:
             notes.append(f"Conversation cache: {conv_gib} GiB RAM, up to "
                          f"{basalt_engine.conversation_cache_slots(conv_gib)} parked conversations")
-            conv_room = basalt_engine.ram_beside_model_gib(host_ram_gib, effective_mem)
+            conv_room = basalt_engine.ram_beside_model_gib(host_ram_gib, effective_mem, model_id=mid)
             if config.basalt_conversation_cache_gib > 0 and host_ram_gib > 0 and conv_gib > conv_room:
                 warnings.append(
                     f"Conversation cache {conv_gib} GiB is more than the {max(0.0, conv_room):.0f} GiB RAM left beside "
@@ -761,11 +778,9 @@ def plan_fit(
         elif config.basalt_conversation_cache_gib < 0:
             notes.append("Conversation cache: off (host RAM unknown)" if host_ram_gib <= 0
                          else "Conversation cache: off (not enough RAM beside the model)")
-        basalt_ctx = (
-            max(MIN_FIT_CONTEXT, min(NATIVE_MAX_CONTEXT, int(config.context_size)))
-            if int(config.context_size or 0) > 0
-            else 1_048_576
-        )
+        basalt_ctx = basalt_engine.effective_context(config, model_id=mid)
+        basalt_spec = basalt_engine.effective_drafter(config, model_id=mid, is_v073=is_v073)
+        est_need = 29.0 if is_mxfp8 else 26.5
         return {
             "ok": ok,
             "model_id": mid,
@@ -777,16 +792,17 @@ def plan_fit(
             "kv_v": kv_mode,
             "kv_label": kv_note,
             "kv_downgraded": False,
-            "fixed_gib": round(min(26.5, max(10.0, free_mib / 1024.0 - 1.0)), 1) if free_mib else 26.5,
+            "fixed_gib": round(min(est_need, max(10.0, free_mib / 1024.0 - 0.7)), 1) if free_mib else est_need,
             "kv_gib": 0.0,
-            "needed_gib": 26.5,
+            "needed_gib": est_need,
             "free_gib": round(free_mib / 1024.0, 2),
-            "spec_type": "mtp" if config.spec_enabled else "none",
+            "spec_type": basalt_spec,
             "basalt_memory_effective": effective_mem,
             "basalt_cache_slots": cache_slots,
             "basalt_loop": loop_mode,
             "basalt_kv_effective": kv_mode,
             "basalt_conversation_cache_gib": conv_gib,
+            "basalt_v073": is_v073,
             "split": False,
             "notes": notes,
             "warnings": warnings,
@@ -862,6 +878,22 @@ def plan_fit(
         kv_type = config.q27_kv
         wp = q27_engine.WEIGHT_PROFILES.get(mid) or q27_engine.WEIGHT_PROFILES["qwen38-gittensor"]
         fit = fit_q27_context(free_mib if card else 31_000.0, mid, max_context=target_ctx, kv_type=kv_type, card=card)
+        if not config.fit_context and blackwell and (fit is None or fit["context"] < target_ctx):
+            kv_gib = round(q27_kv_pool_bytes(target_ctx, kv_type) / (2 ** 30), 2)
+            reserve_gib = float(wp.get("reserve_gib", 17.5))
+            fit = {
+                "context": target_ctx,
+                "kv_gib": kv_gib,
+                "fixed_gib": round(reserve_gib, 2),
+                "needed_gib": round(reserve_gib + kv_gib + Q27_WDDM_MARGIN_GIB, 2),
+                "kv_k": kv_type,
+                "kv_v": kv_type,
+                "kv_downgraded": False,
+                "split": False,
+            }
+            warnings.append(
+                f"Auto-fit context is off; requesting full {target_ctx:,} tokens (~{fit['needed_gib']:.1f} GiB needed vs {free_mib / 1024:.1f} GiB free)."
+            )
         if not blackwell:
             warnings.append("q27 0.8.1 native NVFP4 requires an RTX 50-series Blackwell GPU (sm_120, 32 GB).")
         slots = max(1, min(8, int(config.slots)))
@@ -943,6 +975,36 @@ def plan_fit(
             spec_enabled=config.spec_enabled,
             card=card,
         )
+        if not config.fit_context and (fit is None or fit["context"] < target_ctx):
+            b, ub = inkling_effective_batch_sizes(spec, target_ctx)
+            weight_bytes = catalog.ALL_ARTIFACTS[spec["target"]]["bytes"] if spec.get("target") in catalog.ALL_ARTIFACTS else int(spec.get("bytes") or 0)
+            drafter_key = spec.get("drafter") if config.spec_enabled else None
+            drafter_bytes = catalog.ALL_ARTIFACTS[drafter_key]["bytes"] if drafter_key in catalog.ALL_ARTIFACTS else 0
+            runtime = INK_RUNTIME_BASE_GIB + (1.75 * ((ub - 512) / 512.0) if ub > 512 else 0.0)
+            if drafter_bytes:
+                runtime += INK_DRAFTER_RUNTIME_GIB
+            if config.vision:
+                runtime += INK_VISION_RUNTIME_GIB
+            runtime += max(0, slots - 1) * INK_EXTRA_SLOT_GIB
+            fixed_gib = (weight_bytes + drafter_bytes) / (1024 ** 3) + runtime
+            dflash2 = config.spec_enabled and ("dflash" in str(spec.get("spec_type") or "").lower())
+            kv_gib = (target_ctx * inkling_kv_bytes_per_token(kv_pair[0], kv_pair[1], dflash2=dflash2)) / (1024 ** 3)
+            headroom = INK_OS_HEADROOM_WIN_GIB if os.name == "nt" else INK_OS_HEADROOM_LINUX_GIB
+            fit = {
+                "context": target_ctx,
+                "kv_gib": round(kv_gib, 2),
+                "fixed_gib": round(fixed_gib, 2),
+                "needed_gib": round(fixed_gib + kv_gib + headroom, 2),
+                "kv_k": kv_pair[0],
+                "kv_v": kv_pair[1],
+                "kv_downgraded": False,
+                "batch_size": b,
+                "ubatch_size": ub,
+                "split": False,
+            }
+            warnings.append(
+                f"Auto-fit context is off; forcing {target_ctx:,} tokens (~{fit['needed_gib']:.1f} GiB needed vs {free_mib / 1024:.1f} GiB free)."
+            )
         if fit is None:
             return {
                 "ok": False,
@@ -1074,6 +1136,31 @@ def plan_fit(
             spec_type = "ngram-mod"
             drafter_meta = None
             notes.append(f"Drafter skipped: {tradeoff}; using zero-VRAM ngram-mod")
+
+    if not config.fit_context and (fit is None or fit["context"] < target_ctx):
+        fixed_gib = gemma_fixed_vram_gib(
+            weight_bytes, geom, drafter_bytes=drafter_bytes, drafter_type=drafter_type,
+            mmproj_bytes=mmproj_bytes, vision=config.vision, slots=slots, ubatch_size=ub,
+            card_total_mib=card_total,
+        )
+        extra_bpt = gemma_dflash_kv_bytes_per_token(geom) if "dflash" in drafter_type else 0
+        kv_gib = gemma_estimate_kv_gib(geom, target_ctx, kv_k, kv_v, slots=slots, ubatch_size=ub) + target_ctx * extra_bpt / (1024 ** 3)
+        headroom = OS_HEADROOM_WIN_GIB if os.name == "nt" else OS_HEADROOM_LINUX_GIB
+        fit = {
+            "context": target_ctx,
+            "kv_gib": round(kv_gib, 2),
+            "fixed_gib": round(fixed_gib, 2),
+            "needed_gib": round(fixed_gib + kv_gib + headroom, 2),
+            "kv_k": kv_k,
+            "kv_v": kv_v,
+            "kv_downgraded": False,
+            "batch_size": b,
+            "ubatch_size": ub,
+            "split": used_second_gpu,
+        }
+        warnings.append(
+            f"Auto-fit context is off; forcing {target_ctx:,} tokens (~{fit['needed_gib']:.1f} GiB needed vs {free_mib / 1024:.1f} GiB free)."
+        )
 
     if fit is None:
         return {

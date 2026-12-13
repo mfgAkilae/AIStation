@@ -831,8 +831,24 @@ strata:last_hit_rate{model_name="qwen4-35b-a3b-compact"} 0.945
         self.assertEqual(p_5090["gpu_expert_pct"], 100)
         self.assertEqual(p_5090["kv_k"], "q8_0")
         self.assertEqual(p_5090["runtime_backend"], "cuda")
-        self.assertEqual(p_5090["spec_type"], "draft-mtp")
+        self.assertEqual(p_5090["spec_type"], "ngram-mod,draft-mtp")
+        self.assertEqual(p_5090["draft_max"], 4)
         self.assertLessEqual(p_5090["needed_gib"], 22.5)
+
+        # CUDA 100% GPU command enables GPU backend sampling, threads=4, poll=0, and avoids duplicate extra_args
+        cfg_extra = Config(
+            model="qwen4-ista-iq3xxs", slots=1,
+            extra_args="--backend-sampling --samplers top_k;top_p;temperature --repeat-penalty 1.0 --threads 4 --poll 0",
+        )
+        cmd_5090, _ = qwen4_engine.build_command(
+            cfg_extra, "qwen4-ista-iq3xxs", Path("llama-server.exe"), Path("M"),
+            plan=p_5090, card=rtx5090, backend="cuda",
+        )
+        self.assertEqual(cmd_5090[cmd_5090.index("--spec-type") + 1], "ngram-mod,draft-mtp")
+        self.assertEqual(cmd_5090[cmd_5090.index("--spec-draft-n-max") + 1], "4")
+        self.assertEqual(cmd_5090.count("--backend-sampling"), 1)
+        self.assertEqual(cmd_5090.count("--threads"), 1)
+        self.assertEqual(cmd_5090.count("--poll"), 1)
 
         p_5090_1m = vram.plan_fit(
             Config(model="qwen4-ista-iq3xxs", autotune_mode="max_context", slots=1),
@@ -908,12 +924,16 @@ strata:last_hit_rate{model_name="qwen4-35b-a3b-compact"} 0.945
             cmd5 = launch_5090["cmd"]
             self.assertIn("--ple", cmd5)
             self.assertIn("--spec-type", cmd5)
-            self.assertIn("draft-mtp", cmd5)
+            self.assertIn("ngram-mod,draft-mtp", cmd5)
+            self.assertEqual(cmd5[cmd5.index("--spec-draft-n-max") + 1], "4")
+            self.assertIn("--backend-sampling", cmd5)
+            self.assertEqual(cmd5[cmd5.index("--threads") + 1], "4")
+            self.assertEqual(cmd5[cmd5.index("--poll") + 1], "0")
             self.assertNotIn("-md", cmd5)  # MTP is embedded inside ISTA GGUF
             self.assertNotIn("--n-cpu-moe", cmd5)  # 40/40 layers on RTX 5090!
             self.assertIn("CUDA0", cmd5)
             self.assertEqual(cmd5[cmd5.index("--batch-size") + 1], "4096")
-            self.assertEqual(cmd5[cmd5.index("--ubatch-size") + 1], "1024")
+            self.assertEqual(cmd5[cmd5.index("--ubatch-size") + 1], "2048")
             self.assertEqual(cmd5[cmd5.index("--ctx-checkpoints") + 1], "4")
             self.assertEqual(cmd5[cmd5.index("--lazy-mode") + 1], "off")
             self.assertEqual(cmd5[cmd5.index("--load-mode") + 1], "none")
@@ -1067,7 +1087,7 @@ strata:last_hit_rate{model_name="qwen4-35b-a3b-compact"} 0.945
         self.assertIn("Loop T=2", by_id["qwen4_deep"]["summary"])
 
         # 2. RTX 5090 (32 GB Blackwell, 128 GiB RAM): Speed (Solo Peak NVFP4) recommended, 2-slot Allrounder,
-        #    ISTA 100% VRAM Precision (1 slot, 256K, zero WDDM spill), Basalt Loop T=2
+        #    Basalt 0.7.3 8-bit MXFP8 Precision (1M ctx, INT8 KV, DFlash-2), Basalt Loop T=2
         rtx5090 = {"index": 0, "name": "NVIDIA GeForce RTX 5090", "vendor": "nvidia", "mem_total": 32607.0, "mem_free": 30200.0}
         host_128 = {"ram_total_gib": 128.0, "ram_avail_gib": 96.0, "cpu_cores": 24}
         profs_5090 = {p["id"]: p for p in autotune.build_qwen4_profiles(Config(), rtx5090, host=host_128, plat="windows")}
@@ -1077,11 +1097,19 @@ strata:last_hit_rate{model_name="qwen4-35b-a3b-compact"} 0.945
         self.assertEqual(profs_5090["qwen4_fast"]["patch"]["basalt_kv"], "nvfp4")
         self.assertEqual(profs_5090["qwen4_balanced"]["model_id"], "qwen4-basalt")
         self.assertEqual(profs_5090["qwen4_balanced"]["patch"]["slots"], 2)
-        self.assertEqual(profs_5090["qwen4_precision"]["model_id"], "qwen4-ista-iq3xxs")
+        self.assertEqual(profs_5090["qwen4_precision"]["model_id"], "qwen4-basalt-mxfp8")
         self.assertEqual(profs_5090["qwen4_precision"]["patch"]["slots"], 1)
-        self.assertEqual(profs_5090["qwen4_precision"]["plan"]["cpu_layers"], 0)
+        self.assertEqual(profs_5090["qwen4_precision"]["plan"]["basalt_kv_effective"], "int8")
+        self.assertEqual(profs_5090["qwen4_precision"]["plan"]["spec_type"], "mtp")
         self.assertEqual(profs_5090["qwen4_precision"]["plan"]["context"], 262_144)
         self.assertEqual(profs_5090["qwen4_deep"]["patch"]["basalt_loop"], "t2")
+
+        # RTX 5090 with < 64 GiB RAM falls back cleanly to ISTA IQ3_XXS for Max Precision
+        host_48 = {"ram_total_gib": 48.0, "ram_avail_gib": 36.0, "cpu_cores": 16}
+        profs_5090_48 = {p["id"]: p for p in autotune.build_qwen4_profiles(Config(), rtx5090, host=host_48, plat="windows")}
+        self.assertEqual(profs_5090_48["qwen4_precision"]["model_id"], "qwen4-ista-iq3xxs")
+        self.assertEqual(profs_5090_48["qwen4_precision"]["plan"]["cpu_layers"], 0)
+        self.assertEqual(profs_5090_48["qwen4_precision"]["plan"]["context"], 262_144)
 
         # 3. Fresh Station on RX 6800 XT defaults to Qwen4 Strata Compact + RX 6800 XT optimized Speed settings,
         #    and /api/presets + /api/preset switch profiles cleanly in 1 click!

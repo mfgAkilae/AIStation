@@ -226,9 +226,9 @@ def recommend_for_hardware(
             placement = "RAM-cached" if (host_ram_gib <= 0 or host_ram_gib >= 48.0) else "SSD-streamed"
             headline = f"Ideal for {gpu_name} ({vram_text}, {ram_text})"
             reason = (
-                f"32 GB Blackwell GPU + {ram_text}: Qwen4 35B A3B on native Basalt NVFP4 ({placement}) "
-                "delivers peak single-stream NVFP4 speed, full 1M elastic context, and optional multi-slot or Looped-Qwen4 depth. "
-                "Qwen3.8 27B (500+ tok/s) and Inkling 2 Mini NVFP4 are 1 click away; Gemma 4 31B is available for chat & prose."
+                f"32 GB Blackwell GPU + {ram_text}: Qwen4 35B A3B on native Basalt 0.7.3 NVFP4 ({placement}) "
+                "delivers peak tensor-core NVFP4 speed with DFlash-2, full 1M elastic context, and batched multi-slot serving. "
+                "Basalt 0.7.3 8-bit MXFP8 (Max Precision), Qwen3.8 27B (500+ tok/s), and Inkling 2 Mini NVFP4 are 1 click away."
             )
         else:
             model_id = "qwen38-gittensor"

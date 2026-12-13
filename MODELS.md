@@ -1,16 +1,17 @@
 # AI Station — Model Catalog
 
-AI Station includes **53 curated models** across **4 model families** plus automatic discovery of arbitrary **Local GGUFs**.
+AI Station includes **54 curated models** across **4 model families** plus automatic discovery of arbitrary **Local GGUFs**.
 
-## 1. Qwen4 35B A3B (10 models · 1M Context)
+## 1. Qwen4 35B A3B (11 models · 1M Context)
 
 | Model ID | Engine | Quant | Best For |
 | :--- | :--- | :--- | :--- |
-| `qwen4-basalt` | Basalt 0.6.2 | NVFP4 pack (45.4 GB) | **32 GB Blackwell Ideal Default** — 1M ctx, 4 slots, auto RAM/SSD placement, Looped-Qwen4 T=2/T=3/LoopCD |
+| `qwen4-basalt` | Basalt 0.7.3 (0.6.2 for Loop) | Calibrated NVFP4 pack (34.4 GB, DFlash-2 + MTP; zero-copy legacy 45.4 GB reuse) | **32 GB Blackwell Ideal Default** — 1M ctx, tensor-core batched NVFP4 KV, DFlash-2, auto RAM/SSD placement, Looped-Qwen4 T=2/T=3/LoopCD |
+| `qwen4-basalt-mxfp8` | Basalt 0.7.3 | 8-bit MXFP8 experts + Q8_0 dense/PLE (61.9 GB, DFlash-2 + MTP) | **32 GB Blackwell Max Precision (>= 64 GB RAM)** — KLD 0.039 / 95.4% BF16 Top-1, 1M ctx, INT8/NVFP4 KV, adaptive GPU/RAM experts |
 | `qwen4-strata-compact` | Strata 0.2.29 (HIP / CUDA) | Compact pack (11.5 GB) + PLE Q8_0 (0 VRAM) + MTP | **12–16 GB AMD Radeon (RX 6800 XT / 9070 XT)** — native HIP + RDNA2 FP16 prefill, fits ~12–13 GiB free VRAM with desktop reserve |
 | `qwen4-strata-balanced` | Strata 0.2.29 (HIP / CUDA) | Balanced pack (22.6 GB) + PLE Q8_0 (0 VRAM) + MTP | **24 GB GPUs (RX 7900 XTX / RTX 4090) & 16 GB hybrid (>= 32–48 GB RAM)** — 96.8% BF16 top-1 match |
 | `qwen4-strata-ultra` | Strata 0.2.29 (HIP / CUDA) | Ultra pack (28.1 GB) + PLE Q8_0 (0 VRAM) + MTP | **32 GB AMD (R9700) & non-Blackwell CUDA** — 97.6% BF16 top-1 match (KL 0.013) |
-| `qwen4-ista-iq3xxs` | llama.cpp b13171 (CUDA / Vulkan) | ISTA GSQ-RCO 3.25-bit (14.0 GB GPU) + Q8_0 lazy PLE + Dec 7 MTP (CUDA) / DFlash-2 (Vulkan) | **8–16 GB NVIDIA (RTX 5070 Ti / 3080 Ti / 3060), AMD Radeon Vulkan, & 100% VRAM-resident 1M on RTX 5090 / R9700** — matches BF16 5-benchmark avg at 14 GB GPU |
+| `qwen4-ista-iq3xxs` | llama.cpp b13171 (CUDA / Vulkan) | ISTA GSQ-RCO 3.25-bit (14.0 GB GPU) + Q8_0 lazy PLE + `ngram-mod,draft-mtp` & backend sampling (CUDA) / DFlash-2 (Vulkan) | **8–24 GB NVIDIA (RTX 5070 Ti / 4090 / 3080 Ti / 3060), AMD Radeon Vulkan, & 100% VRAM-resident 1M on RTX 5090 (< 64 GB RAM) / R9700** — matches BF16 5-benchmark avg at 14 GB GPU |
 | `qwen4-ista-iq2s` | llama.cpp b13171 (CUDA / Vulkan) | ISTA GSQ-RCO 2.75-bit (11.9 GB GPU) + shared Q8_0 lazy PLE + DFlash-2 (Vulkan) | **8–12 GB GPUs & tight 16 GB desktop-VRAM setups (RX 6800 XT / RTX 4060 / 3080 Ti)** — 95.3% BF16 recovery, 100% GPU resident on 16 GB |
 | `qwen4-nvfp4` | llama.cpp b12977 | NVFP4 + PLE GGUF | llama.cpp 4-profile tuning (`coding`, `coding-ram`, `coding-agents`, `throughput`) |
 | `qwen4-q4` | llama.cpp b12977 | Q4_K_M + MTP | 1M context Qwen4 on 24–32 GB NVIDIA GPUs with dynamic `--n-cpu-moe` |

@@ -994,6 +994,222 @@ def sync_agents(
     return [by_id[aid] for aid in AGENT_IDS if aid in by_id]
 
 
+def _is_loopback_url(url: str) -> bool:
+    low = str(url or "").strip().lower()
+    return (
+        low.startswith("http://127.0.0.1:")
+        or low.startswith("http://localhost:")
+        or low.startswith("https://127.0.0.1:")
+        or low.startswith("https://localhost:")
+    )
+
+
+def _is_legacy_managed_provider(pid: str, provider: dict, sources: set[str], *, url_key: str) -> bool:
+    if not isinstance(provider, dict):
+        return False
+    name = str(provider.get("name") or "").strip()
+    if url_key == "options.baseURL":
+        opts = provider.get("options")
+        url = str(opts.get("baseURL") or "") if isinstance(opts, dict) else ""
+    else:
+        url = str(provider.get(url_key) or "")
+    if not _is_loopback_url(url):
+        return False
+    if "qwen-station" in sources and pid == "vllm" and name.lower().startswith("qwen station"):
+        return True
+    if "inkling-station" in sources and pid == "inkling" and name.lower() == "inkling station":
+        return True
+    return False
+
+
+def remove_deepseek_providers(text: str, provider_ids: set[str]) -> str:
+    """Remove legacy station-owned provider blocks (e.g. qwen-station, inkling-station) from cordis.patch.yml."""
+    if not text or not provider_ids:
+        return text
+    newline = "\r\n" if "\r\n" in text else "\n"
+    lines = text.splitlines()
+    items = [index for index, line in enumerate(lines) if re.match(r"-(\s|$)", line)]
+    entry = None
+    for position, start in enumerate(items):
+        stop = items[position + 1] if position + 1 < len(items) else len(lines)
+        names = {}
+        for index in range(start, stop):
+            found = _key_at(lines[index]) if _meaningful(lines[index]) else None
+            if found and found[0] == 2 and found[1] in ("id", "name"):
+                names[found[1]] = found[2].strip("'\"")
+        if names.get("id") == DSH_PLUGIN_ID or ("id" not in names and names.get("name") == DSH_PLUGIN_NAME):
+            entry = (start, stop)
+    if entry is None:
+        return text
+    start, stop = entry
+    config_idx = _find_key(lines, start, stop, 2, "config")
+    if config_idx is None:
+        return text
+    config_end = _block_end(lines, config_idx, 2, stop)
+    inner = _child_indent(lines, config_idx, config_end, 2)
+    providers = _find_key(lines, config_idx + 1, config_end, inner, "providers")
+    if providers is None:
+        return text
+    providers_end = _block_end(lines, providers, inner, stop)
+    child = _child_indent(lines, providers, providers_end, inner)
+    changed = False
+    for pid in sorted(provider_ids):
+        providers_end = _block_end(lines, providers, inner, len(lines))
+        found_idx = _find_key(lines, providers + 1, providers_end, child, pid)
+        if found_idx is not None:
+            end_idx = _block_end(lines, found_idx, child, providers_end)
+            del lines[found_idx:end_idx]
+            changed = True
+    if not changed:
+        return text
+    return newline.join(lines) + newline
+
+
+def migrate_legacy_agent_configs(
+    config: Config,
+    *,
+    sources: list[str],
+    model_id: str,
+    context: int = 0,
+    library=None,
+    opencode_file: Path | None = None,
+    pi_file: Path | None = None,
+    t3_dir: Path | None = None,
+    deepseek_dir: Path | None = None,
+    copilot_folders: list[Path] | None = None,
+) -> list[dict]:
+    """Cleanly migrate legacy Qwen Station / Inkling Station agent entries to AI Station.
+
+    Only touches opted-in agents in `config.agents`, saves dated backups before editing,
+    preserves user-owned or remote providers untouched, and registers the new `ai-station`
+    provider immediately.
+    """
+    if not config.register_clients or not config.agents:
+        return []
+    src_set = {str(s).strip().lower() for s in sources if s}
+    if not src_set:
+        return []
+
+    resolved_mid = catalog.resolve_model_id(model_id or config.model)
+    model_cfg = config.for_model(resolved_mid)
+    spec = catalog.get_model(resolved_mid, library) or {}
+    eff_ctx = int(context or model_cfg.context_size or spec.get("context") or 131_072)
+    eff_sub_ctx = 0
+    if model_cfg.main_first and model_cfg.slots > 1:
+        eff_sub_ctx = (
+            int(model_cfg.subagent_context)
+            if model_cfg.subagent_context
+            else min(eff_ctx, max(65536, ((eff_ctx // 2) // 8192) * 8192))
+        )
+    api_id = catalog.model_api_id(resolved_mid, library)
+    sub_id = catalog.subagent_api_id(resolved_mid, library)
+    chosen = set(model_cfg.agents)
+
+    # 1. Clean legacy managed entries from OpenCode (and remap top-level default model slug)
+    if chosen & {"opencode", "t3code"}:
+        oc_path = opencode_file or opencode_path()
+        if oc_path.is_file():
+            try:
+                original, raw = _load_json(oc_path, dict)
+                if not has_plaintext_credential(original):
+                    updated = copy.deepcopy(original)
+                    provs = updated.get("provider")
+                    removed_pids: set[str] = set()
+                    if isinstance(provs, dict):
+                        for pid in list(provs.keys()):
+                            if _is_legacy_managed_provider(pid, provs[pid], src_set, url_key="options.baseURL"):
+                                del provs[pid]
+                                removed_pids.add(pid)
+                    if removed_pids:
+                        for top_key in ("model", "small_model"):
+                            cur_val = updated.get(top_key)
+                            if isinstance(cur_val, str) and "/" in cur_val:
+                                prefix, suffix = cur_val.split("/", 1)
+                                if prefix in removed_pids and suffix:
+                                    mapped_id = sub_id if (suffix.endswith("-subagent") and eff_sub_ctx > 0) else api_id
+                                    updated[top_key] = f"{PROVIDER_ID}/{mapped_id}"
+                        _write_json(oc_path, raw, updated, trailing_newline=(raw.endswith("\n") if raw else True))
+            except Exception:
+                pass
+
+    # 2. Clean legacy managed entries from Pi
+    if chosen & {"pi", "t3code"}:
+        p_path = pi_file or pi_path()
+        if p_path.is_file():
+            try:
+                original, raw = _load_json(p_path, dict)
+                updated = copy.deepcopy(original)
+                provs = updated.get("providers")
+                removed = False
+                if isinstance(provs, dict):
+                    for pid in list(provs.keys()):
+                        if _is_legacy_managed_provider(pid, provs[pid], src_set, url_key="baseUrl"):
+                            del provs[pid]
+                            removed = True
+                if removed:
+                    _write_json(p_path, raw, updated, trailing_newline=(raw.endswith("\n") if raw else True))
+            except Exception:
+                pass
+
+    # 3. Clean legacy managed entries from DeepSeek Harness
+    if "deepseek" in chosen:
+        dsh_home = deepseek_dir or deepseek_home()
+        dsh_path = deepseek_path(dsh_home)
+        if dsh_path.is_file():
+            try:
+                legacy_dsh = set()
+                if "qwen-station" in src_set:
+                    legacy_dsh.add("qwen-station")
+                if "inkling-station" in src_set:
+                    legacy_dsh.add("inkling-station")
+                raw_text = dsh_path.read_text(encoding="utf-8-sig")
+                cleaned = remove_deepseek_providers(raw_text, legacy_dsh)
+                if cleaned != raw_text:
+                    _write_text(dsh_path, raw_text, cleaned)
+            except Exception:
+                pass
+
+    # 4. Clean legacy managed customendpoint groups from VS Code Copilot
+    if "copilot" in chosen:
+        legacy_names = set()
+        if "qwen-station" in src_set:
+            legacy_names.add("Qwen Station")
+        if "inkling-station" in src_set:
+            legacy_names.add("Inkling Station")
+        for folder in (copilot_dirs() if copilot_folders is None else copilot_folders):
+            target = folder / "chatLanguageModels.json"
+            if not target.is_file():
+                continue
+            try:
+                original, raw = _load_json(target, list)
+                filtered = [
+                    item for item in original
+                    if not (
+                        isinstance(item, dict)
+                        and item.get("vendor") == "customendpoint"
+                        and item.get("name") in legacy_names
+                    )
+                ]
+                if filtered != original:
+                    _write_json(target, raw, filtered, trailing_newline=(raw.endswith("\n") if raw else True))
+            except Exception:
+                pass
+
+    # 5. Register the clean `ai-station` provider immediately across all opted-in agents
+    return sync_agents(
+        model_cfg,
+        resolved_mid,
+        eff_ctx,
+        library=library,
+        subagent_ctx=eff_sub_ctx,
+        opencode_file=opencode_file,
+        pi_file=pi_file,
+        t3_dir=t3_dir,
+        deepseek_dir=deepseek_dir,
+        copilot_folders=copilot_folders,
+    )
+
+
 def agent_status(config: Config, results: list[dict] | None = None) -> list[dict]:
     """Read-only status summary of supported coding agents, enriched with the latest sync result."""
     cp_dirs = copilot_dirs()

@@ -854,6 +854,17 @@
       <div class="progress-track hidden" id="updateProgressTrack"><div class="progress-fill" id="updateBar" style="width:0%"></div></div>
     </section>
 
+    <!-- One-time Legacy Station Migration Banner -->
+    <section class="setup-banner" id="migrationBanner" aria-live="polite">
+      <div class="setup-row">
+        <strong id="migrationTitle">Migrated to AI Station</strong>
+        <span class="pill good" id="migrationBadge">Zero re-downloads</span>
+        <span style="color:var(--muted);font-size:12.5px" id="migrationDetail"></span>
+        <div class="spacer"></div>
+        <button class="btn sm ghost" id="btnDismissMigration">Dismiss</button>
+      </div>
+    </section>
+
     <!-- Server / Setup Error Banner -->
     <div class="err-banner hidden" id="errorBanner" role="alert"></div>
 
@@ -1141,7 +1152,10 @@
         <div class="panel">
           <div class="panel-head">
             <div class="panel-title">Engine Log</div>
-            <input class="search-input" id="logFilter" type="search" placeholder="Filter log lines…" style="max-width:240px" />
+            <div style="display:flex;gap:6px;align-items:center">
+              <input class="search-input" id="logFilter" type="search" placeholder="Filter log lines…" style="max-width:220px" />
+              <button type="button" class="btn sm" id="btnCopyLog" title="Copy engine log to clipboard">Copy</button>
+            </div>
           </div>
           <div class="log-box" id="logBox"></div>
         </div>
@@ -1280,6 +1294,26 @@
                   <span class="switch-copy"><strong>Subagent Alias (Main Session First)</strong><span>Expose a shared-VRAM subagent endpoint when using 2+ slots.</span></span>
                   <input class="switch" id="s_main_first" type="checkbox" role="switch" />
                 </label>
+                <div class="form-grid" style="margin-top:8px">
+                  <div class="field">
+                    <label for="s_subagent_context">Subagent Context Limit</label>
+                    <select id="s_subagent_context">
+                      <option value="0">Auto (room left beside main session)</option>
+                      <option value="32768">32K tokens</option>
+                      <option value="65536">64K tokens</option>
+                      <option value="98304">96K tokens</option>
+                      <option value="131072">128K tokens</option>
+                      <option value="196608">196K tokens</option>
+                      <option value="262144">256K tokens</option>
+                    </select>
+                  </div>
+                  <div class="field" style="justify-content:flex-end">
+                    <label class="switch-row" style="padding:0">
+                      <span class="switch-copy"><strong>Auto-Fit Context to Free VRAM</strong><span>Automatically lower context when GPU memory is tight.</span></span>
+                      <input class="switch" id="s_fit_context" type="checkbox" role="switch" />
+                    </label>
+                  </div>
+                </div>
               </div>
             </div>
           </div>
@@ -1317,15 +1351,19 @@
                   </div>
                   <div class="field">
                     <label for="s_basalt_memory">Basalt Expert Placement</label>
-                    <select id="s_basalt_memory"><option value="auto">Auto (RAM >= 48 GB else SSD)</option><option value="ram">Host RAM</option><option value="ssd">NVMe SSD</option></select>
+                    <select id="s_basalt_memory"><option value="auto">Auto (RAM >= 40–54 GB else SSD)</option><option value="ram">Host RAM</option><option value="ssd">NVMe SSD</option></select>
                   </div>
                   <div class="field">
                     <label for="s_basalt_loop">Basalt Looped-Qwen4 Depth</label>
-                    <select id="s_basalt_loop"><option value="off">Off (T=1 Base Speed)</option><option value="t2">Deep (T=2)</option><option value="t3">Max (T=3)</option><option value="t3_cd">Max + LoopCD (T=3, ω=0.15)</option></select>
+                    <select id="s_basalt_loop"><option value="off">Off (T=1 · Basalt 0.7.3 speed)</option><option value="t2">Deep (T=2 · 0.6.2 Loop)</option><option value="t3">Max (T=3 · 0.6.2 Loop)</option><option value="t3_cd">Max + LoopCD (T=3, ω=0.15)</option></select>
                   </div>
                   <div class="field">
                     <label for="s_basalt_kv">Basalt KV Cache</label>
-                    <select id="s_basalt_kv"><option value="auto">Auto (INT8 batched >1 slot, NVFP4 solo)</option><option value="int8">INT8 (Batched multi-slot)</option><option value="nvfp4">NVFP4 (Min VRAM · sequential turns)</option></select>
+                    <select id="s_basalt_kv"><option value="auto">Auto (NVFP4 batched on 0.7.3 · INT8 on MXFP8)</option><option value="nvfp4">NVFP4 (Tensor-core batched · min VRAM)</option><option value="int8">INT8 (Near-FP16 KLD · batched)</option></select>
+                  </div>
+                  <div class="field">
+                    <label for="s_basalt_drafter">Basalt 0.7.3 Drafter</label>
+                    <select id="s_basalt_drafter"><option value="auto">Auto (DFlash-2 on NVFP4 · MTP on MXFP8)</option><option value="dflash2">DFlash-2 (7-tok parallel · fastest NVFP4)</option><option value="mtp">MTP (Dec-7 · saves VRAM · fastest MXFP8)</option></select>
                   </div>
                   <div class="field">
                     <label for="s_basalt_conversation_cache_gib">Basalt Conversation Cache</label>
@@ -1350,6 +1388,14 @@
                   <div class="field">
                     <label for="s_q27_kv">q27 KV Cache</label>
                     <select id="s_q27_kv"><option value="nvfp4">NVFP4 (262K)</option><option value="fp8">FP8</option></select>
+                  </div>
+                  <div class="field">
+                    <label for="s_q27_precision">Precision Boost (Q27_ACT_A4X2)</label>
+                    <select id="s_q27_precision">
+                      <option value="decode">Decode (default, higher quality)</option>
+                      <option value="all">All (decode + prefill)</option>
+                      <option value="off">Off (1-term, max speed)</option>
+                    </select>
                   </div>
                 </div>
               </div>
@@ -1385,12 +1431,25 @@
             <div class="s-section" data-fam-group="inkling">
               <div class="s-section-head"><h3>Inkling 2 Mini Tuning</h3></div>
               <div class="s-card">
-                <div class="field">
-                  <label for="s_reasoning_effort">Reasoning Effort</label>
-                  <select id="s_reasoning_effort">
-                    <option value="none">none</option><option value="minimal">minimal</option><option value="low">low</option>
-                    <option value="medium">medium</option><option value="high">high</option><option value="xhigh">xhigh</option><option value="max">max</option>
-                  </select>
+                <div class="form-grid">
+                  <div class="field">
+                    <label for="s_reasoning_effort">Reasoning Effort</label>
+                    <select id="s_reasoning_effort">
+                      <option value="none">none</option><option value="minimal">minimal</option><option value="low">low</option>
+                      <option value="medium">medium</option><option value="high">high</option><option value="xhigh">xhigh</option><option value="max">max</option>
+                    </select>
+                  </div>
+                  <div class="field">
+                    <label for="s_draft_sampling">Draft Sampling</label>
+                    <select id="s_draft_sampling">
+                      <option value="probabilistic">Probabilistic (faster reasoning)</option>
+                      <option value="greedy">Greedy (deterministic)</option>
+                    </select>
+                  </div>
+                  <div class="field">
+                    <label for="s_draft_tokens">Draft Tokens (0 = preset default)</label>
+                    <input id="s_draft_tokens" type="number" min="0" max="16" placeholder="0 (default 7)" />
+                  </div>
                 </div>
               </div>
             </div>
@@ -1459,6 +1518,13 @@
               </label>
               <div class="form-grid">
                 <div class="field">
+                  <label for="s_api_host_pick">Network Interface</label>
+                  <select id="s_api_host_pick">
+                    <option value="127.0.0.1">This PC only (127.0.0.1)</option>
+                    <option value="0.0.0.0">All interfaces / LAN (0.0.0.0)</option>
+                  </select>
+                </div>
+                <div class="field">
                   <label for="s_api_host">Bind Host</label>
                   <input id="s_api_host" type="text" />
                 </div>
@@ -1466,6 +1532,15 @@
                   <label for="s_api_port">API Port (default 8003)</label>
                   <input id="s_api_port" type="number" min="1" max="65535" />
                 </div>
+              </div>
+              <div class="field hidden" id="lanHelperBox">
+                <label>LAN Endpoint &amp; Windows Firewall</label>
+                <div class="input-row">
+                  <input id="lanUrlPreview" type="text" readonly class="mono" style="font-size:12px" />
+                  <button type="button" class="btn sm" id="btnCopyLanUrl">Copy URL</button>
+                  <button type="button" class="btn sm" id="btnCopyFirewall">Copy Firewall Cmd</button>
+                </div>
+                <span class="help" id="lanFirewallHint">Run the copied PowerShell command as Administrator on Windows to open Private/Domain firewall ports.</span>
               </div>
               <div class="field">
                 <label for="s_api_key">Optional Bearer API Key</label>
@@ -1504,6 +1579,11 @@
                 <div class="field">
                   <label for="s_close_action">When Window Closes</label>
                   <select id="s_close_action"><option value="stop">Stop inference server</option><option value="keep">Keep server running</option></select>
+                </div>
+                <div class="field">
+                  <label for="s_station_port">Dashboard Port (default 8013)</label>
+                  <input id="s_station_port" type="number" min="1024" max="65535" />
+                  <span class="help">Applies on next AI Station restart.</span>
                 </div>
                 <div class="field" style="justify-content:flex-end">
                   <label>Release Check</label>
@@ -1694,6 +1774,7 @@
         renderQwen4Profiles(d);
         renderSetupBanner(d);
         renderUpdateBanner(d);
+        renderMigrationBanner(d);
         renderTelemetry(d);
         if (!state.catalog.length || (prevSetup === "running" && d.setup.state !== "running")) {
           refreshCatalog(true);
@@ -1930,6 +2011,30 @@
     };
     $("btnDismissUpdate").onclick = async () => {
       await api("/api/update/dismiss", { method: "POST" });
+      pollState();
+    };
+
+    function renderMigrationBanner(d) {
+      const m = d && d.migration;
+      const box = $("migrationBanner");
+      if (!box) return;
+      if (!m || m.dismissed) {
+        box.classList.remove("show");
+        return;
+      }
+      box.classList.add("show");
+      const labels = (m.source_labels || m.sources || []).join(" & ") || "legacy Station";
+      $("migrationTitle").textContent = `Migrated from ${labels}`;
+      const bits = [];
+      if (m.active_model) bits.push(`Active model: ${m.active_model}`);
+      if (m.migrated_agents && m.migrated_agents.length) bits.push(`Agents synced: ${m.migrated_agents.join(", ")}`);
+      bits.push("Existing weights and runtimes are reused in place.");
+      $("migrationDetail").textContent = bits.join(" · ");
+    }
+
+    $("btnDismissMigration").onclick = async () => {
+      try { await api("/api/migration/dismiss", { method: "POST" }); } catch (_) {}
+      $("migrationBanner").classList.remove("show");
       pollState();
     };
 
@@ -3151,6 +3256,47 @@
       navigator.clipboard?.writeText(snippet);
       toast("Copied curl snippet", "good");
     };
+    $("btnCopyLog").onclick = () => {
+      const txt = ($("logBox") && $("logBox").textContent) || "";
+      if (!txt.trim()) { toast("Log is empty"); return; }
+      navigator.clipboard?.writeText(txt);
+      toast("Copied engine log to clipboard", "good");
+    };
+
+    function readA4x2(envStr) {
+      const parts = String(envStr || "").trim().split(/\s+/).filter(Boolean);
+      for (let i = parts.length - 1; i >= 0; i--) {
+        const m = parts[i].match(/^Q27_ACT_A4X2=(.*)$/);
+        if (m) {
+          const val = m[1].trim().toLowerCase();
+          if (val === "all" || val === "off" || val === "decode") return val;
+        }
+      }
+      return "decode";
+    }
+
+    function writeA4x2(envStr, mode) {
+      const kept = String(envStr || "").trim().split(/\s+/).filter((p) => p && !p.startsWith("Q27_ACT_A4X2="));
+      if (mode && mode !== "decode") kept.push(`Q27_ACT_A4X2=${mode}`);
+      return kept.join(" ");
+    }
+
+    function updateLanHelper() {
+      const box = $("lanHelperBox");
+      if (!box) return;
+      const host = ($("s_api_host").value || "127.0.0.1").trim();
+      const port = Number($("s_api_port").value) || 8003;
+      const shared = host && host !== "127.0.0.1";
+      box.classList.toggle("hidden", !shared);
+      if (!shared) return;
+      const addrs = (state.data && state.data.settings && state.data.settings.choices && state.data.settings.choices.local_addresses) || [];
+      const firstIp = (addrs[0] && addrs[0].address) || "";
+      const displayHost = host === "0.0.0.0" ? (firstIp || "<this-pc-ip>") : host;
+      $("lanUrlPreview").value = `http://${displayHost}:${port}/v1`;
+      const scriptPath = (state.data && state.data.lan_script) || "";
+      $("btnCopyFirewall").classList.toggle("hidden", !scriptPath);
+      $("lanFirewallHint").classList.toggle("hidden", !scriptPath);
+    }
 
     // ---- Context-Aware Settings Dialog ----
     const settingsModal = $("settingsModal");
@@ -3267,11 +3413,11 @@
       $("s_kv_cache").innerHTML = (ch.kv_cache || []).map((k) => `<option value="${esc(k)}">${esc(k)}</option>`).join("");
 
       for (const id of [
-        "backend", "autotune_mode", "context_size", "kv_cache", "slots", "idle_unload_minutes", "ram_cache_gib",
+        "backend", "autotune_mode", "context_size", "kv_cache", "slots", "subagent_context", "idle_unload_minutes", "ram_cache_gib",
         "strata_kv", "strata_ple", "strata_loop", "strata_vram_reserve_mib",
-        "basalt_memory", "basalt_loop", "basalt_kv", "basalt_conversation_cache_gib", "qwen4_profile", "q27_spec", "q27_kv",
-        "tuning_profile", "reasoning_mode", "chat_template_mode", "reasoning_effort",
-        "storage_dir", "models_dir", "api_host", "api_port", "api_key", "close_action",
+        "basalt_memory", "basalt_loop", "basalt_kv", "basalt_drafter", "basalt_conversation_cache_gib", "qwen4_profile", "q27_spec", "q27_kv",
+        "tuning_profile", "reasoning_mode", "chat_template_mode", "reasoning_effort", "draft_tokens", "draft_sampling",
+        "storage_dir", "models_dir", "api_host", "api_port", "station_port", "api_key", "close_action",
         "llama_server_bin", "extra_args", "extra_env",
       ]) {
         const el = $("s_" + id);
@@ -3283,12 +3429,32 @@
         if (id === "strata_vram_reserve_mib" && ![...el.options].some((o) => o.value === String(v[id]))) {
           el.insertAdjacentHTML("beforeend", `<option value="${esc(String(v[id]))}">${esc(String(v[id]))} MiB</option>`);
         }
+        if (id === "subagent_context" && ![...el.options].some((o) => o.value === String(v[id]))) {
+          el.insertAdjacentHTML("beforeend", `<option value="${esc(String(v[id]))}">${esc(fmtCtx(v[id]))} tokens</option>`);
+        }
         el.value = v[id];
       }
-      for (const id of ["spec_enabled", "vision", "main_first", "second_gpu", "lan", "autostart", "check_updates"]) {
+      for (const id of ["spec_enabled", "vision", "main_first", "fit_context", "second_gpu", "lan", "autostart", "check_updates"]) {
         const el = $("s_" + id);
         if (el) el.checked = Boolean(v[id]);
       }
+      $("s_q27_precision").value = readA4x2(v.extra_env);
+      const pick = $("s_api_host_pick");
+      if (pick) {
+        const addrs = ch.local_addresses || (ch.local_ips || []).map((ip) => ({ address: ip, name: "" }));
+        const opts = [
+          `<option value="127.0.0.1">This PC only (127.0.0.1)</option>`,
+          `<option value="0.0.0.0">All interfaces / LAN (0.0.0.0)</option>`,
+          ...addrs.map((row) => `<option value="${esc(row.address)}">${esc(row.address)}${row.name ? ` (${esc(row.name)})` : ""}</option>`),
+        ];
+        pick.innerHTML = opts.join("");
+        const curHost = String(v.api_host || "127.0.0.1");
+        if (![...pick.options].some((o) => o.value === curHost)) {
+          pick.insertAdjacentHTML("beforeend", `<option value="${esc(curHost)}">Custom (${esc(curHost)})</option>`);
+        }
+        pick.value = curHost;
+      }
+      updateLanHelper();
       $("s_scan_dirs").value = (v.scan_dirs || []).join("\n");
       $("s_custom_models").value = (v.custom_models || []).join("\n");
       $("s_api_key").type = "password";
@@ -3374,7 +3540,48 @@
     $("s_lan").addEventListener("change", () => {
       const host = $("s_api_host").value.trim();
       if ($("s_lan").checked && (!host || host === "127.0.0.1")) $("s_api_host").value = "0.0.0.0";
-      else if (!$("s_lan").checked && host === "0.0.0.0") $("s_api_host").value = "127.0.0.1";
+      else if (!$("s_lan").checked && host !== "127.0.0.1") $("s_api_host").value = "127.0.0.1";
+      const pick = $("s_api_host_pick");
+      if (pick && [...pick.options].some((o) => o.value === $("s_api_host").value)) pick.value = $("s_api_host").value;
+      updateLanHelper();
+    });
+    $("s_api_host_pick").addEventListener("change", () => {
+      const chosen = $("s_api_host_pick").value;
+      $("s_api_host").value = chosen;
+      $("s_lan").checked = chosen !== "127.0.0.1";
+      updateLanHelper();
+    });
+    $("s_api_host").addEventListener("input", () => {
+      const h = $("s_api_host").value.trim();
+      $("s_lan").checked = Boolean(h && h !== "127.0.0.1");
+      updateLanHelper();
+    });
+    $("s_api_port").addEventListener("input", updateLanHelper);
+    $("btnCopyLanUrl").onclick = () => {
+      const u = $("lanUrlPreview").value;
+      if (u) { navigator.clipboard?.writeText(u); toast("Copied LAN URL: " + u, "good"); }
+    };
+    $("btnCopyFirewall").onclick = () => {
+      const script = (state.data && state.data.lan_script) || "";
+      if (!script) return;
+      const host = ($("s_api_host").value || "0.0.0.0").trim();
+      const port = Number($("s_api_port").value) || 8003;
+      const stPort = Number($("s_station_port").value) || 8013;
+      const cmd = `powershell -ExecutionPolicy Bypass -File "${script}" -ListenAddress ${host} -Port ${port} -StationPort ${stPort}`;
+      navigator.clipboard?.writeText(cmd);
+      toast("Copied Windows Firewall PowerShell command", "good");
+    };
+    $("s_q27_precision").addEventListener("change", () => {
+      $("s_extra_env").value = writeA4x2($("s_extra_env").value, $("s_q27_precision").value);
+    });
+    $("s_extra_env").addEventListener("input", () => {
+      $("s_q27_precision").value = readA4x2($("s_extra_env").value);
+    });
+    $("s_main_first").addEventListener("change", () => {
+      if ($("s_main_first").checked && (Number($("s_slots").value) || 1) < 2) {
+        $("s_slots").value = "2";
+        syncQuickPills();
+      }
     });
     $("btnToggleKeyVis").onclick = () => {
       const inp = $("s_api_key");
@@ -3412,9 +3619,11 @@
         context_size: Number($("s_context_size").value) || 0,
         kv_cache: $("s_kv_cache").value,
         slots: Number($("s_slots").value) || 1,
+        subagent_context: Number($("s_subagent_context").value) || 0,
         spec_enabled: $("s_spec_enabled").checked,
         vision: $("s_vision").checked,
         main_first: $("s_main_first").checked,
+        fit_context: $("s_fit_context").checked,
         second_gpu: $("s_second_gpu").checked,
         idle_unload_minutes: Number($("s_idle_unload_minutes").value) || 0,
         ram_cache_gib: Number($("s_ram_cache_gib").value) || 0,
@@ -3425,6 +3634,7 @@
         basalt_memory: $("s_basalt_memory").value,
         basalt_loop: $("s_basalt_loop").value,
         basalt_kv: $("s_basalt_kv").value,
+        basalt_drafter: $("s_basalt_drafter").value,
         basalt_conversation_cache_gib: Number($("s_basalt_conversation_cache_gib").value),
         qwen4_profile: $("s_qwen4_profile").value,
         q27_spec: $("s_q27_spec").value,
@@ -3433,12 +3643,15 @@
         reasoning_mode: $("s_reasoning_mode").value,
         chat_template_mode: $("s_chat_template_mode").value,
         reasoning_effort: $("s_reasoning_effort").value,
+        draft_tokens: Number($("s_draft_tokens").value) || 0,
+        draft_sampling: $("s_draft_sampling").value || "probabilistic",
         storage_dir: $("s_storage_dir").value.trim(),
         models_dir: $("s_models_dir").value.trim(),
         scan_dirs: $("s_scan_dirs").value.split(/\r?\n/).map((s) => s.trim()).filter(Boolean),
         custom_models: $("s_custom_models").value.split(/\r?\n/).map((s) => s.trim()).filter(Boolean),
         api_host: $("s_api_host").value.trim() || "127.0.0.1",
         api_port: Number($("s_api_port").value) || 8003,
+        station_port: Number($("s_station_port").value) || 8013,
         api_key: $("s_api_key").value.trim(),
         lan: $("s_lan").checked,
         agents,

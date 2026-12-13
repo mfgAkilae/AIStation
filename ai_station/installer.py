@@ -356,7 +356,13 @@ def linux_handover(arguments: list[str]) -> str | None:
                 f"{linux_paths()['launcher']}",
                 flush=True,
             )
+        appimage_name = Path(os.environ.get("APPIMAGE") or "").name.lower()
         environment = {name: value for name, value in os.environ.items() if name not in IMAGE_VARIABLES}
+        if not environment.get("AIS_MIGRATE_FROM"):
+            if appimage_name.startswith("qwen-station"):
+                environment["AIS_MIGRATE_FROM"] = "qwen-station"
+            elif appimage_name.startswith("inkling-station"):
+                environment["AIS_MIGRATE_FROM"] = "inkling-station"
         if source.name.startswith("appimage_extracted_") and os.access(start, os.X_OK):
             shutil.rmtree(source, ignore_errors=True)
         os.execve(str(start), [str(start), *arguments], environment)

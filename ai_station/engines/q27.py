@@ -8,6 +8,8 @@ import os
 import shlex
 import shutil
 import sys
+import tarfile
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -29,6 +31,25 @@ NATIVE_CONTEXT = 262_144
 Q27_WIN_URL = f"https://github.com/mkyt/qwen3-27b-5090/releases/download/v{Q27_VERSION}/qwen3-27b-5090-v{Q27_VERSION}-windows-x64.zip"
 Q27_WIN_SHA256 = "86da65cd3d880735efaa99567fe7902a40d3d41a68e860c0f0dd2e07ed9c0dbe"
 Q27_WIN_ARCHIVE = "q27-windows-x64.zip"
+
+# Pinned OCI layers (linux/amd64) of ghcr.io/mkyt/qwen3-27b-5090:0.8.1 for native Linux q27 runtime
+# (libq27.so, libcudart.so.13, q27 frontend, and its 5 Python 3.12 packages — zero Docker required).
+Q27_OCI_REPO = "mkyt/qwen3-27b-5090"
+Q27_OCI_LAYERS: tuple[str, ...] = (
+    "sha256:e1a16c1dc0697d94c4f3c9820e6ae0aa4e9637abdfa990c5b419f7ad2c75b951",
+    "sha256:d560ce10b1ab8585913441a32ecb06ca292e3ef2bb82f17bbb063de94805cf66",
+    "sha256:59c7e6022cf91458d624bf205d3202daafb88fc1817a97a594c7341ef87e089c",
+    "sha256:d07b91535d20cd728358109ec38badd53288c948c13125e8eb3b5a76687f0174",
+    "sha256:794573d94ef7fe2c37de4c20d72ddabf5f5ada2e065a648c6337509fdc40cff4",
+    "sha256:6235f73c301e5ac3085190f6b3bdc07993854ae295af5e24517231f0498400da",
+    "sha256:afcc62539e648c5704b68ccfcd0d52f0d5e2821b1eb0041c313cbeeb5fe44356",
+    "sha256:212a7cf1002a5603090ed6527d87eaaaa6f70a93ca596ede476e8663aa8a0ff3",
+    "sha256:cf72c9a0e74fd00f90eb8ec800f1ca0b44b94cdf96334210cd409c7aacf59fe8",
+    "sha256:57356cbc874c14261a6c506646d63ad2af62fe1a0e1197b52b1b4a09ed55df45",
+    "sha256:d93ee218acde0de0f4519ec34e5cb5cb8faa89c821bcf55bc24b423cad1a7e6b",
+    "sha256:ae2e2dfbd152f1d6e495d2cbb1a0e9b5de0c17d616ac2ab6d58795223ac4ae6c",
+)
+_SITE_DROP_PREFIXES = ("pip", "setuptools", "wheel", "pkg_resources", "_distutils_hack", "__pycache__")
 
 WEIGHT_PROFILES: dict[str, dict] = {
     "qwen38-gittensor": {
@@ -295,14 +316,115 @@ def _extract_windows_q27(archive: Path, dest: Path, cancelled=None) -> None:
     replace_dir_with_retry(staging, dest)
 
 
+def _install_linux_q27_from_oci(prefix: Path, progress, cancelled, log) -> Path:
+    """Download and extract pinned native Linux q27 0.8.1 OCI layers (zero Docker required)."""
+    engine_dir = prefix / "engine"
+    engine_dir.mkdir(parents=True, exist_ok=True)
+    cache_dir = engine_dir / "q27-oci-cache"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    q27_dir = engine_dir / "q27"
+
+    tok_url = f"https://ghcr.io/token?service=ghcr.io&scope=repository:{Q27_OCI_REPO}:pull"
+    token = ""
+    blobs: list[Path] = []
+    total_layers = len(Q27_OCI_LAYERS)
+    for idx, digest in enumerate(Q27_OCI_LAYERS):
+        if cancelled and cancelled():
+            raise InterruptedError("Cancelled")
+        hex_digest = digest.split(":", 1)[1]
+        target = cache_dir / f"{hex_digest}.tar.gz"
+        if not target.is_file() or _sha256_file(target) != hex_digest:
+            if not token:
+                req_tok = urllib.request.Request(tok_url, headers={"User-Agent": _USER_AGENT})
+                with urllib.request.urlopen(req_tok, timeout=60) as resp:
+                    token = str(json.load(resp)["token"])
+            blob_url = f"https://ghcr.io/v2/{Q27_OCI_REPO}/blobs/{digest}"
+            if log:
+                log(f"Downloading native Linux q27 layer {idx + 1}/{total_layers} ({hex_digest[:12]})...")
+            req = urllib.request.Request(
+                blob_url,
+                headers={"Authorization": f"Bearer {token}", "User-Agent": _USER_AGENT},
+            )
+            part = target.with_name(target.name + ".part")
+            with urllib.request.urlopen(req, timeout=180) as resp, part.open("wb") as out:
+                while chunk := resp.read(_CHUNK_BYTES):
+                    if cancelled and cancelled():
+                        part.unlink(missing_ok=True)
+                        raise InterruptedError("Cancelled")
+                    out.write(chunk)
+            actual = _sha256_file(part)
+            if actual != hex_digest:
+                part.unlink(missing_ok=True)
+                raise RuntimeError(f"q27 OCI layer {hex_digest[:12]} SHA-256 mismatch: got {actual[:12]}")
+            os.replace(part, target)
+        blobs.append(target)
+        if progress:
+            progress(idx + 1, total_layers)
+
+    if log:
+        log(f"Extracting native Linux q27 {Q27_VERSION} into {q27_dir} ...")
+    staging = q27_dir.with_name(q27_dir.name + ".new")
+    shutil.rmtree(staging, ignore_errors=True)
+    with tempfile.TemporaryDirectory(dir=engine_dir) as tmp:
+        stage = Path(tmp) / "oci"
+        stage.mkdir(parents=True, exist_ok=True)
+        for blob in blobs:
+            if cancelled and cancelled():
+                raise InterruptedError("Cancelled")
+            with tarfile.open(blob, "r:*") as tf:
+                if hasattr(tarfile, "tar_filter"):
+                    tf.extractall(stage, filter="tar")
+                else:
+                    tf.extractall(stage)
+
+        lib_dst = staging / "lib"
+        app_dst = staging / "app"
+        site_dst = staging / "site-packages"
+        lib_dst.mkdir(parents=True, exist_ok=True)
+        site_dst.mkdir(parents=True, exist_ok=True)
+
+        src_lib = stage / "opt" / "q27"
+        if not src_lib.is_dir():
+            raise RuntimeError("Linux q27 OCI archive missing /opt/q27 libraries")
+        for item in sorted(src_lib.iterdir()):
+            dst = lib_dst / item.name
+            if item.is_symlink():
+                dst.symlink_to(os.readlink(item))
+            elif item.is_file():
+                shutil.copy2(item, dst)
+
+        src_work = stage / "work"
+        if not src_work.is_dir():
+            raise RuntimeError("Linux q27 OCI archive missing /work frontend")
+        shutil.copytree(
+            src_work, app_dst, symlinks=True,
+            ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".git"),
+        )
+
+        src_site = stage / "opt" / "venv" / "lib" / "python3.12" / "site-packages"
+        if src_site.is_dir():
+            for item in sorted(src_site.iterdir()):
+                if any(item.name.startswith(p) for p in _SITE_DROP_PREFIXES):
+                    continue
+                dst = site_dst / item.name
+                if item.is_dir() and not item.is_symlink():
+                    shutil.copytree(item, dst, symlinks=True, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+                elif item.is_symlink():
+                    dst.symlink_to(os.readlink(item))
+                else:
+                    shutil.copy2(item, dst)
+
+        (staging / ".engine_version").write_text(f"q27-{Q27_VERSION}\n", encoding="utf-8")
+        replace_dir_with_retry(staging, q27_dir)
+    return q27_dir
+
+
 def install_runtime(prefix: Path, progress, cancelled, log) -> Path:
     existing = find_runtime(prefix)
     if existing is not None:
         return existing
     if os.name != "nt":
-        raise RuntimeError(
-            "Native Linux q27 runtime not found. Install Qwen Station / AI Station AppImage or set AI_STATION_Q27_DIR."
-        )
+        return _install_linux_q27_from_oci(prefix, progress, cancelled, log)
     engine_dir = prefix / "engine"
     engine_dir.mkdir(parents=True, exist_ok=True)
     q27_dir = engine_dir / "q27"

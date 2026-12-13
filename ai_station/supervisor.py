@@ -185,12 +185,17 @@ def build_launch_spec(
     if engine == "basalt":
         bootstrap = resource_path("engines/basalt_runner.py")
         cuda_dir = Path(assets["cuda_lib_dir"]) if assets.get("cuda_lib_dir") else None
+        pack_path = Path(assets["target_path"]) if assets.get("target_path") else None
+        py_env = Path(assets["py_env_path"]) if assets.get("py_env_path") else None
         cmd, env = basalt_engine.build_command(
             config,
             Path(assets["engine_path"]),
             Path(assets["model_dir"]),
             bootstrap,
             model_id=api_id,
+            model_key=mid,
+            pack_path=pack_path,
+            py_env_root=py_env,
             free_mib=free_mib,
             gpu_index=gpu_idx,
             cuda_lib_dir=cuda_dir,

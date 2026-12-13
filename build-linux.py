@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import os
 import platform
 import shutil
@@ -40,8 +41,26 @@ PYTHON_DROP = (
     "bin/python*-config",
 )
 
+# Pinned OCI layers (linux/amd64) of ghcr.io/mkyt/qwen3-27b-5090:0.8.1 for native Linux q27 bundling.
+Q27_OCI_REPO = "mkyt/qwen3-27b-5090"
+Q27_OCI_LAYERS = (
+    "sha256:e1a16c1dc0697d94c4f3c9820e6ae0aa4e9637abdfa990c5b419f7ad2c75b951",
+    "sha256:d560ce10b1ab8585913441a32ecb06ca292e3ef2bb82f17bbb063de94805cf66",
+    "sha256:59c7e6022cf91458d624bf205d3202daafb88fc1817a97a594c7341ef87e089c",
+    "sha256:d07b91535d20cd728358109ec38badd53288c948c13125e8eb3b5a76687f0174",
+    "sha256:794573d94ef7fe2c37de4c20d72ddabf5f5ada2e065a648c6337509fdc40cff4",
+    "sha256:6235f73c301e5ac3085190f6b3bdc07993854ae295af5e24517231f0498400da",
+    "sha256:afcc62539e648c5704b68ccfcd0d52f0d5e2821b1eb0041c313cbeeb5fe44356",
+    "sha256:212a7cf1002a5603090ed6527d87eaaaa6f70a93ca596ede476e8663aa8a0ff3",
+    "sha256:cf72c9a0e74fd00f90eb8ec800f1ca0b44b94cdf96334210cd409c7aacf59fe8",
+    "sha256:57356cbc874c14261a6c506646d63ad2af62fe1a0e1197b52b1b4a09ed55df45",
+    "sha256:d93ee218acde0de0f4519ec34e5cb5cb8faa89c821bcf55bc24b423cad1a7e6b",
+    "sha256:ae2e2dfbd152f1d6e495d2cbb1a0e9b5de0c17d616ac2ab6d58795223ac4ae6c",
+)
+SITE_DROP_PREFIXES = ("pip", "setuptools", "wheel", "pkg_resources", "_distutils_hack", "__pycache__")
 
-def app_files() -> list[tuple[str, bytes, int]]:
+
+def app_files(*, include_q27: bool = True) -> list[tuple[str, bytes, int]]:
     sys.path.insert(0, str(ROOT))
     from ai_station import __version__, installer
 
@@ -62,6 +81,9 @@ def app_files() -> list[tuple[str, bytes, int]]:
     for name, data, _ in station:
         digest.update(name.encode() + b"\0" + data)
     digest.update(start + PYTHON_SHA256.encode())
+    if include_q27:
+        for layer in Q27_OCI_LAYERS:
+            digest.update(layer.encode())
     return [
         (installer.START_FILE, start, 0o755),
         (installer.BUILD_FILE, f"{__version__} {digest.hexdigest()[:12]}\n".encode(), 0o644),
@@ -93,7 +115,86 @@ def fetch(url: str, sha256: str) -> Path:
     return target
 
 
-def fill(appdir: Path) -> None:
+def fetch_q27_layers() -> list[Path]:
+    """Download and SHA256-verify pinned native Linux q27 OCI layers from ghcr.io."""
+    cache_dir = ROOT / ".build" / "downloads" / "q27-oci"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    token = None
+    paths: list[Path] = []
+    for digest in Q27_OCI_LAYERS:
+        hex_digest = digest.split(":", 1)[1]
+        target = cache_dir / f"{hex_digest}.tar.gz"
+        if not target.is_file():
+            sib_cand = ROOT.parent / "QwenStation" / ".build" / "downloads" / "q27-oci" / target.name
+            if sib_cand.is_file() and hashlib.sha256(sib_cand.read_bytes()).hexdigest() == hex_digest:
+                shutil.copy2(sib_cand, target)
+        if not target.is_file():
+            if token is None:
+                tok_url = f"https://ghcr.io/token?service=ghcr.io&scope=repository:{Q27_OCI_REPO}:pull"
+                token = json.load(urllib.request.urlopen(tok_url, timeout=60))["token"]
+            blob_url = f"https://ghcr.io/v2/{Q27_OCI_REPO}/blobs/{digest}"
+            print(f"Downloading q27 layer {hex_digest[:12]}...", flush=True)
+            req = urllib.request.Request(blob_url, headers={"Authorization": f"Bearer {token}"})
+            part = target.with_name(target.name + ".part")
+            with urllib.request.urlopen(req, timeout=180) as response, open(part, "wb") as output:
+                shutil.copyfileobj(response, output)
+            os.replace(part, target)
+        actual = hashlib.sha256(target.read_bytes()).hexdigest()
+        if actual != hex_digest:
+            raise SystemExit(f"OCI layer {target.name} SHA256 mismatch: expected {hex_digest}, got {actual}")
+        paths.append(target)
+    return paths
+
+
+def install_q27_into(appdir: Path, work: Path) -> None:
+    """Extract libq27.so, libcudart.so.13, q27 frontend, and Python 3.12 packages into AppDir."""
+    layers = fetch_q27_layers()
+    stage = work / "q27-oci-stage"
+    stage.mkdir(parents=True, exist_ok=True)
+    for blob in layers:
+        with tarfile.open(blob, "r:*") as tf:
+            if hasattr(tarfile, "tar_filter"):
+                tf.extractall(stage, filter="tar")
+            else:
+                tf.extractall(stage)
+
+    q27_dir = appdir / "q27"
+    lib_dst = q27_dir / "lib"
+    app_dst = q27_dir / "app"
+    lib_dst.mkdir(parents=True, exist_ok=True)
+
+    src_lib = stage / "opt" / "q27"
+    for item in sorted(src_lib.iterdir()):
+        dst = lib_dst / item.name
+        if item.is_symlink():
+            dst.symlink_to(os.readlink(item))
+        elif item.is_file():
+            shutil.copy2(item, dst)
+
+    src_work = stage / "work"
+    shutil.copytree(
+        src_work, app_dst, symlinks=True,
+        ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".git"),
+    )
+
+    src_site = stage / "opt" / "venv" / "lib" / "python3.12" / "site-packages"
+    dst_site = appdir / "python" / "lib" / "python3.12" / "site-packages"
+    dst_site.mkdir(parents=True, exist_ok=True)
+    for item in sorted(src_site.iterdir()):
+        if any(item.name.startswith(prefix) for prefix in SITE_DROP_PREFIXES):
+            continue
+        dst = dst_site / item.name
+        if dst.exists() or dst.is_symlink():
+            shutil.rmtree(dst) if dst.is_dir() and not dst.is_symlink() else dst.unlink()
+        if item.is_dir() and not item.is_symlink():
+            shutil.copytree(item, dst, symlinks=True, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+        elif item.is_symlink():
+            dst.symlink_to(os.readlink(item))
+        else:
+            shutil.copy2(item, dst)
+
+
+def fill(appdir: Path, work: Path, *, include_q27: bool = True) -> None:
     with tarfile.open(fetch(PYTHON_URL, PYTHON_SHA256)) as archive:
         if hasattr(tarfile, "tar_filter"):
             archive.extractall(appdir, filter="tar")
@@ -102,7 +203,9 @@ def fill(appdir: Path) -> None:
     for pattern in PYTHON_DROP:
         for path in (appdir / "python").glob(pattern):
             shutil.rmtree(path) if path.is_dir() and not path.is_symlink() else path.unlink()
-    for name, data, mode in app_files():
+    if include_q27:
+        install_q27_into(appdir, work)
+    for name, data, mode in app_files(include_q27=include_q27):
         path = appdir / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(data)
@@ -110,19 +213,46 @@ def fill(appdir: Path) -> None:
     (appdir / ".DirIcon").symlink_to("ai-station.png")
 
     modules = sorted(path.stem for path in (appdir / "station" / "ai_station").glob("*.py") if path.stem != "__init__")
-    code = (
-        "import sys; sys.path.insert(0, sys.argv[1]); "
-        "import ssl, json, tarfile, zipfile; "
-        f"from ai_station import {', '.join(modules)}; "
-        "print('APPDIR_VERIFY_OK')"
-    )
-    subprocess.run(
-        [str(appdir / "python" / "bin" / "python3"), "-I", "-B", "-c", code, str(appdir / "station")],
-        check=True,
-    )
+    if include_q27:
+        code = (
+            "import sys; "
+            "sys.path[:0] = [sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]]; "
+            "import ssl, json, tarfile, zipfile, ctypes; "
+            "import tokenizers, jinja2, llguidance, markupsafe, PIL; "
+            "import q27lib; q27lib.lib(); "
+            f"from ai_station import {', '.join(modules)}; "
+            "print('APPDIR_VERIFY_OK')"
+        )
+        env = {
+            **os.environ,
+            "LD_LIBRARY_PATH": str(appdir / "q27" / "lib"),
+            "Q27_LIB": str(appdir / "q27" / "lib" / "libq27.so"),
+        }
+        subprocess.run(
+            [
+                str(appdir / "python" / "bin" / "python3"), "-I", "-B", "-c", code,
+                str(appdir / "station"),
+                str(appdir / "q27" / "app" / "frontend"),
+                str(appdir / "q27" / "app" / "engine" / "python"),
+                str(appdir / "q27" / "app" / "reference"),
+            ],
+            check=True,
+            env=env,
+        )
+    else:
+        code = (
+            "import sys; sys.path.insert(0, sys.argv[1]); "
+            "import ssl, json, tarfile, zipfile; "
+            f"from ai_station import {', '.join(modules)}; "
+            "print('APPDIR_VERIFY_OK')"
+        )
+        subprocess.run(
+            [str(appdir / "python" / "bin" / "python3"), "-I", "-B", "-c", code, str(appdir / "station")],
+            check=True,
+        )
 
 
-def build() -> Path:
+def build(*, include_q27: bool = True) -> Path:
     if sys.platform != "linux" or platform.machine() != "x86_64":
         raise SystemExit("The AppImage must be built on Linux x86_64 (WSL2 works).")
     if not shutil.which("mksquashfs"):
@@ -137,7 +267,7 @@ def build() -> Path:
         work = Path(work_str)
         appdir = work / "AppDir"
         appdir.mkdir()
-        fill(appdir)
+        fill(appdir, work, include_q27=include_q27)
         squashfs = work / "image.squashfs"
         subprocess.run(
             [
@@ -171,11 +301,12 @@ def build() -> Path:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--skip-tests", action="store_true")
+    parser.add_argument("--no-q27", action="store_true", help="Build a smaller AppImage without bundled Linux q27 runtime")
     args = parser.parse_args()
     if not args.skip_tests:
         if subprocess.run([sys.executable, "-m", "unittest", "discover", "-s", "tests"], cwd=ROOT).returncode != 0:
             raise SystemExit("Tests failed; nothing built.")
-    build()
+    build(include_q27=not args.no_q27)
     return 0
 
 

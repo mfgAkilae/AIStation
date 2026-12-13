@@ -131,7 +131,9 @@ class GgufAndProvisionTests(unittest.TestCase):
 
             fake_sibs = {"qwen_prefixes": [sib], "llama_bin_roots": [], "model_dirs": []}
             with mock.patch.object(basalt_engine, "discover_sibling_assets", return_value=fake_sibs):
-                self.assertEqual(basalt_engine.find_runtime(own, need_loop=False), old_rt)
+                # Old 0.6.2-station1 provides Python/vendor sidecar, but satisfies neither v0.7.3 nor LOOP_BUILD (station3)
+                self.assertEqual(basalt_engine.find_py_env(own), old_rt)
+                self.assertIsNone(basalt_engine.find_runtime(own, need_loop=False))
                 self.assertIsNone(basalt_engine.find_runtime(own, need_loop=True))
 
                 cfg_loop = Config(storage_dir=str(own), basalt_loop="t3", scan_dirs=[])
@@ -140,35 +142,50 @@ class GgufAndProvisionTests(unittest.TestCase):
                 basalt_item_loop = next(i for i in items_loop if i["id"] == "qwen4-basalt")
                 self.assertFalse(basalt_item_loop["engine_ready"])
 
-                cfg_off = Config(storage_dir=str(own), basalt_loop="off", slots=1, scan_dirs=[])
-                items_off = provision.build_catalog(cfg_off, card, host_ram_gib=64.0, avail_ram_gib=50.0)
-                basalt_item_off = next(i for i in items_off if i["id"] == "qwen4-basalt")
-                self.assertTrue(basalt_item_off["engine_ready"])
-
-                # Multi-slot (slots > 1) requires the pinned station3 build too (fixes turns-mode graph thrashing & batch_rows=12)
-                cfg_multi = Config(storage_dir=str(own), basalt_loop="off", slots=4, scan_dirs=[])
-                items_multi = provision.build_catalog(cfg_multi, card, host_ram_gib=64.0, avail_ram_gib=50.0)
-                basalt_item_multi = next(i for i in items_multi if i["id"] == "qwen4-basalt")
-                self.assertFalse(basalt_item_multi["engine_ready"])
-
-                # Installing with need_loop=True must download BUILD rather than returning station1
                 downloaded_urls: list[str] = []
 
                 def fake_download(url: str, dest: Path, expected_sha: str, progress, cancelled) -> None:
                     downloaded_urls.append(url)
-                    with zipfile.ZipFile(dest, "w") as zf:
-                        zf.writestr("bin/" + ("basalt.exe" if os.name == "nt" else "basalt"), b"new")
-                        zf.writestr("serve/server.py", "# new")
-                        zf.writestr("vendor/numpy/__init__.py", "")
-                        if os.name == "nt":
-                            zf.writestr("python/python.exe", b"py")
+                    if dest.name.endswith(".zip"):
+                        with zipfile.ZipFile(dest, "w") as zf:
+                            prefix = "basalt-v0.7.3/" if "0.7.3" in url else ""
+                            zf.writestr(prefix + "bin/" + ("basalt.exe" if os.name == "nt" else "basalt"), b"new")
+                            zf.writestr(prefix + "serve/server.py", "# new")
+                            if "station3" in url:
+                                zf.writestr("vendor/numpy/__init__.py", "")
+                                if os.name == "nt":
+                                    zf.writestr("python/python.exe", b"py")
+                    else:
+                        import io
+                        import tarfile
+                        with tarfile.open(dest, "w:gz") as tf:
+                            for rel, data in (("basalt-v0.7.3/bin/basalt", b"new"), ("basalt-v0.7.3/serve/server.py", b"# new")):
+                                ti = tarfile.TarInfo(rel)
+                                ti.size = len(data)
+                                tf.addfile(ti, io.BytesIO(data))
 
+                # Installing with need_loop=False downloads v0.7.3 (reusing old_rt's Python/vendor sidecar)
                 with mock.patch.object(basalt_engine, "download_verified", side_effect=fake_download):
-                    installed = basalt_engine.install(own, None, lambda: False, lambda _m: None, need_loop=True)
-                self.assertEqual(installed, own / "engine" / basalt_engine.BUILD)
+                    installed_073 = basalt_engine.install(own, None, lambda: False, lambda _m: None, need_loop=False)
+                self.assertEqual(installed_073, own / "engine" / basalt_engine.BUILD)
                 self.assertEqual(len(downloaded_urls), 1)
-                self.assertIn(basalt_engine.BUILD, downloaded_urls[0])
-                self.assertEqual(basalt_engine.find_runtime(own, need_loop=True), installed)
+                self.assertIn("v0.7.3", downloaded_urls[0])
+                self.assertEqual(basalt_engine.find_runtime(own, need_loop=False), installed_073)
+
+                # Both solo and multi-slot v0.7.3 runs are now ready, while loop mode still needs LOOP_BUILD (station3)
+                cfg_multi = Config(storage_dir=str(own), basalt_loop="off", slots=4, scan_dirs=[])
+                items_multi = provision.build_catalog(cfg_multi, card, host_ram_gib=64.0, avail_ram_gib=50.0)
+                self.assertTrue(next(i for i in items_multi if i["id"] == "qwen4-basalt")["engine_ready"])
+                self.assertTrue(next(i for i in items_multi if i["id"] == "qwen4-basalt-mxfp8")["engine_ready"])
+                self.assertIsNone(basalt_engine.find_runtime(own, need_loop=True))
+
+                # Installing with need_loop=True downloads LOOP_BUILD (station3)
+                with mock.patch.object(basalt_engine, "download_verified", side_effect=fake_download):
+                    installed_loop = basalt_engine.install(own, None, lambda: False, lambda _m: None, need_loop=True)
+                self.assertEqual(installed_loop, own / "engine" / basalt_engine.LOOP_BUILD)
+                self.assertEqual(len(downloaded_urls), 2)
+                self.assertIn(basalt_engine.LOOP_BUILD, downloaded_urls[1])
+                self.assertEqual(basalt_engine.find_runtime(own, need_loop=True), installed_loop)
 
     def test_q27_provision_uses_download_repo_and_two_arg_progress(self) -> None:
         with isolated_env() as root:

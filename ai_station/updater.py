@@ -74,6 +74,8 @@ _HANDOFF_ENV_KEYS = frozenset({
     "AIS_STATION_PORT",
     "AIS_HANDOFF_LOG",
     "AIS_UPDATED_FROM",
+    "AIS_MIGRATE_FROM",
+    "AIS_MIGRATE_CONFIG",
 })
 _INNO_SIGNATURES: tuple[bytes, ...] = (
     b"Inno Setup Setup Data (",

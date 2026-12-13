@@ -234,25 +234,34 @@ def resolve_model_assets(
             reused_sources.append(src)
         return src
 
-    # ---- Basalt (Qwen4 NVFP4) ----
+    # ---- Basalt (Qwen4 NVFP4 & MXFP8) ----
     if engine == "basalt":
-        need_pinned = basalt_engine.needs_pinned_build(config)
-        rt = basalt_engine.find_runtime(own_work, need_loop=need_pinned)
+        need_loop = basalt_engine.needs_loop_build(config, mid)
+        rt = basalt_engine.find_runtime(own_work, need_loop=need_loop)
         rt_src = _track_reuse(rt)
-        mdir = basalt_engine.find_model_dir(own_models)
-        pack_path = (mdir / basalt_engine.PACK) if mdir else None
+        py_env = basalt_engine.find_py_env(own_work, rt)
+        spec_pack = basalt_engine.pack_spec(mid)
+        pack_path = basalt_engine.find_model_file(own_models, mid, need_loop=need_loop)
+        if need_loop and pack_path is not None and not basalt_engine.is_legacy_nvfp4_pack(pack_path):
+            pack_path = None
         pack_src = _track_reuse(pack_path)
+        mdir = pack_path.parent if pack_path is not None else None
+        expected_bytes = (
+            basalt_engine.LEGACY_PACK_SIZE
+            if (need_loop and not basalt_engine.is_mxfp8(mid))
+            else (pack_path.stat().st_size if (pack_path and pack_path.is_file()) else int(spec_pack["size"]))
+        )
         files.append({
             "key": "basalt_pack",
-            "name": basalt_engine.PACK,
+            "name": spec_pack["file"],
             "role": "target",
-            "bytes": basalt_engine.PACK_SIZE,
-            "gb": round(basalt_engine.PACK_SIZE / 1e9, 2),
+            "bytes": expected_bytes,
+            "gb": round(expected_bytes / 1e9, 2),
             "present": pack_path is not None,
             "path": str(pack_path) if pack_path else "",
             "reused_from": pack_src,
         })
-        loop_mode = config.basalt_loop
+        loop_mode = "off" if basalt_engine.is_mxfp8(mid) else config.basalt_loop
         loop_path = basalt_engine.find_loop_adapter_path(own_models, loop_mode) if loop_mode != "off" else None
         if loop_mode != "off":
             tier = basalt_engine.LOOP_PROFILES[loop_mode]["tier"]
@@ -274,11 +283,13 @@ def resolve_model_assets(
             "engine": engine,
             "engine_ready": rt is not None,
             "engine_path": str(rt) if rt else "",
+            "py_env_path": str(py_env) if py_env else "",
             "engine_reused_from": rt_src,
-            "engine_label": basalt_engine.ENGINE,
+            "engine_label": basalt_engine.engine_label_for(need_loop=need_loop),
             "cuda_lib_dir": str(cuda_dir.parent) if cuda_dir else "",
             "model_dir": str(mdir) if mdir else "",
             "target_path": str(pack_path) if pack_path else "",
+            "pack_legacy": basalt_engine.is_legacy_nvfp4_pack(pack_path),
             "loop_adapter_path": str(loop_path) if loop_path else "",
             "installed": all(f["present"] for f in files),
             "files": files,
@@ -724,7 +735,7 @@ def check_installation(
     missing_bytes = sum(int(f.get("bytes") or 0) for f in assets.get("missing") or [])
     if not engine_ready:
         if engine == "basalt":
-            missing_bytes += 220_000_000
+            missing_bytes += 85_000_000 if assets.get("py_env_path") else 300_000_000
         elif engine == "strata":
             if not assets.get("control_ready"):
                 missing_bytes += int(strata_engine.CONTROL_ASSETS[strata_engine.current_platform()][1])
@@ -833,15 +844,16 @@ def provision_model(
 
     # ---- Step 1: Engine runtime ----
     if engine == "basalt":
-        need_pinned = basalt_engine.needs_pinned_build(config)
-        if not basalt_engine.ready(own_work, need_loop=need_pinned):
-            emit("engine", 0, 1, "Installing Basalt 0.6.2 runtime")
+        need_loop = basalt_engine.needs_loop_build(config, mid)
+        lbl = basalt_engine.engine_label_for(need_loop=need_loop)
+        if not basalt_engine.ready(own_work, need_loop=need_loop):
+            emit("engine", 0, 1, f"Installing {lbl} runtime")
             basalt_engine.install(
                 own_work,
-                lambda d, t: emit("engine", d, t, "Basalt 0.6.2"),
+                lambda d, t, label=lbl: emit("engine", d, t, label),
                 cancelled,
                 log,
-                need_loop=need_pinned,
+                need_loop=need_loop,
             )
         # Ensure CUDA runtime DLLs exist if not already in sibling QwenStation
         if os.name == "nt" and qwen4_engine.find_executable(own_work) is None:
@@ -900,27 +912,44 @@ def provision_model(
 
     # ---- Step 2: Model & drafter weights ----
     if engine == "basalt":
-        if basalt_engine.find_model_dir(own_models) is None:
-            dest_dir = own_models / basalt_engine.PACK_DIR
+        need_loop = basalt_engine.needs_loop_build(config, mid)
+        spec_pack = basalt_engine.pack_spec(mid)
+        existing = basalt_engine.find_model_file(own_models, mid, need_loop=need_loop)
+        if need_loop and existing is not None and not basalt_engine.is_legacy_nvfp4_pack(existing):
+            existing = None
+        if existing is None:
+            if need_loop and not basalt_engine.is_mxfp8(mid):
+                dest_dir = own_models / basalt_engine.LEGACY_PACK_DIR
+                fname = basalt_engine.PACK
+                fsize = basalt_engine.LEGACY_PACK_SIZE
+                fsha = None
+                url = f"https://huggingface.co/{basalt_engine.LEGACY_PACK_REPO}/resolve/{basalt_engine.LEGACY_PACK_REV}/{fname}?download=true"
+            else:
+                dest_dir = own_models / spec_pack["dir"]
+                fname = spec_pack["file"]
+                fsize = int(spec_pack["size"])
+                fsha = spec_pack.get("sha256") or None
+                url = f"https://huggingface.co/{spec_pack['repo']}/resolve/{spec_pack['rev']}/{fname}?download=true"
             dest_dir.mkdir(parents=True, exist_ok=True)
-            dest = dest_dir / basalt_engine.PACK
-            url = f"https://huggingface.co/{basalt_engine.PACK_REPO}/resolve/{basalt_engine.PACK_REV}/{basalt_engine.PACK}?download=true"
-            log(f"Downloading {basalt_engine.PACK} ({basalt_engine.PACK_SIZE / 1e9:.1f} GB)")
+            dest = dest_dir / fname
+            log(f"Downloading {fname} ({fsize / 1e9:.1f} GB)")
             try:
                 download_file_resumable(
                     url, dest,
-                    expected_bytes=basalt_engine.PACK_SIZE,
+                    expected_bytes=fsize,
+                    expected_sha256=fsha,
                     progress=log,
-                    on_bytes=lambda d, t: emit("model", d, t, basalt_engine.PACK),
+                    on_bytes=lambda d, t, fn=fname: emit("model", d, t, fn),
                     cancel_event=cancel_event,
-                    label=basalt_engine.PACK,
+                    label=fname,
                 )
             except TargetExists:
                 pass
-        if config.basalt_loop != "off" and not basalt_engine.loop_adapter_ready(own_models, config.basalt_loop):
+        loop_mode = "off" if basalt_engine.is_mxfp8(mid) else config.basalt_loop
+        if loop_mode != "off" and not basalt_engine.loop_adapter_ready(own_models, loop_mode):
             basalt_engine.install_loop_adapter(
-                own_models, config.basalt_loop,
-                lambda d, t: emit("drafter", d, t, f"Looped-Qwen4 ({config.basalt_loop})"),
+                own_models, loop_mode,
+                lambda d, t: emit("drafter", d, t, f"Looped-Qwen4 ({loop_mode})"),
                 cancelled, log,
             )
     elif engine == "strata":
@@ -1128,7 +1157,7 @@ def build_catalog(
         fit_gpu = vram.model_fits_card(mid, card, host_ram_gib=host_ram_gib, use_free=False, library=library, config=config)
         fit_now = vram.model_fits_card(mid, card, host_ram_gib=host_ram_gib, use_free=True, library=library, config=config)
         assets = resolve_model_assets(config, mid, library, card=card, host_ram_gib=host_ram_gib)
-        if engine == "llama_qwen4":
+        if engine in ("llama_qwen4", "basalt"):
             eng_ready = bool(assets.get("engine_ready"))
         else:
             eng_key = engine if engine in engine_ready_map else "llama_b12910"

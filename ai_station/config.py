@@ -52,6 +52,7 @@ QWEN4_PROFILES: tuple[str, ...] = ("coding", "coding-ram", "coding-agents", "thr
 BASALT_MEMORY_MODES: tuple[str, ...] = ("auto", "ram", "ssd")
 BASALT_LOOP_MODES: tuple[str, ...] = ("off", "t2", "t3", "t3_cd")
 BASALT_KV_MODES: tuple[str, ...] = ("auto", "int8", "nvfp4")
+BASALT_DRAFTER_MODES: tuple[str, ...] = ("auto", "dflash2", "mtp")
 STRATA_KV_MODES: tuple[str, ...] = ("auto", "int8", "k8v4", "q4_0", "fp16", "fp8")
 STRATA_PLE_MODES: tuple[str, ...] = ("auto", "q4", "q8")
 STRATA_LOOP_MODES: tuple[str, ...] = ("off", "t2")
@@ -139,7 +140,7 @@ PER_MODEL_KEYS: frozenset[str] = frozenset({
     "backend", "autotune_mode", "context_size", "kv_cache", "slots",
     "main_first", "subagent_context", "vision", "fit_context", "spec_enabled",
     "ram_cache_gib", "ctx_checkpoints", "checkpoint_min_step", "second_gpu",
-    "qwen4_profile", "basalt_memory", "basalt_loop", "basalt_kv", "basalt_conversation_cache_gib",
+    "qwen4_profile", "basalt_memory", "basalt_loop", "basalt_kv", "basalt_drafter", "basalt_conversation_cache_gib",
     "strata_kv", "strata_ple", "strata_loop", "strata_vram_reserve_mib",
     "q27_spec", "q27_kv",
     "tuning_profile", "reasoning_mode", "reasoning_budget", "chat_template_mode",
@@ -254,23 +255,40 @@ def discover_sibling_assets() -> dict[str, list[Path]]:
         if str(rp).lower() not in {str(x).lower() for x in bucket}:
             bucket.append(rp)
 
+    # Include any custom/portable prefixes recorded during legacy station migration.
+    ai_cfg = _read_json_quiet(settings_path())
+    for qp in ai_cfg.get("migrated_qwen_prefixes") or []:
+        add(qwen_prefixes, qp)
+        if qp:
+            add(model_dirs, Path(qp) / "models")
+    for lb in ai_cfg.get("migrated_llama_bin_roots") or []:
+        add(llama_bin_roots, lb)
+
     if os.name == "nt":
         local_app = Path(os.environ.get("LOCALAPPDATA") or str(Path.home()))
         q_cfg = _read_json_quiet(local_app / "QwenStation-q27" / "qwen-station.json")
+        q2_cfg = _read_json_quiet(local_app / "QwenStation" / "qwen-station.json")
         g_cfg = _read_json_quiet(local_app / "GemmaStation" / "gemma-station.json")
         i_cfg = _read_json_quiet(local_app / "InklingStation" / "inkling-station.json")
 
-        for key in ("prefix", "engine_location"):
-            add(qwen_prefixes, q_cfg.get(key))
+        for cfg_obj in (q_cfg, q2_cfg):
+            for key in ("prefix", "engine_location"):
+                add(qwen_prefixes, cfg_obj.get(key))
+                if cfg_obj.get(key):
+                    add(model_dirs, Path(cfg_obj[key]) / "models")
+            add(model_dirs, cfg_obj.get("model_base"))
         add(qwen_prefixes, local_app / "QwenStation-q27")
-        add(model_dirs, q_cfg.get("model_base"))
-        if q_cfg.get("prefix"):
-            add(model_dirs, Path(q_cfg["prefix"]) / "models")
+        add(qwen_prefixes, local_app / "QwenStation")
+        add(model_dirs, local_app / "QwenStation-q27" / "models")
+        add(model_dirs, local_app / "QwenStation" / "models")
 
         add(model_dirs, g_cfg.get("models_dir"))
         for sd in g_cfg.get("scan_dirs") or []:
             add(model_dirs, sd)
         add(model_dirs, i_cfg.get("models_dir"))
+        add(model_dirs, local_app / "InklingStation" / "models")
+        if i_cfg.get("models_dir"):
+            add(llama_bin_roots, Path(i_cfg["models_dir"]).parent / "bin")
 
         add(llama_bin_roots, local_app / "GemmaStation" / "bin")
         add(llama_bin_roots, local_app / "InklingStation" / "bin")
@@ -296,19 +314,28 @@ def discover_sibling_assets() -> dict[str, list[Path]]:
         xdg_cfg = Path(os.environ.get("XDG_CONFIG_HOME") or str(home / ".config"))
         xdg_data = Path(os.environ.get("XDG_DATA_HOME") or str(home / ".local" / "share"))
         q_cfg = _read_json_quiet(xdg_cfg / "qwen-station-q27" / "qwen-station.json")
+        q2_cfg = _read_json_quiet(xdg_cfg / "qwen-station" / "qwen-station.json")
         g_cfg = _read_json_quiet(xdg_data / "gemma-station" / "gemma-station.json")
         i_cfg = _read_json_quiet(xdg_data / "inkling-station" / "inkling-station.json")
 
-        for key in ("prefix", "engine_location"):
-            add(qwen_prefixes, q_cfg.get(key))
+        for cfg_obj in (q_cfg, q2_cfg):
+            for key in ("prefix", "engine_location"):
+                add(qwen_prefixes, cfg_obj.get(key))
+                if cfg_obj.get(key):
+                    add(model_dirs, Path(cfg_obj[key]) / "models")
+            add(model_dirs, cfg_obj.get("model_base"))
         add(qwen_prefixes, xdg_data / "qwen-station-q27")
         add(qwen_prefixes, xdg_data / "qwen-station")
         add(qwen_prefixes, Path("/opt/qwen-station"))
-        add(model_dirs, q_cfg.get("model_base"))
+        add(model_dirs, xdg_data / "qwen-station-q27" / "models")
+        add(model_dirs, xdg_data / "qwen-station" / "models")
         add(model_dirs, g_cfg.get("models_dir"))
         for sd in g_cfg.get("scan_dirs") or []:
             add(model_dirs, sd)
         add(model_dirs, i_cfg.get("models_dir"))
+        add(model_dirs, xdg_data / "inkling-station" / "models")
+        if i_cfg.get("models_dir"):
+            add(llama_bin_roots, Path(i_cfg["models_dir"]).parent / "bin")
         add(llama_bin_roots, xdg_data / "gemma-station" / "bin")
         add(llama_bin_roots, xdg_data / "inkling-station" / "bin")
         for p in (home / "models", home / "AI" / "llm", home / ".cache" / "llama.cpp", xdg_data / "strata" / "models"):
@@ -387,6 +414,7 @@ class Config:
     basalt_memory: str = "auto"
     basalt_loop: str = "off"
     basalt_kv: str = "auto"
+    basalt_drafter: str = "auto"
     basalt_conversation_cache_gib: int = -1  # -1 = auto (sized from total RAM), 0 = off
     strata_kv: str = "auto"
     strata_ple: str = "auto"
@@ -638,6 +666,8 @@ class Config:
             raise ValueError(f"basalt_loop must be one of {BASALT_LOOP_MODES}")
         if self.basalt_kv not in BASALT_KV_MODES:
             raise ValueError(f"basalt_kv must be one of {BASALT_KV_MODES}")
+        if self.basalt_drafter not in BASALT_DRAFTER_MODES:
+            raise ValueError(f"basalt_drafter must be one of {BASALT_DRAFTER_MODES}")
         conv_gib = self.basalt_conversation_cache_gib
         if (isinstance(conv_gib, bool) or not isinstance(conv_gib, int)
                 or not -1 <= conv_gib <= MAX_BASALT_CONVERSATION_CACHE_GIB):
@@ -753,6 +783,7 @@ _FILE_KEYS: dict[str, type | tuple[type, ...]] = {
     "basalt_memory": str,
     "basalt_loop": str,
     "basalt_kv": str,
+    "basalt_drafter": str,
     "basalt_conversation_cache_gib": int,
     "strata_kv": str,
     "strata_ple": str,

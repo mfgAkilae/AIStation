@@ -212,7 +212,7 @@ class RadeonPlanTests(unittest.TestCase):
         plan = _plan(IQ3, card)
         self.assertEqual(plan["runtime_backend"], "cuda")
         self.assertEqual(plan["context"], 262_144)
-        self.assertEqual(plan["spec_type"], "draft-mtp")
+        self.assertEqual(plan["spec_type"], "ngram-mod,draft-mtp")
 
     def test_command_follows_the_plan(self) -> None:
         card = _radeon(14.2)

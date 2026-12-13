@@ -16,7 +16,7 @@ FAMILIES: dict[str, dict] = {
         "id": "qwen4",
         "label": "Qwen4 35B A3B",
         "short": "Qwen4",
-        "engine_label": "Basalt 0.6.2 / Strata 0.2.29 (HIP & CUDA) / llama.cpp b13171 & b12977",
+        "engine_label": "Basalt 0.7.3 / Strata 0.2.29 (HIP & CUDA) / llama.cpp b13171 & b12977",
         "tagline": "1M context hybrid MoE (35B / 3B active) on Basalt, Strata (AMD/NVIDIA), or llama.cpp (ISTA GSQ-RCO & Q4–Q8).",
         "tone": "accent",
     },
@@ -488,7 +488,7 @@ def _qwen4_models() -> dict[str, dict]:
             "title": "Qwen4 35B A3B · Basalt NVFP4",
             "quant_badge": "BASALT NVFP4",
             "badge": "RTX 5090 Flagship · 1M",
-            "label": "[32 GB Blackwell] Qwen4 35B A3B Basalt NVFP4 (1M ctx, 4 slots)",
+            "label": "[32 GB Blackwell] Qwen4 35B A3B Basalt NVFP4 (1M ctx, DFlash-2, 4 slots)",
             "tier": "32gb",
             "min_vram_gib": 28,
             "blackwell_required": True,
@@ -499,17 +499,49 @@ def _qwen4_models() -> dict[str, dict]:
             "bytes": basalt_engine.PACK_SIZE,
             "vram_gib": 26.5,
             "variant": "Qwen4 35B A3B Basalt NVFP4",
-            "quality_label": "Official NVFP4 pack · Basalt 0.6.2 + Looped-Qwen4 ready",
+            "quality_label": "Calibrated NVFP4 + int8 dense + DFlash-2 · Basalt 0.7.3",
             "tagline": (
-                "Flagship Qwen4 35B A3B on native Basalt 0.6.2 NVFP4: full 1M context, 4 parallel slots, "
-                "dynamic GPU expert cache, and optional Looped-Qwen4 T=2/T=3/LoopCD reasoning."
+                "Flagship Qwen4 35B A3B on native Basalt 0.7.3 NVFP4: calibrated GPTQ experts, int8 dense "
+                "projections, built-in DFlash-2 & Dec-7 MTP, tensor-core batched NVFP4 KV, 1M context, and optional Looped-Qwen4."
             ),
             "why_choose": (
-                "Streams routed experts directly from host RAM (>= 48 GB) or NVMe SSD while keeping attention, "
-                "elastic NVFP4 KV cache, and hot experts pinned in RTX 5090 VRAM for full 1M context without paging."
+                "Delivers 430–1,180+ tok/s decode and 22–32K tok/s prefill on RTX 5090 with 100% GPU-resident "
+                "NVFP4 experts, tensor-core batched NVFP4/INT8 KV cache, and zero-copy reuse of existing Basalt packs."
             ),
-            "best_for": "RTX 5090 (32 GB Blackwell) flagship agentic coding, 1M-context repo analysis, and deep reasoning.",
-            "tradeoff": "Requires an RTX 50-series Blackwell GPU (32 GB) and a 45.4 GB pack (48+ GB RAM recommended for max speed).",
+            "best_for": "RTX 5090 (32 GB Blackwell) flagship agentic coding, 1M-context repo analysis, and fast multi-slot serving.",
+            "tradeoff": "Requires an RTX 50-series Blackwell GPU (32 GB) and a 34.4 GB pack (48+ GB RAM recommended for RAM PLE).",
+        },
+        "qwen4-basalt-mxfp8": {
+            "family": "qwen4",
+            "engine": "basalt",
+            "category": "standard",
+            "tone": "good",
+            "short": "Qwen4 Basalt MXFP8",
+            "title": "Qwen4 35B A3B · Basalt MXFP8 (8-Bit)",
+            "quant_badge": "BASALT MXFP8",
+            "badge": "8-Bit Max Precision · 1M",
+            "label": "[32 GB Blackwell] Qwen4 35B A3B Basalt MXFP8 (8-Bit, 1M ctx, DFlash-2)",
+            "tier": "32gb",
+            "min_vram_gib": 28,
+            "blackwell_required": True,
+            "recommended_ram_gib": 64,
+            "api_model_id": "qwen4-35b-a3b-basalt-mxfp8",
+            "context": 1_048_576,
+            "max_slots": 4,
+            "bytes": basalt_engine.MXFP8_PACK_SIZE,
+            "vram_gib": 29.0,
+            "variant": "Qwen4 35B A3B Basalt MXFP8",
+            "quality_label": "8-Bit MXFP8 + Q8_0 dense/PLE (KLD 0.039 · 95.4% Top-1) · Basalt 0.7.3",
+            "tagline": (
+                "True 8-bit Qwen4 35B A3B on Basalt 0.7.3: MXFP8 tensor-core experts, Q8_0 dense projections & PLE, "
+                "built-in DFlash-2 & Dec-7 MTP, adaptive GPU/RAM expert cache, and full 1M context."
+            ),
+            "why_choose": (
+                "Matches near-BF16 8-bit fidelity (KLD 0.0390, 95.37% Top-1) while decoding ~400–860+ tok/s and "
+                "prefilling ~21K tok/s on RTX 5090 — ~2× faster than llama.cpp IQ3_XXS at more than double the weight precision."
+            ),
+            "best_for": "RTX 5090 workstations (>= 64 GB RAM) demanding maximum 8-bit precision without sacrificing Blackwell speed.",
+            "tradeoff": "61.9 GB pack; keeps ~86% of experts in 32 GB VRAM with ~14% adaptively cached in host RAM (no Looped-Qwen4).",
         },
     }
     for key, sb in strata_engine.BUILDS.items():
@@ -1228,6 +1260,9 @@ MODEL_ALIASES: dict[str, str] = {
     "qwen4-3bit": "qwen4-ista-iq3xxs",
     "qwen4": "qwen4-q4",
     "qwen38": "qwen38-gittensor",
+    "basalt-mxfp8": "qwen4-basalt-mxfp8",
+    "qwen4-mxfp8": "qwen4-basalt-mxfp8",
+    "mxfp8": "qwen4-basalt-mxfp8",
     "gittensor": "qwen38-gittensor",
     "gdnfp4": "qwen38-gdnfp4",
     "whitehat": "qwen38-whitehat",

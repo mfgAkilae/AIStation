@@ -2,4 +2,7 @@
 # Entry point for AI Station on Linux, in the AppImage and in the installed copy alike.
 # -I: bundled Python ignores PYTHON* environment variables and user site-packages.
 here=$(dirname "$(readlink -f "$0")")
+if [ -d "$here/q27/lib" ]; then
+    export LD_LIBRARY_PATH="$here/q27/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+fi
 exec "$here/python/bin/python3" -I "$here/station/run-station.py" "$@"

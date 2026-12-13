@@ -65,30 +65,56 @@ class EngineCommandTests(unittest.TestCase):
     def test_basalt_command_caps_expert_cache_and_api_key(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            cfg = Config(model="qwen4-basalt", api_key="secret12345678", slots=4, basalt_memory="ram")
+            v073_rt = root / "basalt-0.7.3"
+            py_rt = root / "basalt-0.6.2-21e0661f-station3"
+            (py_rt / "vendor").mkdir(parents=True)
+            cfg = Config(model="qwen4-basalt", api_key="secret12345678", slots=4, basalt_memory="ram", basalt_drafter="mtp")
             cmd, env = basalt_engine.build_command(
-                cfg, root / "rt", root / "m", root / "boot.py",
+                cfg, v073_rt, root / "m", root / "boot.py",
+                model_id="qwen4-35b-a3b-basalt", py_env_root=py_rt, free_mib=18000.0, gpu_index=0,
+            )
+            # Basalt 0.7.3 uses native NVML adaptive expert swapping (no fixed --expert-cache) and tensor-core batched NVFP4 KV
+            self.assertNotIn("--expert-cache", cmd)
+            self.assertNotIn("--diag-fixed-experts", cmd)
+            self.assertEqual(env.get("AI_STATION_BASALT_API_KEY"), "secret12345678")
+            self.assertEqual(env.get("AI_STATION_BASALT_VENDOR"), str((py_rt / "vendor").resolve()))
+            self.assertEqual(cmd[cmd.index("--kv") + 1], "nvfp4")
+            self.assertEqual(cmd[cmd.index("--drafter") + 1], "mtp")
+
+            # MXFP8 auto KV selects int8, 256K ctx, and auto MTP drafter (saves ~500 MiB VRAM for 8-bit experts)
+            cfg_mx = Config(model="qwen4-basalt-mxfp8", slots=1, basalt_kv="auto")
+            cmd_mx, env_mx = basalt_engine.build_command(
+                cfg_mx, v073_rt, root / "m", root / "boot.py",
+                model_id="qwen4-35b-a3b-basalt-mxfp8", model_key="qwen4-basalt-mxfp8",
+                py_env_root=py_rt, free_mib=30000.0, gpu_index=0,
+            )
+            self.assertEqual(cmd_mx[cmd_mx.index("--kv") + 1], "int8")
+            self.assertEqual(cmd_mx[cmd_mx.index("--max-context") + 1], "262144")
+            self.assertEqual(cmd_mx[cmd_mx.index("--drafter") + 1], "mtp")
+            self.assertTrue(cmd_mx[cmd_mx.index("--model") + 1].endswith(basalt_engine.MXFP8_PACK))
+            self.assertEqual(env_mx.get("AI_STATION_BASALT_RAM_MIN_GIB"), "48")
+
+            # NVFP4 auto drafter omits --drafter so Basalt 0.7.3 picks DFlash-2 (or MTP on legacy packs)
+            cmd_nv, _ = basalt_engine.build_command(
+                Config(model="qwen4-basalt", slots=1, basalt_drafter="auto"), v073_rt, root / "m", root / "boot.py",
+                model_id="qwen4-35b-a3b-basalt", py_env_root=py_rt, free_mib=30000.0, gpu_index=0,
+            )
+            self.assertNotIn("--drafter", cmd_nv)
+
+            # Legacy 0.6.2 runtime (used for Looped-Qwen4) keeps explicit --expert-cache + --diag-fixed-experts and INT8 multi-slot
+            cmd_leg, _ = basalt_engine.build_command(
+                Config(model="qwen4-basalt", slots=4, basalt_kv="auto"), py_rt, root / "m", root / "boot.py",
                 model_id="qwen4-35b-a3b-basalt", free_mib=18000.0, gpu_index=0,
             )
-            self.assertIn("--expert-cache", cmd)
-            self.assertIn("--diag-fixed-experts", cmd)
-            self.assertEqual(env.get("AI_STATION_BASALT_API_KEY"), "secret12345678")
-            # Auto KV selects int8 for multi-slot batching (>1 slot)
-            kv_idx = cmd.index("--kv")
-            self.assertEqual(cmd[kv_idx + 1], "int8")
+            self.assertIn("--expert-cache", cmd_leg)
+            self.assertIn("--diag-fixed-experts", cmd_leg)
+            self.assertEqual(cmd_leg[cmd_leg.index("--kv") + 1], "int8")
+            self.assertEqual(cmd_leg[cmd_leg.index("--spec") + 1], "8")
 
-            # Auto KV selects nvfp4 for single-slot runs
-            cfg_solo = Config(model="qwen4-basalt", slots=1, basalt_kv="auto")
-            cmd_solo, _ = basalt_engine.build_command(
-                cfg_solo, root / "rt", root / "m", root / "boot.py",
-                model_id="qwen4-35b-a3b-basalt", free_mib=28000.0, gpu_index=0,
-            )
-            self.assertEqual(cmd_solo[cmd_solo.index("--kv") + 1], "nvfp4")
-
-            # Explicit nvfp4 override is honored even with 4 slots
+            # Explicit nvfp4 override is honored even on legacy 0.6.2 with 4 slots
             cfg_nvfp4 = Config(model="qwen4-basalt", slots=4, basalt_kv="nvfp4")
             cmd_nvfp4, _ = basalt_engine.build_command(
-                cfg_nvfp4, root / "rt", root / "m", root / "boot.py",
+                cfg_nvfp4, py_rt, root / "m", root / "boot.py",
                 model_id="qwen4-35b-a3b-basalt", free_mib=28000.0, gpu_index=0,
             )
             self.assertEqual(cmd_nvfp4[cmd_nvfp4.index("--kv") + 1], "nvfp4")

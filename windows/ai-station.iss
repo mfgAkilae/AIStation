@@ -1,12 +1,12 @@
 ; Inno Setup 6 installer script for AI Station (per-user, no admin rights required).
 ; Invoked by build-exe.ps1 -Release with:
-;   iscc /DMyAppVersion=1.1.11 /DMyAppFileVersion=1.1.11.0 /DMySourceDir=... /DMyIconFile=... /DMyOutputDir=... /DMyOutputBaseFilename=AI-Station-Setup-1.1.11 windows\ai-station.iss
+;   iscc /DMyAppVersion=1.1.12 /DMyAppFileVersion=1.1.12.0 /DMySourceDir=... /DMyIconFile=... /DMyOutputDir=... /DMyOutputBaseFilename=AI-Station-Setup-1.1.12 windows\ai-station.iss
 
 #ifndef MyAppVersion
-  #define MyAppVersion "1.1.11"
+  #define MyAppVersion "1.1.12"
 #endif
 #ifndef MyAppFileVersion
-  #define MyAppFileVersion "1.1.11.0"
+  #define MyAppFileVersion "1.1.12.0"
 #endif
 #ifndef MySourceDir
   #define MySourceDir "..\dist\AI-Station"
@@ -44,7 +44,7 @@ Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
 CloseApplications=yes
-CloseApplicationsFilter=AI-Station.exe
+CloseApplicationsFilter=AI-Station.exe,Qwen-Station-q27.exe,Qwen-Station.exe,Inkling-Station.exe
 RestartApplications=no
 CreateUninstallRegKey=not IsPortableInstall
 Uninstallable=not IsPortableInstall
@@ -77,12 +77,31 @@ Name: "{userprograms}\AI Station"; Filename: "{app}\AI-Station.exe"; WorkingDir:
 Name: "{userdesktop}\AI Station"; Filename: "{app}\AI-Station.exe"; WorkingDir: "{app}"; Comment: "Unified local AI station for Qwen4, Qwen3.8, Gemma 4, Inkling 2 Mini and local GGUFs"; Tasks: desktopicon; Check: not IsPortableInstall
 
 [Run]
-Filename: "{app}\AI-Station.exe"; Description: "{cm:LaunchProgram,AI Station}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\AI-Station.exe"; Parameters: "{code:PostInstallParams}"; Description: "{cm:LaunchProgram,AI Station}"; Flags: nowait postinstall skipifsilent
 
 [Code]
 function IsPortableInstall: Boolean;
 begin
   Result := CompareText(ExpandConstant('{param:AISPORTABLE|0}'), '1') = 0;
+end;
+
+function PostInstallParams(Param: String): String;
+var
+  SrcName: String;
+  MigFrom: String;
+begin
+  Result := '';
+  MigFrom := ExpandConstant('{param:AISMIGFROM|NONE}');
+  if (MigFrom <> '') and (CompareText(MigFrom, 'NONE') <> 0) then
+  begin
+    Result := '--migrate-from ' + MigFrom;
+    Exit;
+  end;
+  SrcName := Lowercase(ExtractFileName(ExpandConstant('{srcexe}')));
+  if Pos('qwen-station', SrcName) = 1 then
+    Result := '--migrate-from qwen-station'
+  else if Pos('inkling-station', SrcName) = 1 then
+    Result := '--migrate-from inkling-station';
 end;
 
 function CopyRunningSetupExe(const SourceFile, DestFile: String): Boolean;
@@ -142,12 +161,15 @@ begin
 
   SrcExe := ExpandConstant('{srcexe}');
   Log('InitializeSetup srcexe=' + SrcExe);
-  // Handle one-time migration from legacy v1.1.0 single-file self-updater, which copies
-  // the downloaded setup executable over {app}\AI-Station.exe and launches it from there.
+  // Handle one-time migration from legacy v1.1.0 single-file self-updater (AI-Station.exe)
+  // OR a legacy QwenStation / InklingStation self-updater that copied the setup over its own .exe.
   // Because Inno Setup reads its compressed payload from {srcexe} during extraction, we must
   // NEVER rename {srcexe} in-place. Instead, copy ourselves outside {app} into AIStation\updates,
-  // re-launch from there, and exit immediately so {app}\AI-Station.exe is unlocked and replaceable.
-  if CompareText(ExtractFileName(SrcExe), 'AI-Station.exe') = 0 then
+  // re-launch from there, and exit immediately so the original executable is unlocked and replaceable.
+  if (CompareText(ExtractFileName(SrcExe), 'AI-Station.exe') = 0) or
+     (CompareText(ExtractFileName(SrcExe), 'Qwen-Station-q27.exe') = 0) or
+     (CompareText(ExtractFileName(SrcExe), 'Qwen-Station.exe') = 0) or
+     (CompareText(ExtractFileName(SrcExe), 'Inkling-Station.exe') = 0) then
   begin
     SrcDir := ExtractFileDir(SrcExe);
     TempSetup := ExpandConstant('{localappdata}\AIStation\updates\AI-Station-Setup-{#MyAppVersion}-migrating.exe');
@@ -155,9 +177,27 @@ begin
     if not CopyRunningSetupExe(SrcExe, TempSetup) then
       Exit;
 
-    Params := '/DIR="' + SrcDir + '" /AISMIGTARGET="' + SrcExe + '"';
-    if FileExists(AddBackslash(SrcDir) + 'ai-station.json') then
-      Params := Params + ' /NOICONS /AISPORTABLE=1';
+    if CompareText(ExtractFileName(SrcExe), 'AI-Station.exe') = 0 then
+    begin
+      Params := '/DIR="' + SrcDir + '" /AISMIGTARGET="' + SrcExe + '"';
+      if FileExists(AddBackslash(SrcDir) + 'ai-station.json') then
+        Params := Params + ' /NOICONS /AISPORTABLE=1';
+    end
+    else
+    begin
+      if (CompareText(ExtractFileName(SrcExe), 'Inkling-Station.exe') = 0) then
+      begin
+        Params := '/AISMIGFROM=inkling-station';
+        if FileExists(AddBackslash(SrcDir) + 'inkling-station.json') then
+          Params := Params + ' /DIR="' + AddBackslash(SrcDir) + 'AI-Station" /NOICONS /AISPORTABLE=1';
+      end
+      else
+      begin
+        Params := '/AISMIGFROM=qwen-station';
+        if FileExists(AddBackslash(SrcDir) + 'qwen-station.json') then
+          Params := Params + ' /DIR="' + AddBackslash(SrcDir) + 'AI-Station" /NOICONS /AISPORTABLE=1';
+      end;
+    end;
 
     MigLog := ExpandConstant('{param:AISMIGLOG|NONE}');
     if (MigLog <> '') and (CompareText(MigLog, 'NONE') <> 0) then

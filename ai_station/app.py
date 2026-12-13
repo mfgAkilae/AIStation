@@ -32,6 +32,7 @@ from . import (
     hardware,
     installer,
     metrics,
+    migrate,
     mock as mock_mod,
     provision,
     settings as settings_mod,
@@ -1244,6 +1245,8 @@ class Station:
             "version": __version__,
             "app_title": APP_TITLE,
             "api_url": self.config.api_base_url,
+            "network_url": settings_mod.network_url(self.config),
+            "lan_script": str(resource_path("setup-lan.ps1")) if os.name == "nt" else "",
             "api_host": self.config.bind_host,
             "api_port": self.config.api_port,
             "station_port": self.config.station_port,
@@ -1271,6 +1274,7 @@ class Station:
             "metrics": self.tracker.snapshot(),
             "agents": clients.agent_status(self.config, results=getattr(self.supervisor, "agent_results", None)),
             "update": self.updates.snapshot(),
+            "migration": None if self.config.mock else migrate.read_migration_notice(),
             "settings": settings_mod.export_settings(self.config, active_model_id=self.active_model_id),
             "library": {
                 "models_count": len(self.library.models),
@@ -1716,6 +1720,20 @@ def make_http_server(station: Station, on_quit=None) -> ThreadingHTTPServer:
                 station.setup.cancel()
                 self._send_json(200, {"ok": True})
                 return
+            if path == "/api/setup/check":
+                mid = str(body.get("model") or station.active_model_id)
+                card = station.current_card()
+                backend = station.effective_backend(card, model_id=mid)
+                host_ram = float(station.gpu_monitor.host.get("ram_total_gib") or 0.0)
+                snap = station.setup.check(
+                    mid, backend, library=station.library, card=card, host_ram_gib=host_ram,
+                )
+                self._send_json(200, {"ok": True, "setup": snap})
+                return
+            if path == "/api/migration/dismiss":
+                migrate.dismiss_migration_notice()
+                self._send_json(200, {"ok": True})
+                return
             if path == "/api/library/scan":
                 lib = station.rescan_library()
                 self._send_json(200, {"ok": True, "models_count": len(lib.models), "drafters_count": len(lib.drafters)})
@@ -1827,7 +1845,7 @@ def build_parser() -> argparse.ArgumentParser:
         description="AI Station — Unified local AI hub (Qwen4, Qwen3.8, Gemma 4, Inkling 2 Mini & local GGUFs) with hardware-ideal defaults.",
     )
     p.add_argument("--config", help="Path to ai-station.json")
-    p.add_argument("--model", "--preset", dest="model", help="Model ID or alias (e.g. qwen4-basalt, qwen38-gittensor, gemma4-31b-q4xl-32g, iq3-dflash2)")
+    p.add_argument("--model", "--preset", "--weights", dest="model", help="Model ID or alias (e.g. qwen4-basalt, qwen38-gittensor, gemma4-31b-q4xl-32g, iq3-dflash2)")
     p.add_argument("--model-file", help="Run a specific local .gguf file directly")
     p.add_argument("--gpu", dest="gpu_match", help="Select a specific GPU by name substring or index (e.g. '5090', '3080 Ti', '6800')")
     p.add_argument("--backend", choices=("auto", "cuda", "vulkan", "rocm"), help="Inference backend for llama.cpp models")
@@ -1836,17 +1854,27 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--apply-autotune", action="store_true",
                    help="Compute & save hardware-tuned settings for this machine and active model, then exit")
     p.add_argument("--context", type=int, dest="context_size", help="Context window tokens (0 = auto fit)")
-    p.add_argument("--kv-cache", dest="kv_cache", help="KV cache format (e.g. auto, q8_0/nvfp4, f16/f16, nvfp4/nvfp4)")
+    p.add_argument("--kv-cache", dest="kv_cache", help="KV cache format (e.g. auto, q8_0/nvfp4, f16/f16, nvfp4/nvfp4, or nvfp4/fp8 for q27)")
     p.add_argument("--slots", type=int, help="Parallel slots (1-8)")
     p.add_argument("--main-first", action="store_true", default=None, help="Prioritize main session & expose subagent alias")
+    p.add_argument("--subagent-context", type=int, dest="subagent_context", help="Subagent context token limit (0 = auto, or 32768-262144)")
     p.add_argument("--vision", action="store_true", default=None, help="Enable multimodal vision projector")
     p.add_argument("--no-spec", action="store_true", help="Disable speculative decoding")
+    p.add_argument("--spec", choices=("dspine", "dflash2", "none"), dest="q27_spec", help="Qwen3.8 (q27) speculative drafter")
+    p.add_argument("--effort", choices=("none", "minimal", "low", "medium", "high", "xhigh", "max"), dest="reasoning_effort",
+                   help="Inkling 2 Mini reasoning effort level")
+    p.add_argument("--draft-tokens", type=int, dest="draft_tokens", help="Speculative draft tokens (0 = preset default, 1-16)")
+    p.add_argument("--draft-sampling", choices=("probabilistic", "greedy"), dest="draft_sampling", help="Speculative draft sampling mode")
+    p.add_argument("--ram-cache-gib", type=int, dest="ram_cache_gib", help="Host-RAM prompt prefix cache in GiB (0-128)")
+    p.add_argument("--no-fit-context", action="store_true", help="Do not shrink context automatically when VRAM is tight")
     p.add_argument("--second-gpu", action="store_true", default=None, help="Allow 2-GPU layer split for large Gemma 4 models")
     p.add_argument("--idle-unload", type=int, dest="idle_unload_minutes", help="Unload llama.cpp weights after N idle minutes")
     p.add_argument("--qwen4-profile", choices=("coding", "coding-ram", "coding-agents", "throughput"))
     p.add_argument("--basalt-memory", choices=("auto", "ram", "ssd"))
     p.add_argument("--basalt-loop", choices=("off", "t2", "t3", "t3_cd"))
     p.add_argument("--basalt-kv", choices=("auto", "int8", "nvfp4"))
+    p.add_argument("--basalt-drafter", choices=("auto", "dflash2", "mtp"),
+                   help="Basalt 0.7.3 speculative drafter (auto = DFlash-2, or mtp for Dec-7 MTP)")
     p.add_argument("--basalt-conversation-cache", type=int, dest="basalt_conversation_cache_gib", metavar="GIB",
                    help="RAM for parked Basalt conversations in GiB (-1 auto, 0 off)")
     p.add_argument("--strata-kv", choices=("auto", "int8", "k8v4", "q4_0", "fp16", "fp8"),
@@ -1857,13 +1885,25 @@ def build_parser() -> argparse.ArgumentParser:
                    help="Strata Looped-Qwen4 depth (t2 adds 2nd recurrent pass, disables MTP & caps 1 slot)")
     p.add_argument("--strata-vram-reserve-mib", type=int, dest="strata_vram_reserve_mib", metavar="MIB",
                    help="VRAM headroom left free for desktop/OS in MiB (-1 auto, 0-8192)")
+    p.add_argument("--storage-dir", "--location", dest="storage_dir", help="Root folder for AI Station engines & models")
+    p.add_argument("--models-dir", "--model-base", dest="models_dir", help="Folder for downloaded model weights")
+    p.add_argument("--llama-bin", dest="llama_server_bin", help="Explicit path to llama-server executable")
+    p.add_argument("--extra-args", dest="extra_args", help="Additional engine CLI arguments")
+    p.add_argument("--extra-env", dest="extra_env", help="Additional engine environment variables (KEY=VAL ...)")
+    p.add_argument("--agents", help="Comma-separated coding agents to sync (t3code,opencode,pi,deepseek,copilot)")
+    p.add_argument("--no-register-clients", action="store_true", help="Do not modify any coding agent config files")
+    p.add_argument("--no-autostart", action="store_true", help="Do not auto-start the model on launch")
     p.add_argument("--lan", action="store_true", default=None, help="Listen on 0.0.0.0 for LAN access")
     p.add_argument("--api-host", help="Bind address for API server (default 127.0.0.1)")
     p.add_argument("--api-port", type=int, help="API server port (default 8003)")
     p.add_argument("--station-port", type=int, help="Dashboard port (default 8013)")
     p.add_argument("--api-key", help="Require Bearer API key")
-    p.add_argument("--no-window", action="store_true", help="Do not launch desktop browser window")
+    p.add_argument("--no-window", "--no-browser", dest="no_window", action="store_true", help="Do not launch desktop browser window")
+    p.add_argument("--console", action="store_true", help="Stream live engine logs to stdout while running")
     p.add_argument("--keep", action="store_true", help="Keep inference server running when window closes")
+    p.add_argument("--migrate-from", choices=("auto", "qwen-station", "inkling-station", "none"), default="",
+                   help="Migrate settings & agents from Qwen Station / Inkling Station on startup")
+    p.add_argument("--migrate-config", default="", help="Explicit path to legacy qwen-station.json or inkling-station.json")
     p.add_argument("--mock", action="store_true", help="Run with simulated multi-GPU hardware & instant model switching")
     p.add_argument("--check", action="store_true", help="Inspect hardware, ideal default, sibling reuse, and exit")
     p.add_argument("--dry-run", action="store_true", help="Print the exact resolved plan & launch command and exit")
@@ -2001,17 +2041,33 @@ def main(argv: list[str] | None = None) -> int:
     overrides: dict = {}
     for k in (
         "model", "gpu_match", "backend", "autotune_mode", "context_size", "kv_cache", "slots",
-        "main_first", "vision", "second_gpu", "idle_unload_minutes",
-        "qwen4_profile", "basalt_memory", "basalt_loop", "basalt_kv", "basalt_conversation_cache_gib",
+        "main_first", "subagent_context", "vision", "second_gpu", "idle_unload_minutes",
+        "q27_spec", "reasoning_effort", "draft_tokens", "draft_sampling", "ram_cache_gib",
+        "qwen4_profile", "basalt_memory", "basalt_loop", "basalt_kv", "basalt_drafter", "basalt_conversation_cache_gib",
         "strata_kv", "strata_ple", "strata_loop", "strata_vram_reserve_mib",
+        "storage_dir", "models_dir", "llama_server_bin", "extra_args", "extra_env",
         "lan", "api_host",
         "api_port", "station_port", "api_key",
     ):
         val = getattr(args, k, None)
         if val is not None:
             overrides[k] = val
+    # Map QwenStation-style --kv-cache nvfp4|fp8 to q27_kv so CLI invocations keep working cleanly.
+    if overrides.get("kv_cache") in ("nvfp4", "fp8"):
+        overrides["q27_kv"] = overrides.pop("kv_cache")
+    if overrides.get("q27_spec") == "none":
+        overrides["spec_enabled"] = False
     if args.no_spec:
         overrides["spec_enabled"] = False
+    if args.no_fit_context:
+        overrides["fit_context"] = False
+    if args.no_autostart:
+        overrides["autostart"] = False
+    if args.no_register_clients:
+        overrides["register_clients"] = False
+    if args.agents is not None:
+        raw_ag = [a.strip() for a in str(args.agents).replace(",", " ").split() if a.strip()]
+        overrides["agents"] = raw_ag
     if args.no_window:
         overrides["open_window"] = False
     if args.keep:
@@ -2028,6 +2084,26 @@ def main(argv: list[str] | None = None) -> int:
             level=logging.INFO,
             format="%(asctime)s %(levelname)s %(message)s",
         )
+
+    # Automatic one-time migration from Qwen Station / Inkling Station (before loading ai-station.json).
+    env_mig_from = os.environ.pop("AIS_MIGRATE_FROM", "").strip()
+    env_mig_cfg = os.environ.pop("AIS_MIGRATE_CONFIG", "").strip()
+    mig_from = args.migrate_from or env_mig_from
+    mig_cfg = args.migrate_config or env_mig_cfg
+    if not args.mock and not args.config and mig_from != "none":
+        try:
+            mig_res = migrate.run_migration(
+                explicit_source=(mig_from if mig_from not in ("", "auto") else None),
+                explicit_config=(mig_cfg or None),
+            )
+            if mig_res.get("migrated"):
+                print(
+                    f"Migrated settings & assets from {', '.join(mig_res.get('source_labels') or [])} "
+                    f"-> AI Station (active model: {mig_res.get('active_model')})",
+                    flush=True,
+                )
+        except Exception as exc:
+            LOG.warning("Legacy station migration skipped due to error: %s", exc)
 
     config = load_config(args.config, overrides=overrides)
 
@@ -2157,7 +2233,19 @@ def main(argv: list[str] | None = None) -> int:
     server_thread = threading.Thread(target=httpd.serve_forever, name="http-server", daemon=True)
     server_thread.start()
     lan_note = f"  (LAN bind: {config.bind_host})" if config.shared else ""
-    print(f"AI Station {__version__} dashboard: {url}  (API: {config.api_base_url}){lan_note}")
+    print(f"AI Station {__version__} dashboard: {url}  (API: {config.api_base_url}){lan_note}", flush=True)
+
+    if args.console:
+        def _console_stream() -> None:
+            seen = 0
+            while not shutdown_ev.wait(0.8):
+                lines = list(station.supervisor.log)
+                if len(lines) < seen:
+                    seen = 0
+                for line in lines[seen:]:
+                    print(line, flush=True)
+                seen = len(lines)
+        threading.Thread(target=_console_stream, name="console-log", daemon=True).start()
 
     if config.open_window:
         reconnected = False
