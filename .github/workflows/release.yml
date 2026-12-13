@@ -149,9 +149,12 @@ jobs:
             gh release create "$TAG" release-assets/* --title "AI Station $TAG" --generate-notes
           fi
       - name: Publish migration bridge releases to QwenStation & InklingStation (if token configured)
-        if: ${{ secrets.CROSS_REPO_RELEASE_TOKEN != '' }}
         env:
           GH_TOKEN: ${{ secrets.CROSS_REPO_RELEASE_TOKEN }}
           TAG: ${{ inputs.tag || github.ref_name }}
         run: |
-          python3 packaging/publish_migration_releases.py --version "$TAG" --assets-dir release-assets
+          if [ -n "$GH_TOKEN" ]; then
+            python3 packaging/publish_migration_releases.py --version "$TAG" --assets-dir release-assets
+          else
+            echo "CROSS_REPO_RELEASE_TOKEN not set; skipping cross-repo migration bridge releases."
+          fi
