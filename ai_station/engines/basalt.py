@@ -1,4 +1,4 @@
-"""Station-managed Basalt 0.7.3 runtime (NVFP4, MXFP8, ISTA GSQ-RCO) and Basalt 0.6.2 Looped-Qwen4 runtime."""
+"""Station-managed Basalt 0.7.3 runtime (NVFP4, MXFP8, ISTA GSQ-RCO, GLM5-Next, and unified Looped-Qwen4 v2.2)."""
 
 from __future__ import annotations
 
@@ -19,27 +19,30 @@ KEY = "qwen4-basalt"
 KEY_MXFP8 = "qwen4-basalt-mxfp8"
 KEY_ISTA_IQ3 = "qwen4-basalt-ista-iq3xxs"
 KEY_ISTA_IQ2 = "qwen4-basalt-ista-iq2s"
+KEY_GLM_STEAM_NVFP4 = "glm-steam-320b-nvfp4"
 ISTA_KEYS = (KEY_ISTA_IQ3, KEY_ISTA_IQ2)
-KEYS = (KEY, KEY_MXFP8, KEY_ISTA_IQ3, KEY_ISTA_IQ2)
+GLM5_KEYS = (KEY_GLM_STEAM_NVFP4,)
+KEYS = (KEY, KEY_MXFP8, KEY_ISTA_IQ3, KEY_ISTA_IQ2, KEY_GLM_STEAM_NVFP4)
 
 ENGINE = "Basalt 0.7.3"
-BUILD = "basalt-0.7.3"
-RELEASE = "https://github.com/jesdga95/basalt/releases/download/v0.7.3"
+BUILD = "basalt-0.7.3-loop1"
+RELEASE = "https://github.com/mfgAkilae/AIStation/releases/download/runtime-basalt-0.7.3-loop1"
 ARCHIVE_NAMES = {
-    "windows": "basalt-v0.7.3-windows-x64.zip",
-    "linux": "basalt-v0.7.3-linux-x64.tar.gz",
+    "windows": "basalt-0.7.3-loop1-windows-x64.zip",
+    "linux": "basalt-0.7.3-loop1-linux-x64.tar.gz",
 }
 ARCHIVE_HASHES = {
-    "windows": "7da2e73c36262bec8d7d320eea5ac13eb8257989ff031332bd4975535ab11fbb",
-    "linux": "800395a6520157e02096d397548e8da0f492077e13b4c8fbc409659132852a3",
+    "windows": "53a55019f419b0eb1e8a944e072ff8ccc631df3fffdc01ee39fcc0d923059eb2",
+    "linux": "12483fa1817e798b696c179f2ba2e8313b1f1f5a7d20146fb83ef61fddc00baa",
 }
 
-# Pinned Basalt 0.6.2 build: required for Looped-Qwen4 (recurrent depth T=2/T=3/LoopCD) and
-# supplies the self-contained Windows Python 3.14 + pinned vendor/ dependencies shared by v0.7.3.
-LOOP_ENGINE = "Basalt 0.6.2 (Looped-Qwen4)"
-LOOP_BUILD = "basalt-0.6.2-21e0661f-station3"
-LOOP_RELEASE = "https://github.com/mfgAkilae/QwenStation/releases/download/runtime-basalt-0.6.2-station3"
-LOOP_ARCHIVE_HASHES = {
+# Pinned Basalt 0.6.2 sidecar: supplies the self-contained Windows Python 3.14 + pinned vendor/ dependencies
+# shared zero-copy by Basalt 0.7.3-loop1.
+LOOP_ENGINE = "Basalt 0.7.3 (Looped-Qwen4)"
+LOOP_BUILD = BUILD
+PY_ENV_BUILD = "basalt-0.6.2-21e0661f-station3"
+PY_ENV_RELEASE = "https://github.com/mfgAkilae/QwenStation/releases/download/runtime-basalt-0.6.2-station3"
+PY_ENV_ARCHIVE_HASHES = {
     "windows": "7025b4d75325cf3964ed10a55fee60081c0b370e67df001492a4a61731daf47e",
     "linux": "19dbb0fcc673e8f6bffa5796d05e862e665e890999cbbe3ab9cbeea829dca101",
 }
@@ -70,6 +73,12 @@ ISTA_IQ3_PACK = "Qwen4-35B-A3B-ISTA-IQ3_XXS.basalt"
 ISTA_IQ3_EST_SIZE = 38_700_000_000
 ISTA_IQ2_PACK = "Qwen4-35B-A3B-ISTA-IQ2_S.basalt"
 ISTA_IQ2_EST_SIZE = 36_500_000_000
+
+# Locally converted GLM-5.3-Flash / GLM-Steam-320B-A18B-v2 NVFP4 native Basalt 0.7.3 pack:
+# Q8_0 dense + calibrated NVFP4 routed experts (159.5 GiB in RAM + hot VRAM cache) + NVFP4 MTP.
+GLM_STEAM_PACK = "GLM-Steam-320B-A18B-v2-NVFP4.basalt"
+GLM_STEAM_DIR = "TheDrummer"
+GLM_STEAM_EST_SIZE = 182_500_000_000
 
 PACKS: dict[str, dict] = {
     KEY: {
@@ -154,6 +163,27 @@ PACKS: dict[str, dict] = {
         "est_vram_gib": 16.0,
         "ram_thresh_gib": 36.0,
     },
+    KEY_GLM_STEAM_NVFP4: {
+        "file": GLM_STEAM_PACK,
+        "size": GLM_STEAM_EST_SIZE,
+        "sha256": "",
+        "repo": "cgg507/GLM-Steam-320B-A18B-v2a-NVFP4",
+        "rev": "",
+        "dir": GLM_STEAM_DIR,
+        "legacy_sizes": (),
+        "legacy_dirs": ("GLM-Steam-320B-A18B-v2",),
+        "ram_min_gib": 168.0,
+        "legacy_ram_min_gib": 168.0,
+        "placement_ram_gib": {"ram": 168.0, "ssd": 168.0},
+        "vram_reserve_mib": 2560,
+        "default_kv": "fp16",
+        "default_context": 65_536,
+        "default_drafter": "none",
+        "min_total_mib": 28_000,
+        "min_free_mib": 12_000,
+        "est_vram_gib": 28.0,
+        "ram_thresh_gib": 192.0,
+    },
 }
 
 MEMORY_MODES = ("auto", "ram", "ssd")
@@ -161,31 +191,31 @@ LOOP_MODES = ("off", "t2", "t3", "t3_cd")
 KV_MODES = ("auto", "int8", "nvfp4")
 DRAFTER_MODES = ("auto", "dflash2", "mtp")
 LOOP_REPO = "sliderforthewin/Looped-Qwen4-35B-A3B"
-LOOP_REV = "7b08957d6bf36562a825e3c248285c37f6c361b6"
+LOOP_REV = "1574631bdf25566d969a65292cc41234da4228c8"
 LOOP_DIR = "Looped-Qwen4-35B-A3B"
 LOOP_ADAPTER_FILES = {
     "t2": {
         "loop_adapter_mlx.safetensors": (
             "mlx/default_t2/loop_adapter_mlx.safetensors",
             23_891_136,
-            "28aa4d1c8d8d84ed565f085655266cd8eec67f3443075084d631f21185e227ee",
+            "29ad0883ac13cae577831a80fd68779f416fac9efb453212aef7c17526b42833",
         ),
         "loop_adapter_mlx.json": (
             "mlx/default_t2/loop_adapter_mlx.json",
-            800,
-            "1a1b2dd98be781d75f17925f34158923ceb97c9800d9db93b2c017391a99465d",
+            799,
+            "614a2011c0f32c84901ca74021c77368bb0f91f8db8b3e1a16b40e28a60b1cc3",
         ),
     },
     "t3": {
         "loop_adapter_mlx.safetensors": (
             "mlx/default_t3/loop_adapter_mlx.safetensors",
             24_515_568,
-            "524a79685d138a227196895d7d5aa833886bf2ea7042409305940ad2115f220a",
+            "48a982575a45f3da3a5afb3845418cf8ba154d68e696b377ee6262486d498d66",
         ),
         "loop_adapter_mlx.json": (
             "mlx/default_t3/loop_adapter_mlx.json",
-            800,
-            "d36b1297fc699a221ba3269c023b03183d043be8967cba5bbca935e00ff31efe",
+            799,
+            "b7ad4f04d3fd4265a3a7a4ad7a08de13ef24db60d0053e0c539336e63c0cc0f8",
         ),
     },
 }
@@ -207,6 +237,10 @@ def is_mxfp8(model_id: str | None) -> bool:
 
 def is_ista_basalt(model_id: str | None) -> bool:
     return str(model_id or "").strip().lower() in ISTA_KEYS
+
+
+def is_glm5(model_id: str | None) -> bool:
+    return str(model_id or "").strip().lower() in GLM5_KEYS
 
 
 def ista_source_key(model_id: str | None) -> str:
@@ -235,6 +269,13 @@ def is_v073_runtime(root: Path | None) -> bool:
     return not name.startswith("basalt-0.6")
 
 
+def is_loop_v073_runtime(root: Path | None) -> bool:
+    if root is None:
+        return False
+    name = root.name.lower()
+    return not name.startswith("basalt-0.6") and "loop" in name
+
+
 def effective_drafter(
     config,
     *,
@@ -243,36 +284,46 @@ def effective_drafter(
 ) -> str:
     """Resolve effective Basalt 0.7.3 speculative drafter ('dflash2', 'mtp', or 'none').
 
-    - On NVFP4 (100% experts in 32 GB VRAM): DFlash-2 delivers peak decode (up to 1,177 tok/s struct).
+    - On NVFP4 at T=1 (100% experts in 32 GB VRAM): DFlash-2 delivers peak decode (up to 1,177 tok/s struct).
+    - On Looped-Qwen4 (T=2 / T=3 / LoopCD): Dec-7 MTP beats DFlash-2 across conv/struct/prose/pp16k
+      (DFlash-2 intermediate taps are trained on unlooped states) and saves ~500 MiB VRAM.
     - On MXFP8 (8-bit experts spill partially to RAM on 32 GB): Dec-7 MTP saves ~500 MiB VRAM over
       DFlash-2, keeping ~200 more 8-bit experts GPU-resident (+18-20% conv/prose decode on RTX 5090).
     - On ISTA GSQ-RCO (IQ3_XXS / IQ2_S): Dec-7 MTP beats DFlash-2 across conv/struct/prose AND works
       out-of-the-box in standalone conversions without needing a grafted base pack.
     """
+    mid = model_id or getattr(config, "model", KEY)
+    if is_glm5(mid):
+        return "none"
     if not getattr(config, "spec_enabled", True):
         return "none"
-    loop_on = getattr(config, "basalt_loop", "off") != "off"
-    v073 = (not loop_on) if is_v073 is None else bool(is_v073)
+    v073 = True if is_v073 is None else bool(is_v073)
     if not v073:
         return "mtp"
     raw = str(getattr(config, "basalt_drafter", "auto") or "auto").strip().lower()
     if raw in ("dflash2", "mtp"):
         return raw
-    mid = model_id or getattr(config, "model", KEY)
-    return "mtp" if (is_mxfp8(mid) or is_ista_basalt(mid)) else "dflash2"
+    loop_on = getattr(config, "basalt_loop", "off") != "off"
+    return "mtp" if (loop_on or is_mxfp8(mid) or is_ista_basalt(mid)) else "dflash2"
 
 
 def effective_context(config, *, model_id: str | None = None) -> int:
     """Resolve effective Basalt --max-context.
 
-    Auto (`context_size == 0`) uses 1M on NVFP4 (100% VRAM resident) and 256K on MXFP8 INT8
-    (saving ~1.1 GiB draft KV + ~7 GiB host RAM for +10% higher conv decode on RTX 5090;
-    choose Max Context or set context=1048576 for full 1M on MXFP8).
+    Auto (`context_size == 0`) uses 1M on NVFP4 (100% VRAM resident), 256K on MXFP8 INT8,
+    and 64K on GLM5-Next 320B (pre-allocates KDA/MLA caches upfront, leaving max VRAM for hot experts).
     """
     req = int(getattr(config, "context_size", 0) or 0)
     if req > 0:
         return max(8192, min(1_048_576, req))
     mid = model_id or getattr(config, "model", KEY)
+    if is_glm5(mid):
+        mode = str(getattr(config, "autotune_mode", "balanced") or "balanced").lower()
+        if mode == "max_speed":
+            return 32_768
+        if mode == "max_context":
+            return 262_144
+        return int(PACKS[KEY_GLM_STEAM_NVFP4].get("default_context", 65_536))
     if is_mxfp8(mid) and str(getattr(config, "autotune_mode", "balanced") or "balanced").lower() != "max_context":
         return int(PACKS[KEY_MXFP8].get("default_context", 262_144))
     return 1_048_576
@@ -290,16 +341,18 @@ def effective_kv(
     Basalt 0.7.3 runs resident NVFP4 KV on tensor-core attention across both solo and batched
     multi-slot windows (up to 64 slots), beating INT8 in both speed and VRAM on NVFP4 packs.
     For MXFP8 (Max Precision), Auto picks INT8 KV (near-FP16 KLD, +0.001 vs FP16).
+    For GLM5-Next (KDA + sparse MLA), Basalt uses its own FP16 caches.
     Legacy Basalt 0.6.2 (used for Looped-Qwen4) requires INT8 for batched multi-slot runs.
     """
+    mid = model_id or getattr(config, "model", KEY)
+    if is_glm5(mid):
+        return "fp16"
     mode = str(getattr(config, "basalt_kv", "auto") or "auto").strip().lower()
     if mode in ("int8", "nvfp4"):
         return mode
-    mid = model_id or getattr(config, "model", KEY)
     if is_mxfp8(mid):
         return "int8"
-    loop_on = getattr(config, "basalt_loop", "off") != "off"
-    v073 = (not loop_on) if is_v073 is None else bool(is_v073)
+    v073 = True if is_v073 is None else bool(is_v073)
     if v073:
         return "nvfp4"
     n_slots = max(1, min(4, int(config.slots if slots is None else slots)))
@@ -339,9 +392,9 @@ def conversation_cache_slots(gib: int) -> int:
 
 
 def needs_loop_build(config, model_id: str | None = None) -> bool:
-    """Return True when the Looped-Qwen4 Basalt 0.6.2-station3 runtime is required."""
+    """Return True when the loop-capable Basalt 0.7.3-loop1 runtime is required."""
     mid = model_id or getattr(config, "model", "")
-    if is_mxfp8(mid) or is_ista_basalt(mid):
+    if is_glm5(mid):
         return False
     return getattr(config, "basalt_loop", "off") != "off"
 
@@ -380,7 +433,7 @@ def find_py_env(own_prefix: Path, runtime_root: Path | None = None) -> Path | No
         return runtime_root
     roots = [own_prefix, *discover_sibling_assets()["qwen_prefixes"]]
     for root in roots:
-        cand = root / "engine" / LOOP_BUILD
+        cand = root / "engine" / PY_ENV_BUILD
         if _has_py_env(cand):
             return cand
     for root in roots:
@@ -394,22 +447,26 @@ def find_py_env(own_prefix: Path, runtime_root: Path | None = None) -> Path | No
 
 
 def find_runtime(own_prefix: Path, *, need_loop: bool = False) -> Path | None:
-    """Locate the Basalt runtime in AI Station's own prefix or sibling QwenStation prefixes.
+    """Locate the Basalt 0.7.3 runtime in AI Station's own prefix or sibling QwenStation prefixes.
 
-    When `need_loop` is True, requires `LOOP_BUILD` (`basalt-0.6.2-21e0661f-station3`).
-    Otherwise requires `BUILD` (`basalt-0.7.3`) together with a usable Python/vendor environment.
+    Always prefers `BUILD` (`basalt-0.7.3-loop1`, which supports both T=1 and Looped-Qwen4 v2.2
+    across NVFP4, MXFP8, and ISTA plus GLM5-Next). When `need_loop` is False, also reuses stock
+    `basalt-0.7.3` zero-copy; when `need_loop` is True, requires a loop-capable Basalt 0.7.3 build.
     """
     roots = [own_prefix, *discover_sibling_assets()["qwen_prefixes"]]
-    if need_loop:
-        for root in roots:
-            cand = root / "engine" / LOOP_BUILD
-            if _complete(cand):
-                return cand
-        return None
     for root in roots:
         cand = root / "engine" / BUILD
         if _has_core(cand) and find_py_env(own_prefix, cand) is not None:
             return cand
+    for root in roots:
+        eng = root / "engine"
+        if not eng.is_dir():
+            continue
+        for cand in sorted(eng.glob("basalt-*"), reverse=True):
+            if is_loop_v073_runtime(cand) and _has_core(cand) and find_py_env(own_prefix, cand) is not None:
+                return cand
+    if need_loop:
+        return None
     for root in roots:
         eng = root / "engine"
         if not eng.is_dir():
@@ -472,11 +529,14 @@ def find_model_file(
             if basalt_ista.verify_pack_header(pack):
                 return pack
         return None
-    preferred_sizes = (
-        (*spec["legacy_sizes"], spec["size"])
-        if (need_loop and spec["legacy_sizes"])
-        else (spec["size"], *spec["legacy_sizes"])
-    )
+    if is_glm5(model_id):
+        glm5_req = frozenset({"meta", "gguf", "experts", "experts.layout", "tokenizer/vocab.json"})
+        for folder in dirs:
+            pack = folder / pack_name
+            if basalt_ista.verify_pack_header(pack, min_bytes=60 * (1024 ** 3), required_sections=glm5_req):
+                return pack
+        return None
+    preferred_sizes = (spec["size"], *spec["legacy_sizes"])
     for expected_size in preferred_sizes:
         for folder in dirs:
             pack = folder / pack_name
@@ -585,23 +645,23 @@ def _extract_archive(archive: Path, stage: Path, cancelled) -> Path:
     return stage
 
 
-def _install_loop_runtime(prefix: Path, progress, cancelled, log) -> Path:
-    found = find_runtime(prefix, need_loop=True)
+def _install_py_env_runtime(prefix: Path, progress, cancelled, log) -> Path:
+    found = find_py_env(prefix)
     if found is not None:
         return found
-    target = prefix / "engine" / LOOP_BUILD
+    target = prefix / "engine" / PY_ENV_BUILD
     target.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=target.parent) as temp:
         stage = Path(temp) / "runtime"
         stage.mkdir()
         plat = "windows" if os.name == "nt" else "linux"
-        archive = Path(temp) / f"{LOOP_BUILD}-{plat}-x64.zip"
-        log(f"Downloading Basalt Python/Loop runtime for {plat} ({LOOP_ENGINE})")
-        download_verified(f"{LOOP_RELEASE}/{archive.name}", archive, LOOP_ARCHIVE_HASHES[plat], progress, cancelled)
-        log("Installing verified Basalt Python/Loop runtime")
+        archive = Path(temp) / f"{PY_ENV_BUILD}-{plat}-x64.zip"
+        log(f"Downloading Basalt Python/vendor environment for {plat}")
+        download_verified(f"{PY_ENV_RELEASE}/{archive.name}", archive, PY_ENV_ARCHIVE_HASHES[plat], progress, cancelled)
+        log("Installing verified Basalt Python/vendor environment")
         inner = _extract_archive(archive, stage, cancelled)
         if not _complete(inner):
-            raise RuntimeError("The Basalt Python/Loop runtime archive is incomplete.")
+            raise RuntimeError("The Basalt Python/vendor archive is incomplete.")
         if os.name != "nt":
             for tool in (inner / "bin").iterdir():
                 if tool.is_file():
@@ -616,12 +676,10 @@ def install(prefix: Path, progress, cancelled, log, *, need_loop: bool = False) 
     found = find_runtime(prefix, need_loop=need_loop)
     if found is not None:
         return found
-    if need_loop:
-        return _install_loop_runtime(prefix, progress, cancelled, log)
 
-    # Ensure bundled Python + pinned vendor/ deps exist (zero-copy reused if station3 is already present).
+    # Ensure bundled Python + pinned vendor/ deps exist (zero-copy reused if already present).
     if find_py_env(prefix) is None:
-        _install_loop_runtime(prefix, progress, cancelled, log)
+        _install_py_env_runtime(prefix, progress, cancelled, log)
         if cancelled():
             raise InterruptedError("Cancelled")
 
@@ -633,12 +691,13 @@ def install(prefix: Path, progress, cancelled, log, *, need_loop: bool = False) 
         plat = "windows" if os.name == "nt" else "linux"
         archive_name = ARCHIVE_NAMES[plat]
         archive = Path(temp) / archive_name
-        log(f"Downloading Basalt runtime for {plat} ({ENGINE})")
+        label = engine_label_for(need_loop=need_loop)
+        log(f"Downloading Basalt runtime for {plat} ({label})")
         download_verified(f"{RELEASE}/{archive_name}", archive, ARCHIVE_HASHES[plat], progress, cancelled)
-        log(f"Installing verified {ENGINE} runtime")
+        log(f"Installing verified {label} runtime")
         inner = _extract_archive(archive, stage, cancelled)
         if not _has_core(inner):
-            raise RuntimeError(f"The {ENGINE} runtime archive is incomplete.")
+            raise RuntimeError(f"The {label} runtime archive is incomplete.")
         if os.name != "nt":
             for tool in (inner / "bin").iterdir():
                 if tool.is_file():
@@ -678,12 +737,13 @@ def build_command(
     spec = pack_spec(model_key)
     resolved_pack = (pack_path or (model_folder / spec["file"])).resolve()
     ista_pack = is_ista_basalt(model_key)
-    loop_mode = "off" if (is_mxfp8(model_key) or ista_pack) else getattr(config, "basalt_loop", "off")
+    glm5_pack = is_glm5(model_key)
+    loop_mode = "off" if glm5_pack else getattr(config, "basalt_loop", "off")
     loop_profile = LOOP_PROFILES.get(loop_mode) or LOOP_PROFILES["off"]
     adapter = find_loop_adapter_path(config.resolved_models_dir(), loop_mode) if loop_mode != "off" else None
-    v073 = is_v073_runtime(root) and adapter is None
+    v073 = is_v073_runtime(root)
 
-    slots = max(1, min(4, int(config.slots)))
+    slots = 1 if glm5_pack else max(1, min(4, int(config.slots)))
     kv_mode = effective_kv(config, slots, model_id=model_key, is_v073=v073)
     max_ctx = effective_context(config, model_id=model_key)
     reserve_arg = (
@@ -697,30 +757,40 @@ def build_command(
         str(python), "-I", "-B", "-u", str(bootstrap), str(root), config.basalt_memory,
         "--engine-bin", str(binary(root)), "--model", str(resolved_pack),
         "--alias", model_id, "--host", config.bind_host, "--port", str(config.api_port),
-        "--gpu", "0", "--max-running", str(slots), "--max-context", str(max_ctx),
+        "--gpu", "0",
     ]
-    if not config.spec_enabled:
-        args.extend(["--spec", "0"])
-    elif not v073:
-        args.extend(["--spec", "8"])
-    else:
-        raw_drafter = str(getattr(config, "basalt_drafter", "auto") or "auto").strip().lower()
-        eff_drafter = effective_drafter(config, model_id=model_key, is_v073=v073)
-        if ista_pack and eff_drafter == "dflash2" and pack_secs and "dflash2" not in pack_secs:
-            eff_drafter = "mtp"
-        # Pass explicit --drafter when overridden OR on MXFP8 / ISTA auto (Dec-7 MTP delivers peak decode);
-        # leave omitted for NVFP4 auto so Basalt 0.7.3 picks DFlash-2 on calibrated packs and MTP on legacy packs.
-        if raw_drafter in ("dflash2", "mtp") or ((is_mxfp8(model_key) or ista_pack) and eff_drafter == "mtp"):
-            args.extend(["--drafter", eff_drafter])
+    if not glm5_pack:
+        args.extend(["--max-running", str(slots)])
+    args.extend(["--max-context", str(max_ctx)])
 
-    want_vision = bool(config.vision)
-    if ista_pack and want_vision and pack_secs and "vision/mmproj" not in pack_secs:
-        want_vision = False
-    args.extend([
-        "--kv", kv_mode,
-        "--vision", "dynamic" if want_vision else "off",
-        "--vram-reserve-mib", str(reserve_arg),
-    ])
+    if glm5_pack:
+        # GLM5-Next leaves drafting off by default (drafting is slower with RAM-resident experts).
+        args.extend(["--spec", "0", "--vision", "off", "--vram-reserve-mib", str(reserve_arg)])
+    else:
+        if not config.spec_enabled:
+            args.extend(["--spec", "0"])
+        elif not v073:
+            args.extend(["--spec", "8"])
+        else:
+            raw_drafter = str(getattr(config, "basalt_drafter", "auto") or "auto").strip().lower()
+            eff_drafter = effective_drafter(config, model_id=model_key, is_v073=v073)
+            if ista_pack and eff_drafter == "dflash2" and pack_secs and "dflash2" not in pack_secs:
+                eff_drafter = "mtp"
+            # Pass explicit --drafter when overridden OR on MXFP8 / ISTA / Looped-Qwen4 auto (Dec-7 MTP beats DFlash-2);
+            # leave omitted for NVFP4 T=1 auto so Basalt 0.7.3 picks DFlash-2 on calibrated packs and MTP on legacy packs.
+            if raw_drafter in ("dflash2", "mtp") or (
+                (adapter is not None or is_mxfp8(model_key) or ista_pack) and eff_drafter == "mtp"
+            ):
+                args.extend(["--drafter", eff_drafter])
+
+        want_vision = bool(config.vision)
+        if ista_pack and want_vision and pack_secs and "vision/mmproj" not in pack_secs:
+            want_vision = False
+        args.extend([
+            "--kv", kv_mode,
+            "--vision", "dynamic" if want_vision else "off",
+            "--vram-reserve-mib", str(reserve_arg),
+        ])
 
     if adapter is not None:
         args.extend(["--loop-adapter", str(adapter.resolve())])
@@ -759,6 +829,10 @@ def build_command(
         env.pop("AI_STATION_BASALT_VENDOR", None)
     ram_min = spec["legacy_ram_min_gib"] if is_legacy_nvfp4_pack(resolved_pack) else spec["ram_min_gib"]
     env["AI_STATION_BASALT_RAM_MIN_GIB"] = f"{ram_min:.0f}"
+    if glm5_pack:
+        env["AI_STATION_BASALT_SKIP_PLE"] = "1"
+    else:
+        env.pop("AI_STATION_BASALT_SKIP_PLE", None)
     if config.api_key:
         env["AI_STATION_BASALT_API_KEY"] = config.api_key
     else:

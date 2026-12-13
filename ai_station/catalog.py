@@ -20,6 +20,14 @@ FAMILIES: dict[str, dict] = {
         "tagline": "1M context hybrid MoE (35B / 3B active) on Basalt, Strata (AMD/NVIDIA), or llama.cpp (ISTA GSQ-RCO & Q4–Q8).",
         "tone": "accent",
     },
+    "glm5": {
+        "id": "glm5",
+        "label": "GLM-5.3 / Steam 320B",
+        "short": "GLM-5",
+        "engine_label": "Basalt 0.7.3 (Blackwell NVFP4 + RAM Expert Tier)",
+        "tagline": "320B MoE (18B active, KDA + Sparse MLA + mHC) running on RTX 5090 + 192+ GB RAM via native Basalt 0.7.3.",
+        "tone": "good",
+    },
     "qwen38": {
         "id": "qwen38",
         "label": "Qwen3.8 27B",
@@ -53,7 +61,7 @@ FAMILIES: dict[str, dict] = {
         "tone": "accent",
     },
 }
-FAMILY_ORDER: tuple[str, ...] = ("qwen4", "qwen38", "inkling", "gemma4", "local")
+FAMILY_ORDER: tuple[str, ...] = ("qwen4", "glm5", "qwen38", "inkling", "gemma4", "local")
 
 CATEGORY_LABELS: dict[str, str] = {
     "standard": "Standard",
@@ -541,7 +549,7 @@ def _qwen4_models() -> dict[str, dict]:
                 "prefilling ~21K tok/s on RTX 5090 — ~2× faster than llama.cpp IQ3_XXS at more than double the weight precision."
             ),
             "best_for": "RTX 5090 workstations (>= 64 GB RAM) demanding maximum 8-bit precision without sacrificing Blackwell speed.",
-            "tradeoff": "61.9 GB pack; keeps ~86% of experts in 32 GB VRAM with ~14% adaptively cached in host RAM (no Looped-Qwen4).",
+            "tradeoff": "61.9 GB pack; keeps ~86% of experts in 32 GB VRAM with ~14% adaptively cached in host RAM (supports Looped-Qwen4 v2.2 on Basalt 0.7.3).",
         },
         "qwen4-basalt-ista-iq3xxs": {
             "family": "qwen4",
@@ -566,7 +574,7 @@ def _qwen4_models() -> dict[str, dict]:
             "quality_label": "ISTA GSQ-RCO IQ3_XXS (3.25 bpw · 100% avg) + Q8_0 PLE · Basalt 0.7.3",
             "tagline": (
                 "ISTA-DASLab 3.25-bit GSQ-RCO routed experts + Q8_0 PLE running natively on Basalt 0.7.3: "
-                "bit-identical ISTA weights, built-in Dec-7 MTP (and grafted DFlash-2 when available), 1M NVFP4/INT8 KV, and 1-click local conversion."
+                "bit-identical ISTA weights, built-in Dec-7 MTP (and grafted DFlash-2 when available), 1M NVFP4/INT8 KV, Looped-Qwen4 v2.2 (T=2/T=3/LoopCD), and 1-click local conversion."
             ),
             "why_choose": (
                 "Combines ISTA GSQ-RCO's near-BF16 14 GB GPU footprint with Basalt 0.7.3's CUDA graphs, native IQ kernels, and Dec-7 MTP "
@@ -598,7 +606,7 @@ def _qwen4_models() -> dict[str, dict]:
             "quality_label": "ISTA GSQ-RCO IQ2_S (2.75 bpw · 95.3% avg) + Q8_0 PLE · Basalt 0.7.3",
             "tagline": (
                 "Compact ISTA-DASLab 2.75-bit GSQ-RCO routed experts (11.9 GB GPU) + Q8_0 PLE running natively on Basalt 0.7.3: "
-                "built-in Dec-7 MTP, 1M elastic NVFP4/INT8 KV, and 1-click zero-dependency local conversion."
+                "built-in Dec-7 MTP, 1M elastic NVFP4/INT8 KV, Looped-Qwen4 v2.2 (T=2/T=3/LoopCD), and 1-click zero-dependency local conversion."
             ),
             "why_choose": (
                 "Smallest native Basalt 0.7.3 Qwen4 pack (~11.9 GB weights): hits 562 conv / 1,096 struct / 502 prose tok/s & 16.9K pp16k on RTX 5090 "
@@ -1300,9 +1308,47 @@ def _inkling_models() -> dict[str, dict]:
     return raw
 
 
-# ---- Complete Unified Curated Model Dictionary (56 models) ----
+def _glm5_models() -> dict[str, dict]:
+    return {
+        "glm-steam-320b-nvfp4": {
+            "family": "glm5",
+            "engine": "basalt",
+            "category": "finetune",
+            "tone": "good",
+            "short": "GLM-Steam 320B NVFP4",
+            "title": "GLM-Steam 320B A18B v2 · Basalt NVFP4",
+            "quant_badge": "BASALT NVFP4",
+            "badge": "320B MoE · RTX 5090 + 256 GB RAM",
+            "label": "[32 GB Blackwell + 192+ GB RAM] GLM-Steam 320B A18B v2 Basalt NVFP4 (calibrated, Q8_0 dense)",
+            "tier": "32gb",
+            "min_vram_gib": 28,
+            "blackwell_required": True,
+            "recommended_ram_gib": 192,
+            "api_model_id": "glm-steam-320b-a18b-v2",
+            "context": 1_048_576,
+            "max_slots": 1,
+            "bytes": basalt_engine.GLM_STEAM_EST_SIZE,
+            "vram_gib": 28.0,
+            "variant": "TheDrummer GLM-Steam-320B-A18B-v2 NVFP4",
+            "quality_label": "Calibrated NVFP4 experts (cgg507 v2a) + Q8_0 dense · Basalt 0.7.3",
+            "tagline": (
+                "TheDrummer's GLM-Steam-320B-A18B-v2 (GLM-5.3-Flash fine-tune) running natively on Basalt 0.7.3: "
+                "Q8_0 dense/KDA/MLA layers (~6 GiB) + hot routed NVFP4 experts in RTX 5090 VRAM, 159.5 GiB routed experts in host RAM."
+            ),
+            "why_choose": (
+                "Full 320B MoE (18B active) creative writing, dark fiction, reasoning & coding with zero refusals and "
+                "near-BF16 fidelity (cos ~0.996 vs FP8) at ~17–19 tok/s decode on a single RTX 5090 + 256 GB RAM."
+            ),
+            "best_for": "RTX 5090 workstations with 192–256 GB host RAM wanting flagship 320B Steam prose, reasoning, and coding locally.",
+            "tradeoff": "Requires ~170 GiB disk + ~168 GiB free host RAM for routed experts; 1 slot only (KDA recurrent state).",
+        },
+    }
+
+
+# ---- Complete Unified Curated Model Dictionary ----
 MODELS: dict[str, dict] = {
     **_qwen4_models(),
+    **_glm5_models(),
     **_qwen38_models(),
     **_gemma4_models(),
     **_inkling_models(),
@@ -1333,6 +1379,11 @@ MODEL_ALIASES: dict[str, str] = {
     "basalt-mxfp8": "qwen4-basalt-mxfp8",
     "qwen4-mxfp8": "qwen4-basalt-mxfp8",
     "mxfp8": "qwen4-basalt-mxfp8",
+    "glm-steam": "glm-steam-320b-nvfp4",
+    "glm-steam-320b": "glm-steam-320b-nvfp4",
+    "glm5": "glm-steam-320b-nvfp4",
+    "glm-5.3": "glm-steam-320b-nvfp4",
+    "steam": "glm-steam-320b-nvfp4",
     "gittensor": "qwen38-gittensor",
     "gdnfp4": "qwen38-gdnfp4",
     "whitehat": "qwen38-whitehat",

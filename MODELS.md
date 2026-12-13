@@ -1,15 +1,15 @@
 # AI Station — Model Catalog
 
-AI Station includes **56 curated models** across **4 model families** plus automatic discovery of arbitrary **Local GGUFs**.
+AI Station includes **57 curated models** across **5 model families** plus automatic discovery of arbitrary **Local GGUFs**.
 
 ## 1. Qwen4 35B A3B (13 models · 1M Context)
 
 | Model ID | Engine | Quant | Best For |
 | :--- | :--- | :--- | :--- |
-| `qwen4-basalt` | Basalt 0.7.3 (0.6.2 for Loop) | Calibrated NVFP4 pack (34.4 GB, DFlash-2 + MTP; zero-copy legacy 45.4 GB reuse) | **32 GB Blackwell Ideal Default** — 1M ctx, tensor-core batched NVFP4 KV, DFlash-2, auto RAM/SSD placement, Looped-Qwen4 T=2/T=3/LoopCD |
-| `qwen4-basalt-mxfp8` | Basalt 0.7.3 | 8-bit MXFP8 experts + Q8_0 dense/PLE (61.9 GB, DFlash-2 + MTP) | **32 GB Blackwell Max Precision (>= 64 GB RAM)** — KLD 0.039 / 95.4% BF16 Top-1, 1M ctx, INT8/NVFP4 KV, adaptive GPU/RAM experts |
-| `qwen4-basalt-ista-iq3xxs` | Basalt 0.7.3 | Native ISTA GSQ-RCO IQ3_XXS (3.25 bpw, bit-identical experts) + Q8_0 PLE + Dec-7 MTP (auto-converted from ISTA GGUF) | **16–32 GB Blackwell (RTX 5060 Ti 16 GB / 5070 Ti / 5080 / 5090)** — 544 conv / 1,007 struct / 493 prose tok/s & 17K pp16k on RTX 5090 (>2× llama.cpp CUDA), 1M ctx |
-| `qwen4-basalt-ista-iq2s` | Basalt 0.7.3 | Native ISTA GSQ-RCO IQ2_S (2.75 bpw, bit-identical experts) + Q8_0 PLE + Dec-7 MTP (auto-converted from ISTA GGUF) | **12–32 GB Blackwell (RTX 5070 / 5060 Ti / 5090 + ComfyUI)** — 562 conv / 1,096 struct / 502 prose tok/s & 16.9K pp16k on RTX 5090 (~14.5 GiB VRAM total), 1M ctx |
+| `qwen4-basalt` | Basalt 0.7.3 | Calibrated NVFP4 pack (34.4 GB, DFlash-2 + MTP; zero-copy legacy 45.4 GB reuse) | **32 GB Blackwell Ideal Default** — 1M ctx, tensor-core batched NVFP4 KV, DFlash-2, auto RAM/SSD placement, unified Looped-Qwen4 v2.2 T=2/T=3/LoopCD |
+| `qwen4-basalt-mxfp8` | Basalt 0.7.3 | 8-bit MXFP8 experts + Q8_0 dense/PLE (61.9 GB, DFlash-2 + MTP) | **32 GB Blackwell Max Precision (>= 64 GB RAM)** — KLD 0.039 / 95.4% BF16 Top-1, 1M ctx, INT8/NVFP4 KV, adaptive GPU/RAM experts, Looped-Qwen4 v2.2 T=2/T=3/LoopCD |
+| `qwen4-basalt-ista-iq3xxs` | Basalt 0.7.3 | Native ISTA GSQ-RCO IQ3_XXS (3.25 bpw, bit-identical experts) + Q8_0 PLE + Dec-7 MTP (auto-converted from ISTA GGUF) | **16–32 GB Blackwell (RTX 5060 Ti 16 GB / 5070 Ti / 5080 / 5090)** — 544 conv / 1,007 struct / 493 prose tok/s & 17K pp16k on RTX 5090 (>2× llama.cpp CUDA), 1M ctx, Looped-Qwen4 v2.2 T=2/T=3/LoopCD |
+| `qwen4-basalt-ista-iq2s` | Basalt 0.7.3 | Native ISTA GSQ-RCO IQ2_S (2.75 bpw, bit-identical experts) + Q8_0 PLE + Dec-7 MTP (auto-converted from ISTA GGUF) | **12–32 GB Blackwell (RTX 5070 / 5060 Ti / 5090 + ComfyUI)** — 562 conv / 1,096 struct / 502 prose tok/s & 16.9K pp16k on RTX 5090 (~14.5 GiB VRAM total), 1M ctx, Looped-Qwen4 v2.2 T=2/T=3/LoopCD |
 | `qwen4-strata-compact` | Strata 0.2.29 (HIP / CUDA) | Compact pack (11.5 GB) + PLE Q8_0 (0 VRAM) + MTP | **12–16 GB AMD Radeon (RX 6800 XT / 9070 XT)** — native HIP + RDNA2 FP16 prefill, fits ~12–13 GiB free VRAM with desktop reserve |
 | `qwen4-strata-balanced` | Strata 0.2.29 (HIP / CUDA) | Balanced pack (22.6 GB) + PLE Q8_0 (0 VRAM) + MTP | **24 GB GPUs (RX 7900 XTX / RTX 4090) & 16 GB hybrid (>= 32–48 GB RAM)** — 96.8% BF16 top-1 match |
 | `qwen4-strata-ultra` | Strata 0.2.29 (HIP / CUDA) | Ultra pack (28.1 GB) + PLE Q8_0 (0 VRAM) + MTP | **32 GB AMD (R9700) & non-Blackwell CUDA** — 97.6% BF16 top-1 match (KL 0.013) |
@@ -20,7 +20,13 @@ AI Station includes **56 curated models** across **4 model families** plus autom
 | `qwen4-q6` | llama.cpp b12977 | Q6_K + Q8 MTP | High-precision 6-bit Qwen4 on 32 GB GPU + 64+ GB RAM |
 | `qwen4-q8` | llama.cpp b12977 | Q8_0 + Q8 MTP | Reference 8-bit Qwen4 on 32 GB GPU + 96+ GB RAM |
 
-## 2. Qwen3.8 27B (6 models · 500+ tok/s · q27 0.8.1)
+## 2. GLM-5.3 / Steam 320B (1 model · Basalt 0.7.3 `glm5next` · RTX 5090 + 192–256 GB RAM)
+
+| Model ID | Engine | Quant | Best For |
+| :--- | :--- | :--- | :--- |
+| `glm-steam-320b-nvfp4` | Basalt 0.7.3 (`glm5next`) | Calibrated NVFP4 routed experts (159.5 GiB in RAM + hot VRAM cache) + Q8_0 dense (~8.9 GiB VRAM) + NVFP4 MTP (`tools/convert_glm5next_nvfp4.py`) | **RTX 5090 + 192–256 GB RAM** — TheDrummer GLM-Steam-320B-A18B-v2 (320B MoE / 18B active, KDA + Sparse MLA + mHC), zero-copy reuse from `TheDrummer/GLM-Steam-320B-A18B-v2-NVFP4.basalt` |
+
+## 3. Qwen3.8 27B (6 models · 500+ tok/s · q27 0.8.1)
 
 | Model ID | Category | Quant | Notes |
 | :--- | :--- | :--- | :--- |
@@ -31,7 +37,7 @@ AI Station includes **56 curated models** across **4 model families** plus autom
 | `qwen38-fleetml` | Uncensored | NVFP4 | OrcaRouter direct uncensored build |
 | `qwen38-aeon` | Uncensored | NVFP4 + FP8 Mixed | Highest-precision uncensored Qwen3.8 |
 
-## 3. Gemma 4 (16 curated models · llama.cpp b12910 CUDA / Vulkan / ROCm)
+## 4. Gemma 4 (16 curated models · llama.cpp b12910 CUDA / Vulkan / ROCm)
 
 - **Official 31B Dense:** `gemma4-31b-q4xl-32g` (**32 GB non-Blackwell Ideal Default**), `gemma4-31b-q5xl-32g`, `gemma4-31b-qat-24g` (Google QAT + QAT MTP)
 - **Official 26B-A4B MoE:** `gemma4-26b-a4b-q6k-32g`, `gemma4-26b-a4b-q4xl-24g` (**24 GB Ideal Default**), `gemma4-26b-a4b-iq3-16g`
@@ -39,7 +45,7 @@ AI Station includes **56 curated models** across **4 model families** plus autom
 - **Featured Fine-Tunes:** `artemis-v1.2-q5ks-32g`, `artemis-v1.2-q4km-24g`, `sprinkle-vanilla-q6k-32g`, `sprinkle-vanilla-iq4xs-24g`
 - **Uncensored (Heretic):** `heretic-31b-q5km-32g`, `heretic-31b-q4km-24g`, `heretic-26b-a4b-q6k-32g`
 
-## 4. Inkling 2 Mini (21 curated models · llama.cpp b12910 CUDA / Vulkan / ROCm)
+## 5. Inkling 2 Mini (21 curated models · llama.cpp b12910 CUDA / Vulkan / ROCm)
 
 - **32 GB / 24 GB Standard:** `nvfp4-dflash2-32g`, `q8xl-dflash2-32g`, `q4xl-dflash2-32g`, `q4xl-dspark-32g`, `iq4xs-dflash2-24g`, `iq4nl-dflash2-24g`
 - **16 GB / 12 GB Standard:** `iq3-dflash2` (**16 GB Ideal Default**), `iq3-dflash2-q8`, `iq3-dspark`, `q3xl-ngram`, `q2xl-dflash2-12g`, `iq2-128k-dflash2`

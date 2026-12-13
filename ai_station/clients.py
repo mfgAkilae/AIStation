@@ -215,6 +215,28 @@ def family_compat(
         if detected in ("qwen4", "qwen38", "inkling", "gemma4"):
             eff_family = detected
 
+    if eff_family == "glm5":
+        return {
+            "family": "glm5",
+            "reasoning": True,
+            "supportsDeveloperRole": False,
+            "supportsReasoningEffort": True,
+            "supportsStore": False,
+            "maxTokensField": "max_tokens",
+            "thinkingFormat": "openai",
+            "default_effort": "high",
+            "reasoning_map": (("off", "none"), ("high", "high")),
+            "reasoning_levels": ["none", "high"],
+            "pi_thinking_level_map": {
+                "off": "none",
+                "minimal": None,
+                "low": None,
+                "medium": "high",
+                "high": "high",
+                "xhigh": None,
+                "max": None,
+            },
+        }
     if eff_family == "qwen4":
         return {
             "family": "qwen4",

@@ -10,9 +10,9 @@ from ai_station.config import Config
 
 class CatalogAndVramTests(unittest.TestCase):
     def test_catalog_completeness_and_uniqueness(self) -> None:
-        self.assertEqual(len(catalog.MODELS), 56)
+        self.assertEqual(len(catalog.MODELS), 57)
         fams = {m["family"] for m in catalog.MODELS.values()}
-        self.assertEqual(fams, {"qwen4", "qwen38", "gemma4", "inkling"})
+        self.assertEqual(fams, {"qwen4", "glm5", "qwen38", "gemma4", "inkling"})
         for mid, spec in catalog.MODELS.items():
             self.assertTrue(spec.get("title"), mid)
             self.assertTrue(spec.get("engine"), mid)
@@ -97,8 +97,10 @@ class CatalogAndVramTests(unittest.TestCase):
         self.assertEqual(p_multi["kv_label"], "NVFP4 elastic batched")
 
         p_loop_multi = vram.plan_fit(Config(model="qwen4-basalt", slots=4, basalt_kv="auto", basalt_loop="t2"), "qwen4-basalt", rtx5090, host_ram_gib=64.0)
-        self.assertEqual(p_loop_multi["basalt_kv_effective"], "int8")
-        self.assertEqual(p_loop_multi["kv_label"], "INT8 elastic batched")
+        self.assertEqual(p_loop_multi["basalt_kv_effective"], "nvfp4")
+        self.assertEqual(p_loop_multi["kv_label"], "NVFP4 elastic batched")
+        self.assertEqual(p_loop_multi["spec_type"], "mtp")
+        self.assertTrue(p_loop_multi["basalt_v073"])
 
         p_nvfp4_multi = vram.plan_fit(Config(model="qwen4-basalt", slots=4, basalt_kv="nvfp4"), "qwen4-basalt", rtx5090, host_ram_gib=64.0)
         self.assertEqual(p_nvfp4_multi["basalt_kv_effective"], "nvfp4")

@@ -244,8 +244,6 @@ def resolve_model_assets(
         py_env = basalt_engine.find_py_env(own_work, rt)
         spec_pack = basalt_engine.pack_spec(mid)
         pack_path = basalt_engine.find_model_file(own_models, mid, need_loop=need_loop)
-        if need_loop and pack_path is not None and not basalt_engine.is_legacy_nvfp4_pack(pack_path):
-            pack_path = None
         pack_src = _track_reuse(pack_path)
         mdir = pack_path.parent if pack_path is not None else None
         is_ista = basalt_engine.is_ista_basalt(mid)
@@ -289,9 +287,7 @@ def resolve_model_assets(
             })
         else:
             expected_bytes = (
-                basalt_engine.LEGACY_PACK_SIZE
-                if (need_loop and not basalt_engine.is_mxfp8(mid) and not is_ista)
-                else (pack_path.stat().st_size if (pack_path and pack_path.is_file()) else int(spec_pack["size"]))
+                pack_path.stat().st_size if (pack_path and pack_path.is_file()) else int(spec_pack["size"])
             )
             files.append({
                 "key": "basalt_pack",
@@ -303,7 +299,7 @@ def resolve_model_assets(
                 "path": str(pack_path) if pack_path else "",
                 "reused_from": pack_src,
             })
-        loop_mode = "off" if (basalt_engine.is_mxfp8(mid) or is_ista) else config.basalt_loop
+        loop_mode = "off" if basalt_engine.is_glm5(mid) else config.basalt_loop
         loop_path = basalt_engine.find_loop_adapter_path(own_models, loop_mode) if loop_mode != "off" else None
         if loop_mode != "off":
             tier = basalt_engine.LOOP_PROFILES[loop_mode]["tier"]
@@ -959,8 +955,6 @@ def provision_model(
         spec_pack = basalt_engine.pack_spec(mid)
         is_ista = basalt_engine.is_ista_basalt(mid)
         existing = basalt_engine.find_model_file(own_models, mid, need_loop=need_loop)
-        if need_loop and existing is not None and not basalt_engine.is_legacy_nvfp4_pack(existing):
-            existing = None
         if existing is None and is_ista:
             src_key = basalt_engine.ista_source_key(mid)
             prof = qwen4_engine.GGUF_PROFILES[src_key]
@@ -1077,7 +1071,7 @@ def provision_model(
                 )
             except TargetExists:
                 pass
-        loop_mode = "off" if (basalt_engine.is_mxfp8(mid) or is_ista) else config.basalt_loop
+        loop_mode = "off" if basalt_engine.is_glm5(mid) else config.basalt_loop
         if loop_mode != "off" and not basalt_engine.loop_adapter_ready(own_models, loop_mode):
             basalt_engine.install_loop_adapter(
                 own_models, loop_mode,

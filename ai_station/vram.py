@@ -720,42 +720,53 @@ def plan_fit(
     notes: list[str] = []
     warnings: list[str] = []
 
-    # ---- 1. Qwen4 Basalt (NVFP4, MXFP8 & ISTA GSQ-RCO) ----
+    # ---- 1. Basalt (Qwen4 NVFP4 / MXFP8 / ISTA & GLM-5.3 / Steam 320B NVFP4) ----
     if engine == "basalt":
         is_mxfp8 = basalt_engine.is_mxfp8(mid)
         is_ista = basalt_engine.is_ista_basalt(mid)
+        is_glm5 = basalt_engine.is_glm5(mid)
         spec_pack = basalt_engine.pack_spec(mid)
         blackwell = is_blackwell(card)
         if card and not blackwell:
             warnings.append("Basalt requires an RTX 50-series Blackwell GPU (sm_120).")
         mem_mode = config.basalt_memory
         ram_thresh = float(spec_pack.get("ram_thresh_gib", 56.0 if is_mxfp8 else 48.0))
-        if mem_mode == "auto":
+        if is_glm5:
+            effective_mem = "ram"
+            if host_ram_gib > 0 and host_ram_gib < 180.0:
+                warnings.append(
+                    f"GLM-Steam 320B NVFP4 needs ~168 GiB host RAM for routed experts (detected {host_ram_gib:.0f} GiB total)."
+                )
+            elif avail_ram_gib > 0 and avail_ram_gib < 165.0:
+                warnings.append(
+                    f"Only {avail_ram_gib:.0f} GiB host RAM currently free (~168 GiB needed for 100% RAM-resident routed experts; close heavy apps/WSL if loading spills)."
+                )
+        elif mem_mode == "auto":
             effective_mem = "ram" if host_ram_gib >= ram_thresh else "ssd"
         else:
             effective_mem = mem_mode
-        if effective_mem == "ram" and host_ram_gib > 0 and host_ram_gib < (ram_thresh - 4.0):
+        if not is_glm5 and effective_mem == "ram" and host_ram_gib > 0 and host_ram_gib < (ram_thresh - 4.0):
             warnings.append(
                 f"RAM placement selected with {host_ram_gib:.0f} GiB RAM; >= {ram_thresh:.0f} GiB recommended (use SSD mode if tight)."
             )
-        loop_mode = "off" if (is_mxfp8 or is_ista) else config.basalt_loop
-        if (is_mxfp8 or is_ista) and config.basalt_loop != "off":
-            notes.append("Looped-Qwen4 is only supported on Basalt NVFP4; running at base T=1.")
-        is_v073 = loop_mode == "off"
+        loop_mode = "off" if is_glm5 else config.basalt_loop
+        is_v073 = True
         reserve_mib = 6656 if loop_mode != "off" else 6144
         cache_slots = (
             max(1, min(10240, (int(free_mib) - reserve_mib) * 16 // 27))
-            if (not is_mxfp8 and not is_ista and free_mib > reserve_mib)
+            if (not is_mxfp8 and not is_ista and not is_glm5 and free_mib > reserve_mib)
             else 0
         )
         min_total_req = float(spec_pack.get("min_total_mib", 28_000))
-        min_free_req = float(spec_pack.get("min_free_mib", 12_000 if is_mxfp8 else 10_000))
+        min_free_req = float(spec_pack.get("min_free_mib", 12_000 if (is_mxfp8 or is_glm5) else 10_000))
         ok = (not card) or (blackwell and free_mib >= min_free_req and total_mib >= min_total_req)
-        slots = max(1, min(4, int(config.slots)))
+        slots = 1 if is_glm5 else max(1, min(4, int(config.slots)))
         kv_mode = basalt_engine.effective_kv(config, slots, model_id=mid, is_v073=is_v073)
-        batched = slots > 1 and (is_v073 or kv_mode == "int8")
-        kv_note = f"{kv_mode.upper()} elastic" + (" batched" if batched else "")
-        if is_mxfp8:
+        batched = (not is_glm5) and slots > 1
+        kv_note = ("FP16 KDA/MLA" if is_glm5 else f"{kv_mode.upper()} elastic" + (" batched" if batched else ""))
+        if is_glm5:
+            pack_label = "GLM5-Next NVFP4"
+        elif is_mxfp8:
             pack_label = "MXFP8 8-bit"
         elif mid == basalt_engine.KEY_ISTA_IQ3:
             pack_label = "ISTA IQ3_XXS"
@@ -763,21 +774,19 @@ def plan_fit(
             pack_label = "ISTA IQ2_S"
         else:
             pack_label = "NVFP4"
-        eng_ver = "Basalt 0.7.3" if is_v073 else "Basalt 0.6.2"
+        eng_ver = "Basalt 0.7.3 Loop" if loop_mode != "off" else "Basalt 0.7.3"
         notes.append(f"{eng_ver} {pack_label} · placement: {effective_mem.upper()} · {slots} slot(s) · {kv_note} KV")
-        if is_mxfp8:
+        if is_glm5:
+            notes.append("320B A18B MoE: ~6 GiB Q8_0 dense + hot NVFP4 experts cached in VRAM, 159.5 GiB routed experts in host RAM")
+        elif is_mxfp8:
             notes.append("8-bit MXFP8 experts (~86% GPU + adaptive RAM cache) + Q8_0 dense/PLE (KLD 0.039 · 95.4% Top-1)")
         elif is_ista:
             notes.append(
                 f"Native ISTA GSQ-RCO ({pack_label.replace('ISTA ', '')}) bit-identical routed experts + Q8_0 PLE + Dec-7 MTP"
             )
-        if not is_v073 and slots > 1 and kv_mode == "nvfp4":
-            notes.append("Basalt 0.6.2 NVFP4 KV runs multi-slot requests sequentially; set Basalt KV to Auto or INT8 for batched multi-slot throughput.")
-        if not is_v073 and cache_slots and cache_slots < 10240:
-            notes.append(f"Physical VRAM cap: --expert-cache {cache_slots} (prevents Windows WDDM spillover)")
         if loop_mode != "off":
             lp = basalt_engine.LOOP_PROFILES.get(loop_mode, {})
-            notes.append(f"Looped-Qwen4 active: {lp.get('label', loop_mode)}")
+            notes.append(f"Looped-Qwen4 v2.2 active on Basalt 0.7.3: {lp.get('label', loop_mode)}")
         conv_gib = basalt_engine.conversation_cache_gib(config, host_ram_gib, effective_mem, model_id=mid)
         if conv_gib:
             notes.append(f"Conversation cache: {conv_gib} GiB RAM, up to "

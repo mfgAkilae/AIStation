@@ -151,10 +151,14 @@ class EngineCommandTests(unittest.TestCase):
             _make_fake_basalt(bad_pack, ["meta", "dense"])
             self.assertFalse(basalt_ista.verify_pack_header(bad_pack, min_bytes=65536))
 
-            # Auto settings on ISTA IQ3_XXS -> 1M ctx, NVFP4 KV, Dec-7 MTP, 32 GiB RAM min, loop disabled
-            cfg_iq3 = Config(model="qwen4-basalt-ista-iq3xxs", basalt_loop="t2", basalt_kv="auto", basalt_drafter="auto")
+            # Auto settings on ISTA IQ3_XXS with Loop T=2 -> 1M ctx, NVFP4 KV, Dec-7 MTP, 32 GiB RAM min, and --loop-adapter when present!
+            loop_t2_dir = root / "models" / basalt_engine.LOOP_DIR / "t2"
+            loop_t2_dir.mkdir(parents=True)
+            for fname, (_, fsize, _) in basalt_engine.LOOP_ADAPTER_FILES["t2"].items():
+                (loop_t2_dir / fname).write_bytes(b"\x00" * fsize)
+            cfg_iq3 = Config(storage_dir=str(root), model="qwen4-basalt-ista-iq3xxs", basalt_loop="t2", basalt_kv="auto", basalt_drafter="auto")
             cmd_iq3, env_iq3 = basalt_engine.build_command(
-                cfg_iq3, v073_rt, root, root / "boot.py",
+                cfg_iq3, root / basalt_engine.BUILD, root, root / "boot.py",
                 model_id="qwen4-35b-a3b-basalt-ista-iq3xxs", model_key="qwen4-basalt-ista-iq3xxs",
                 pack_path=grafted_pack, py_env_root=py_rt, free_mib=30000.0, gpu_index=0,
             )
@@ -162,7 +166,8 @@ class EngineCommandTests(unittest.TestCase):
             self.assertEqual(cmd_iq3[cmd_iq3.index("--max-context") + 1], "1048576")
             self.assertEqual(cmd_iq3[cmd_iq3.index("--drafter") + 1], "mtp")
             self.assertEqual(env_iq3.get("AI_STATION_BASALT_RAM_MIN_GIB"), "32")
-            self.assertNotIn("--loop-adapter", cmd_iq3)
+            self.assertIn("--loop-adapter", cmd_iq3)
+            self.assertNotIn("--expert-cache", cmd_iq3)
 
             # Explicit DFlash-2 works on grafted pack, but falls back cleanly to MTP on standalone pack without dflash2
             cfg_df = Config(model="qwen4-basalt-ista-iq3xxs", basalt_drafter="dflash2", vision=True)

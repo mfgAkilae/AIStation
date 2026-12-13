@@ -150,7 +150,7 @@ class GgufAndProvisionTests(unittest.TestCase):
                     downloaded_urls.append(url)
                     if dest.name.endswith(".zip"):
                         with zipfile.ZipFile(dest, "w") as zf:
-                            prefix = "basalt-v0.7.3/" if "0.7.3" in url else ""
+                            prefix = "basalt-0.7.3-loop1/" if "0.7.3" in url else ""
                             zf.writestr(prefix + "bin/" + ("basalt.exe" if os.name == "nt" else "basalt"), b"new")
                             zf.writestr(prefix + "serve/server.py", "# new")
                             if "station3" in url:
@@ -161,33 +161,35 @@ class GgufAndProvisionTests(unittest.TestCase):
                         import io
                         import tarfile
                         with tarfile.open(dest, "w:gz") as tf:
-                            for rel, data in (("basalt-v0.7.3/bin/basalt", b"new"), ("basalt-v0.7.3/serve/server.py", b"# new")):
+                            for rel, data in (("basalt-0.7.3-loop1/bin/basalt", b"new"), ("basalt-0.7.3-loop1/serve/server.py", b"# new")):
                                 ti = tarfile.TarInfo(rel)
                                 ti.size = len(data)
                                 tf.addfile(ti, io.BytesIO(data))
 
-                # Installing with need_loop=False downloads v0.7.3 (reusing old_rt's Python/vendor sidecar)
+                # Installing unified Basalt 0.7.3-loop1 reuses old_rt's Python/vendor sidecar and satisfies BOTH T=1 and Loop!
                 with mock.patch.object(basalt_engine, "download_verified", side_effect=fake_download):
                     installed_073 = basalt_engine.install(own, None, lambda: False, lambda _m: None, need_loop=False)
                 self.assertEqual(installed_073, own / "engine" / basalt_engine.BUILD)
                 self.assertEqual(len(downloaded_urls), 1)
-                self.assertIn("v0.7.3", downloaded_urls[0])
+                self.assertIn("0.7.3-loop1", downloaded_urls[0])
                 self.assertEqual(basalt_engine.find_runtime(own, need_loop=False), installed_073)
+                self.assertEqual(basalt_engine.find_runtime(own, need_loop=True), installed_073)
 
-                # Both solo and multi-slot v0.7.3 runs are now ready, while loop mode still needs LOOP_BUILD (station3)
+                # Solo, multi-slot, MXFP8, ISTA, AND Looped-Qwen4 are all satisfied by the unified 0.7.3-loop1 runtime!
                 cfg_multi = Config(storage_dir=str(own), basalt_loop="off", slots=4, scan_dirs=[])
                 items_multi = provision.build_catalog(cfg_multi, card, host_ram_gib=64.0, avail_ram_gib=50.0)
                 self.assertTrue(next(i for i in items_multi if i["id"] == "qwen4-basalt")["engine_ready"])
                 self.assertTrue(next(i for i in items_multi if i["id"] == "qwen4-basalt-mxfp8")["engine_ready"])
-                self.assertIsNone(basalt_engine.find_runtime(own, need_loop=True))
+                items_loop2 = provision.build_catalog(cfg_loop, card, host_ram_gib=64.0, avail_ram_gib=50.0)
+                self.assertTrue(next(i for i in items_loop2 if i["id"] == "qwen4-basalt")["engine_ready"])
+                self.assertTrue(next(i for i in items_loop2 if i["id"] == "qwen4-basalt-ista-iq3xxs")["engine_ready"])
+                self.assertTrue(next(i for i in items_loop2 if i["id"] == "qwen4-basalt-mxfp8")["engine_ready"])
 
-                # Installing with need_loop=True downloads LOOP_BUILD (station3)
+                # Installing with need_loop=True is now a zero-download no-op because BUILD already supports loop
                 with mock.patch.object(basalt_engine, "download_verified", side_effect=fake_download):
                     installed_loop = basalt_engine.install(own, None, lambda: False, lambda _m: None, need_loop=True)
-                self.assertEqual(installed_loop, own / "engine" / basalt_engine.LOOP_BUILD)
-                self.assertEqual(len(downloaded_urls), 2)
-                self.assertIn(basalt_engine.LOOP_BUILD, downloaded_urls[1])
-                self.assertEqual(basalt_engine.find_runtime(own, need_loop=True), installed_loop)
+                self.assertEqual(installed_loop, own / "engine" / basalt_engine.BUILD)
+                self.assertEqual(len(downloaded_urls), 1)
 
     def test_basalt_ista_zero_copy_reuse_and_conversion_hook(self) -> None:
         with isolated_env() as root:

@@ -12,7 +12,7 @@ import os
 
 from . import catalog, hardware, vram
 from .config import AUTOTUNE_MODES, Config, is_blackwell, resolve_backend
-from .engines import qwen4 as qwen4_engine, strata as strata_engine
+from .engines import basalt as basalt_engine, qwen4 as qwen4_engine, strata as strata_engine
 from .gguf_meta import LocalLibrary
 
 AUTOTUNE_PROFILES: dict[str, dict[str, str]] = {
@@ -152,8 +152,9 @@ def compute_autotune(
     elif engine == "basalt":
         is_mxfp8 = mid == "qwen4-basalt-mxfp8"
         is_ista_b = mid in ("qwen4-basalt-ista-iq3xxs", "qwen4-basalt-ista-iq2s")
+        is_glm5_b = basalt_engine.is_glm5(mid)
         patch["context_size"] = 0
-        patch["spec_enabled"] = True
+        patch["spec_enabled"] = not is_glm5_b
         patch["vision"] = False
         patch["basalt_memory"] = "auto"
         patch["basalt_conversation_cache_gib"] = -1
@@ -161,7 +162,25 @@ def compute_autotune(
         patch["basalt_drafter"] = "auto"
         patch["slots"] = 1
         patch["main_first"] = False
-        if is_mxfp8:
+        if is_glm5_b:
+            patch["basalt_kv"] = "auto"
+            if eff_mode == "max_speed":
+                patch["context_size"] = 32_768
+                reasons.append(
+                    "Max Speed on Basalt 0.7.3 GLM-Steam 320B NVFP4: 32K context leaves maximum RTX 5090 VRAM for hot routed NVFP4 experts (~17–19 tok/s decode)."
+                )
+            elif eff_mode == "max_context":
+                patch["context_size"] = 262_144
+                reasons.append(
+                    "Max Context on Basalt 0.7.3 GLM-Steam 320B NVFP4: 256K context with Q8_0 dense layers in VRAM and 159.5 GiB routed experts in host RAM."
+                )
+            else:
+                patch["context_size"] = 65_536
+                reasons.append(
+                    f"Balanced on Basalt 0.7.3 GLM-Steam 320B NVFP4: 64K context, Q8_0 dense + hot NVFP4 experts in RTX 5090 VRAM, "
+                    f"159.5 GiB routed experts in host RAM ({host_ram_gib:.0f} GiB RAM), 1 slot."
+                )
+        elif is_mxfp8:
             if eff_mode == "max_speed":
                 patch["basalt_kv"] = "nvfp4"
                 reasons.append(
@@ -392,15 +411,16 @@ def _fmt_ctx_short(ctx: int) -> str:
 def _profile_engine_short(engine: str, plan: dict) -> str:
     if engine == "basalt":
         mid = plan.get("model_id")
+        if basalt_engine.is_glm5(mid):
+            return "Basalt 0.7.3 GLM5-Next"
+        loop_sfx = " Loop" if str(plan.get("basalt_loop") or "off") != "off" else ""
         if mid == "qwen4-basalt-mxfp8":
-            return "Basalt 0.7.3 MXFP8"
+            return f"Basalt 0.7.3 MXFP8{loop_sfx}"
         if mid == "qwen4-basalt-ista-iq3xxs":
-            return "Basalt 0.7.3 ISTA IQ3"
+            return f"Basalt 0.7.3 ISTA IQ3{loop_sfx}"
         if mid == "qwen4-basalt-ista-iq2s":
-            return "Basalt 0.7.3 ISTA IQ2"
-        if str(plan.get("basalt_loop") or "off") != "off":
-            return "Basalt 0.6.2 Loop"
-        return "Basalt 0.7.3 NVFP4"
+            return f"Basalt 0.7.3 ISTA IQ2{loop_sfx}"
+        return f"Basalt 0.7.3 NVFP4{loop_sfx}"
     if engine == "strata":
         be = str(plan.get("strata_backend") or "hip").upper()
         var = str(plan.get("strata_variant") or "").upper()
@@ -437,6 +457,8 @@ def _profile_plan_line(engine: str, plan: dict) -> str:
                 bits.append("MTP")
             if int(plan.get("slots") or 1) > 1:
                 bits.append(f"{plan['slots']} slots")
+            elif basalt_engine.is_glm5(plan.get("model_id")):
+                bits.append("320B NVFP4")
             elif plan.get("model_id") == "qwen4-basalt-mxfp8":
                 bits.append("8-Bit")
             elif plan.get("model_id") in ("qwen4-basalt-ista-iq3xxs", "qwen4-basalt-ista-iq2s"):
@@ -715,14 +737,23 @@ def build_qwen4_profiles(
             },
         }
 
-    # 4. Deep Reasoning (Looped-Qwen4 T=2 where supported, else Max Context 1M)
-    if blackwell and total_gib >= 27.5 and ram_ge_32:
+    # 4. Deep Reasoning (Looped-Qwen4 v2.2 on Basalt 0.7.3 across 12–32 GB Blackwell, else Strata / Max Context)
+    if blackwell and total_gib >= 11.0 and ram_ge_32:
+        if total_gib >= 27.5:
+            deep_b_mid = "qwen4-basalt"
+            deep_b_detail = "Looped-Qwen4 v2.2 T=2 on Basalt 0.7.3 NVFP4: 2 recurrent passes + MTP & 1M NVFP4 KV."
+        elif total_gib >= 15.0:
+            deep_b_mid = "qwen4-basalt-ista-iq3xxs"
+            deep_b_detail = "Looped-Qwen4 v2.2 T=2 on Basalt 0.7.3 ISTA IQ3_XXS: 2 recurrent passes + MTP & 1M NVFP4 KV."
+        else:
+            deep_b_mid = "qwen4-basalt-ista-iq2s"
+            deep_b_detail = "Looped-Qwen4 v2.2 T=2 on Basalt 0.7.3 ISTA IQ2_S: 2 recurrent passes + MTP & 1M NVFP4 KV."
         deep_def = {
             "id": "qwen4_deep",
             "name": "Deep Loop",
             "badge": "Loop T=2",
-            "model_id": "qwen4-basalt",
-            "detail": "Looped-Qwen4 T=2 on Basalt NVFP4: 2 recurrent passes for hard coding & math.",
+            "model_id": deep_b_mid,
+            "detail": deep_b_detail,
             "patch": {
                 "autotune_mode": "balanced",
                 "context_size": 1_048_576,

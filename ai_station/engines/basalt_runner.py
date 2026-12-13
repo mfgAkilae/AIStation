@@ -21,16 +21,56 @@ def main():
 
     # Available-RAM threshold for locking the PLE table in RAM + resident CPU experts.
     # NVFP4 legacy: ~39 GiB; calibrated NVFP4 (IQ4_NL PLE): ~32 GiB; MXFP8 (Q8_0 PLE + spilled experts): ~48 GiB.
+    skip_ple = os.environ.pop("AI_STATION_BASALT_SKIP_PLE", "").strip() == "1"
     raw_min = os.environ.pop("AI_STATION_BASALT_RAM_MIN_GIB", "").strip()
-    try:
-        ram_min_gib = float(raw_min) if raw_min else 48.0
-    except ValueError:
-        ram_min_gib = 48.0
-    use_ram = memory == "ram" or (memory == "auto" and psutil.virtual_memory().available >= ram_min_gib * 2**30)
-    sys.argv.extend(["--ple-io", "ram" if use_ram else "direct"])
-    if use_ram:
-        sys.argv.append("--resident-experts")
-    print("[station] Basalt embedding placement:", "system RAM" if use_ram else "SSD", flush=True)
+    if skip_ple:
+        print("[station] Basalt expert tier: auto (VRAM hot cache + host RAM homes)", flush=True)
+        # On Windows, Basalt sizes its RAM expert tier from GlobalMemoryStatusEx.ullAvailPhys,
+        # which can exceed ullAvailPageFile (remaining Virtual Commit) when pagefile.sys is small
+        # or WSL/apps hold large private commit. If commit is below the full RAM-tier footprint and
+        # the user did not already pass --ram-reserve-mib, pass a safe reserve so allocation succeeds.
+        if os.name == "nt" and "--ram-reserve-mib" not in sys.argv:
+            try:
+                import ctypes
+                class _MEMSTAT(ctypes.Structure):
+                    _fields_ = [
+                        ("dwLength", ctypes.c_ulong),
+                        ("dwMemoryLoad", ctypes.c_ulong),
+                        ("ullTotalPhys", ctypes.c_ulonglong),
+                        ("ullAvailPhys", ctypes.c_ulonglong),
+                        ("ullTotalPageFile", ctypes.c_ulonglong),
+                        ("ullAvailPageFile", ctypes.c_ulonglong),
+                        ("ullTotalVirtual", ctypes.c_ulonglong),
+                        ("ullAvailVirtual", ctypes.c_ulonglong),
+                        ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                    ]
+                ms = _MEMSTAT(dwLength=ctypes.sizeof(_MEMSTAT))
+                if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(ms)):
+                    avail_phys_mib = ms.ullAvailPhys // (1024 * 1024)
+                    avail_commit_mib = ms.ullAvailPageFile // (1024 * 1024)
+                    need_mib = int(float(raw_min) * 1024) if raw_min else 168 * 1024
+                    if avail_commit_mib < need_mib and avail_phys_mib > avail_commit_mib:
+                        gap_mib = avail_phys_mib - avail_commit_mib
+                        reserve_mib = max(4096, gap_mib + 12288)
+                        sys.argv.extend(["--ram-reserve-mib", str(reserve_mib)])
+                        print(
+                            f"[station] Windows commit limit ({avail_commit_mib / 1024:.1f} GiB free vs "
+                            f"{avail_phys_mib / 1024:.1f} GiB free RAM): applying --ram-reserve-mib {reserve_mib} "
+                            "(free WSL/commit or enlarge pagefile for 100% RAM-resident experts)",
+                            flush=True,
+                        )
+            except Exception:
+                pass
+    else:
+        try:
+            ram_min_gib = float(raw_min) if raw_min else 48.0
+        except ValueError:
+            ram_min_gib = 48.0
+        use_ram = memory == "ram" or (memory == "auto" and psutil.virtual_memory().available >= ram_min_gib * 2**30)
+        sys.argv.extend(["--ple-io", "ram" if use_ram else "direct"])
+        if use_ram:
+            sys.argv.append("--resident-experts")
+        print("[station] Basalt embedding placement:", "system RAM" if use_ram else "SSD", flush=True)
     key = os.environ.pop("AI_STATION_BASALT_API_KEY", "") or os.environ.pop("QWEN_STATION_BASALT_API_KEY", "")
     if key:
         sys.argv.extend(["--api-key", key])

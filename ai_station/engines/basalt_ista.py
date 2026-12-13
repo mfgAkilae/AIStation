@@ -100,7 +100,12 @@ REQUIRED_SECTIONS = frozenset({"meta", "dense", "dense.index", "experts", "exper
 MIN_ISTA_PACK_BYTES = 30 * (1024 ** 3)
 
 
-def verify_pack_header(path: Path | str, *, min_bytes: int = MIN_ISTA_PACK_BYTES) -> bool:
+def verify_pack_header(
+    path: Path | str,
+    *,
+    min_bytes: int = MIN_ISTA_PACK_BYTES,
+    required_sections: frozenset[str] = REQUIRED_SECTIONS,
+) -> bool:
     """Fast (< 1 ms) structural check of a `.basalt` v2 container header and required sections."""
     try:
         path = Path(path)
@@ -114,7 +119,7 @@ def verify_pack_header(path: Path | str, *, min_bytes: int = MIN_ISTA_PACK_BYTES
         magic, ver, n_sec, fbytes = struct.unpack_from("<8sIIQ", hdr, 0)
         if magic != BASALT_MAGIC or ver != BASALT_VERSION or fbytes != st.st_size:
             return False
-        if n_sec < len(REQUIRED_SECTIONS) or n_sec > 511:
+        if n_sec < len(required_sections) or n_sec > 511:
             return False
         names: set[str] = set()
         for i in range(n_sec):
@@ -124,7 +129,7 @@ def verify_pack_header(path: Path | str, *, min_bytes: int = MIN_ISTA_PACK_BYTES
             if off + sz > st.st_size:
                 return False
             names.add(sname)
-        return REQUIRED_SECTIONS.issubset(names)
+        return required_sections.issubset(names)
     except OSError:
         return False
 
