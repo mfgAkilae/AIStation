@@ -336,7 +336,19 @@ def install_linux_app(source: Path) -> Path:
     for path in (paths["launcher"], paths["desktop"], paths["icon"]):
         path.parent.mkdir(parents=True, exist_ok=True)
     quoted = "'" + str(start).replace("'", "'\\''") + "'"
-    paths["launcher"].write_text(f'#!/bin/sh\nexec {quoted} "$@"\n', encoding="utf-8", newline="\n")
+    launcher_sh = (
+        "#!/bin/sh\n"
+        "# On NixOS without nix-ld (/lib64/ld-linux-x86-64.so.2), wrap FHS AppRun via steam-run/appimage-run.\n"
+        "if [ -f /etc/NIXOS ] && [ ! -e /lib64/ld-linux-x86-64.so.2 ]; then\n"
+        "  for wrap in steam-run appimage-run; do\n"
+        "    if command -v \"$wrap\" >/dev/null 2>&1; then\n"
+        f"      exec \"$wrap\" {quoted} \"$@\"\n"
+        "    fi\n"
+        "  done\n"
+        "fi\n"
+        f"exec {quoted} \"$@\"\n"
+    )
+    paths["launcher"].write_text(launcher_sh, encoding="utf-8", newline="\n")
     paths["launcher"].chmod(0o755)
     paths["desktop"].write_text(desktop_entry(str(paths["launcher"])), encoding="utf-8", newline="\n")
     shutil.copyfile(app / "ai-station.png", paths["icon"])

@@ -178,7 +178,10 @@ def app_dir() -> Path:
 
 
 def data_dir() -> Path:
-    if os.name == "nt":
+    override = os.environ.get("AI_STATION_DATA_DIR", "").strip()
+    if override:
+        path = Path(override).expanduser()
+    elif os.name == "nt":
         base = os.environ.get("LOCALAPPDATA") or str(Path.home())
         path = Path(base) / "AIStation"
     else:
@@ -208,9 +211,49 @@ def canonical_template_path() -> Path:
     return resource_path("templates/gemma4-canonical-2026-07-09.jinja")
 
 
+def _is_writable_dir(path: Path) -> bool:
+    try:
+        resolved = path.resolve()
+    except OSError:
+        resolved = path
+    if os.name != "nt" and str(resolved).startswith("/nix/store/"):
+        return False
+    return os.access(resolved, os.W_OK)
+
+
+def linux_ld_library_path(existing: str | None, *extra_dirs: Path | str | None, driver_dirs: tuple[str, ...] = ("/run/opengl-driver/lib", "/run/opengl-driver-32/lib")) -> str:
+    """Build a deduplicated Linux LD_LIBRARY_PATH with engine libs first and NixOS/host driver dirs appended."""
+    parts: list[str] = []
+    seen: set[str] = set()
+
+    def _add(entry: str) -> None:
+        item = entry.strip()
+        if item and item not in seen:
+            seen.add(item)
+            parts.append(item)
+
+    for raw in extra_dirs:
+        if raw is None:
+            continue
+        _add(str(raw))
+    if existing:
+        for entry in existing.split(":"):
+            _add(entry)
+    for d in driver_dirs:
+        if Path(d).is_dir():
+            _add(d)
+    nix_ld = os.environ.get("NIX_LD_LIBRARY_PATH", "")
+    if nix_ld:
+        for entry in nix_ld.split(":"):
+            _add(entry)
+    return ":".join(parts)
+
+
 def suggest_storage_dir() -> str:
     """Default root folder for downloaded engines & models: largest local Windows drive or XDG data dir."""
-    if not installer.is_packaged():
+    if os.environ.get("AI_STATION_DATA_DIR", "").strip():
+        return str(data_dir())
+    if not installer.is_packaged() and _is_writable_dir(app_dir()):
         return str(app_dir())
     if os.name != "nt":
         return str(data_dir())

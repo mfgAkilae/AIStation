@@ -4,7 +4,7 @@
 
 One unified desktop app and CLI for **Qwen4 35B A3B**, **GLM-5.3 / Steam 320B**, **Qwen3.8 27B**, **Gemma 4**, **Inkling 2 Mini**, and arbitrary **Local GGUFs** across **Basalt**, **Strata** (AMD HIP / NVIDIA CUDA), **q27**, and **llama.cpp** (CUDA / Vulkan / ROCm) — **no Docker, no WSL, no ROCm toolkit, no Python install, and no admin rights required**.
 
-**[Download AI Station v1.1.14](https://github.com/mfgAkilae/AIStation/releases/latest)** — per-user Windows installer (`.exe`) and Linux x86_64 `.AppImage` with verified SHA-256 1-click self-updates.
+**[Download AI Station v1.1.18](https://github.com/mfgAkilae/AIStation/releases/latest)** — per-user Windows installer (`.exe`), Linux x86_64 `.AppImage` (Ubuntu & FHS Linux), and native NixOS `flake.nix` (`nix run github:mfgAkilae/AIStation`).
 
 ---
 
@@ -56,18 +56,38 @@ See [MODELS.md](MODELS.md) for the complete catalog across all families.
 
 ## Install on Windows
 
-Download **`AI-Station-Setup-1.1.14.exe`** (plus its `.sha256` checksum) from the [latest GitHub Release](https://github.com/mfgAkilae/AIStation/releases/latest) and run it. No Python install or admin rights required — the Inno Setup installer installs cleanly into `%LOCALAPPDATA%\Programs\AI Station` with Start Menu and Desktop shortcuts and supports verified 1-click silent self-updates.
+Download **`AI-Station-Setup-1.1.18.exe`** (plus its `.sha256` checksum) from the [latest GitHub Release](https://github.com/mfgAkilae/AIStation/releases/latest) and run it. No Python install or admin rights required — the Inno Setup installer installs cleanly into `%LOCALAPPDATA%\Programs\AI Station` with Start Menu and Desktop shortcuts and supports verified 1-click silent self-updates.
 
-## Install on Linux
+## Install on Linux (Ubuntu & NixOS)
 
-Download **`AI-Station-1.1.14-x86_64.AppImage`** (plus `.sha256`) from the [latest GitHub Release](https://github.com/mfgAkilae/AIStation/releases/latest):
+### Ubuntu / Debian / Fedora / Arch (AppImage)
+
+Download **`AI-Station-1.1.18-x86_64.AppImage`** (plus `.sha256`) from the [latest GitHub Release](https://github.com/mfgAkilae/AIStation/releases/latest):
 
 ```bash
-chmod +x AI-Station-1.1.14-x86_64.AppImage
-./AI-Station-1.1.14-x86_64.AppImage
+chmod +x AI-Station-1.1.18-x86_64.AppImage
+./AI-Station-1.1.18-x86_64.AppImage
 ```
 
-On first run it self-installs into `~/.local/share/ai-station/app` with a `~/.local/bin/ai-station` launcher and desktop menu entry.
+On **Ubuntu 24.04+** (where `libfuse2` is not installed by default), either install `libfuse2t64` or launch once with `--appimage-extract-and-run` (in-app self-updates also extract automatically without FUSE2):
+
+```bash
+./AI-Station-1.1.18-x86_64.AppImage --appimage-extract-and-run
+```
+
+On first run it self-installs into `~/.local/share/ai-station/app` with a `~/.local/bin/ai-station` launcher and desktop menu entry (so subsequent launches need neither the AppImage nor FUSE2).
+
+### NixOS (Recommended: Native FHS Flake)
+
+Run directly on NixOS with full CUDA, Vulkan, and AMD HIP driver passthrough (`/run/opengl-driver/lib`) — no `nix-ld` or FUSE required:
+
+```bash
+nix run github:mfgAkilae/AIStation
+```
+
+Or add `inputs.ai-station.url = "github:mfgAkilae/AIStation";` and `inputs.ai-station.packages.x86_64-linux.default` to `environment.systemPackages`. Models and engines are stored in writable `~/.local/share/ai-station`, config in `~/.config/ai-station/ai-station.json`.
+
+*(Alternative on NixOS: the `.AppImage` also works via `programs.nix-ld.enable = true;` or `appimage-run` / `steam-run`; both `AppRun` and the installed `~/.local/bin/ai-station` launcher automatically wire `/run/opengl-driver/lib` and FHS wrappers.)*
 
 ## Quick Start (From Source)
 

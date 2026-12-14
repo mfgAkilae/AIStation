@@ -22,6 +22,7 @@ from ..config import (
     Config,
     canonical_template_path,
     discover_sibling_assets,
+    linux_ld_library_path,
 )
 from .runtime_download import (
     DownloadCancelled,
@@ -175,10 +176,9 @@ def server_supports_kv_type(server_bin: Path, kv_type: str, backend: str = "cuda
     if cached is not None:
         return cached
     env = dict(os.environ)
-    if backend == "cuda" and sys.platform != "win32":
-        lib_dir = str(server_bin.parent)
-        env["LD_LIBRARY_PATH"] = f"{lib_dir}:{env['LD_LIBRARY_PATH']}" if env.get("LD_LIBRARY_PATH") else lib_dir
-    elif backend == "vulkan" and sys.platform == "win32":
+    if sys.platform != "win32":
+        env["LD_LIBRARY_PATH"] = linux_ld_library_path(env.get("LD_LIBRARY_PATH"), server_bin.parent)
+    elif backend == "vulkan":
         env.setdefault("VK_LOADER_LAYERS_DISABLE", "~implicit~")
     try:
         res = subprocess.run([str(server_bin), "--help"], capture_output=True, text=True, timeout=8, creationflags=NO_WINDOW, env=env)
@@ -246,9 +246,11 @@ def resolve_ggml_device(server_bin: Path, card: dict | None, backend: str) -> st
     if backend not in ("vulkan", "rocm") or not card or not card.get("name") or not server_bin.is_file():
         return None
     env = dict(os.environ)
-    if backend == "rocm" and sys.platform != "win32":
-        env.setdefault("HSA_OVERRIDE_GFX_VERSION", "10.3.0")
-    elif backend == "vulkan" and sys.platform == "win32":
+    if sys.platform != "win32":
+        env["LD_LIBRARY_PATH"] = linux_ld_library_path(env.get("LD_LIBRARY_PATH"), server_bin.parent)
+        if backend == "rocm":
+            env.setdefault("HSA_OVERRIDE_GFX_VERSION", "10.3.0")
+    elif backend == "vulkan":
         env.setdefault("VK_LOADER_LAYERS_DISABLE", "~implicit~")
     try:
         result = subprocess.run([str(server_bin), "--list-devices"], capture_output=True, text=True, timeout=8, creationflags=NO_WINDOW, env=env)
@@ -351,13 +353,12 @@ def _common_env(config: Config, server_bin: Path, backend: str, gpu_index: int |
         env.setdefault("GGML_CUDA_PDL", "1")
         env.setdefault("GGML_CUDA_GRAPH_OPT", "1")
         env.setdefault("GGML_CUDA_GRAPH_CHUNK_SIZE", "4096")
-        if sys.platform != "win32":
-            lib_dir = str(server_bin.parent)
-            env["LD_LIBRARY_PATH"] = f"{lib_dir}:{env['LD_LIBRARY_PATH']}" if env.get("LD_LIBRARY_PATH") else lib_dir
     elif backend == "vulkan" and sys.platform == "win32":
         env.setdefault("VK_LOADER_LAYERS_DISABLE", "~implicit~")
     elif backend == "rocm" and sys.platform != "win32":
         env.setdefault("HSA_OVERRIDE_GFX_VERSION", "10.3.0")
+    if sys.platform != "win32":
+        env["LD_LIBRARY_PATH"] = linux_ld_library_path(env.get("LD_LIBRARY_PATH"), server_bin.parent)
     if config.extra_env.strip():
         for pair in config.extra_env.strip().split():
             if "=" in pair:

@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Callable
 
 from .. import __version__, installer
-from ..config import discover_sibling_assets, resource_path
+from ..config import discover_sibling_assets, linux_ld_library_path, resource_path
 from .runtime_download import replace_dir_with_retry
 
 Q27_VERSION = "0.8.1"
@@ -646,9 +646,10 @@ def build_command(
         env["CUDA_VISIBLE_DEVICES"] = str(gpu_index)
     if os.name != "nt":
         lib_dir = runtime_dir / "lib"
-        if lib_dir.is_dir():
-            prev = env.get("LD_LIBRARY_PATH", "")
-            env["LD_LIBRARY_PATH"] = f"{lib_dir}:{prev}" if prev else str(lib_dir)
+        extra_libs = [lib_dir] if lib_dir.is_dir() else []
+        ld_val = linux_ld_library_path(env.get("LD_LIBRARY_PATH"), *extra_libs)
+        if ld_val:
+            env["LD_LIBRARY_PATH"] = ld_val
     if config.extra_env.strip():
         for pair in config.extra_env.strip().split():
             if "=" in pair:

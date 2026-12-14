@@ -1,8 +1,26 @@
 #!/bin/sh
-# Entry point for AI Station on Linux, in the AppImage and in the installed copy alike.
+# Entry point for AI Station on Linux (Ubuntu, NixOS, Fedora, Arch), in the AppImage and installed copy alike.
 # -I: bundled Python ignores PYTHON* environment variables and user site-packages.
 here=$(dirname "$(readlink -f "$0")")
 if [ -d "$here/q27/lib" ]; then
     export LD_LIBRARY_PATH="$here/q27/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+fi
+# NixOS exposes host NVIDIA CUDA/NVML and AMD/Mesa Vulkan drivers under /run/opengl-driver.
+for drv in /run/opengl-driver/lib /run/opengl-driver-32/lib; do
+    if [ -d "$drv" ]; then
+        case ":${LD_LIBRARY_PATH:-}:" in
+            *":$drv:"*) ;;
+            *) export LD_LIBRARY_PATH="${LD_LIBRARY_PATH:+$LD_LIBRARY_PATH:}$drv" ;;
+        esac
+    fi
+done
+if [ -n "${NIX_LD_LIBRARY_PATH:-}" ]; then
+    export LD_LIBRARY_PATH="${LD_LIBRARY_PATH:+$LD_LIBRARY_PATH:}$NIX_LD_LIBRARY_PATH"
+fi
+if [ -d "/run/opengl-driver/share" ]; then
+    case ":${XDG_DATA_DIRS:-}:" in
+        *":/run/opengl-driver/share:"*) ;;
+        *) export XDG_DATA_DIRS="/run/opengl-driver/share:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}" ;;
+    esac
 fi
 exec "$here/python/bin/python3" -I "$here/station/run-station.py" "$@"

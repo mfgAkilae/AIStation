@@ -622,6 +622,81 @@ class UpdaterAndPackagingTests(unittest.TestCase):
                 httpd.server_close()
                 station.shutdown()
 
+    def test_ubuntu_and_nixos_linux_packaging_driver_paths_and_flake(self) -> None:
+        from ai_station import config
+        from ai_station.engines import llamacpp as llama_engine
+
+        repo_root = Path(__file__).resolve().parent.parent
+
+        # 1. linux_ld_library_path prepends engine libs, appends NixOS /run/opengl-driver/lib + NIX_LD_LIBRARY_PATH, deduplicates
+        with (
+            mock.patch.object(Path, "is_dir", return_value=True),
+            mock.patch.dict(os.environ, {"NIX_LD_LIBRARY_PATH": "/nix/store/gcc-lib:/run/opengl-driver/lib"}, clear=False),
+        ):
+            ld = config.linux_ld_library_path(
+                "/usr/local/lib:/opt/ai-station/engine",
+                "/opt/ai-station/engine",
+                driver_dirs=("/run/opengl-driver/lib",),
+            )
+        parts = ld.split(":")
+        self.assertEqual(parts, [
+            "/opt/ai-station/engine",
+            "/usr/local/lib",
+            "/run/opengl-driver/lib",
+            "/nix/store/gcc-lib",
+        ])
+
+        # 2. Read-only Nix store / system install dir never becomes default storage_dir on Linux
+        with tempfile.TemporaryDirectory() as td:
+            fake_data = Path(td) / "xdg-data"
+            fake_ro = Path(td) / "ro-store"
+            with (
+                mock.patch.object(config.installer, "is_packaged", return_value=False),
+                mock.patch.object(config, "app_dir", return_value=fake_ro),
+                mock.patch.object(config, "_is_writable_dir", return_value=False),
+                mock.patch.object(config, "data_dir", return_value=fake_data),
+                mock.patch.object(config.os, "name", "posix"),
+            ):
+                self.assertEqual(config.suggest_storage_dir(), str(fake_data))
+
+        # 3. llamacpp resolve_ggml_device & _common_env set LD_LIBRARY_PATH on Linux Vulkan too (Ubuntu + NixOS)
+        with tempfile.TemporaryDirectory() as td:
+            srv = Path(td) / "llama-server"
+            srv.write_bytes(b"")
+            captured: dict = {}
+
+            def _fake_run(cmd, **kwargs):
+                captured["env"] = kwargs.get("env") or {}
+                return mock.Mock(returncode=0, stdout="Available devices:\n  Vulkan0: AMD Radeon RX 6800 XT\n", stderr="")
+
+            with (
+                mock.patch.object(llama_engine.sys, "platform", "linux"),
+                mock.patch.object(llama_engine.subprocess, "run", side_effect=_fake_run),
+            ):
+                dev = llama_engine.resolve_ggml_device(srv, {"name": "AMD Radeon RX 6800 XT"}, "vulkan")
+            self.assertEqual(dev, "Vulkan0")
+            self.assertIn(str(srv.parent), captured["env"].get("LD_LIBRARY_PATH", ""))
+
+            with mock.patch.object(llama_engine.sys, "platform", "linux"):
+                cenv = llama_engine._common_env(config.Config(), srv, "vulkan", 0, None)
+            self.assertIn(str(srv.parent), cenv.get("LD_LIBRARY_PATH", ""))
+
+        # 4. packaging/AppRun, updater handoff, installer launcher, and flake.nix cover Ubuntu 24.04 + NixOS
+        apprun = (repo_root / "packaging" / "AppRun").read_text(encoding="utf-8")
+        self.assertIn("/run/opengl-driver/lib", apprun)
+        self.assertIn("NIX_LD_LIBRARY_PATH", apprun)
+        self.assertIn("/run/opengl-driver/share", apprun)
+        self.assertIn("APPIMAGE_EXTRACT_AND_RUN=1", updater._LINUX_HANDOFF_SH)
+        self.assertIn("/etc/NIXOS", updater._LINUX_HANDOFF_SH)
+
+        flake = (repo_root / "flake.nix").read_text(encoding="utf-8")
+        self.assertIn("buildFHSEnv", flake)
+        self.assertIn("python312", flake)
+        self.assertIn("ps.psutil", flake)
+        self.assertIn("vulkan-loader", flake)
+        self.assertIn("/run/opengl-driver/lib", flake)
+        self.assertIn("run-station.py", flake)
+
 
 if __name__ == "__main__":
     unittest.main()

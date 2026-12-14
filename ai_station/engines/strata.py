@@ -18,7 +18,7 @@ import tempfile
 from pathlib import Path
 from typing import Callable
 
-from ..config import data_dir, discover_sibling_assets
+from ..config import data_dir, discover_sibling_assets, linux_ld_library_path
 from .runtime_download import (
     DownloadCancelled,
     download_verified,
@@ -1365,8 +1365,10 @@ def build_command(
         if variant in ("rdna2", "rx6000"):
             env.setdefault("STRATA_HIP_PROMPT_F16", "1")
 
-    path_key = "PATH" if os.name == "nt" else "LD_LIBRARY_PATH"
-    env[path_key] = os.pathsep.join(filter(None, (str(engine_dir.resolve()), env.get(path_key))))
+    if os.name == "nt":
+        env["PATH"] = os.pathsep.join(filter(None, (str(engine_dir.resolve()), env.get("PATH"))))
+    else:
+        env["LD_LIBRARY_PATH"] = linux_ld_library_path(env.get("LD_LIBRARY_PATH"), engine_dir.resolve())
 
     if not is_compiled_tokenizer_dir(tokenizer_dir):
         env["AI_STATION_STRATA_HF_TOKENIZER"] = str(tokenizer_dir.resolve())

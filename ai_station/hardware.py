@@ -35,12 +35,17 @@ _DISCRETE_RE = re.compile(
     re.I,
 )
 _AMD_PCI_IDS = {
+    "0x73af": "AMD Radeon RX 6900 XT",
     "0x73bf": "AMD Radeon RX 6800 XT",
     "0x73df": "AMD Radeon RX 6700 XT",
     "0x73ff": "AMD Radeon RX 6600 XT",
+    "0x7448": "AMD Radeon PRO W7900",
     "0x744c": "AMD Radeon RX 7900 XT/XTX",
     "0x747e": "AMD Radeon RX 7800 XT",
+    "0x7480": "AMD Radeon RX 7600",
     "0x7550": "AMD Radeon RX 9070 XT",
+    "0x7551": "AMD Radeon AI PRO R9700",
+    "0x1586": "AMD Radeon 8060S (Strix Halo)",
 }
 
 _WIN_GPU_QUERY = r"""
@@ -431,10 +436,23 @@ def parse_nvidia_line(line: str) -> dict | None:
     return row
 
 
+def _nvidia_smi_exe() -> str:
+    if os.name == "nt":
+        return "nvidia-smi"
+    import shutil
+    found = shutil.which("nvidia-smi")
+    if found:
+        return found
+    for cand in ("/run/current-system/sw/bin/nvidia-smi", "/run/opengl-driver/bin/nvidia-smi", "/usr/bin/nvidia-smi"):
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return "nvidia-smi"
+
+
 def _query_nvidia(timeout: float = 5.0) -> list[dict]:
     try:
         result = subprocess.run(
-            ["nvidia-smi", f"--query-gpu={','.join(_NV_FIELDS)}", "--format=csv,noheader,nounits"],
+            [_nvidia_smi_exe(), f"--query-gpu={','.join(_NV_FIELDS)}", "--format=csv,noheader,nounits"],
             capture_output=True, text=True, timeout=timeout, creationflags=NO_WINDOW,
         )
     except (OSError, subprocess.TimeoutExpired):

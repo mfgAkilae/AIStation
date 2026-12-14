@@ -11,7 +11,7 @@ import tempfile
 import zipfile
 from pathlib import Path
 
-from ..config import discover_sibling_assets
+from ..config import discover_sibling_assets, linux_ld_library_path
 from . import basalt_ista
 from .runtime_download import download_verified, replace_dir_with_retry
 
@@ -868,9 +868,14 @@ def build_command(
         env["CUDA_VISIBLE_DEVICES"] = f"{gpu_index},{second_gpu_index}"
     elif gpu_index is not None:
         env["CUDA_VISIBLE_DEVICES"] = str(gpu_index)
-    if cuda_lib_dir is not None and cuda_lib_dir.is_dir():
-        path_key = "PATH" if os.name == "nt" else "LD_LIBRARY_PATH"
-        env[path_key] = os.pathsep.join(filter(None, (str(cuda_lib_dir.resolve()), env.get(path_key))))
+    if os.name == "nt":
+        if cuda_lib_dir is not None and cuda_lib_dir.is_dir():
+            env["PATH"] = os.pathsep.join(filter(None, (str(cuda_lib_dir.resolve()), env.get("PATH"))))
+    else:
+        extra_libs = [str(cuda_lib_dir.resolve())] if (cuda_lib_dir is not None and cuda_lib_dir.is_dir()) else []
+        ld_val = linux_ld_library_path(env.get("LD_LIBRARY_PATH"), *extra_libs)
+        if ld_val:
+            env["LD_LIBRARY_PATH"] = ld_val
     if py_root != root and (py_root / "vendor").is_dir():
         env["AI_STATION_BASALT_VENDOR"] = str((py_root / "vendor").resolve())
     else:

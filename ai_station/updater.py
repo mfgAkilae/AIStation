@@ -598,6 +598,16 @@ sleep 0.3
 log "Launching $AIS_NEW_APP"
 NEW_APP="$AIS_NEW_APP"
 unset AIS_OLD_PID AIS_NEW_APP AIS_HANDOFF_LOG AIS_STATION_PORT
+# Extract-and-run works on Ubuntu 24.04+ (no libfuse2 by default) and NixOS alike;
+# linux_handover immediately installs into ~/.local/share/ai-station/app and cleans up the temp extract.
+export APPIMAGE_EXTRACT_AND_RUN=1
+if [ -f /etc/NIXOS ] && [ ! -e /lib64/ld-linux-x86-64.so.2 ]; then
+  for wrap in appimage-run steam-run; do
+    if command -v "$wrap" >/dev/null 2>&1; then
+      exec "$wrap" "$NEW_APP" "$@" >/dev/null 2>&1
+    fi
+  done
+fi
 exec "$NEW_APP" "$@" >/dev/null 2>&1
 rc=$?
 log "exec failed with code $rc"

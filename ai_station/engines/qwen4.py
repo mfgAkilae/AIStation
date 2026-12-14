@@ -13,7 +13,7 @@ import zipfile
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-from ..config import discover_sibling_assets
+from ..config import discover_sibling_assets, linux_ld_library_path
 from . import llamacpp as llamacpp_engine
 from .runtime_download import download_verified, replace_dir_with_retry
 
@@ -1093,8 +1093,7 @@ def build_command(
     else:
         env.pop("LLAMA_API_KEY", None)
     if os.name != "nt":
-        lib = str(server_bin.parent)
-        env["LD_LIBRARY_PATH"] = os.pathsep.join([lib, *filter(None, [env.get("LD_LIBRARY_PATH")])])
+        env["LD_LIBRARY_PATH"] = linux_ld_library_path(env.get("LD_LIBRARY_PATH"), server_bin.parent)
     if config.extra_env.strip():
         for pair in config.extra_env.strip().split():
             if "=" in pair:
