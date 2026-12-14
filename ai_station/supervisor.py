@@ -145,6 +145,7 @@ def build_launch_spec(
     host_ram_gib: float = 0.0,
     avail_ram_gib: float = 0.0,
     library: LocalLibrary | None = None,
+    extra_vram_reserve_mib: int = 0,
 ) -> dict:
     """Resolve plan + assets + exact subprocess command & env for any model (shared by start & --dry-run)."""
     mid = catalog.resolve_model_id(model_id)
@@ -157,6 +158,7 @@ def build_launch_spec(
         config, mid, card,
         host_ram_gib=host_ram_gib, avail_ram_gib=avail_ram_gib,
         second_card=second_card, library=library,
+        extra_vram_reserve_mib=extra_vram_reserve_mib,
     )
     if not plan.get("ok"):
         return {"ok": False, "error": plan.get("error") or "Model does not fit", "plan": plan}
@@ -896,6 +898,7 @@ class Supervisor:
         host_ram_gib: float = 0.0,
         avail_ram_gib: float = 0.0,
         library: LocalLibrary | None = None,
+        extra_vram_reserve_mib: int = 0,
     ) -> tuple[bool, str]:
         stopped_ok, stop_err = self.stop()
         if not stopped_ok:
@@ -918,6 +921,7 @@ class Supervisor:
         launch = build_launch_spec(
             model_cfg, model_id, backend, card,
             second_card=sec, host_ram_gib=host_ram_gib, avail_ram_gib=avail_ram_gib, library=library,
+            extra_vram_reserve_mib=extra_vram_reserve_mib,
         )
         if not launch.get("ok"):
             err = launch.get("error") or "Unable to start model"

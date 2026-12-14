@@ -644,13 +644,71 @@ class VramGuardTests(unittest.TestCase):
             self.assertEqual(persisted["vulkan_vram_cushion_mib"], 0)
             self.assertEqual(persisted["vram_guard_version"], 2)
 
-    def test_overflow_in_flat_mode_only_warns(self) -> None:
-        station = self._station(flat=True)
+    def test_overflow_in_flat_mode_bumps_session_cushion_then_caps_and_warns(self) -> None:
+        # Stage 2: when flat VRAM mode is already on and genuine overflow persists, VramGuard schedules up to
+        # MAX_CUSHION_RESTARTS bounded, session-scoped reserve bumps (never persisted to disk) before warning only.
+        station = self._station(flat=True, activity="generating")
         with mock.patch.object(app, "save_settings") as save, self.assertLogs("ai-station", level="WARNING"):
+            # 1st overflow in flat mode (~920 MiB spill -> +1280 MiB reserve) schedules idle restart without saving
+            self._tick(station, 920.0, vram_guard.SPILL_SAMPLES)
+            save.assert_not_called()
+            self.assertEqual(station.vram_guard.extra_reserve_mib, 1280)
+            self.assertEqual(station.vram_guard.cushion_restarts, 1)
+            self.assertTrue(station.vram_guard.restart_pending)
+            self.assertIn("+1.2 GiB", station.vram_guard.snapshot()["message"])
+
+            station.tracker.activity = "idle"
+            with mock.patch.object(app.threading, "Thread") as thread, mock.patch.object(vram_guard.time, "monotonic") as clock:
+                clock.return_value = 100.0
+                self._tick(station, 920.0, 1)
+                clock.return_value = 100.0 + vram_guard.RESTART_IDLE_S
+                self._tick(station, 920.0, 1)
+            thread.assert_called_once()
+            thread.call_args.kwargs["target"]()
+            station.start_model.assert_called_once_with(IQ3)
+
+            # Simulate new engine run (end_run preserves session cushion, clears tripped flag)
+            station.vram_guard.end_run()
+            station.tracker.activity = "generating"
+            self.assertEqual(station.vram_guard.extra_reserve_mib, 1280)
+
+            # 2nd overflow hits hard cap (2048 MiB) -> 2nd and final cushion restart
+            self._tick(station, 1000.0, vram_guard.SPILL_SAMPLES)
+            save.assert_not_called()
+            self.assertEqual(station.vram_guard.extra_reserve_mib, vram_guard.MAX_EXTRA_RESERVE_MIB)
+            self.assertEqual(station.vram_guard.cushion_restarts, vram_guard.MAX_CUSHION_RESTARTS)
+            self.assertTrue(station.vram_guard.restart_pending)
+
+            # 3rd overflow after cap is exhausted -> warns only, never spirals
+            station.vram_guard.end_run()
             self._tick(station, 1400.0, vram_guard.SPILL_SAMPLES + 2)
-        save.assert_not_called()
-        station.start_model.assert_not_called()
-        self.assertIn("lower the context", station.vram_guard.snapshot()["message"])
+            save.assert_not_called()
+            self.assertFalse(station.vram_guard.restart_pending)
+            self.assertIn("lower the context", station.vram_guard.snapshot()["message"])
+
+        # Manual stop / model switch / settings change clears the session cushion back to 0
+        station.vram_guard.clear_event()
+        self.assertEqual(station.vram_guard.extra_reserve_mib, 0)
+        self.assertEqual(station.vram_guard.cushion_restarts, 0)
+
+    def test_extra_vram_reserve_moves_extra_iq3_layers_off_rx6800xt(self) -> None:
+        # Reproduce RX 6800 XT 16 GB running IQ3_XXS with 15.3 GiB free and 15.2 GiB DXGI process budget:
+        card = {
+            "index": 0, "name": "AMD Radeon RX 6800 XT", "vendor": "amd",
+            "mem_total": 16368.0, "mem_free": 15.3 * 1024.0, "mem_budget": 15200.0,
+        }
+        base = qwen4.plan_ista(Config(), IQ3, card, host_ram_gib=31.9, avail_ram_gib=20.0, plat="windows")
+        cushioned = qwen4.plan_ista(
+            Config(), IQ3, card, host_ram_gib=31.9, avail_ram_gib=20.0, plat="windows",
+            extra_vram_reserve_mib=1280,
+        )
+        self.assertTrue(base["ok"])
+        self.assertTrue(cushioned["ok"])
+        self.assertEqual(cushioned["extra_vram_reserve_mib"], 1280)
+        self.assertGreater(cushioned["cpu_layers"], base["cpu_layers"])
+        peak = qwen4.ista_vulkan_peak_mib(IQ3, cushioned["context"], cpu_layers=cushioned["cpu_layers"], dflash2=True)
+        self.assertLessEqual(peak, 15200.0 - qwen4.ISTA_VK_BUDGET_MARGIN_MIB - 1280.0 + 32.0)
+        self.assertTrue(any("VRAM guard cushion" in n for n in cushioned["notes"]))
 
 
 class DashboardLayoutAndSpecTests(unittest.TestCase):

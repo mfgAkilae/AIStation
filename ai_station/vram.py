@@ -684,6 +684,7 @@ def plan_fit(
     avail_ram_gib: float = 0.0,
     second_card: dict | None = None,
     library: LocalLibrary | None = None,
+    extra_vram_reserve_mib: int = 0,
 ) -> dict:
     """Compute the exact launch plan & VRAM budget for any model across all 4 engines."""
     mid = catalog.resolve_model_id(model_id)
@@ -868,6 +869,7 @@ def plan_fit(
                 config, mid, card,
                 host_ram_gib=host_ram_gib,
                 avail_ram_gib=avail_ram_gib,
+                extra_vram_reserve_mib=extra_vram_reserve_mib,
             )
         prof = qwen4_engine.GGUF_PROFILES[mid]
         q4_mode = config.qwen4_profile

@@ -190,6 +190,7 @@ class MockSupervisor:
     def start(
         self, model_id: str, backend: str, card: dict | None, *,
         all_gpus=None, host_ram_gib: float = 128.0, avail_ram_gib: float = 96.0, library=None,
+        extra_vram_reserve_mib: int = 0,
     ) -> tuple[bool, str]:
         del all_gpus
         mid = catalog.resolve_model_id(model_id)
@@ -198,6 +199,7 @@ class MockSupervisor:
         model_cfg = self.config.for_model(mid)
         plan = vram.plan_fit(
             model_cfg, mid, card, host_ram_gib=host_ram_gib, avail_ram_gib=avail_ram_gib, library=library,
+            extra_vram_reserve_mib=extra_vram_reserve_mib,
         )
         with self._lock:
             self.model_id = mid

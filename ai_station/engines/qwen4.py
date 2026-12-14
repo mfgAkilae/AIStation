@@ -98,7 +98,7 @@ ISTA_VK_RESERVE_GIB = {"windows": 0.60, "linux": 0.40}
 # Balanced keeps 256K while at most this many expert layers have to leave the GPU. Measured decode cost of
 # RAM layers (12 GB card, IQ2_S): 4 -> -5%, 7 -> -15%, 9 -> -23%, 13 -> -35%, 18 -> -50%.
 ISTA_VK_BALANCED_CPU_LAYERS = 12
-ISTA_VK_BUDGET_MARGIN_MIB = 128           # distance kept to the per-process WDDM budget
+ISTA_VK_BUDGET_MARGIN_MIB = 384           # distance kept to the per-process WDDM budget (absorbs runtime/desktop growth)
 # Expert tensor bytes per transformer block (MiB), read from the pinned GGUF headers. GSQ-RCO mixes bit
 # widths per block, so the first blocks `--n-cpu-moe` moves to RAM are smaller than the average.
 ISTA_IQ3_EXPERT_LAYERS_MIB = (
@@ -543,6 +543,7 @@ def plan_ista(
     host_ram_gib: float = 0.0,
     avail_ram_gib: float = 0.0,
     plat: str | None = None,
+    extra_vram_reserve_mib: int = 0,
 ) -> dict:
     """Compute exact VRAM, context, KV cache, and dynamic GPU/CPU MoE placement for ISTA GSQ-RCO Qwen4."""
     prof = GGUF_PROFILES[key]
@@ -599,6 +600,11 @@ def plan_ista(
         if budget_gib < usable_gib:
             usable_gib = budget_gib
             os_reserve_gib = max(0.0, free_gib - usable_gib)
+    extra_mib = max(0, min(2048, int(extra_vram_reserve_mib or 0))) if calibrated else 0
+    if extra_mib > 0 and card is not None:
+        extra_gib = extra_mib / 1024.0
+        usable_gib = max(0.0, usable_gib - extra_gib)
+        os_reserve_gib += extra_gib
 
     # Slots
     max_slots = 4 if (q4_mode == "coding-agents" or total_gib >= 22.0) else tuning.max_slots
@@ -835,6 +841,8 @@ def plan_ista(
     flat_vram = bool(calibrated and getattr(config, "vulkan_flat_vram", False))
     if flat_vram:
         notes.append("Flat VRAM mode on: an earlier run overflowed into shared memory (vulkan_flat_vram in the settings file)")
+    if extra_mib > 0:
+        notes.append(f"VRAM guard cushion active (+{extra_mib / 1024.0:.1f} GiB reserve to prevent WDDM shared-memory overflow)")
     notes.append(f"Profile: {q4_mode} · {ctx:,} ctx · {slots} slot(s) · {kv_label} KV")
 
     return {
@@ -861,6 +869,7 @@ def plan_ista(
         "spec_type": spec_type,
         "draft_max": draft_max,
         "flat_vram": flat_vram,
+        "extra_vram_reserve_mib": extra_mib,
         "split": False,
         "notes": notes,
         "warnings": warnings,

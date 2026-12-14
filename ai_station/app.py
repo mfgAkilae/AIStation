@@ -426,6 +426,7 @@ class Station:
         self.config.model = prof["model_id"]
         self.config.model_explicit = True
         self.config.sync_active_model(prof["model_id"])
+        self.vram_guard.clear_event()
         self.invalidate_catalog()
         loaded = False
         msg = f"Applied Qwen4 {prof['name']} profile ({prof['model_short']})"
@@ -470,6 +471,8 @@ class Station:
             persist=persist,
         )
         self.invalidate_catalog()
+        if res["needs_restart"]:
+            self.vram_guard.clear_event()
         restarted = False
         restart_msg = ""
         if restart and (res["needs_restart"] or self.supervisor.state in ("stopped", "error")):
@@ -501,11 +504,13 @@ class Station:
         sec_min = vram.MIN_BASALT_PEER_FREE_MIB if (basalt_engine.is_glm5(mid) or basalt_engine.is_mxfp8(mid)) else vram.MIN_SECOND_GPU_FREE_MIB
         sec = hardware.second_card(rows, card, min_free_mib=sec_min) if model_cfg.second_gpu else None
         host_ram = float(host.get("ram_total_gib") or 0.0)
+        extra_reserve = int(getattr(self.vram_guard, "extra_reserve_mib", 0) or 0)
         plan = vram.plan_fit(
             model_cfg, mid, card,
             host_ram_gib=host_ram,
             avail_ram_gib=float(host.get("ram_avail_gib") or 0.0),
             second_card=sec, library=self.library,
+            extra_vram_reserve_mib=extra_reserve,
         )
         setup_snap = self.setup.check(mid, backend, library=self.library, plan=plan, card=card, host_ram_gib=host_ram)
         if setup_snap["state"] == "running":
@@ -535,6 +540,7 @@ class Station:
             host_ram_gib=float(host.get("ram_total_gib") or 0.0),
             avail_ram_gib=float(host.get("ram_avail_gib") or 0.0),
             library=self.library,
+            extra_vram_reserve_mib=extra_reserve,
         )
 
     def _after_setup_done(self, model_id: str) -> None:
@@ -553,6 +559,7 @@ class Station:
                 self._switch_gen += 1
                 self._switching_to = ""
             self.setup.cancel()
+            self.vram_guard.clear_event()
             ok, msg = self.supervisor.stop()
             is_ext = bool(self.supervisor.snapshot().get("external"))
             return ok, msg, is_ext
@@ -739,8 +746,20 @@ class Station:
         if guard.observe(spill_val):
             spill = int(guard.event["spill_mib"])
             if self.config.vulkan_flat_vram:
-                guard.describe("Flat VRAM mode is already on: lower the context size or close other apps that use the GPU.")
-                LOG.warning("VRAM guard: engine still overflows into shared memory (%s MiB excess) in flat VRAM mode", spill)
+                new_reserve = guard.bump_cushion(spill)
+                if new_reserve is not None:
+                    guard.restart_pending = True
+                    guard.describe(
+                        f"Flat VRAM mode is already on; restarting with +{new_reserve / 1024:.1f} GiB VRAM reserve "
+                        "once idle to move a few more MoE layers off VRAM."
+                    )
+                    LOG.warning(
+                        "VRAM guard: %s MiB overflow in flat VRAM mode; scheduling idle restart with +%s MiB reserve",
+                        spill, new_reserve,
+                    )
+                else:
+                    guard.describe("Flat VRAM mode is already on: lower the context size or close other apps that use the GPU.")
+                    LOG.warning("VRAM guard: engine still overflows into shared memory (%s MiB excess) at max VRAM cushion", spill)
             else:
                 self.config.vulkan_flat_vram = True
                 self.config.vram_guard_version = 2
@@ -753,16 +772,21 @@ class Station:
                 LOG.warning("VRAM guard: %s MiB of the engine in shared memory; switching to flat VRAM mode", spill)
         if guard.restart_due(self.tracker.activity == "idle"):
             guard.restart_pending = False
-            guard.describe("Restarting the engine in flat VRAM mode...")
+            if guard.extra_reserve_mib > 0:
+                guard.describe(f"Restarting the engine with +{guard.extra_reserve_mib / 1024:.1f} GiB VRAM reserve...")
+            else:
+                guard.describe("Restarting the engine in flat VRAM mode...")
             threading.Thread(target=self._vram_guard_restart, name="vram-guard-restart", daemon=True).start()
 
     def _vram_guard_restart(self) -> None:
         try:
             ok, msg = self.start_model(self.active_model_id)
+            extra_mib = int(getattr(self.vram_guard, "extra_reserve_mib", 0) or 0)
+            mode_lbl = f"flat VRAM mode (+{extra_mib / 1024:.1f} GiB reserve)" if extra_mib > 0 else "flat VRAM mode"
             if ok:
-                self.vram_guard.describe("The engine was restarted in flat VRAM mode.")
+                self.vram_guard.describe(f"The engine was restarted in {mode_lbl}.")
             else:
-                self.vram_guard.describe(f"Restart in flat VRAM mode failed: {msg}")
+                self.vram_guard.describe(f"Restart in {mode_lbl} failed: {msg}")
                 LOG.warning("VRAM guard: restart failed: %s", msg)
         except Exception:
             LOG.exception("VRAM guard: restart failed")
@@ -1647,9 +1671,12 @@ def make_http_server(station: Station, on_quit=None) -> ThreadingHTTPServer:
                     station.config.sync_active_model(station.active_model_id)
                 if "gpu_match" in res["changed"]:
                     station.gpu_monitor.set_match(station.config.gpu_match)
+                    station.vram_guard.clear_event()
                     if station.config.vulkan_vram_cushion_mib:
                         station.config.vulkan_vram_cushion_mib = 0
                         save_settings({"vulkan_vram_cushion_mib": 0}, path=station.config.save_path())
+                if res["needs_restart"]:
+                    station.vram_guard.clear_event()
                 if "check_updates" in res["changed"]:
                     station.updates.enabled = bool(station.config.check_updates and not station.config.mock)
                     if station.updates.enabled:

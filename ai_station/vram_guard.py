@@ -12,12 +12,17 @@ switches the engine to the flat VRAM mode (`vulkan_flat_vram`), where usage stay
 
 from __future__ import annotations
 
+import math
 import time
 
 SPILL_MIB = 900.0   # excess shared memory beyond CPU-offloaded MoE weights + legitimate Vulkan staging
 SPILL_SAMPLES = 4   # consecutive samples: a spike while buffers are being moved is not an overflow
 RESTART_IDLE_S = 20.0  # clients talk to the engine directly: a restart between two turns of an agent would drop the next one
 HYBRID_STAGING_MIB = 450.0  # normal Vulkan host-mapped staging alongside --n-cpu-moe host tensors
+MAX_EXTRA_RESERVE_MIB = 2048  # hard ceiling (2.0 GiB) for session-scoped Stage-2 VRAM cushion — never spirals
+MAX_CUSHION_RESTARTS = 2      # at most 2 cushion-bump restarts per model session
+MIN_CUSHION_STEP_MIB = 512    # minimum step (~2 MoE layers)
+MAX_CUSHION_STEP_MIB = 1280   # maximum single step (~4-5 MoE layers)
 
 
 def real_spill_mib(
@@ -60,6 +65,9 @@ class VramGuard:
         self.restart_pending = False
         self.idle_since: float | None = None
         self.event: dict | None = None  # last overflow, kept for the dashboard until the station restarts
+        # Session-scoped Stage-2 VRAM reserve cushion (NEVER persisted to disk so stale settings cannot spiral).
+        self.extra_reserve_mib: int = 0
+        self.cushion_restarts: int = 0
 
     def end_run(self) -> None:
         """The engine stopped or restarted: the next run is judged on its own."""
@@ -69,9 +77,27 @@ class VramGuard:
         self.idle_since = None
 
     def clear_event(self) -> None:
-        """Clear both run state and the sticky dashboard notice (e.g. when switching models/engines)."""
+        """Clear run state, sticky dashboard notice, and any session-scoped VRAM cushion."""
         self.end_run()
         self.event = None
+        self.extra_reserve_mib = 0
+        self.cushion_restarts = 0
+
+    def bump_cushion(self, spill_mib: float) -> int | None:
+        """Raise the session-scoped Vulkan VRAM reserve to push 2-5 more MoE layers off VRAM when flat mode still spills.
+
+        Returns the new total extra reserve in MiB, or None once the hard cap / restart limit is reached.
+        """
+        if self.cushion_restarts >= MAX_CUSHION_RESTARTS or self.extra_reserve_mib >= MAX_EXTRA_RESERVE_MIB:
+            return None
+        raw = int(math.ceil((max(0.0, float(spill_mib)) + 256.0) / 256.0) * 256)
+        step = max(MIN_CUSHION_STEP_MIB, min(MAX_CUSHION_STEP_MIB, raw))
+        new_total = min(MAX_EXTRA_RESERVE_MIB, self.extra_reserve_mib + step)
+        if new_total <= self.extra_reserve_mib:
+            return None
+        self.extra_reserve_mib = new_total
+        self.cushion_restarts += 1
+        return new_total
 
     def observe(self, shared_mib: float | None, *, now: float | None = None) -> bool:
         if shared_mib is None or self.tripped:
@@ -110,6 +136,7 @@ class VramGuard:
             "tripped": bool(event),
             "restart_pending": self.restart_pending,
             "spill_mib": event.get("spill_mib", 0),
+            "extra_reserve_mib": self.extra_reserve_mib,
             "at": event.get("at", 0.0),
             "message": message,
         }
