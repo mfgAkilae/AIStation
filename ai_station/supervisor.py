@@ -204,6 +204,7 @@ def build_launch_spec(
             py_env_root=py_env,
             free_mib=free_mib,
             gpu_index=gpu_idx,
+            second_gpu_index=sec_idx,
             cuda_lib_dir=cuda_dir,
             conversation_cache_gib=int(plan.get("basalt_conversation_cache_gib") or 0),
         )
@@ -909,8 +910,10 @@ class Supervisor:
 
         rows = all_gpus or ([card] if card else [])
         free_snap = {hardware.gpu_key(r): float(r["mem_free"]) for r in rows if r.get("mem_free") is not None}
-        model_cfg = self.config.for_model(catalog.resolve_model_id(model_id))
-        sec = hardware.second_card(rows, card) if model_cfg.second_gpu else None
+        resolved_mid = catalog.resolve_model_id(model_id)
+        model_cfg = self.config.for_model(resolved_mid)
+        sec_min = vram.MIN_BASALT_PEER_FREE_MIB if basalt_engine.is_glm5(resolved_mid) or basalt_engine.is_mxfp8(resolved_mid) else vram.MIN_SECOND_GPU_FREE_MIB
+        sec = hardware.second_card(rows, card, min_free_mib=sec_min) if model_cfg.second_gpu else None
 
         launch = build_launch_spec(
             model_cfg, model_id, backend, card,

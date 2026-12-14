@@ -53,6 +53,7 @@ BASALT_MEMORY_MODES: tuple[str, ...] = ("auto", "ram", "ssd")
 BASALT_LOOP_MODES: tuple[str, ...] = ("off", "t2", "t3", "t3_cd")
 BASALT_KV_MODES: tuple[str, ...] = ("auto", "int8", "nvfp4")
 BASALT_DRAFTER_MODES: tuple[str, ...] = ("auto", "dflash2", "mtp")
+BASALT_TAIL_SKIP_MODES: tuple[int, ...] = (0, 7, 6)
 STRATA_KV_MODES: tuple[str, ...] = ("auto", "int8", "k8v4", "q4_0", "fp16", "fp8")
 STRATA_PLE_MODES: tuple[str, ...] = ("auto", "q4", "q8")
 STRATA_LOOP_MODES: tuple[str, ...] = ("off", "t2")
@@ -141,6 +142,7 @@ PER_MODEL_KEYS: frozenset[str] = frozenset({
     "main_first", "subagent_context", "vision", "fit_context", "spec_enabled",
     "ram_cache_gib", "ctx_checkpoints", "checkpoint_min_step", "second_gpu",
     "qwen4_profile", "basalt_memory", "basalt_loop", "basalt_kv", "basalt_drafter", "basalt_conversation_cache_gib",
+    "basalt_route_tail_skip",
     "strata_kv", "strata_ple", "strata_loop", "strata_vram_reserve_mib",
     "q27_spec", "q27_kv",
     "tuning_profile", "reasoning_mode", "reasoning_budget", "chat_template_mode",
@@ -416,6 +418,7 @@ class Config:
     basalt_kv: str = "auto"
     basalt_drafter: str = "auto"
     basalt_conversation_cache_gib: int = -1  # -1 = auto (sized from total RAM), 0 = off
+    basalt_route_tail_skip: int = 0  # 0 = exact routing (default), 7 = fast (drop 1 tail miss), 6 = turbo (drop 2)
     strata_kv: str = "auto"
     strata_ple: str = "auto"
     strata_loop: str = "off"
@@ -675,6 +678,9 @@ class Config:
                 "basalt_conversation_cache_gib must be an integer: -1 (auto), 0 (off) "
                 f"or up to {MAX_BASALT_CONVERSATION_CACHE_GIB}"
             )
+        ts = self.basalt_route_tail_skip
+        if isinstance(ts, bool) or not isinstance(ts, int) or ts not in BASALT_TAIL_SKIP_MODES:
+            raise ValueError(f"basalt_route_tail_skip must be one of {BASALT_TAIL_SKIP_MODES}")
         if self.strata_kv not in STRATA_KV_MODES:
             raise ValueError(f"strata_kv must be one of {STRATA_KV_MODES}")
         if self.strata_ple not in STRATA_PLE_MODES:
@@ -785,6 +791,7 @@ _FILE_KEYS: dict[str, type | tuple[type, ...]] = {
     "basalt_kv": str,
     "basalt_drafter": str,
     "basalt_conversation_cache_gib": int,
+    "basalt_route_tail_skip": int,
     "strata_kv": str,
     "strata_ple": str,
     "strata_loop": str,

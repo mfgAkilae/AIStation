@@ -1116,6 +1116,26 @@ class Tracker:
                 "decode_gap_last_ms": _r(gap_last, 1),
                 "decode_gaps_over_bar": gaps_over_bar,
             }
+            raw_kv = str(eng_meta.get("kv") or "").strip()
+            kv_dtype = raw_kv.upper() if raw_kv else ""
+            hw_gpus = jhw.get("gpus") if isinstance(jhw, dict) and isinstance(jhw.get("gpus"), list) else []
+            hw_exp_mib = sum(
+                int((g.get("vram_parts") or {}).get("experts") or 0)
+                for g in hw_gpus
+                if isinstance(g, dict) and isinstance(g.get("vram_parts"), dict)
+            ) >> 20
+            hw_ram_mib = (
+                int((jhw.get("ram_parts") or {}).get("experts") or 0) >> 20
+                if isinstance(jhw, dict) and isinstance(jhw.get("ram_parts"), dict)
+                else 0
+            )
+            spill_meta = eng_meta.get("spill") if isinstance(eng_meta.get("spill"), dict) else {}
+            exp_total = int(
+                eng_meta.get("expert_total")
+                or eng_meta.get("spill_total")
+                or spill_meta.get("total")
+                or 0
+            )
             self._kv_pool = {
                 "used": int(kv_used),
                 "active_tokens": int(active_kv),
@@ -1127,19 +1147,19 @@ class Tracker:
                 "cache_pct": round(kv_cache_pct, 1),
                 "checkpoints": None,
                 "evicted": None,
-                "kv_dtype": str(eng_meta.get("kv") or "nvfp4").upper(),
+                "kv_dtype": kv_dtype,
             }
-            if eng_meta:
+            if eng_meta or hw_exp_mib or hw_ram_mib:
                 self._engine_info = {
                     "engine": "Basalt",
-                    "version": str(eng_meta.get("version") or "0.6.2"),
-                    "kv_dtype": str(eng_meta.get("kv") or "nvfp4").upper(),
+                    "version": str(eng_meta.get("version") or "0.7.3"),
+                    "kv_dtype": kv_dtype,
                     "mtp_max": int(eng_meta.get("mtp_max") or eng_meta.get("spec") or 0),
                     "batch_slots": int(eng_meta.get("batch_slots") or 1),
                     "expert_slots": int(eng_meta.get("expert_slots") or 0),
-                    "expert_total": int(eng_meta.get("expert_total") or 0),
-                    "expert_cache_mib": int(eng_meta.get("expert_cache_mib") or 0),
-                    "ram_experts_mib": int(eng_meta.get("ram_experts_mib") or eng_meta.get("arena_mib") or 0),
+                    "expert_total": exp_total,
+                    "expert_cache_mib": int(eng_meta.get("expert_cache_mib") or hw_exp_mib or 0),
+                    "ram_experts_mib": int(eng_meta.get("ram_experts_mib") or eng_meta.get("arena_mib") or hw_ram_mib or 0),
                     "pool_workers": int(eng_meta.get("pool_workers") or 0),
                     "vram_free_mib": int(eng_meta.get("vram_free_mib") or 0),
                 }

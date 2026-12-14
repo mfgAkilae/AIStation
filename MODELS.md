@@ -24,7 +24,7 @@ AI Station includes **57 curated models** across **5 model families** plus autom
 
 | Model ID | Engine | Quant | Best For |
 | :--- | :--- | :--- | :--- |
-| `glm-steam-320b-nvfp4` | Basalt 0.7.3 (`glm5next`) | Calibrated NVFP4 routed experts (159.5 GiB in RAM + hot VRAM cache) + Q8_0 dense (~8.9 GiB VRAM) + NVFP4 MTP (`tools/convert_glm5next_nvfp4.py`) | **RTX 5090 + 192–256 GB RAM** — TheDrummer GLM-Steam-320B-A18B-v2 (320B MoE / 18B active, KDA + Sparse MLA + mHC), zero-copy reuse from `TheDrummer/GLM-Steam-320B-A18B-v2-NVFP4.basalt` |
+| `glm-steam-320b-nvfp4` | Basalt 0.7.3 (`glm5next`) | Calibrated NVFP4 routed experts (159.5 GiB in RAM + copies-only VRAM cache) + Q5_K/Q6_K dense (~6.0 GiB VRAM) + CUDA-pinned NVFP4 `blk.45` MTP (`--spec 2`, `tools/convert_glm5next_nvfp4.py`) | **RTX 5090 + 192–256 GB RAM** — TheDrummer GLM-Steam-320B-A18B-v2 (320B MoE / 18B active, KDA + Sparse MLA + mHC), ~18.5–19.4+ tok/s exact Top-8 decode, zero-copy reuse from `TheDrummer/GLM-Steam-320B-A18B-v2-NVFP4.basalt` |
 
 ## 3. Qwen3.8 27B (6 models · 500+ tok/s · q27 0.8.1)
 

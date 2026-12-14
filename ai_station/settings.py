@@ -21,6 +21,7 @@ from .config import (
     BASALT_KV_MODES,
     BASALT_LOOP_MODES,
     BASALT_MEMORY_MODES,
+    BASALT_TAIL_SKIP_MODES,
     GEMMA_SPEC_MODES,
     KV_CACHE_CHOICES,
     LOCAL_HOST,
@@ -47,6 +48,7 @@ MODEL_KEYS: frozenset[str] = frozenset({
     "vision", "fit_context", "spec_enabled", "ram_cache_gib", "ctx_checkpoints",
     "checkpoint_min_step", "idle_unload_minutes", "second_gpu",
     "qwen4_profile", "basalt_memory", "basalt_loop", "basalt_kv", "basalt_drafter", "basalt_conversation_cache_gib",
+    "basalt_route_tail_skip",
     "strata_kv", "strata_ple", "strata_loop", "strata_vram_reserve_mib",
     "q27_spec", "q27_kv",
     "tuning_profile", "reasoning_mode", "reasoning_budget", "chat_template_mode",
@@ -70,7 +72,8 @@ ALL_EDITABLE_KEYS: frozenset[str] = MODEL_KEYS | STORAGE_KEYS | APP_KEYS
 _INT_FIELDS = frozenset({
     "api_port", "station_port", "context_size", "slots", "subagent_context",
     "ram_cache_gib", "ctx_checkpoints", "checkpoint_min_step", "idle_unload_minutes",
-    "reasoning_budget", "top_k", "draft_tokens", "basalt_conversation_cache_gib", "strata_vram_reserve_mib",
+    "reasoning_budget", "top_k", "draft_tokens", "basalt_conversation_cache_gib", "basalt_route_tail_skip",
+    "strata_vram_reserve_mib",
 })
 _FLOAT_FIELDS = frozenset({
     "temp", "top_p", "min_p", "repeat_penalty", "presence_penalty", "dry_multiplier",
@@ -382,6 +385,7 @@ def export_settings(
             "basalt_loop": list(BASALT_LOOP_MODES),
             "basalt_kv": list(BASALT_KV_MODES),
             "basalt_drafter": list(BASALT_DRAFTER_MODES),
+            "basalt_route_tail_skip": list(BASALT_TAIL_SKIP_MODES),
             "strata_kv": list(STRATA_KV_MODES),
             "strata_ple": list(STRATA_PLE_MODES),
             "strata_loop": list(STRATA_LOOP_MODES),

@@ -1454,6 +1454,23 @@
                 </div>
               </div>
             </div>
+
+            <div class="s-section" data-fam-group="glm5">
+              <div class="s-section-head"><h3>GLM-5 (Basalt 320B MoE) Tuning</h3></div>
+              <div class="s-card">
+                <div class="form-grid">
+                  <div class="field">
+                    <label for="s_basalt_route_tail_skip">MoE Routing Speed Boost (--route-tail-skip)</label>
+                    <select id="s_basalt_route_tail_skip">
+                      <option value="0">Off — Exact Top-8 Routing (Default, lossless)</option>
+                      <option value="7">Fast — Tail-Skip 7 (Skip 1 cold tail miss · opt-in)</option>
+                      <option value="6">Turbo — Tail-Skip 6 (Skip 2 cold tail misses · opt-in)</option>
+                    </select>
+                    <span class="help">Opt-in decode boost for RAM-offloaded MoE layers (exact Top-8 + pinned blk.45 MTP is default). On Windows, Solo RTX 5090 is fastest because WDDM multi-GPU halves CUDA host-VMM pinning.</span>
+                  </div>
+                </div>
+              </div>
+            </div>
           </div>
 
           <!-- Hardware & Memory (collapsed by default) -->
@@ -1475,7 +1492,7 @@
                 </div>
               </div>
               <label class="switch-row">
-                <span class="switch-copy"><strong>Allow 2nd GPU Split (Gemma 4)</strong><span>Split large Gemma 4 weights across a second discrete GPU when needed.</span></span>
+                <span class="switch-copy"><strong>Allow 2nd GPU Peer / Split</strong><span>Offload extra Basalt MoE experts to a 2nd NVIDIA GPU (e.g. RTX 3080 Ti peer) or split large Gemma 4 weights when needed.</span></span>
                 <input class="switch" id="s_second_gpu" type="checkbox" role="switch" />
               </label>
             </div>
@@ -2697,9 +2714,15 @@
       // Engine Internals Grid
       const internals = [];
       if (engInfo.engine === "Basalt") {
-        internals.push(["Expert Cache (GPU)", `${fmtTok(engInfo.expert_slots || 0)}/${fmtTok(engInfo.expert_total || 0)}`, `${((engInfo.expert_cache_mib || 0) / 1024).toFixed(1)} GiB VRAM`]);
-        internals.push(["Host Experts (RAM)", `${((engInfo.ram_experts_mib || 0) / 1024).toFixed(1)} GiB`, `${engInfo.pool_workers || 0} worker threads`]);
-        internals.push(["Speculative / KV", `MTP-${engInfo.mtp_max || 0} · ${engInfo.kv_dtype || "NVFP4"}`, `${engInfo.batch_slots || 1} slots · ${tot.decode_gap_last_ms != null ? tot.decode_gap_last_ms + "ms gap" : "0 gaps"}`]);
+        const expMain = engInfo.expert_total
+          ? `${fmtTok(engInfo.expert_slots || 0)}/${fmtTok(engInfo.expert_total)}`
+          : `${fmtTok(engInfo.expert_slots || 0)} slots`;
+        const kvFallback = (srv.plan && srv.plan.kv_k) ? String(srv.plan.kv_k).toUpperCase() : "FP16";
+        const specLbl = engInfo.mtp_max ? `MTP-${engInfo.mtp_max}` : "Spec off";
+        const slotCount = engInfo.batch_slots || 1;
+        internals.push(["Expert Cache (GPU)", expMain, `${((engInfo.expert_cache_mib || 0) / 1024).toFixed(1)} GiB VRAM`]);
+        internals.push(["Host Experts (RAM)", `${((engInfo.ram_experts_mib || 0) / 1024).toFixed(1)} GiB`, engInfo.pool_workers ? `${engInfo.pool_workers} worker threads` : "Host RAM tier"]);
+        internals.push(["Speculative / KV", `${specLbl} · ${engInfo.kv_dtype || kvFallback}`, `${slotCount} slot${slotCount === 1 ? "" : "s"} · ${tot.decode_gap_last_ms != null ? tot.decode_gap_last_ms + "ms gap" : "0 gaps"}`]);
       } else if (engInfo.engine === "Strata") {
         const expMain = engInfo.expert_total
           ? `${fmtTok(engInfo.expert_slots || 0)}/${fmtTok(engInfo.expert_total)}`
@@ -3416,7 +3439,7 @@
       for (const id of [
         "backend", "autotune_mode", "context_size", "kv_cache", "slots", "subagent_context", "idle_unload_minutes", "ram_cache_gib",
         "strata_kv", "strata_ple", "strata_loop", "strata_vram_reserve_mib",
-        "basalt_memory", "basalt_loop", "basalt_kv", "basalt_drafter", "basalt_conversation_cache_gib", "qwen4_profile", "q27_spec", "q27_kv",
+        "basalt_memory", "basalt_loop", "basalt_kv", "basalt_drafter", "basalt_conversation_cache_gib", "basalt_route_tail_skip", "qwen4_profile", "q27_spec", "q27_kv",
         "tuning_profile", "reasoning_mode", "chat_template_mode", "reasoning_effort", "draft_tokens", "draft_sampling",
         "storage_dir", "models_dir", "api_host", "api_port", "station_port", "api_key", "close_action",
         "llama_server_bin", "extra_args", "extra_env",
@@ -3637,6 +3660,7 @@
         basalt_kv: $("s_basalt_kv").value,
         basalt_drafter: $("s_basalt_drafter").value,
         basalt_conversation_cache_gib: Number($("s_basalt_conversation_cache_gib").value),
+        basalt_route_tail_skip: Number($("s_basalt_route_tail_skip").value) || 0,
         qwen4_profile: $("s_qwen4_profile").value,
         q27_spec: $("s_q27_spec").value,
         q27_kv: $("s_q27_kv").value,

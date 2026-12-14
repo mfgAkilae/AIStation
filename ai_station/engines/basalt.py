@@ -75,10 +75,10 @@ ISTA_IQ2_PACK = "Qwen4-35B-A3B-ISTA-IQ2_S.basalt"
 ISTA_IQ2_EST_SIZE = 36_500_000_000
 
 # Locally converted GLM-5.3-Flash / GLM-Steam-320B-A18B-v2 NVFP4 native Basalt 0.7.3 pack:
-# Q8_0 dense + calibrated NVFP4 routed experts (159.5 GiB in RAM + hot VRAM cache) + NVFP4 MTP.
+# Q5_K/Q6_K dense (~6.0 GiB VRAM) + calibrated NVFP4 routed experts (159.5 GiB in RAM + copies-only VRAM cache) + NVFP4 MTP.
 GLM_STEAM_PACK = "GLM-Steam-320B-A18B-v2-NVFP4.basalt"
 GLM_STEAM_DIR = "TheDrummer"
-GLM_STEAM_EST_SIZE = 182_500_000_000
+GLM_STEAM_EST_SIZE = 182_439_000_000
 
 PACKS: dict[str, dict] = {
     KEY: {
@@ -175,10 +175,10 @@ PACKS: dict[str, dict] = {
         "ram_min_gib": 168.0,
         "legacy_ram_min_gib": 168.0,
         "placement_ram_gib": {"ram": 168.0, "ssd": 168.0},
-        "vram_reserve_mib": 2560,
+        "vram_reserve_mib": 1920,
         "default_kv": "fp16",
         "default_context": 65_536,
-        "default_drafter": "none",
+        "default_drafter": "mtp",
         "min_total_mib": 28_000,
         "min_free_mib": 12_000,
         "est_vram_gib": 28.0,
@@ -276,6 +276,32 @@ def is_loop_v073_runtime(root: Path | None) -> bool:
     return not name.startswith("basalt-0.6") and "loop" in name
 
 
+def is_loop2_v073_runtime(root: Path | None) -> bool:
+    """True for Basalt 0.7.3-loop2+ (Ampere peer, Windows commit-aware sizing, glm5next tail-skip & telemetry)."""
+    if root is None:
+        return False
+    name = root.name.lower()
+    return not name.startswith("basalt-0.6") and any(tok in name for tok in ("loop2", "loop3", "loop4"))
+
+
+def find_expert_profile(pack_path: Path, runtime_root: Path | None = None) -> Path | None:
+    """Locate a calibrated `.prof` expert placement profile beside the pack or in Basalt's profiles dir."""
+    candidates = [
+        pack_path.with_suffix(".prof"),
+        pack_path.parent / (pack_path.stem.removesuffix("-opt") + ".prof"),
+        pack_path.parent / "GLM-Steam-320B-A18B-v2.prof",
+    ]
+    if runtime_root is not None:
+        candidates.append(runtime_root / "data" / "profiles" / "glm-steam-320b-45x288.prof")
+    for cand in candidates:
+        try:
+            if cand.is_file() and cand.stat().st_size >= 24:
+                return cand.resolve()
+        except OSError:
+            continue
+    return None
+
+
 def effective_drafter(
     config,
     *,
@@ -293,10 +319,10 @@ def effective_drafter(
       out-of-the-box in standalone conversions without needing a grafted base pack.
     """
     mid = model_id or getattr(config, "model", KEY)
-    if is_glm5(mid):
-        return "none"
     if not getattr(config, "spec_enabled", True):
         return "none"
+    if is_glm5(mid):
+        return "mtp"
     v073 = True if is_v073 is None else bool(is_v073)
     if not v073:
         return "mtp"
@@ -449,15 +475,16 @@ def find_py_env(own_prefix: Path, runtime_root: Path | None = None) -> Path | No
 def find_runtime(own_prefix: Path, *, need_loop: bool = False) -> Path | None:
     """Locate the Basalt 0.7.3 runtime in AI Station's own prefix or sibling QwenStation prefixes.
 
-    Always prefers `BUILD` (`basalt-0.7.3-loop1`, which supports both T=1 and Looped-Qwen4 v2.2
-    across NVFP4, MXFP8, and ISTA plus GLM5-Next). When `need_loop` is False, also reuses stock
-    `basalt-0.7.3` zero-copy; when `need_loop` is True, requires a loop-capable Basalt 0.7.3 build.
+    Prefers `basalt-0.7.3-loop2` when installed locally (adds Ampere peer GPU, commit-aware Windows
+    sizing, and GLM5-Next telemetry/tail-skip), then `BUILD` (`basalt-0.7.3-loop1`). When `need_loop`
+    is False, also reuses stock `basalt-0.7.3` zero-copy; when `need_loop` is True, requires a loop build.
     """
     roots = [own_prefix, *discover_sibling_assets()["qwen_prefixes"]]
-    for root in roots:
-        cand = root / "engine" / BUILD
-        if _has_core(cand) and find_py_env(own_prefix, cand) is not None:
-            return cand
+    for build_name in ("basalt-0.7.3-loop2", BUILD):
+        for root in roots:
+            cand = root / "engine" / build_name
+            if _has_core(cand) and find_py_env(own_prefix, cand) is not None:
+                return cand
     for root in roots:
         eng = root / "engine"
         if not eng.is_dir():
@@ -720,6 +747,7 @@ def build_command(
     py_env_root: Path | None = None,
     free_mib: float | None = None,
     gpu_index: int | None = None,
+    second_gpu_index: int | None = None,
     cuda_lib_dir: Path | None = None,
     conversation_cache_gib: int = 0,
     vram_reserve_mib: int | None = None,
@@ -742,6 +770,13 @@ def build_command(
     loop_profile = LOOP_PROFILES.get(loop_mode) or LOOP_PROFILES["off"]
     adapter = find_loop_adapter_path(config.resolved_models_dir(), loop_mode) if loop_mode != "off" else None
     v073 = is_v073_runtime(root)
+    v073_loop2 = is_loop2_v073_runtime(root)
+    use_peer = (
+        v073
+        and second_gpu_index is not None
+        and gpu_index is not None
+        and second_gpu_index != gpu_index
+    )
 
     slots = 1 if glm5_pack else max(1, min(4, int(config.slots)))
     kv_mode = effective_kv(config, slots, model_id=model_key, is_v073=v073)
@@ -757,15 +792,26 @@ def build_command(
         str(python), "-I", "-B", "-u", str(bootstrap), str(root), config.basalt_memory,
         "--engine-bin", str(binary(root)), "--model", str(resolved_pack),
         "--alias", model_id, "--host", config.bind_host, "--port", str(config.api_port),
-        "--gpu", "0",
     ]
+    if use_peer:
+        args.extend(["--gpu", "0,1", "--gpu-mode", "peer", "--peer-reserve-mib", "768"])
+    else:
+        args.extend(["--gpu", "0"])
     if not glm5_pack:
         args.extend(["--max-running", str(slots)])
     args.extend(["--max-context", str(max_ctx)])
 
     if glm5_pack:
-        # GLM5-Next leaves drafting off by default (drafting is slower with RAM-resident experts).
-        args.extend(["--spec", "0", "--vision", "off", "--vram-reserve-mib", str(reserve_arg)])
+        # Basalt 0.7.3-loop2+ runs the CUDA-pinned blk.45 MTP drafter with copies-only VRAM caching
+        # (--spec 2: 85-88% draft acceptance, +19-21% lossless decode speedup over --spec 0).
+        glm5_spec = "2" if (v073_loop2 and getattr(config, "spec_enabled", True)) else "0"
+        args.extend(["--spec", glm5_spec, "--vision", "off", "--vram-reserve-mib", str(reserve_arg)])
+        prof = find_expert_profile(resolved_pack, root)
+        if prof is not None:
+            args.extend(["--expert-profile", str(prof)])
+        tail_skip = int(getattr(config, "basalt_route_tail_skip", 0) or 0)
+        if tail_skip in (6, 7) and v073_loop2:
+            args.extend(["--route-tail-skip", str(tail_skip)])
     else:
         if not config.spec_enabled:
             args.extend(["--spec", "0"])
@@ -818,7 +864,9 @@ def build_command(
 
     env = dict(os.environ)
     env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
-    if gpu_index is not None:
+    if use_peer:
+        env["CUDA_VISIBLE_DEVICES"] = f"{gpu_index},{second_gpu_index}"
+    elif gpu_index is not None:
         env["CUDA_VISIBLE_DEVICES"] = str(gpu_index)
     if cuda_lib_dir is not None and cuda_lib_dir.is_dir():
         path_key = "PATH" if os.name == "nt" else "LD_LIBRARY_PATH"
@@ -833,6 +881,10 @@ def build_command(
         env["AI_STATION_BASALT_SKIP_PLE"] = "1"
     else:
         env.pop("AI_STATION_BASALT_SKIP_PLE", None)
+    if v073_loop2:
+        env["AI_STATION_BASALT_COMMIT_AWARE"] = "1"
+    else:
+        env.pop("AI_STATION_BASALT_COMMIT_AWARE", None)
     if config.api_key:
         env["AI_STATION_BASALT_API_KEY"] = config.api_key
     else:

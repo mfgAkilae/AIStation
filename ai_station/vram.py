@@ -37,6 +37,7 @@ SPLIT_BASE_GIB = 0.37
 SPLIT_BYTES_PER_TOKEN = 6144
 SPLIT_LAYER_MARGIN_GIB = 0.5
 MIN_SECOND_GPU_FREE_MIB = 4096
+MIN_BASALT_PEER_FREE_MIB = 2560
 GEMMA_VISION_RUNTIME_GIB = 0.16
 MASK_BYTES_PER_UBATCH_ROW = 2
 LINEAR_SAFETY = 1.02
@@ -777,7 +778,10 @@ def plan_fit(
         eng_ver = "Basalt 0.7.3 Loop" if loop_mode != "off" else "Basalt 0.7.3"
         notes.append(f"{eng_ver} {pack_label} · placement: {effective_mem.upper()} · {slots} slot(s) · {kv_note} KV")
         if is_glm5:
-            notes.append("320B A18B MoE: ~6 GiB Q8_0 dense + hot NVFP4 experts cached in VRAM, 159.5 GiB routed experts in host RAM")
+            notes.append("320B A18B MoE: ~6.0 GiB Q5_K/Q6_K dense + hot NVFP4 experts cached in VRAM, 159.5 GiB routed experts in host RAM")
+            ts = int(getattr(config, "basalt_route_tail_skip", 0) or 0)
+            if ts in (6, 7):
+                notes.append(f"MoE speed boost active: --route-tail-skip {ts} (opt-in; skips cold tail misses)")
         elif is_mxfp8:
             notes.append("8-bit MXFP8 experts (~86% GPU + adaptive RAM cache) + Q8_0 dense/PLE (KLD 0.039 · 95.4% Top-1)")
         elif is_ista:
@@ -803,6 +807,18 @@ def plan_fit(
                          else "Conversation cache: off (not enough RAM beside the model)")
         basalt_ctx = basalt_engine.effective_context(config, model_id=mid)
         basalt_spec = basalt_engine.effective_drafter(config, model_id=mid, is_v073=is_v073)
+        use_peer = bool(
+            (is_glm5 or is_mxfp8)
+            and config.second_gpu
+            and second_card
+            and (second_card.get("mem_free") or 0) >= MIN_BASALT_PEER_FREE_MIB
+            and (not card or second_card.get("index") != card.get("index"))
+        )
+        if use_peer:
+            notes.append(
+                f"2nd GPU peer active: {second_card.get('name', 'GPU 1')} "
+                f"(~{float(second_card.get('mem_free') or 0) / 1024.0:.1f} GiB free VRAM for hot experts + dual PCIe bus)"
+            )
         est_need = float(spec_pack.get("est_vram_gib", 29.0 if is_mxfp8 else 26.5))
         min_gib_lbl = "12 GB" if min_total_req <= 11_000 else ("16 GB" if min_total_req <= 15_000 else "32 GB")
         return {
@@ -827,7 +843,8 @@ def plan_fit(
             "basalt_kv_effective": kv_mode,
             "basalt_conversation_cache_gib": conv_gib,
             "basalt_v073": is_v073,
-            "split": False,
+            "split": use_peer,
+            "second_gpu": second_card if use_peer else None,
             "notes": notes,
             "warnings": warnings,
             "error": "" if ok else (f"Requires {min_gib_lbl}+ RTX 50-series Blackwell GPU" if not blackwell or total_mib < min_total_req else f"Only {free_mib / 1024:.1f} GiB VRAM free"),

@@ -22,14 +22,13 @@ def main():
     # Available-RAM threshold for locking the PLE table in RAM + resident CPU experts.
     # NVFP4 legacy: ~39 GiB; calibrated NVFP4 (IQ4_NL PLE): ~32 GiB; MXFP8 (Q8_0 PLE + spilled experts): ~48 GiB.
     skip_ple = os.environ.pop("AI_STATION_BASALT_SKIP_PLE", "").strip() == "1"
+    commit_aware = os.environ.pop("AI_STATION_BASALT_COMMIT_AWARE", "").strip() == "1"
     raw_min = os.environ.pop("AI_STATION_BASALT_RAM_MIN_GIB", "").strip()
     if skip_ple:
         print("[station] Basalt expert tier: auto (VRAM hot cache + host RAM homes)", flush=True)
-        # On Windows, Basalt sizes its RAM expert tier from GlobalMemoryStatusEx.ullAvailPhys,
-        # which can exceed ullAvailPageFile (remaining Virtual Commit) when pagefile.sys is small
-        # or WSL/apps hold large private commit. If commit is below the full RAM-tier footprint and
-        # the user did not already pass --ram-reserve-mib, pass a safe reserve so allocation succeeds.
-        if os.name == "nt" and "--ram-reserve-mib" not in sys.argv:
+        # Legacy Basalt 0.7.3-loop1 can over-commit when Windows pagefile is small; loop2+ handles
+        # WDDM host-VMM pin budgets natively without forcing experts to SSD, so skip this fallback.
+        if os.name == "nt" and not commit_aware and "--ram-reserve-mib" not in sys.argv:
             try:
                 import ctypes
                 class _MEMSTAT(ctypes.Structure):

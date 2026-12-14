@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from ai_station import autotune, catalog, clients, config as cfg_mod, hardware, vram
+from ai_station import autotune, catalog, clients, config as cfg_mod, hardware, metrics, vram
 from ai_station.engines import basalt as basalt_engine
 
 
@@ -17,6 +17,16 @@ RTX_5090 = {
     "mem_free": 31000.0,
     "compute_major": 12,
     "compute_minor": 0,
+}
+
+RTX_3080_TI = {
+    "index": 1,
+    "name": "NVIDIA GeForce RTX 3080 Ti",
+    "vendor": "nvidia",
+    "mem_total": 12288.0,
+    "mem_free": 6000.0,
+    "compute_major": 8,
+    "compute_minor": 6,
 }
 
 
@@ -40,7 +50,7 @@ class Glm5BasaltTest(unittest.TestCase):
         self.assertEqual(plan["slots"], 1)
         self.assertEqual(plan["kv_k"], "fp16")
         self.assertEqual(plan["basalt_loop"], "off")
-        self.assertEqual(plan["spec_type"], "none")
+        self.assertEqual(plan["spec_type"], "mtp")
         self.assertEqual(plan["context"], 65_536)
         self.assertEqual(plan["warnings"], [])
 
@@ -86,7 +96,20 @@ class Glm5BasaltTest(unittest.TestCase):
         )
         self.assertEqual(res["patch"]["context_size"], 32_768)
         self.assertEqual(res["patch"]["slots"], 1)
-        self.assertFalse(res["patch"]["spec_enabled"])
+        self.assertTrue(res["patch"]["spec_enabled"])
+        self.assertEqual(res["patch"]["basalt_route_tail_skip"], 0)
+        self.assertFalse(res["patch"]["second_gpu"])
+
+        res_peer = autotune.compute_autotune(
+            cfg, "glm-steam-320b-nvfp4", RTX_5090,
+            all_gpus=[RTX_5090, RTX_3080_TI],
+            host={"ram_gib": 248.0, "ram_avail_gib": 200.0},
+            mode="balanced",
+        )
+        # On Windows/WDDM multi-GPU peer halves CUDA host-VMM pinning, so autotune keeps Solo RTX 5090 default.
+        self.assertFalse(res_peer["patch"]["second_gpu"])
+        self.assertTrue(res_peer["patch"]["spec_enabled"])
+        self.assertEqual(res_peer["patch"]["basalt_route_tail_skip"], 0)
 
         prof = clients.family_compat("glm5")
         self.assertTrue(prof["reasoning"])
@@ -95,6 +118,157 @@ class Glm5BasaltTest(unittest.TestCase):
 
         rec = hardware.recommend_for_hardware(RTX_5090, host_ram_gib=248.0)
         self.assertEqual(rec["family_picks"].get("glm5"), "glm-steam-320b-nvfp4")
+
+    def test_glm5_peer_gpu_profile_and_opt_in_tail_skip(self):
+        cfg = cfg_mod.Config(
+            model="glm-steam-320b-nvfp4",
+            second_gpu=True,
+            basalt_route_tail_skip=7,
+        )
+        # VRAM planner accepts RTX 3080 Ti with 6 GiB free as peer GPU for GLM5.
+        plan = vram.plan_fit(
+            cfg,
+            "glm-steam-320b-nvfp4",
+            RTX_5090,
+            second_card=RTX_3080_TI,
+            host_ram_gib=248.0,
+            avail_ram_gib=200.0,
+        )
+        self.assertTrue(plan["ok"])
+        self.assertTrue(plan["split"])
+        self.assertEqual(plan["second_gpu"]["index"], 1)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "basalt-0.7.3-loop2"
+            (root / "bin").mkdir(parents=True)
+            (root / "python").mkdir(parents=True)
+            mdir = Path(td) / "TheDrummer"
+            mdir.mkdir()
+            pack = mdir / basalt_engine.GLM_STEAM_PACK
+            pack.write_bytes(b"BASALT\x00\x00")
+            prof = pack.with_suffix(".prof")
+            prof.write_bytes(b"\x01\x00\x00\x00" + b"\x00" * 64)
+            boot = Path(td) / "basalt_runner.py"
+            boot.write_text("", encoding="utf-8")
+
+            cmd, env = basalt_engine.build_command(
+                cfg, root, mdir, boot,
+                model_id="glm-steam-320b-a18b-v2",
+                model_key="glm-steam-320b-nvfp4",
+                pack_path=pack,
+                gpu_index=0,
+                second_gpu_index=1,
+            )
+            self.assertIn("--gpu", cmd)
+            self.assertEqual(cmd[cmd.index("--gpu") + 1], "0,1")
+            self.assertIn("--gpu-mode", cmd)
+            self.assertEqual(cmd[cmd.index("--gpu-mode") + 1], "peer")
+            self.assertIn("--peer-reserve-mib", cmd)
+            self.assertIn("--expert-profile", cmd)
+            self.assertEqual(Path(cmd[cmd.index("--expert-profile") + 1]), prof.resolve())
+            self.assertIn("--route-tail-skip", cmd)
+            self.assertEqual(cmd[cmd.index("--route-tail-skip") + 1], "7")
+            self.assertIn("--spec", cmd)
+            self.assertEqual(cmd[cmd.index("--spec") + 1], "2")
+            self.assertEqual(env.get("CUDA_VISIBLE_DEVICES"), "0,1")
+            self.assertEqual(env.get("AI_STATION_BASALT_COMMIT_AWARE"), "1")
+
+            # Exact routing (0) + pinned blk.45 MTP (--spec 2) is the default on loop2; disabling spec sets --spec 0.
+            cfg_exact = cfg_mod.Config(model="glm-steam-320b-nvfp4", basalt_route_tail_skip=0)
+            cmd_exact, env_exact = basalt_engine.build_command(
+                cfg_exact, root, mdir, boot,
+                model_id="glm-steam-320b-a18b-v2",
+                model_key="glm-steam-320b-nvfp4",
+                pack_path=pack,
+                gpu_index=0,
+            )
+            self.assertNotIn("--route-tail-skip", cmd_exact)
+            self.assertNotIn("--gpu-mode", cmd_exact)
+            self.assertEqual(cmd_exact[cmd_exact.index("--spec") + 1], "2")
+            self.assertEqual(env_exact.get("CUDA_VISIBLE_DEVICES"), "0")
+
+            cfg_nospec = cfg_mod.Config(model="glm-steam-320b-nvfp4", spec_enabled=False)
+            cmd_ns, _ = basalt_engine.build_command(
+                cfg_nospec, root, mdir, boot,
+                model_id="glm-steam-320b-a18b-v2",
+                model_key="glm-steam-320b-nvfp4",
+                pack_path=pack,
+                gpu_index=0,
+            )
+            self.assertEqual(cmd_ns[cmd_ns.index("--spec") + 1], "0")
+
+            root_loop1 = Path(td) / "basalt-0.7.3-loop1"
+            (root_loop1 / "bin").mkdir(parents=True)
+            (root_loop1 / "python").mkdir(parents=True)
+            cmd_l1, env_l1 = basalt_engine.build_command(
+                cfg, root_loop1, mdir, boot,
+                model_id="glm-steam-320b-a18b-v2",
+                model_key="glm-steam-320b-nvfp4",
+                pack_path=pack,
+                gpu_index=0,
+            )
+            self.assertNotIn("--route-tail-skip", cmd_l1)
+            self.assertEqual(cmd_l1[cmd_l1.index("--spec") + 1], "0")
+            self.assertNotIn("AI_STATION_BASALT_COMMIT_AWARE", env_l1)
+
+    def test_glm5_basalt_telemetry_fields_and_fallbacks(self):
+        tracker = metrics.Tracker()
+        # Case 1: Full loop2 GLM5 INFO metadata (kv=fp16, expert_total, expert_cache_mib, ram_experts_mib, pool_workers).
+        payload = {
+            "engine": {
+                "version": "0.7.3",
+                "kv": "fp16",
+                "batch_slots": 1,
+                "expert_slots": 2115,
+                "expert_total": 12960,
+                "expert_cache_mib": 26650,
+                "ram_experts_mib": 122880,
+                "pool_workers": 15,
+                "max_context": 65536,
+            },
+            "hardware": {
+                "gpus": [{
+                    "vram_parts": {
+                        "experts": 22118 << 20,
+                        "kv": 1024 << 20,
+                        "other": 6123 << 20,
+                    }
+                }],
+                "ram_parts": {"experts": 122880 << 20},
+            },
+            "live": {"state": "idle", "slots": {"active": 0, "max": 1, "queue_depth": 0, "kv_used": 0, "kv_cap": 65536}},
+        }
+        tracker.ingest_basalt(prom_text="", json_metrics=payload, slots_data=[], gpu=RTX_5090)
+        snap = tracker.snapshot()
+        self.assertEqual(snap["kv_pool"]["kv_dtype"], "FP16")
+        ei = snap["engine_info"]
+        self.assertEqual(ei["kv_dtype"], "FP16")
+        self.assertEqual(ei["expert_slots"], 2115)
+        self.assertEqual(ei["expert_total"], 12960)
+        self.assertEqual(ei["expert_cache_mib"], 26650)
+        self.assertEqual(ei["ram_experts_mib"], 122880)
+        self.assertEqual(ei["pool_workers"], 15)
+
+        # Case 2: Older runtime omitting kv / expert_cache_mib / ram_experts_mib falls back to jhw & avoids fake "NVFP4".
+        tracker2 = metrics.Tracker()
+        legacy_payload = {
+            "engine": {
+                "version": "0.7.3",
+                "batch_slots": 1,
+                "expert_slots": 1620,
+                "max_context": 65536,
+            },
+            "hardware": {
+                "gpus": [{"vram_parts": {"experts": 20418 << 20, "kv": 0, "other": 9000 << 20}}],
+                "ram_parts": {"experts": 118000 << 20},
+            },
+            "live": {"state": "idle", "slots": {"active": 0, "max": 1, "queue_depth": 0, "kv_used": 0, "kv_cap": 65536}},
+        }
+        tracker2.ingest_basalt(prom_text="", json_metrics=legacy_payload, slots_data=[], gpu=RTX_5090)
+        snap2 = tracker2.snapshot()
+        self.assertEqual(snap2["kv_pool"]["kv_dtype"], "")
+        self.assertEqual(snap2["engine_info"]["expert_cache_mib"], 20418)
+        self.assertEqual(snap2["engine_info"]["ram_experts_mib"], 118000)
 
 
 if __name__ == "__main__":

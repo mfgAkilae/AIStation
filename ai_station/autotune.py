@@ -154,7 +154,7 @@ def compute_autotune(
         is_ista_b = mid in ("qwen4-basalt-ista-iq3xxs", "qwen4-basalt-ista-iq2s")
         is_glm5_b = basalt_engine.is_glm5(mid)
         patch["context_size"] = 0
-        patch["spec_enabled"] = not is_glm5_b
+        patch["spec_enabled"] = True
         patch["vision"] = False
         patch["basalt_memory"] = "auto"
         patch["basalt_conversation_cache_gib"] = -1
@@ -164,21 +164,30 @@ def compute_autotune(
         patch["main_first"] = False
         if is_glm5_b:
             patch["basalt_kv"] = "auto"
+            patch["basalt_route_tail_skip"] = 0
+            patch["second_gpu"] = False
+            if sec is not None and str(sec.get("vendor") or "").lower() == "nvidia":
+                reasons.append(
+                    f"Keeping GLM-Steam 320B on Solo {hardware.short_name(card)} (2nd GPU {hardware.short_name(sec)} left opt-in): "
+                    "on Windows/WDDM, multi-GPU shared mapping halves CUDA host-VMM pinning (185 → 90 GiB) and slows decode."
+                )
             if eff_mode == "max_speed":
                 patch["context_size"] = 32_768
                 reasons.append(
-                    "Max Speed on Basalt 0.7.3 GLM-Steam 320B NVFP4: 32K context leaves maximum RTX 5090 VRAM for hot routed NVFP4 experts (~17–19 tok/s decode)."
+                    "Max Speed on Basalt 0.7.3 GLM-Steam 320B NVFP4: 32K FP16 KDA/MLA context + Q5_K/Q6_K dense (~6.0 GiB) + "
+                    "pinned blk.45 MTP (--spec 2) for ~18.5–19.4+ tok/s exact Top-8 NVFP4 decode (opt-in --route-tail-skip 7 in GLM-5 settings)."
                 )
             elif eff_mode == "max_context":
                 patch["context_size"] = 262_144
                 reasons.append(
-                    "Max Context on Basalt 0.7.3 GLM-Steam 320B NVFP4: 256K context with Q8_0 dense layers in VRAM and 159.5 GiB routed experts in host RAM."
+                    "Max Context on Basalt 0.7.3 GLM-Steam 320B NVFP4: 256K FP16 KDA/MLA context with ~6.0 GiB Q5_K/Q6_K dense + "
+                    "pinned blk.45 MTP (--spec 2) in VRAM and 159.5 GiB routed experts in host RAM."
                 )
             else:
                 patch["context_size"] = 65_536
                 reasons.append(
-                    f"Balanced on Basalt 0.7.3 GLM-Steam 320B NVFP4: 64K context, Q8_0 dense + hot NVFP4 experts in RTX 5090 VRAM, "
-                    f"159.5 GiB routed experts in host RAM ({host_ram_gib:.0f} GiB RAM), 1 slot."
+                    f"Balanced on Basalt 0.7.3 GLM-Steam 320B NVFP4: 64K FP16 KDA/MLA context, ~6.0 GiB Q5_K/Q6_K dense + "
+                    f"copies-only NVFP4 VRAM cache + pinned blk.45 MTP (--spec 2), 159.5 GiB routed experts in host RAM ({host_ram_gib:.0f} GiB RAM), 1 slot."
                 )
         elif is_mxfp8:
             if eff_mode == "max_speed":

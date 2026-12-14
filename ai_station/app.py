@@ -54,6 +54,7 @@ from .config import (
     resource_path,
     save_settings,
 )
+from .engines import basalt as basalt_engine
 
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 LIFECYCLE_PROTOCOL_VERSION = 1
@@ -340,7 +341,8 @@ class Station:
             cand.model = mid
             cand.validate()
         card, rows = self.planning_cards()
-        sec = hardware.second_card(rows, card) if cand.second_gpu else None
+        sec_min = vram.MIN_BASALT_PEER_FREE_MIB if (basalt_engine.is_glm5(mid) or basalt_engine.is_mxfp8(mid)) else vram.MIN_SECOND_GPU_FREE_MIB
+        sec = hardware.second_card(rows, card, min_free_mib=sec_min) if cand.second_gpu else None
         host = self.gpu_monitor.host
         backend = resolve_backend(cand.backend, card)
         plan = vram.plan_fit(
@@ -496,7 +498,8 @@ class Station:
         card, rows = self.planning_cards()
         backend = self.effective_backend(card, model_id=mid)
         host = self.gpu_monitor.host
-        sec = hardware.second_card(rows, card) if model_cfg.second_gpu else None
+        sec_min = vram.MIN_BASALT_PEER_FREE_MIB if (basalt_engine.is_glm5(mid) or basalt_engine.is_mxfp8(mid)) else vram.MIN_SECOND_GPU_FREE_MIB
+        sec = hardware.second_card(rows, card, min_free_mib=sec_min) if model_cfg.second_gpu else None
         host_ram = float(host.get("ram_total_gib") or 0.0)
         plan = vram.plan_fit(
             model_cfg, mid, card,
@@ -1867,7 +1870,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--draft-sampling", choices=("probabilistic", "greedy"), dest="draft_sampling", help="Speculative draft sampling mode")
     p.add_argument("--ram-cache-gib", type=int, dest="ram_cache_gib", help="Host-RAM prompt prefix cache in GiB (0-128)")
     p.add_argument("--no-fit-context", action="store_true", help="Do not shrink context automatically when VRAM is tight")
-    p.add_argument("--second-gpu", action="store_true", default=None, help="Allow 2-GPU layer split for large Gemma 4 models")
+    p.add_argument("--second-gpu", action="store_true", default=None, help="Allow 2nd GPU peer offload (Basalt) or layer split (Gemma 4)")
     p.add_argument("--idle-unload", type=int, dest="idle_unload_minutes", help="Unload llama.cpp weights after N idle minutes")
     p.add_argument("--qwen4-profile", choices=("coding", "coding-ram", "coding-agents", "throughput"))
     p.add_argument("--basalt-memory", choices=("auto", "ram", "ssd"))
@@ -1877,6 +1880,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="Basalt 0.7.3 speculative drafter (auto = DFlash-2, or mtp for Dec-7 MTP)")
     p.add_argument("--basalt-conversation-cache", type=int, dest="basalt_conversation_cache_gib", metavar="GIB",
                    help="RAM for parked Basalt conversations in GiB (-1 auto, 0 off)")
+    p.add_argument("--basalt-route-tail-skip", type=int, choices=(0, 7, 6), dest="basalt_route_tail_skip",
+                   help="Opt-in GLM-5 MoE routing boost (0 = exact default, 7 = fast, 6 = turbo)")
     p.add_argument("--strata-kv", choices=("auto", "int8", "k8v4", "q4_0", "fp16", "fp8"),
                    help="Strata Qwen4 KV cache dtype (auto steps int8 -> k8v4 -> q4_0; fp8 CUDA-only)")
     p.add_argument("--strata-ple", choices=("auto", "q4", "q8"),
@@ -1994,7 +1999,8 @@ def _print_dry_run(station: Station) -> int:
     mid = station.active_model_id
     model_cfg = station.config.for_model(mid)
     card, rows = station.planning_cards()
-    sec = hardware.second_card(rows, card) if model_cfg.second_gpu else None
+    sec_min = vram.MIN_BASALT_PEER_FREE_MIB if (basalt_engine.is_glm5(mid) or basalt_engine.is_mxfp8(mid)) else vram.MIN_SECOND_GPU_FREE_MIB
+    sec = hardware.second_card(rows, card, min_free_mib=sec_min) if model_cfg.second_gpu else None
     backend = station.effective_backend(card, model_id=mid)
     host = station.gpu_monitor.host
     launch = sup_mod.build_launch_spec(
@@ -2044,6 +2050,7 @@ def main(argv: list[str] | None = None) -> int:
         "main_first", "subagent_context", "vision", "second_gpu", "idle_unload_minutes",
         "q27_spec", "reasoning_effort", "draft_tokens", "draft_sampling", "ram_cache_gib",
         "qwen4_profile", "basalt_memory", "basalt_loop", "basalt_kv", "basalt_drafter", "basalt_conversation_cache_gib",
+        "basalt_route_tail_skip",
         "strata_kv", "strata_ple", "strata_loop", "strata_vram_reserve_mib",
         "storage_dir", "models_dir", "llama_server_bin", "extra_args", "extra_env",
         "lan", "api_host",

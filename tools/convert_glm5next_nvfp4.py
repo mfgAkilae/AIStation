@@ -47,9 +47,26 @@ from model_file import ModelFile, ModelWriter, SECTION_ALIGN, Stream  # noqa: E4
 ALIGN = 32
 GGML_F32 = 0
 GGML_Q8_0 = 8
+GGML_Q4_K = 12
+GGML_Q5_K = 13
+GGML_Q6_K = 14
 GGML_NVFP4 = 40
 
-TYPE_NAME = {GGML_F32: "F32", GGML_Q8_0: "Q8_0", GGML_NVFP4: "NVFP4"}
+TYPE_NAME = {
+    GGML_F32: "F32",
+    GGML_Q8_0: "Q8_0",
+    GGML_Q4_K: "Q4_K",
+    GGML_Q5_K: "Q5_K",
+    GGML_Q6_K: "Q6_K",
+    GGML_NVFP4: "NVFP4",
+}
+TYPE_BLOCK_ELEMS = {
+    GGML_F32: 1,
+    GGML_Q8_0: 32,
+    GGML_Q4_K: 256,
+    GGML_Q5_K: 256,
+    GGML_Q6_K: 256,
+}
 ROLES = ("gate_proj", "up_proj", "down_proj")
 EXPERTS_PER_JOB = 16
 
@@ -134,6 +151,178 @@ def q8_0_quantize(x: np.ndarray) -> bytes:
         np.multiply(vc, ac, out=vc)
         out[i:j, :2] = d.astype(np.float16).view(np.uint8).reshape(n, 2)
         out[i:j, 2:] = vc.astype(np.int8).view(np.uint8)
+    return out.tobytes()
+
+
+def _pack_scales_k4(sc: np.ndarray, mn: np.ndarray) -> np.ndarray:
+    """Pack eight 6-bit scales and eight 6-bit mins into 12 bytes (inverse of get_scale_min_k4)."""
+    nb = sc.shape[0]
+    out = np.empty((nb, 12), dtype=np.uint8)
+    out[:, 0:4] = (sc[:, 0:4] & 63) | ((sc[:, 4:8] >> 4) << 6)
+    out[:, 4:8] = (mn[:, 0:4] & 63) | ((mn[:, 4:8] >> 4) << 6)
+    out[:, 8:12] = (sc[:, 4:8] & 0x0F) | ((mn[:, 4:8] & 0x0F) << 4)
+    return out
+
+
+def _quantize_k4_k5_subblocks(sub: np.ndarray, nmax: int) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Quantize (n, 8, 32) float32 sub-blocks into (d_f16, dmin_f16, sc_u8, mn_u8, u_u8[n, 8, 32])."""
+    n = sub.shape[0]
+    xmin = np.minimum(sub.min(axis=2), np.float32(0.0))
+    xmax = np.maximum(sub.max(axis=2), np.float32(0.0))
+    bmin = -xmin
+    scale = (xmax - xmin) / np.float32(nmax)
+
+    # Compute initial minmax error, then 2 vectorized least-squares refinement steps (matching ggml make_qkx2_quants)
+    inv0 = np.where(scale > 0.0, np.float32(1.0) / np.where(scale > 0.0, scale, np.float32(1.0)), np.float32(0.0))
+    q_cur = np.clip(np.rint((sub + bmin[:, :, None]) * inv0[:, :, None]), 0.0, float(nmax))
+    best_err = np.sum((sub - (scale[:, :, None] * q_cur - bmin[:, :, None])) ** 2, axis=2)
+    best_scale = scale.copy()
+    best_bmin = bmin.copy()
+
+    sum_x = np.sum(sub, axis=2)
+    for _ in range(2):
+        sum_q = np.sum(q_cur, axis=2)
+        sum_qq = np.sum(q_cur * q_cur, axis=2)
+        sum_qx = np.sum(q_cur * sub, axis=2)
+        det = np.float32(32.0) * sum_qq - sum_q * sum_q
+        valid = det > np.float32(1e-12)
+        safe_det = np.where(valid, det, np.float32(1.0))
+        s_new = np.where(valid, (np.float32(32.0) * sum_qx - sum_q * sum_x) / safe_det, best_scale)
+        m_new = np.where(valid, (s_new * sum_q - sum_x) / np.float32(32.0), best_bmin)
+        neg_m = m_new < np.float32(0.0)
+        if np.any(neg_m):
+            m_new = np.where(neg_m, np.float32(0.0), m_new)
+            safe_qq = np.where(sum_qq > np.float32(1e-12), sum_qq, np.float32(1.0))
+            s_zero = np.where(sum_qq > np.float32(1e-12), sum_qx / safe_qq, np.float32(0.0))
+            s_new = np.where(neg_m, s_zero, s_new)
+        s_new = np.maximum(s_new, np.float32(0.0))
+        inv_n = np.where(s_new > 0.0, np.float32(1.0) / np.where(s_new > 0.0, s_new, np.float32(1.0)), np.float32(0.0))
+        q_new = np.clip(np.rint((sub + m_new[:, :, None]) * inv_n[:, :, None]), 0.0, float(nmax))
+        err_new = np.sum((sub - (s_new[:, :, None] * q_new - m_new[:, :, None])) ** 2, axis=2)
+        better = err_new < best_err
+        best_err = np.where(better, err_new, best_err)
+        best_scale = np.where(better, s_new, best_scale)
+        best_bmin = np.where(better, m_new, best_bmin)
+        q_cur = np.where(better[:, :, None], q_new, q_cur)
+
+    max_sc = best_scale.max(axis=1)
+    max_mn = best_bmin.max(axis=1)
+    d_f16 = np.clip(max_sc / np.float32(63.0), np.float32(0.0), np.float32(65504.0)).astype(np.float16)
+    dmin_f16 = np.clip(max_mn / np.float32(63.0), np.float32(0.0), np.float32(65504.0)).astype(np.float16)
+    d_f32 = d_f16.astype(np.float32)
+    dmin_f32 = dmin_f16.astype(np.float32)
+
+    inv_d = np.where(d_f32 > 0.0, np.float32(1.0) / np.where(d_f32 > 0.0, d_f32, np.float32(1.0)), np.float32(0.0))
+    inv_dm = np.where(dmin_f32 > 0.0, np.float32(1.0) / np.where(dmin_f32 > 0.0, dmin_f32, np.float32(1.0)), np.float32(0.0))
+    sc = np.clip(np.rint(best_scale * inv_d[:, None]), 0.0, 63.0).astype(np.uint8)
+    mn = np.clip(np.rint(best_bmin * inv_dm[:, None]), 0.0, 63.0).astype(np.uint8)
+
+    eff_d = d_f32[:, None] * sc.astype(np.float32)
+    eff_m = dmin_f32[:, None] * mn.astype(np.float32)
+    inv_eff = np.where(eff_d > 0.0, np.float32(1.0) / np.where(eff_d > 0.0, eff_d, np.float32(1.0)), np.float32(0.0))
+    u = np.clip(np.rint((sub + eff_m[:, :, None]) * inv_eff[:, :, None]), 0.0, float(nmax)).astype(np.uint8)
+    return d_f16, dmin_f16, sc, mn, u
+
+
+def q4_k_quantize(x: np.ndarray) -> bytes:
+    """GGML Q4_K: 256 elements -> 144-byte super-block {fp16 d, fp16 dmin, scales[12], qs[128]}."""
+    b = np.ascontiguousarray(x, dtype=np.float32).reshape(-1, 8, 32)
+    nb = b.shape[0]
+    if nb == 0:
+        return b""
+    out = np.empty((nb, 144), dtype=np.uint8)
+    step = min(nb, 2048)
+    for i in range(0, nb, step):
+        j = min(i + step, nb)
+        n = j - i
+        d_f16, dmin_f16, sc, mn, u = _quantize_k4_k5_subblocks(b[i:j], 15)
+        out[i:j, 0:2] = d_f16.view(np.uint8).reshape(n, 2)
+        out[i:j, 2:4] = dmin_f16.view(np.uint8).reshape(n, 2)
+        out[i:j, 4:16] = _pack_scales_k4(sc, mn)
+        ug = u.reshape(n, 4, 2, 32)
+        qs = (ug[:, :, 0, :] & np.uint8(0x0F)) | ((ug[:, :, 1, :] & np.uint8(0x0F)) << np.uint8(4))
+        out[i:j, 16:144] = qs.reshape(n, 128)
+    return out.tobytes()
+
+
+def q5_k_quantize(x: np.ndarray) -> bytes:
+    """GGML Q5_K: 256 elements -> 176-byte super-block {fp16 d, fp16 dmin, scales[12], qh[32], ql[128]}."""
+    b = np.ascontiguousarray(x, dtype=np.float32).reshape(-1, 8, 32)
+    nb = b.shape[0]
+    if nb == 0:
+        return b""
+    out = np.empty((nb, 176), dtype=np.uint8)
+    step = min(nb, 2048)
+    for i in range(0, nb, step):
+        j = min(i + step, nb)
+        n = j - i
+        d_f16, dmin_f16, sc, mn, u = _quantize_k4_k5_subblocks(b[i:j], 31)
+        out[i:j, 0:2] = d_f16.view(np.uint8).reshape(n, 2)
+        out[i:j, 2:4] = dmin_f16.view(np.uint8).reshape(n, 2)
+        out[i:j, 4:16] = _pack_scales_k4(sc, mn)
+        ug = u.reshape(n, 4, 2, 32)
+        ql = (ug[:, :, 0, :] & np.uint8(0x0F)) | ((ug[:, :, 1, :] & np.uint8(0x0F)) << np.uint8(4))
+        qh = np.zeros((n, 32), dtype=np.uint8)
+        for g in range(4):
+            qh |= ((ug[:, g, 0, :] >> np.uint8(4)) & np.uint8(1)) << np.uint8(2 * g)
+            qh |= ((ug[:, g, 1, :] >> np.uint8(4)) & np.uint8(1)) << np.uint8(2 * g + 1)
+        out[i:j, 16:48] = qh
+        out[i:j, 48:176] = ql.reshape(n, 128)
+    return out.tobytes()
+
+
+def q6_k_quantize(x: np.ndarray) -> bytes:
+    """GGML Q6_K: 256 elements -> 210-byte super-block {ql[128], qh[64], sc[16], fp16 d}."""
+    b = np.ascontiguousarray(x, dtype=np.float32).reshape(-1, 16, 16)
+    nb = b.shape[0]
+    if nb == 0:
+        return b""
+    out = np.empty((nb, 210), dtype=np.uint8)
+    step = min(nb, 2048)
+    for i in range(0, nb, step):
+        j = min(i + step, nb)
+        n = j - i
+        sub = b[i:j]  # (n, 16, 16)
+        idx = np.argmax(np.abs(sub), axis=2, keepdims=True)
+        max_signed = np.take_along_axis(sub, idx, axis=2).squeeze(axis=2)
+        scale = -max_signed / np.float32(32.0)
+
+        inv0 = np.where(scale != 0.0, np.float32(1.0) / np.where(scale != 0.0, scale, np.float32(1.0)), np.float32(0.0))
+        q0 = np.clip(np.rint(sub * inv0[:, :, None]), -32.0, 31.0)
+        err0 = np.sum((sub - scale[:, :, None] * q0) ** 2, axis=2)
+
+        sum_qq = np.sum(q0 * q0, axis=2)
+        sum_qx = np.sum(q0 * sub, axis=2)
+        s_ls = np.where(sum_qq > np.float32(1e-12), sum_qx / np.where(sum_qq > np.float32(1e-12), sum_qq, np.float32(1.0)), scale)
+        inv1 = np.where(s_ls != 0.0, np.float32(1.0) / np.where(s_ls != 0.0, s_ls, np.float32(1.0)), np.float32(0.0))
+        q1 = np.clip(np.rint(sub * inv1[:, :, None]), -32.0, 31.0)
+        err1 = np.sum((sub - s_ls[:, :, None] * q1) ** 2, axis=2)
+        scale = np.where(err1 < err0, s_ls, scale)
+
+        max_sc = np.abs(scale).max(axis=1)
+        d_f16 = np.clip(max_sc / np.float32(127.0), np.float32(0.0), np.float32(65504.0)).astype(np.float16)
+        d_f32 = d_f16.astype(np.float32)
+        inv_d = np.where(d_f32 > 0.0, np.float32(1.0) / np.where(d_f32 > 0.0, d_f32, np.float32(1.0)), np.float32(0.0))
+        sc = np.clip(np.rint(scale * inv_d[:, None]), -127.0, 127.0).astype(np.int8)
+
+        eff = d_f32[:, None] * sc.astype(np.float32)
+        inv_eff = np.where(eff != 0.0, np.float32(1.0) / np.where(eff != 0.0, eff, np.float32(1.0)), np.float32(0.0))
+        q = np.clip(np.rint(sub * inv_eff[:, :, None]), -32.0, 31.0).astype(np.int16)
+        u = (q + 32).astype(np.uint8).reshape(n, 2, 4, 32)
+
+        ql = np.empty((n, 2, 64), dtype=np.uint8)
+        ql[:, :, 0:32] = (u[:, :, 0, :] & np.uint8(0x0F)) | ((u[:, :, 2, :] & np.uint8(0x0F)) << np.uint8(4))
+        ql[:, :, 32:64] = (u[:, :, 1, :] & np.uint8(0x0F)) | ((u[:, :, 3, :] & np.uint8(0x0F)) << np.uint8(4))
+        qh = (
+            ((u[:, :, 0, :] >> np.uint8(4)) & np.uint8(3))
+            | (((u[:, :, 1, :] >> np.uint8(4)) & np.uint8(3)) << np.uint8(2))
+            | (((u[:, :, 2, :] >> np.uint8(4)) & np.uint8(3)) << np.uint8(4))
+            | (((u[:, :, 3, :] >> np.uint8(4)) & np.uint8(3)) << np.uint8(6))
+        )
+        out[i:j, 0:128] = ql.reshape(n, 128)
+        out[i:j, 128:192] = qh.reshape(n, 64)
+        out[i:j, 192:208] = sc.view(np.uint8)
+        out[i:j, 208:210] = d_f16.view(np.uint8).reshape(n, 2)
     return out.tobytes()
 
 
@@ -494,21 +683,45 @@ def _tensor_bytes(dtype_id: int, gguf_shape: list[int]) -> int:
         if ne0 % 32 != 0:
             raise ValueError(f"Q8_0 requires dim0 % 32 == 0, got {gguf_shape}")
         return (ne0 // 32) * 34 * rows
+    if dtype_id == GGML_Q4_K:
+        if ne0 % 256 != 0:
+            raise ValueError(f"Q4_K requires dim0 % 256 == 0, got {gguf_shape}")
+        return (ne0 // 256) * 144 * rows
+    if dtype_id == GGML_Q5_K:
+        if ne0 % 256 != 0:
+            raise ValueError(f"Q5_K requires dim0 % 256 == 0, got {gguf_shape}")
+        return (ne0 // 256) * 176 * rows
+    if dtype_id == GGML_Q6_K:
+        if ne0 % 256 != 0:
+            raise ValueError(f"Q6_K requires dim0 % 256 == 0, got {gguf_shape}")
+        return (ne0 // 256) * 210 * rows
     raise ValueError(f"unsupported dtype_id {dtype_id}")
 
 
-def plan_non_expert_tensors(tc: dict, has_mtp: bool, mtp_idx: SafetensorsIndex | None) -> tuple[list[dict], list[dict]]:
+def plan_non_expert_tensors(
+    tc: dict,
+    has_mtp: bool,
+    mtp_idx: SafetensorsIndex | None,
+    dense_quant: str = "q5",
+) -> tuple[list[dict], list[dict]]:
     """Return (gguf_plan, mtp_dense_plan) describing every non-expert tensor in exact GGUF order.
 
-    Each item:
-      gguf_name: str
-      hf_name:   str (or tuple for kv_b_proj split)
-      src:       'main' | 'mtp'
-      dtype_id:  GGML_F32 | GGML_Q8_0
-      shape:     list[int] (GGUF innermost-first order)
-      transform: None | 'neg_exp' | 'conv1d' | 'k_b' | 'v_b'
-      mtp_pool:  bool (True -> goes to mtp/dense pool instead of gguf section)
+    dense_quant profiles:
+      - 'q5' (default): Q5_K for large attn/FFN/shexp/eh_proj, Q6_K for lm_head, Q8_0 for k_b/v_b/q_a/kv_a/ssm/indexer/embd
+      - 'q4':           Q4_K for attn_{q,k,v,output}, Q5_K for attn_q_b/FFN/shexp/eh_proj, Q6_K for lm_head, Q8_0 for rest
+      - 'q8':           Q8_0 for all quantized non-expert tensors (legacy)
     """
+    if dense_quant == "q8":
+        q_attn = q_qb = q_ffn = q_out = GGML_Q8_0
+    elif dense_quant == "q5":
+        q_attn = q_qb = q_ffn = GGML_Q5_K
+        q_out = GGML_Q6_K
+    elif dense_quant == "q4":
+        q_attn = GGML_Q4_K
+        q_qb = q_ffn = GGML_Q5_K
+        q_out = GGML_Q6_K
+    else:
+        raise ValueError(f"unsupported dense_quant {dense_quant!r} (expected 'q5', 'q4', or 'q8')")
     E = int(tc["hidden_size"])
     V = int(tc["vocab_size"])
     n_main = int(tc["num_hidden_layers"])
@@ -556,7 +769,7 @@ def plan_non_expert_tensors(tc: dict, has_mtp: bool, mtp_idx: SafetensorsIndex |
     # Globals
     add("token_embd.weight", "model.language_model.embed_tokens.weight", GGML_Q8_0, [E, V])
     add("output_norm.weight", "model.language_model.norm.weight", GGML_F32, [E])
-    add("output.weight", "lm_head.weight", GGML_Q8_0, [E, V])
+    add("output.weight", "lm_head.weight", q_out, [E, V])
 
     # Main layers 0..n_main-1
     for l in range(n_main):
@@ -572,10 +785,10 @@ def plan_non_expert_tensors(tc: dict, has_mtp: bool, mtp_idx: SafetensorsIndex |
         add(f"{b}.hc_ffn_scale.weight", f"{p}.hc_ffn_scale", GGML_F32, [3])
 
         if layer_types[l] == "linear_attention":
-            add(f"{b}.attn_q.weight", f"{p}.self_attn.q_proj.weight", GGML_Q8_0, [E, D])
-            add(f"{b}.attn_k.weight", f"{p}.self_attn.k_proj.weight", GGML_Q8_0, [E, D])
-            add(f"{b}.attn_v.weight", f"{p}.self_attn.v_proj.weight", GGML_Q8_0, [E, D])
-            add(f"{b}.attn_output.weight", f"{p}.self_attn.o_proj.weight", GGML_Q8_0, [D, E])
+            add(f"{b}.attn_q.weight", f"{p}.self_attn.q_proj.weight", q_attn, [E, D])
+            add(f"{b}.attn_k.weight", f"{p}.self_attn.k_proj.weight", q_attn, [E, D])
+            add(f"{b}.attn_v.weight", f"{p}.self_attn.v_proj.weight", q_attn, [E, D])
+            add(f"{b}.attn_output.weight", f"{p}.self_attn.o_proj.weight", q_attn, [D, E])
             add(f"{b}.ssm_a", f"{p}.self_attn.A_log", GGML_F32, [nH], transform="neg_exp")
             add(f"{b}.ssm_dt.bias", f"{p}.self_attn.dt_bias", GGML_F32, [D])
             add(f"{b}.ssm_beta.weight", f"{p}.self_attn.b_proj.weight", GGML_Q8_0, [E, nH])
@@ -590,12 +803,12 @@ def plan_non_expert_tensors(tc: dict, has_mtp: bool, mtp_idx: SafetensorsIndex |
         else:
             add(f"{b}.attn_q_a.weight", f"{p}.self_attn.q_a_proj.weight", GGML_Q8_0, [E, QL])
             add(f"{b}.attn_q_a_norm.weight", f"{p}.self_attn.q_a_layernorm.weight", GGML_F32, [QL])
-            add(f"{b}.attn_q_b.weight", f"{p}.self_attn.q_b_proj.weight", GGML_Q8_0, [QL, nH * QK])
+            add(f"{b}.attn_q_b.weight", f"{p}.self_attn.q_b_proj.weight", q_qb, [QL, nH * QK])
             add(f"{b}.attn_kv_a_mqa.weight", f"{p}.self_attn.kv_a_proj_with_mqa.weight", GGML_Q8_0, [E, KV])
             add(f"{b}.attn_kv_a_norm.weight", f"{p}.self_attn.kv_a_layernorm.weight", GGML_F32, [KV])
             add(f"{b}.attn_k_b.weight", f"{p}.self_attn.kv_b_proj.weight", GGML_Q8_0, [QK, KV, nH], transform="k_b")
             add(f"{b}.attn_v_b.weight", f"{p}.self_attn.kv_b_proj.weight", GGML_Q8_0, [KV, VM, nH], transform="v_b")
-            add(f"{b}.attn_output.weight", f"{p}.self_attn.o_proj.weight", GGML_Q8_0, [nH * VM, E])
+            add(f"{b}.attn_output.weight", f"{p}.self_attn.o_proj.weight", q_attn, [nH * VM, E])
             add(f"{b}.indexer.attn_q_b.weight", f"{p}.self_attn.indexer.wq_b.weight", GGML_Q8_0, [QL, idx_h * idx_d])
             add(f"{b}.indexer.attn_k.weight", f"{p}.self_attn.indexer.wk.weight", GGML_Q8_0, [E, idx_d])
             add(f"{b}.indexer.k_norm.weight", f"{p}.self_attn.indexer.k_norm.weight", GGML_F32, [idx_d])
@@ -605,15 +818,15 @@ def plan_non_expert_tensors(tc: dict, has_mtp: bool, mtp_idx: SafetensorsIndex |
             add(f"{b}.indexer_compressor_ape.weight", f"{p}.self_attn.indexer.index_kpool_compress_ape", GGML_F32, [idx_d, kpool])
 
         if l < n_dense:
-            add(f"{b}.ffn_gate.weight", f"{p}.mlp.gate_proj.weight", GGML_Q8_0, [E, n_ff])
-            add(f"{b}.ffn_up.weight", f"{p}.mlp.up_proj.weight", GGML_Q8_0, [E, n_ff])
-            add(f"{b}.ffn_down.weight", f"{p}.mlp.down_proj.weight", GGML_Q8_0, [n_ff, E])
+            add(f"{b}.ffn_gate.weight", f"{p}.mlp.gate_proj.weight", q_ffn, [E, n_ff])
+            add(f"{b}.ffn_up.weight", f"{p}.mlp.up_proj.weight", q_ffn, [E, n_ff])
+            add(f"{b}.ffn_down.weight", f"{p}.mlp.down_proj.weight", q_ffn, [n_ff, E])
         else:
             add(f"{b}.ffn_gate_inp.weight", f"{p}.mlp.gate.weight", GGML_F32, [E, n_exp])
             add(f"{b}.exp_probs_b.bias", f"{p}.mlp.gate.e_score_correction_bias", GGML_F32, [n_exp])
-            add(f"{b}.ffn_gate_shexp.weight", f"{p}.mlp.shared_experts.gate_proj.weight", GGML_Q8_0, [E, sh])
-            add(f"{b}.ffn_up_shexp.weight", f"{p}.mlp.shared_experts.up_proj.weight", GGML_Q8_0, [E, sh])
-            add(f"{b}.ffn_down_shexp.weight", f"{p}.mlp.shared_experts.down_proj.weight", GGML_Q8_0, [sh, E])
+            add(f"{b}.ffn_gate_shexp.weight", f"{p}.mlp.shared_experts.gate_proj.weight", q_ffn, [E, sh])
+            add(f"{b}.ffn_up_shexp.weight", f"{p}.mlp.shared_experts.up_proj.weight", q_ffn, [E, sh])
+            add(f"{b}.ffn_down_shexp.weight", f"{p}.mlp.shared_experts.down_proj.weight", q_ffn, [sh, E])
 
     # MTP drafter block (blk.45)
     if has_mtp and mtp_idx is not None:
@@ -622,15 +835,15 @@ def plan_non_expert_tensors(tc: dict, has_mtp: bool, mtp_idx: SafetensorsIndex |
         b = f"blk.{dl}"
         # Quantized tensors of blk.45 -> served from gguf section (listed in meta.tensors AND kind-0 rows in mtp/dense.index)
         add(f"{b}.attn_q_a.weight", f"{p}.self_attn.q_a_proj.weight", GGML_Q8_0, [E, QL], src="mtp")
-        add(f"{b}.attn_q_b.weight", f"{p}.self_attn.q_b_proj.weight", GGML_Q8_0, [QL, nH * QK], src="mtp")
+        add(f"{b}.attn_q_b.weight", f"{p}.self_attn.q_b_proj.weight", q_qb, [QL, nH * QK], src="mtp")
         add(f"{b}.attn_kv_a_mqa.weight", f"{p}.self_attn.kv_a_proj_with_mqa.weight", GGML_Q8_0, [E, KV], src="mtp")
         add(f"{b}.attn_k_b.weight", f"{p}.self_attn.kv_b_proj.weight", GGML_Q8_0, [QK, KV, nH], src="mtp", transform="k_b")
         add(f"{b}.attn_v_b.weight", f"{p}.self_attn.kv_b_proj.weight", GGML_Q8_0, [KV, VM, nH], src="mtp", transform="v_b")
-        add(f"{b}.attn_output.weight", f"{p}.self_attn.o_proj.weight", GGML_Q8_0, [nH * VM, E], src="mtp")
-        add(f"{b}.ffn_gate_shexp.weight", f"{p}.mlp.shared_experts.gate_proj.weight", GGML_Q8_0, [E, sh], src="mtp")
-        add(f"{b}.ffn_up_shexp.weight", f"{p}.mlp.shared_experts.up_proj.weight", GGML_Q8_0, [E, sh], src="mtp")
-        add(f"{b}.ffn_down_shexp.weight", f"{p}.mlp.shared_experts.down_proj.weight", GGML_Q8_0, [sh, E], src="mtp")
-        add(f"{b}.nextn.eh_proj.weight", f"{p}.eh_proj.weight", GGML_Q8_0, [2 * E, E], src="mtp")
+        add(f"{b}.attn_output.weight", f"{p}.self_attn.o_proj.weight", q_attn, [nH * VM, E], src="mtp")
+        add(f"{b}.ffn_gate_shexp.weight", f"{p}.mlp.shared_experts.gate_proj.weight", q_ffn, [E, sh], src="mtp")
+        add(f"{b}.ffn_up_shexp.weight", f"{p}.mlp.shared_experts.up_proj.weight", q_ffn, [E, sh], src="mtp")
+        add(f"{b}.ffn_down_shexp.weight", f"{p}.mlp.shared_experts.down_proj.weight", q_ffn, [sh, E], src="mtp")
+        add(f"{b}.nextn.eh_proj.weight", f"{p}.eh_proj.weight", q_ffn, [2 * E, E], src="mtp")
         if f"{p}.self_attn.indexer.wq_b.weight" in mtp_idx.t:
             add(f"{b}.indexer.attn_q_b.weight", f"{p}.self_attn.indexer.wq_b.weight", GGML_Q8_0, [QL, idx_h * idx_d], src="mtp")
             add(f"{b}.indexer.attn_k.weight", f"{p}.self_attn.indexer.wk.weight", GGML_Q8_0, [E, idx_d], src="mtp")
@@ -693,6 +906,12 @@ def encode_tensor(item: dict, idx: SafetensorsIndex, tc: dict) -> bytes:
         out = np.ascontiguousarray(arr, dtype="<f4").tobytes()
     elif item["dtype_id"] == GGML_Q8_0:
         out = q8_0_quantize(arr)
+    elif item["dtype_id"] == GGML_Q4_K:
+        out = q4_k_quantize(arr)
+    elif item["dtype_id"] == GGML_Q5_K:
+        out = q5_k_quantize(arr)
+    elif item["dtype_id"] == GGML_Q6_K:
+        out = q6_k_quantize(arr)
     else:
         raise ValueError(f"unsupported dtype_id {item['dtype_id']}")
 
@@ -739,10 +958,20 @@ def _bounded_thread_map(fn, iterable, workers: int, max_inflight: int | None = N
                 pass
 
 
-def build_pack(ck_dir: pathlib.Path, out_path: pathlib.Path, name: str, workers: int, force: bool) -> None:
+def build_pack(
+    ck_dir: pathlib.Path,
+    out_path: pathlib.Path,
+    name: str,
+    workers: int,
+    force: bool,
+    dense_quant: str = "q5",
+    repack_dense_from: pathlib.Path | None = None,
+) -> None:
     t0 = time.monotonic()
     if out_path.exists() and not force:
         raise SystemExit(f"output already exists: {out_path} (use --force to overwrite)")
+    if repack_dense_from is not None and repack_dense_from.resolve() == out_path.resolve():
+        raise SystemExit("--repack-dense-from and --out must be different files")
 
     cfg = json.loads((ck_dir / "config.json").read_text(encoding="utf-8"))
     tc = cfg.get("text_config", cfg)
@@ -779,7 +1008,7 @@ def build_pack(ck_dir: pathlib.Path, out_path: pathlib.Path, name: str, workers:
     sparse_layers = list(range(n_dense, n_main))
 
     # Plan dense & quantized non-expert tensors
-    gguf_items, mtp_pool_items = plan_non_expert_tensors(tc, has_mtp, mtp_idx)
+    gguf_items, mtp_pool_items = plan_non_expert_tensors(tc, has_mtp, mtp_idx, dense_quant=dense_quant)
     for it in gguf_items:
         idx_obj = main_idx if it["src"] == "main" else mtp_idx
         if it["hf_name"] not in idx_obj.t:
@@ -788,56 +1017,74 @@ def build_pack(ck_dir: pathlib.Path, out_path: pathlib.Path, name: str, workers:
         if it["hf_name"] not in mtp_idx.t:
             raise SystemExit(f"missing MTP checkpoint tensor for {it['gguf_name']}: {it['hf_name']}")
 
-    # Plan NVFP4 routed experts (layers n_dense .. n_main-1)
-    # Auto-detect compressed-tensors (weight_packed + weight_global_scale -> invert) vs ModelOpt (weight + weight_scale_2)
-    sample_pfx = f"model.language_model.layers.{sparse_layers[0]}.mlp.experts.0.gate_proj"
-    if f"{sample_pfx}.weight_packed" in main_idx.t:
-        w_suf, s_suf, g_suf, invert_scale = "weight_packed", "weight_scale", "weight_global_scale", True
-        print("[glm5next] detected compressed-tensors NVFP4 layout (inverting weight_global_scale)", flush=True)
-    elif f"{sample_pfx}.weight" in main_idx.t:
-        w_suf, s_suf, g_suf, invert_scale = "weight", "weight_scale", "weight_scale_2", False
-        print("[glm5next] detected NVIDIA ModelOpt NVFP4 layout", flush=True)
-    else:
-        raise SystemExit(f"cannot detect NVFP4 expert layout at {sample_pfx}")
-
     blob_bytes = 2 * n_ff_exp * nvfp4_row_bytes(E) + E * nvfp4_row_bytes(n_ff_exp) + 16
     layer_bytes = n_expert * blob_bytes
     total_experts_bytes = len(sparse_layers) * layer_bytes
     shapes = ((n_ff_exp, E), (n_ff_exp, E), (E, n_ff_exp))
 
-    def build_layer_expert_jobs(layer: int):
-        entries = []
-        for e in range(n_expert):
-            pfx = f"model.language_model.layers.{layer}.mlp.experts.{e}"
-            ex = []
-            for role, (rows, cols) in zip(ROLES, shapes):
-                wp, wo, wn, wdt, wsh = main_idx.t[f"{pfx}.{role}.{w_suf}"]
-                sp, so, sn, sdt, ssh = main_idx.t[f"{pfx}.{role}.{s_suf}"]
-                gp, go, gn, gdt, _ = main_idx.t[f"{pfx}.{role}.{g_suf}"]
-                if wdt != "U8" or wsh != (rows, cols // 2):
-                    raise ValueError(f"{pfx}.{role}.{w_suf}: expected U8 {(rows, cols // 2)}, got {wdt} {wsh}")
-                if sdt != "F8_E4M3" or ssh != (rows, cols // 16):
-                    raise ValueError(f"{pfx}.{role}.{s_suf}: expected F8_E4M3 {(rows, cols // 16)}, got {sdt} {ssh}")
-                if gdt != "F32":
-                    raise ValueError(f"{pfx}.{role}.{g_suf}: expected F32, got {gdt}")
-                ex.append(((str(wp), wo, wn, wsh), (str(sp), so, sn, ssh), (str(gp), go, gn, invert_scale)))
-            entries.append(ex)
-        return entries
+    src_pack: ModelFile | None = None
+    if repack_dense_from is not None:
+        src_pack = ModelFile(str(repack_dense_from))
+        _, ex_sz = src_pack.section("experts")
+        if ex_sz != total_experts_bytes:
+            raise SystemExit(f"{repack_dense_from}: experts size {ex_sz} != planned {total_experts_bytes}")
+        if has_mtp:
+            _, mtp_ex_sz = src_pack.section("mtp/experts")
+            if mtp_ex_sz != layer_bytes:
+                raise SystemExit(f"{repack_dense_from}: mtp/experts size {mtp_ex_sz} != planned {layer_bytes}")
+        print(
+            f"[glm5next] repack-dense mode: reusing NVFP4 experts ({ex_sz / (1 << 30):.2f} GiB) "
+            f"from {repack_dense_from.name}",
+            flush=True,
+        )
+    else:
+        # Plan NVFP4 routed experts (layers n_dense .. n_main-1)
+        # Auto-detect compressed-tensors (weight_packed + weight_global_scale -> invert) vs ModelOpt (weight + weight_scale_2)
+        sample_pfx = f"model.language_model.layers.{sparse_layers[0]}.mlp.experts.0.gate_proj"
+        if f"{sample_pfx}.weight_packed" in main_idx.t:
+            w_suf, s_suf, g_suf, invert_scale = "weight_packed", "weight_scale", "weight_global_scale", True
+            print("[glm5next] detected compressed-tensors NVFP4 layout (inverting weight_global_scale)", flush=True)
+        elif f"{sample_pfx}.weight" in main_idx.t:
+            w_suf, s_suf, g_suf, invert_scale = "weight", "weight_scale", "weight_scale_2", False
+            print("[glm5next] detected NVIDIA ModelOpt NVFP4 layout", flush=True)
+        else:
+            raise SystemExit(f"cannot detect NVFP4 expert layout at {sample_pfx}")
 
-    # Pre-validate all expert tensors exist before writing a single byte
-    print(f"[glm5next] validating {len(sparse_layers) * n_expert * 3} routed NVFP4 expert linears ...", flush=True)
-    for l in sparse_layers:
-        for e in range(n_expert):
-            pfx = f"model.language_model.layers.{l}.mlp.experts.{e}"
-            for role in ROLES:
-                for suf in (w_suf, s_suf, g_suf):
-                    k = f"{pfx}.{role}.{suf}"
-                    if k not in main_idx.t:
-                        raise SystemExit(f"missing expert tensor: {k}")
+        def build_layer_expert_jobs(layer: int):
+            entries = []
+            for e in range(n_expert):
+                pfx = f"model.language_model.layers.{layer}.mlp.experts.{e}"
+                ex = []
+                for role, (rows, cols) in zip(ROLES, shapes):
+                    wp, wo, wn, wdt, wsh = main_idx.t[f"{pfx}.{role}.{w_suf}"]
+                    sp, so, sn, sdt, ssh = main_idx.t[f"{pfx}.{role}.{s_suf}"]
+                    gp, go, gn, gdt, _ = main_idx.t[f"{pfx}.{role}.{g_suf}"]
+                    if wdt != "U8" or wsh != (rows, cols // 2):
+                        raise ValueError(f"{pfx}.{role}.{w_suf}: expected U8 {(rows, cols // 2)}, got {wdt} {wsh}")
+                    if sdt != "F8_E4M3" or ssh != (rows, cols // 16):
+                        raise ValueError(f"{pfx}.{role}.{s_suf}: expected F8_E4M3 {(rows, cols // 16)}, got {sdt} {ssh}")
+                    if gdt != "F32":
+                        raise ValueError(f"{pfx}.{role}.{g_suf}: expected F32, got {gdt}")
+                    ex.append(((str(wp), wo, wn, wsh), (str(sp), so, sn, ssh), (str(gp), go, gn, invert_scale)))
+                entries.append(ex)
+            return entries
 
-    # Build gguf_kv and extract tokenizer/*
+        # Pre-validate all expert tensors exist before writing a single byte
+        print(f"[glm5next] validating {len(sparse_layers) * n_expert * 3} routed NVFP4 expert linears ...", flush=True)
+        for l in sparse_layers:
+            for e in range(n_expert):
+                pfx = f"model.language_model.layers.{l}.mlp.experts.{e}"
+                for role in ROLES:
+                    for suf in (w_suf, s_suf, g_suf):
+                        k = f"{pfx}.{role}.{suf}"
+                        if k not in main_idx.t:
+                            raise SystemExit(f"missing expert tensor: {k}")
+
+    # Build gguf_kv (and extract tokenizer/* unless copying verbatim from repack_dense_from)
     kv = build_gguf_kv(ck_dir, cfg, gen, name, has_mtp)
-    import tokenizer as basalt_tokenizer
+    basalt_tokenizer = None
+    if src_pack is None:
+        import tokenizer as basalt_tokenizer
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     partial = out_path.with_name(out_path.name + ".partial")
@@ -845,11 +1092,14 @@ def build_pack(ck_dir: pathlib.Path, out_path: pathlib.Path, name: str, workers:
 
     # Precompute offsets for gguf section (32-byte aligned)
     gguf_total = 0
+    gpu_dense_total = 0
     for it in gguf_items:
         it["offset"] = gguf_total
         pad = (-it["bytes"]) % ALIGN
         it["pad"] = pad
         gguf_total += it["bytes"] + pad
+        if it["gguf_name"] != "token_embd.weight":
+            gpu_dense_total += it["bytes"]
 
     # Precompute offsets for mtp/dense pool (32-byte aligned)
     mtp_dense_total = 0
@@ -858,9 +1108,11 @@ def build_pack(ck_dir: pathlib.Path, out_path: pathlib.Path, name: str, workers:
         pad = (-it["bytes"]) % ALIGN
         it["pad"] = pad
         mtp_dense_total += it["bytes"] + pad
+        gpu_dense_total += it["bytes"]
 
     print(
-        f"[glm5next] plan: gguf={gguf_total / (1 << 30):.3f} GiB ({len(gguf_items)} tensors), "
+        f"[glm5next] plan (dense_quant={dense_quant}): gguf={gguf_total / (1 << 30):.3f} GiB "
+        f"(GPU dense={gpu_dense_total / (1 << 20):.1f} MiB, {len(gguf_items)} tensors), "
         f"experts={total_experts_bytes / (1 << 30):.3f} GiB ({len(sparse_layers)} layers x {n_expert}), "
         f"mtp={'yes' if has_mtp else 'no'}, workers={workers}",
         flush=True,
@@ -870,23 +1122,31 @@ def build_pack(ck_dir: pathlib.Path, out_path: pathlib.Path, name: str, workers:
     ok = False
     try:
         # 1. tokenizer/*
-        with tempfile.TemporaryDirectory() as td:
-            td_path = pathlib.Path(td)
-            basalt_tokenizer.extract_metadata(kv, td_path)
-            for p in sorted((td_path / "tokenizer").iterdir()):
-                if p.is_file():
-                    w.add_bytes("tokenizer/" + p.name, p.read_bytes())
+        if src_pack is not None:
+            for sec_name in sorted(src_pack.names()):
+                if sec_name.startswith("tokenizer/"):
+                    w.add_bytes(sec_name, src_pack.read(sec_name))
+        else:
+            with tempfile.TemporaryDirectory() as td:
+                td_path = pathlib.Path(td)
+                basalt_tokenizer.extract_metadata(kv, td_path)
+                for p in sorted((td_path / "tokenizer").iterdir()):
+                    if p.is_file():
+                        w.add_bytes("tokenizer/" + p.name, p.read_bytes())
         print(f"[glm5next] wrote tokenizer/* ({time.monotonic() - t0:.1f}s)", flush=True)
 
-        # 2. gguf section (streamed tensor by tensor)
+        # 2. gguf section (parallelized encoding with bounded in-flight memory)
+        def _encode_one(it: dict) -> tuple[bytes, int]:
+            idx_obj = main_idx if it["src"] == "main" else mtp_idx
+            return encode_tensor(it, idx_obj, tc), it["pad"]
+
         def gguf_chunks() -> Iterator[bytes]:
             done = 0
-            for it in gguf_items:
-                idx_obj = main_idx if it["src"] == "main" else mtp_idx
-                data = encode_tensor(it, idx_obj, tc)
+            gguf_workers = min(workers, 12)
+            for data, pad in _bounded_thread_map(_encode_one, gguf_items, gguf_workers, max_inflight=min(gguf_workers, 8)):
                 yield data
-                if it["pad"]:
-                    yield b"\0" * it["pad"]
+                if pad:
+                    yield b"\0" * pad
                 done += 1
                 if done % 150 == 0 or done == len(gguf_items):
                     print(f"  [gguf] {done}/{len(gguf_items)} tensors ({time.monotonic() - t0:.1f}s)", flush=True)
@@ -901,7 +1161,8 @@ def build_pack(ck_dir: pathlib.Path, out_path: pathlib.Path, name: str, workers:
                 continue
             ne0 = int(it["shape"][0])
             ne1 = math.prod(int(d) for d in it["shape"][1:]) if len(it["shape"]) > 1 else 0
-            dense_rows.append([it["gguf_name"], "0", "0", "0", "0", "0", "0", str(ne0), str(ne1), "8", "0", "32"] + ["0"] * 7)
+            blck = TYPE_BLOCK_ELEMS.get(it["dtype_id"], 32)
+            dense_rows.append([it["gguf_name"], "0", "0", "0", "0", "0", "0", str(ne0), str(ne1), str(it["dtype_id"]), "0", str(blck)] + ["0"] * 7)
         dense_idx_txt = (
             "# dense index v3\n"
             f"# align {ALIGN} pool 0 tensors {len(dense_rows)}\n"
@@ -910,35 +1171,42 @@ def build_pack(ck_dir: pathlib.Path, out_path: pathlib.Path, name: str, workers:
         w.add_bytes("dense", b"")
         w.add_bytes("dense.index", dense_idx_txt)
 
-        # 4. experts & experts.layout (parallel NVFP4 packing)
-        def all_expert_jobs():
-            for l in sparse_layers:
-                entries = build_layer_expert_jobs(l)
-                for s in range(0, n_expert, EXPERTS_PER_JOB):
-                    yield entries[s:s + EXPERTS_PER_JOB]
+        # 4. experts & experts.layout
+        if src_pack is not None:
+            ex_off, ex_sz = src_pack.section("experts")
+            print(f"[glm5next] copying experts ({ex_sz / (1 << 30):.3f} GiB) from {repack_dense_from.name} ...", flush=True)
+            w.add_file("experts", str(repack_dense_from), ex_off, ex_sz)
+            w.add_bytes("experts.layout", src_pack.read("experts.layout"))
+            print(f"[glm5next] copied experts ({ex_sz / (1 << 30):.3f} GiB, {time.monotonic() - t0:.1f}s)", flush=True)
+        else:
+            def all_expert_jobs():
+                for l in sparse_layers:
+                    entries = build_layer_expert_jobs(l)
+                    for s in range(0, n_expert, EXPERTS_PER_JOB):
+                        yield entries[s:s + EXPERTS_PER_JOB]
 
-        total_jobs = len(sparse_layers) * ((n_expert + EXPERTS_PER_JOB - 1) // EXPERTS_PER_JOB)
+            total_jobs = len(sparse_layers) * ((n_expert + EXPERTS_PER_JOB - 1) // EXPERTS_PER_JOB)
 
-        def expert_chunks() -> Iterator[bytes]:
-            done_jobs = 0
-            for res in _bounded_thread_map(_nvfp4_expert_worker, all_expert_jobs(), workers, max_inflight=workers * 2):
-                if isinstance(res, str):
-                    raise RuntimeError(res)
-                yield res
-                done_jobs += 1
-                if done_jobs % 36 == 0 or done_jobs == total_jobs:
-                    pct = 100.0 * done_jobs / total_jobs
-                    print(f"  [experts] {done_jobs}/{total_jobs} batches ({pct:.1f}%, {time.monotonic() - t0:.1f}s)", flush=True)
+            def expert_chunks() -> Iterator[bytes]:
+                done_jobs = 0
+                for res in _bounded_thread_map(_nvfp4_expert_worker, all_expert_jobs(), workers, max_inflight=workers * 2):
+                    if isinstance(res, str):
+                        raise RuntimeError(res)
+                    yield res
+                    done_jobs += 1
+                    if done_jobs % 36 == 0 or done_jobs == total_jobs:
+                        pct = 100.0 * done_jobs / total_jobs
+                        print(f"  [experts] {done_jobs}/{total_jobs} batches ({pct:.1f}%, {time.monotonic() - t0:.1f}s)", flush=True)
 
-        w.add_chunks("experts", expert_chunks())
-        if w.entries[-1][2] != total_experts_bytes:
-            raise RuntimeError(f"experts bytes mismatch: wrote {w.entries[-1][2]}, planned {total_experts_bytes}")
+            w.add_chunks("experts", expert_chunks())
+            if w.entries[-1][2] != total_experts_bytes:
+                raise RuntimeError(f"experts bytes mismatch: wrote {w.entries[-1][2]}, planned {total_experts_bytes}")
 
-        layout_lines = [f"# experts v5: layer gu_type d_type offset blob_bytes (n_expert {n_expert}, total {total_experts_bytes})"]
-        for i, l in enumerate(sparse_layers):
-            layout_lines.append(f"{l} {GGML_NVFP4} {GGML_NVFP4} {i * layer_bytes} {blob_bytes}")
-        w.add_bytes("experts.layout", ("\n".join(layout_lines) + "\n").encode("utf-8"))
-        print(f"[glm5next] wrote experts ({total_experts_bytes / (1 << 30):.3f} GiB, {time.monotonic() - t0:.1f}s)", flush=True)
+            layout_lines = [f"# experts v5: layer gu_type d_type offset blob_bytes (n_expert {n_expert}, total {total_experts_bytes})"]
+            for i, l in enumerate(sparse_layers):
+                layout_lines.append(f"{l} {GGML_NVFP4} {GGML_NVFP4} {i * layer_bytes} {blob_bytes}")
+            w.add_bytes("experts.layout", ("\n".join(layout_lines) + "\n").encode("utf-8"))
+            print(f"[glm5next] wrote experts ({total_experts_bytes / (1 << 30):.3f} GiB, {time.monotonic() - t0:.1f}s)", flush=True)
 
         # 5. MTP sections (blk.45)
         mtp_meta = None
@@ -968,9 +1236,10 @@ def build_pack(ck_dir: pathlib.Path, out_path: pathlib.Path, name: str, workers:
                     continue
                 ne0 = int(it["shape"][0])
                 ne1 = math.prod(int(d) for d in it["shape"][1:]) if len(it["shape"]) > 1 else 0
+                blck = TYPE_BLOCK_ELEMS.get(it["dtype_id"], 32)
                 mtp_rows.append([
                     it["gguf_name"], "0", "0", "0", "0", "0", "0", str(ne0), str(ne1),
-                    "8", "0", "32",
+                    str(it["dtype_id"]), "0", str(blck),
                 ] + ["0"] * 7)
             mtp_idx_txt = (
                 "# dense index v3\n"
@@ -979,35 +1248,40 @@ def build_pack(ck_dir: pathlib.Path, out_path: pathlib.Path, name: str, workers:
             ).encode("utf-8")
             w.add_bytes("mtp/dense.index", mtp_idx_txt)
 
-            # MTP routed experts: FP8 block [128,128] -> NVFP4
-            mtp_entries = []
-            for e in range(n_expert):
-                pfx = f"model.language_model.layers.{dl}.mlp.experts.{e}"
-                ex = []
-                for role in ROLES:
-                    wp, wo, wn, wdt, wsh = mtp_idx.t[f"{pfx}.{role}.weight"]
-                    sk = f"{pfx}.{role}.weight_scale"
-                    if sk in mtp_idx.t:
-                        sp, so, sn, sdt, ssh = mtp_idx.t[sk]
-                    else:
-                        sp, so, sn, sdt, ssh = wp, 0, 0, "", ()
-                    ex.append(((str(wp), wo, wn, wdt, wsh), (str(sp), so, sn, sdt, ssh)))
-                mtp_entries.append(ex)
+            if src_pack is not None:
+                mtp_off, mtp_sz = src_pack.section("mtp/experts")
+                w.add_file("mtp/experts", str(repack_dense_from), mtp_off, mtp_sz)
+                w.add_bytes("mtp/experts.layout", src_pack.read("mtp/experts.layout"))
+            else:
+                # MTP routed experts: FP8 block [128,128] -> NVFP4
+                mtp_entries = []
+                for e in range(n_expert):
+                    pfx = f"model.language_model.layers.{dl}.mlp.experts.{e}"
+                    ex = []
+                    for role in ROLES:
+                        wp, wo, wn, wdt, wsh = mtp_idx.t[f"{pfx}.{role}.weight"]
+                        sk = f"{pfx}.{role}.weight_scale"
+                        if sk in mtp_idx.t:
+                            sp, so, sn, sdt, ssh = mtp_idx.t[sk]
+                        else:
+                            sp, so, sn, sdt, ssh = wp, 0, 0, "", ()
+                        ex.append(((str(wp), wo, wn, wdt, wsh), (str(sp), so, sn, sdt, ssh)))
+                    mtp_entries.append(ex)
 
-            mtp_job_list = [mtp_entries[s:s + EXPERTS_PER_JOB] for s in range(0, n_expert, EXPERTS_PER_JOB)]
+                mtp_job_list = [mtp_entries[s:s + EXPERTS_PER_JOB] for s in range(0, n_expert, EXPERTS_PER_JOB)]
 
-            def mtp_expert_chunks() -> Iterator[bytes]:
-                for res in _bounded_thread_map(_mtp_fp8_expert_worker, mtp_job_list, workers, max_inflight=workers * 2):
-                    if isinstance(res, str):
-                        raise RuntimeError(res)
-                    yield res
+                def mtp_expert_chunks() -> Iterator[bytes]:
+                    for res in _bounded_thread_map(_mtp_fp8_expert_worker, mtp_job_list, workers, max_inflight=workers * 2):
+                        if isinstance(res, str):
+                            raise RuntimeError(res)
+                        yield res
 
-            w.add_chunks("mtp/experts", mtp_expert_chunks())
-            mtp_layout = (
-                f"# experts v5: layer gu_type d_type offset blob_bytes (n_expert {n_expert}, total {layer_bytes})\n"
-                f"{dl} {GGML_NVFP4} {GGML_NVFP4} 0 {blob_bytes}\n"
-            ).encode("utf-8")
-            w.add_bytes("mtp/experts.layout", mtp_layout)
+                w.add_chunks("mtp/experts", mtp_expert_chunks())
+                mtp_layout = (
+                    f"# experts v5: layer gu_type d_type offset blob_bytes (n_expert {n_expert}, total {layer_bytes})\n"
+                    f"{dl} {GGML_NVFP4} {GGML_NVFP4} 0 {blob_bytes}\n"
+                ).encode("utf-8")
+                w.add_bytes("mtp/experts.layout", mtp_layout)
             mtp_meta = {
                 "source": "safetensors-fp8-to-nvfp4",
                 "layers": [dl],
@@ -1036,7 +1310,7 @@ def build_pack(ck_dir: pathlib.Path, out_path: pathlib.Path, name: str, workers:
             "name": name,
             "arch": "glm5next",
             "geometry": geo,
-            "converter": {"tool": "convert_glm5next_nvfp4.py"},
+            "converter": {"tool": "convert_glm5next_nvfp4.py", "dense_quant": dense_quant},
             "sources": [{"path": p.name, "size": p.stat().st_size, "fingerprint": fingerprint(p)} for p in all_sources],
             "gguf_kv": kv,
             "tensors": tensors_meta,
@@ -1066,10 +1340,22 @@ def main() -> int:
     ap.add_argument("--checkpoint", required=True, help="Checkpoint directory (config.json, safetensors, tokenizer.json)")
     ap.add_argument("--out", required=True, help="Output .basalt path")
     ap.add_argument("--name", default="GLM-Steam-320B-A18B-v2 NVFP4", help="Pack display name")
-    ap.add_argument("--workers", type=int, default=min(os.cpu_count() or 8, 16), help="Worker processes for NVFP4 packing")
+    ap.add_argument("--workers", type=int, default=min(os.cpu_count() or 8, 16), help="Worker threads for packing")
+    ap.add_argument("--dense-quant", choices=("q5", "q4", "q8"), default="q5",
+                    help="Dense projection quant profile: q5 (default, Q5_K/Q6_K), q4 (Q4_K attn + Q5_K FFN), q8 (all Q8_0)")
+    ap.add_argument("--repack-dense-from", default=None,
+                    help="Existing .basalt pack to stream-copy NVFP4 experts & MTP experts from (re-quantizes dense only)")
     ap.add_argument("--force", action="store_true", help="Overwrite existing output file")
     args = ap.parse_args()
-    build_pack(pathlib.Path(args.checkpoint), pathlib.Path(args.out), args.name, max(1, args.workers), args.force)
+    build_pack(
+        pathlib.Path(args.checkpoint),
+        pathlib.Path(args.out),
+        args.name,
+        max(1, args.workers),
+        args.force,
+        dense_quant=args.dense_quant,
+        repack_dense_from=pathlib.Path(args.repack_dense_from) if args.repack_dense_from else None,
+    )
     return 0
 
 
