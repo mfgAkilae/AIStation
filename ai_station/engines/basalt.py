@@ -802,9 +802,9 @@ def build_command(
     args.extend(["--max-context", str(max_ctx)])
 
     if glm5_pack:
-        # Basalt 0.7.3-loop2+ runs the CUDA-pinned blk.45 MTP drafter with copies-only VRAM caching
-        # (--spec 2: 85-88% draft acceptance, +19-21% lossless decode speedup over --spec 0).
-        glm5_spec = "2" if (v073_loop2 and getattr(config, "spec_enabled", True)) else "0"
+        # Basalt 0.7.3-loop2+ runs the CUDA-pinned blk.45 MTP drafter with copies-only VRAM caching,
+        # mtp_cache_latents, and 0.80 cumulative confidence cutoff (--spec 3: 19.2 conv / 20.6 prose tok/s exact Top-8).
+        glm5_spec = "3" if (v073_loop2 and getattr(config, "spec_enabled", True)) else "0"
         args.extend(["--spec", glm5_spec, "--vision", "off", "--vram-reserve-mib", str(reserve_arg)])
         prof = find_expert_profile(resolved_pack, root)
         if prof is not None:

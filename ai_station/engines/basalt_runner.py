@@ -27,7 +27,7 @@ def main():
     if skip_ple:
         print("[station] Basalt expert tier: auto (VRAM hot cache + host RAM homes)", flush=True)
         # Legacy Basalt 0.7.3-loop1 can over-commit when Windows pagefile is small; loop2+ handles
-        # WDDM host-VMM pin budgets natively without forcing experts to SSD, so skip this fallback.
+        # WDDM host-VMM pin budgets natively without forcing experts to SSD or breaking copies-only mode.
         if os.name == "nt" and not commit_aware and "--ram-reserve-mib" not in sys.argv:
             try:
                 import ctypes

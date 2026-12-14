@@ -1333,12 +1333,12 @@ def _glm5_models() -> dict[str, dict]:
             "quality_label": "Calibrated NVFP4 experts (cgg507 v2a) + Q5_K/Q6_K dense + blk.45 MTP · Basalt 0.7.3",
             "tagline": (
                 "TheDrummer's GLM-Steam-320B-A18B-v2 (GLM-5.3-Flash fine-tune) running natively on Basalt 0.7.3: "
-                "~6.0 GiB Q5_K/Q6_K dense/KDA/MLA layers + copies-only hot NVFP4 VRAM cache + CUDA-pinned blk.45 MTP (--spec 2), "
+                "~6.0 GiB Q5_K/Q6_K dense/KDA/MLA layers + copies-only hot NVFP4 VRAM cache + CUDA-pinned blk.45 MTP (--spec 3), "
                 "159.5 GiB routed experts in host RAM."
             ),
             "why_choose": (
                 "Full 320B MoE (18B active) creative writing, dark fiction, reasoning & coding with zero refusals and "
-                "near-BF16 fidelity (cos ~0.996 vs FP8) at ~18.5–19.4+ tok/s exact Top-8 decode on a single RTX 5090 + 256 GB RAM."
+                "near-BF16 fidelity (cos ~0.996 vs FP8) at ~19.2–20.8 tok/s exact Top-8 decode on a single RTX 5090 + 256 GB RAM."
             ),
             "best_for": "RTX 5090 workstations with 192–256 GB host RAM wanting flagship 320B Steam prose, reasoning, and coding locally.",
             "tradeoff": "Requires ~170 GiB disk + ~168 GiB free host RAM for routed experts; 1 slot only (KDA recurrent state).",

@@ -512,14 +512,26 @@ class Tracker:
             point["draft_len"] = round(draft_len, 2)
         g_src = gpu or {}
         hw_gpu = (hw_ext or {}).get("gpu") if isinstance(hw_ext, dict) else None
-        util = g_src.get("util") if g_src.get("util") is not None else (hw_gpu.get("util") if isinstance(hw_gpu, dict) else None)
-        power = g_src.get("power") if g_src.get("power") is not None else (hw_gpu.get("power") if isinstance(hw_gpu, dict) else None)
-        temp = g_src.get("temp") if g_src.get("temp") is not None else (hw_gpu.get("temp") if isinstance(hw_gpu, dict) else None)
-        mem_used = g_src.get("mem_used")
-        mem_total = g_src.get("mem_total")
-        if mem_used is None and isinstance(hw_gpu, dict) and hw_gpu.get("mem_used_mib") is not None:
-            mem_used = hw_gpu["mem_used_mib"]
+        use_engine_gpu = isinstance(hw_gpu, dict) and bool(hw_gpu.get("engine_gpu"))
+        if use_engine_gpu:
+            same_gpu = bool(hw_gpu.get("matches_monitor", True))
+            util = hw_gpu.get("util") if hw_gpu.get("util") is not None else (g_src.get("util") if same_gpu else None)
+            power = hw_gpu.get("power") if hw_gpu.get("power") is not None else (g_src.get("power") if same_gpu else None)
+            temp = hw_gpu.get("temp") if hw_gpu.get("temp") is not None else (g_src.get("temp") if same_gpu else None)
+            mem_used = hw_gpu.get("mem_used_mib")
             mem_total = hw_gpu.get("mem_total_mib")
+            if mem_used is None and same_gpu:
+                mem_used = g_src.get("mem_used")
+                mem_total = g_src.get("mem_total")
+        else:
+            util = g_src.get("util") if g_src.get("util") is not None else (hw_gpu.get("util") if isinstance(hw_gpu, dict) else None)
+            power = g_src.get("power") if g_src.get("power") is not None else (hw_gpu.get("power") if isinstance(hw_gpu, dict) else None)
+            temp = g_src.get("temp") if g_src.get("temp") is not None else (hw_gpu.get("temp") if isinstance(hw_gpu, dict) else None)
+            mem_used = g_src.get("mem_used")
+            mem_total = g_src.get("mem_total")
+            if mem_used is None and isinstance(hw_gpu, dict) and hw_gpu.get("mem_used_mib") is not None:
+                mem_used = hw_gpu["mem_used_mib"]
+                mem_total = hw_gpu.get("mem_total_mib")
         if util is not None:
             point["util"] = round(float(util), 1)
         if power is not None:
@@ -539,10 +551,30 @@ class Tracker:
         self._history.append(point)
         self._history_seq += 1
 
-    def _build_hw_ext(self, gpu: dict | None, host: dict | None, basalt_hw: dict | None = None) -> dict:
+    @staticmethod
+    def _short_gpu_name(name: str) -> str:
+        return (
+            str(name or "")
+            .replace("NVIDIA GeForce ", "")
+            .replace("AMD Radeon ", "Radeon ")
+            .strip()
+        )
+
+    def _build_hw_ext(
+        self,
+        gpu: dict | None,
+        host: dict | None,
+        basalt_hw: dict | None = None,
+        basalt_hw_static: dict | None = None,
+    ) -> dict:
         out: dict = {"gpu": {}, "host": {}}
         if isinstance(gpu, dict):
             g = out["gpu"]
+            if gpu.get("name"):
+                g["name"] = str(gpu["name"])
+                g["short_name"] = str(gpu.get("short_name") or self._short_gpu_name(gpu["name"]))
+            if gpu.get("index") is not None:
+                g["index"] = gpu["index"]
             for k in ("util", "power", "power_limit", "temp", "fan", "sm_clock", "mem_clock", "pcie_gen", "pcie_width"):
                 if gpu.get(k) is not None:
                     g[k] = gpu[k]
@@ -565,8 +597,24 @@ class Tracker:
                 h["cpu_cores"] = to_int(host["cpu_cores"])
         if isinstance(basalt_hw, dict):
             bgpus = basalt_hw.get("gpus")
-            if isinstance(bgpus, list) and bgpus and isinstance(bgpus[0], dict):
-                bg = bgpus[0]
+            bg = None
+            bg_idx = None
+            if isinstance(bgpus, list) and bgpus:
+                # Prefer the GPU actually holding engine expert cache / VRAM breakdown (handles dual-GPU rigs).
+                for i, item in enumerate(bgpus):
+                    if isinstance(item, dict) and (item.get("vram_parts") or item.get("expert_slots")):
+                        bg = item
+                        bg_idx = item.get("index", i)
+                        break
+                if bg is None and isinstance(gpu, dict) and gpu.get("index") is not None:
+                    for i, item in enumerate(bgpus):
+                        if isinstance(item, dict) and item.get("index") == gpu.get("index"):
+                            bg = item
+                            bg_idx = item.get("index", i)
+                            break
+                if bg is None and isinstance(bgpus[0], dict):
+                    bg = bgpus[0]
+                    bg_idx = bg.get("index", 0)
             elif any(basalt_hw.get(k) is not None for k in ("gpu_util", "gpu_mem_used", "gpu_temp", "gpu_power")):
                 bg = {
                     "util": basalt_hw.get("gpu_util"),
@@ -580,24 +628,61 @@ class Tracker:
                     "pcie_rx_mb": basalt_hw.get("gpu_pcie_rx_mb"),
                     "pcie_tx_mb": basalt_hw.get("gpu_pcie_tx_mb"),
                 }
-            else:
-                bg = None
             if isinstance(bg, dict):
+                bg_name = str(bg.get("name") or "").strip() or None
+                if not bg_name and isinstance(basalt_hw_static, dict):
+                    sgpus = basalt_hw_static.get("gpus")
+                    if isinstance(sgpus, list) and sgpus:
+                        match_s = next(
+                            (s for s in sgpus if isinstance(s, dict) and bg_idx is not None and s.get("index") == bg_idx),
+                            None,
+                        )
+                        if match_s is None and isinstance(bg_idx, int) and 0 <= bg_idx < len(sgpus) and isinstance(sgpus[bg_idx], dict):
+                            match_s = sgpus[bg_idx]
+                        if match_s is None and isinstance(sgpus[0], dict):
+                            match_s = sgpus[0]
+                        if isinstance(match_s, dict) and match_s.get("name"):
+                            bg_name = str(match_s["name"]).strip()
+
+                mem_used, mem_total = _opt_float(bg.get("mem_used")), _opt_float(bg.get("mem_total"))
+                bg_mem_total_mib = round(mem_total / (1024.0 * 1024.0), 1) if mem_total else None
+                gpu_matches_bg = True
+                if isinstance(gpu, dict):
+                    g_name = str(gpu.get("name") or "").strip().lower()
+                    if bg_name and g_name and bg_name.lower() != g_name:
+                        gpu_matches_bg = False
+                    elif bg_mem_total_mib and gpu.get("mem_total"):
+                        g_tot = float(gpu["mem_total"])
+                        if g_tot > 0 and abs(bg_mem_total_mib - g_tot) / max(bg_mem_total_mib, g_tot) > 0.12:
+                            gpu_matches_bg = False
+
+                # If engine NVML reports a different physical GPU than GpuMonitor, never mix sensors from both cards!
+                if not gpu_matches_bg:
+                    out["gpu"] = {}
+
                 # Engine-supplied values: a field that is text ("N/A") or NaN is skipped, never raised,
                 # so one bad sensor cannot cost the whole engine sample.
                 g = out["gpu"]
+                if bg_name:
+                    g["name"] = bg_name
+                    g["short_name"] = self._short_gpu_name(bg_name)
+                if bg_idx is not None:
+                    g["index"] = bg_idx
+                has_engine_sensors = False
                 for k in ("util", "temp", "power", "power_limit", "sm_clock", "mem_clock",
                           "pcie_gen", "pcie_gen_max", "pcie_width", "pcie_rx_mb", "pcie_tx_mb"):
                     num = _opt_float(bg.get(k))
                     if num is not None:
                         g[k] = int(num) if num == int(num) else round(num, 2)
+                        has_engine_sensors = True
                 if bg.get("throttle") is not None:
                     g["throttle"] = bg["throttle"]
-                mem_used, mem_total = _opt_float(bg.get("mem_used")), _opt_float(bg.get("mem_total"))
-                if mem_used:
+                if mem_used is not None and mem_used > 0:
                     g["mem_used_mib"] = round(mem_used / (1024.0 * 1024.0), 1)
-                if mem_total:
-                    g["mem_total_mib"] = round(mem_total / (1024.0 * 1024.0), 1)
+                    has_engine_sensors = True
+                if bg_mem_total_mib:
+                    g["mem_total_mib"] = bg_mem_total_mib
+                    has_engine_sensors = True
                 vp = bg.get("vram_parts")
                 if isinstance(vp, dict):
                     g["vram_parts"] = {
@@ -605,6 +690,10 @@ class Tracker:
                         "kv_gib": round(to_float(vp.get("kv")) / (1024.0 ** 3), 2),
                         "other_gib": round(to_float(vp.get("other")) / (1024.0 ** 3), 2),
                     }
+                    has_engine_sensors = True
+                if has_engine_sensors:
+                    g["engine_gpu"] = True
+                    g["matches_monitor"] = gpu_matches_bg
             h = out["host"]
             cpu = _opt_float(basalt_hw.get("cpu"))
             if cpu is not None:
@@ -644,6 +733,7 @@ class Tracker:
         jbest = jm.get("best") if isinstance(jm.get("best"), dict) else {}
         jgaps = jm.get("gaps") if isinstance(jm.get("gaps"), dict) else {}
         jhw = jm.get("hardware") if isinstance(jm.get("hardware"), dict) else None
+        jhw_static = jm.get("hardware_static") if isinstance(jm.get("hardware_static"), dict) else None
         jreqs = jm.get("requests") if isinstance(jm.get("requests"), list) else []
 
         # Totals from Prometheus + JSON metrics
@@ -665,17 +755,27 @@ class Tracker:
         )
         new_prompt_total = max(0.0, prompt_total - cached_total)
 
-        drafted = _num(
-            samples,
-            "basalt_draft_tokens_total",
-            "basalt_spec_proposed_total",
-            "basalt_spec_draft_tokens_total",
+        pos_offered_map = _by_label(samples, "position", "basalt_draft_position_offered_total")
+        pos_accepted_map = _by_label(samples, "position", "basalt_draft_position_accepted_total")
+        pos_drafted = sum(pos_offered_map.values())
+        pos_accepted = sum(pos_accepted_map.values())
+        drafted = max(
+            _num(
+                samples,
+                "basalt_draft_tokens_total",
+                "basalt_spec_proposed_total",
+                "basalt_spec_draft_tokens_total",
+            ),
+            pos_drafted,
         )
-        accepted = _num(
-            samples,
-            "basalt_draft_tokens_accepted_total",
-            "basalt_spec_accepted_total",
-            "basalt_spec_accepted_tokens_total",
+        accepted = max(
+            _num(
+                samples,
+                "basalt_draft_tokens_accepted_total",
+                "basalt_spec_accepted_total",
+                "basalt_spec_accepted_tokens_total",
+            ),
+            pos_accepted,
         )
 
         finish_raw = _by_label(samples, "finished_reason", "basalt_requests_finished_total")
@@ -702,6 +802,8 @@ class Tracker:
         slot_decode_tps = 0.0
         slot_prefill_tps = 0.0
         live_draft_lens: list[float] = []
+        live_slot_doff = 0
+        live_slot_dacc = 0
         new_per_pos: list[float] = []
         new_accept_hist: list[float] = []
         slot_running = 0
@@ -770,6 +872,9 @@ class Tracker:
                             prefill_slot_indices.append((len(seqs), pf_done, pt, s_pf_rate))
                     if s_dlen and s_dlen > 0:
                         live_draft_lens.append(s_dlen)
+                    if s_doff > 0:
+                        live_slot_doff += s_doff
+                        live_slot_dacc += s_dacc
                 else:
                     cache_kv += min(n_ctx, max(0, ctx_used))
 
@@ -902,8 +1007,16 @@ class Tracker:
         best_dec = float((jbest.get("decode") or {}).get("tok_s") or 0.0) if isinstance(jbest.get("decode"), dict) else 0.0
         best_pf = float((jbest.get("prefill") or {}).get("tok_s") or 0.0) if isinstance(jbest.get("prefill"), dict) else 0.0
 
+        if drafted <= 0 and live_slot_doff > 0:
+            drafted = float(live_slot_doff)
+            accepted = float(live_slot_dacc)
         accept_pct = round(100.0 * accepted / drafted, 1) if drafted > 0 else 0.0
-        hw_ext = self._build_hw_ext(gpu, host, jhw)
+        live_accept_pct = (
+            accept_pct
+            if drafted > 0
+            else (round(sum(new_per_pos) / len(new_per_pos), 1) if new_per_pos else 0.0)
+        )
+        hw_ext = self._build_hw_ext(gpu, host, jhw, jhw_static)
 
         with self._lock:
             self._engine = "Basalt"
@@ -1019,12 +1132,27 @@ class Tracker:
                     })
                 self._basalt_mark = snap_cur
 
-            # Mean tokens/step (real draft_len)
+            # Mean tokens/step (real draft_len, or exact 1 + accepted / pos1_offered from live Prometheus counters)
             recent_dlens = [r["draft_len"] for r in self._requests if r.get("draft_len")]
+            pos1_off = pos_offered_map.get("1", 0.0)
+            pos_mean_accept = round(1.0 + pos_accepted / pos1_off, 2) if pos1_off > 0 else 0.0
+            per_pos_mean_accept = (
+                round(1.0 + sum(p / 100.0 for p in new_per_pos), 2)
+                if new_per_pos
+                else 0.0
+            )
             live_mean_accept = (
                 round(sum(live_draft_lens) / len(live_draft_lens), 2)
                 if live_draft_lens
-                else (round(sum(recent_dlens[-12:]) / len(recent_dlens[-12:]), 2) if recent_dlens else 0.0)
+                else (
+                    pos_mean_accept
+                    if pos_mean_accept > 0
+                    else (
+                        per_pos_mean_accept
+                        if per_pos_mean_accept > 0
+                        else (round(sum(recent_dlens[-12:]) / len(recent_dlens[-12:]), 2) if recent_dlens else 0.0)
+                    )
+                )
             )
             sess_mean_accept = (
                 round(sum(recent_dlens) / len(recent_dlens), 2)
@@ -1078,7 +1206,7 @@ class Tracker:
                 "kv_active_tokens": int(active_kv),
                 "kv_cache_tokens": int(cache_kv),
                 "kv_capacity": int(kv_cap),
-                "accept_pct": accept_pct,
+                "accept_pct": live_accept_pct,
                 "mean_accept": live_mean_accept,
                 "t": round(now, 3),
             }
@@ -1201,6 +1329,7 @@ class Tracker:
         jtotals = jm.get("totals") if isinstance(jm.get("totals"), dict) else {}
         jbest = jm.get("best") if isinstance(jm.get("best"), dict) else {}
         jhw = jm.get("hardware") if isinstance(jm.get("hardware"), dict) else None
+        jhw_static = jm.get("hardware_static") if isinstance(jm.get("hardware_static"), dict) else None
         jreqs = jm.get("requests") if isinstance(jm.get("requests"), list) else []
 
         gen_total = max(
@@ -1260,6 +1389,8 @@ class Tracker:
         slot_decode_tps = 0.0
         slot_prefill_tps = 0.0
         live_draft_lens: list[float] = []
+        live_slot_doff = 0
+        live_slot_dacc = 0
         new_per_pos: list[float] = []
         new_accept_hist: list[float] = []
         slot_running = 0
@@ -1314,6 +1445,9 @@ class Tracker:
                         prefill_slot_indices.append((len(seqs), pf_done, pt, None))
                 if s_dlen and s_dlen > 0:
                     live_draft_lens.append(s_dlen)
+                if s_doff > 0:
+                    live_slot_doff += s_doff
+                    live_slot_dacc += s_dacc
             else:
                 cache_kv += min(n_ctx, max(0, ctx_used))
 
@@ -1437,14 +1571,22 @@ class Tracker:
 
         prefix_hit_pct = _r(100.0 * cached_total / prefix_queries, 1) if prefix_queries > 0 else None
         cache_saved_s = _r(cached_total / avg_prompt_tps, 1) if cached_total > 0 and avg_prompt_tps and avg_prompt_tps > 0 else None
+        if drafted <= 0 and live_slot_doff > 0:
+            drafted = float(live_slot_doff)
+            accepted = float(live_slot_dacc)
         accept_pct = round(100.0 * accepted / drafted, 1) if drafted > 0 else 0.0
+        live_accept_pct = (
+            accept_pct
+            if drafted > 0
+            else (round(sum(new_per_pos) / len(new_per_pos), 1) if new_per_pos else 0.0)
+        )
 
         best_dec = to_float((jbest.get("decode") or {}).get("tok_s") or 0.0) if isinstance(jbest.get("decode"), dict) else 0.0
         best_pf = to_float((jbest.get("prefill") or {}).get("tok_s") or 0.0) if isinstance(jbest.get("prefill"), dict) else 0.0
         last_hit_rate = _total(samples, "strata:last_hit_rate")
         if last_hit_rate is None and jreqs and isinstance(jreqs[0], dict) and jreqs[0].get("hit_rate") is not None:
             last_hit_rate = to_float(jreqs[0]["hit_rate"])
-        hw_ext = self._build_hw_ext(gpu, host, jhw)
+        hw_ext = self._build_hw_ext(gpu, host, jhw, jhw_static)
 
         with self._lock:
             self._engine = "Strata"
@@ -1592,7 +1734,7 @@ class Tracker:
                 "kv_active_tokens": to_int(active_kv),
                 "kv_cache_tokens": to_int(cache_kv),
                 "kv_capacity": to_int(kv_cap),
-                "accept_pct": accept_pct,
+                "accept_pct": live_accept_pct,
                 "mean_accept": live_mean_accept,
                 "t": round(now, 3),
             }

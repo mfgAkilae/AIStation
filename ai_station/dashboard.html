@@ -2562,10 +2562,18 @@
         : "No cached prompt tokens yet";
 
       const meanAcc = tot.mean_accept || live.mean_accept || 0;
-      $("kpiAccept").textContent = tot.drafted ? `${(tot.accept_pct || 0).toFixed(1)}%` : (meanAcc ? `${meanAcc.toFixed(2)}x` : "—");
-      $("kpiSpecSub").textContent = tot.drafted
-        ? `${fmtTok(tot.accepted)}/${fmtTok(tot.drafted)} tok${meanAcc ? ` · ${meanAcc.toFixed(2)} tok/step` : ""}`
-        : ((srv.plan && srv.plan.spec_type) ? `Spec: ${srv.plan.spec_type}` : "Speculative off / idle");
+      const perPos = m.per_pos || [];
+      const liveAccPct = live.accept_pct || (perPos.length ? (perPos.reduce((a, b) => a + (Number(b) || 0), 0) / perPos.length) : 0);
+      if (tot.drafted) {
+        $("kpiAccept").textContent = `${(tot.accept_pct || 0).toFixed(1)}%`;
+        $("kpiSpecSub").textContent = `${fmtTok(tot.accepted)}/${fmtTok(tot.drafted)} tok${meanAcc ? ` · ${meanAcc.toFixed(2)} tok/step` : ""}`;
+      } else if (liveAccPct > 0) {
+        $("kpiAccept").textContent = `${liveAccPct.toFixed(1)}%`;
+        $("kpiSpecSub").textContent = `Live${meanAcc ? ` · ${meanAcc.toFixed(2)} tok/step` : ((srv.plan && srv.plan.spec_type) ? ` · ${srv.plan.spec_type}` : "")}`;
+      } else {
+        $("kpiAccept").textContent = meanAcc ? `${meanAcc.toFixed(2)}x` : "—";
+        $("kpiSpecSub").textContent = (srv.plan && srv.plan.spec_type) ? `Spec: ${srv.plan.spec_type}` : "Speculative off / idle";
+      }
 
       const kvActPct = kvp.active_pct != null ? kvp.active_pct : (live.kv_active_pct || 0);
       const kvCachePct = kvp.cache_pct != null ? kvp.cache_pct : (live.kv_cache_pct || 0);
@@ -2586,14 +2594,36 @@
       $("peakTps").textContent = `${(tot.peak_gen_tps || 0).toFixed(1)} t/s`;
       $("tpotVal").textContent = tot.tpot_avg_ms != null ? `${tot.tpot_avg_ms.toFixed(2)} ms` : "—";
 
-      // GPU & System Panel
-      const gpu = d.gpu || {};
-      const memUsedMib = gpu.mem_used != null ? gpu.mem_used : (hwGpu.mem_used_mib || 0);
-      const memTotMib = gpu.mem_total != null ? gpu.mem_total : (hwGpu.mem_total_mib || 0);
+      // GPU & System Panel — never mix sensors from two different GPUs on multi-GPU hosts.
+      // When the running engine reports its own NVML GPU telemetry (Basalt / Strata), anchor every
+      // sensor (title, VRAM, clocks, util, power, temp, breakdown) to that exact engine GPU.
+      const monGpu = d.gpu || {};
+      const useEngineGpu = (srv.state === "running" || srv.state === "starting") && Boolean(hwGpu.engine_gpu);
+      let gpu = monGpu;
+      if (useEngineGpu) {
+        const allGpus = d.all_gpus || [];
+        const hwNameLow = (hwGpu.name || "").toLowerCase();
+        const hwTot = hwGpu.mem_total_mib || 0;
+        const cardMatches = (c) => {
+          if (!c) return false;
+          if (hwNameLow && c.name) return String(c.name).toLowerCase() === hwNameLow;
+          if (hwTot > 0 && c.mem_total) return Math.abs(c.mem_total - hwTot) / Math.max(c.mem_total, hwTot) <= 0.12;
+          return true;
+        };
+        if (!cardMatches(monGpu)) {
+          gpu = allGpus.find(cardMatches) || {};
+        }
+      }
+      const memUsedMib = useEngineGpu
+        ? (hwGpu.mem_used_mib != null ? hwGpu.mem_used_mib : (gpu.mem_used || 0))
+        : (gpu.mem_used != null ? gpu.mem_used : (hwGpu.mem_used_mib || 0));
+      const memTotMib = useEngineGpu
+        ? (hwGpu.mem_total_mib != null ? hwGpu.mem_total_mib : (gpu.mem_total || 0))
+        : (gpu.mem_total != null ? gpu.mem_total : (hwGpu.mem_total_mib || 0));
       const usedG = (memUsedMib / 1024).toFixed(1);
       const totG = (memTotMib / 1024).toFixed(1);
       const vramPct = memTotMib > 0 ? Math.min(100, Math.round((memUsedMib / memTotMib) * 100)) : 0;
-      $("gpuPanelTitle").textContent = gpu.short_name || gpu.name || "GPU & System";
+      $("gpuPanelTitle").textContent = (useEngineGpu ? (hwGpu.short_name || gpu.short_name || hwGpu.name || gpu.name) : (gpu.short_name || gpu.name || hwGpu.short_name || hwGpu.name)) || "GPU & System";
       $("gpuBackendPill").textContent = (d.gpu_selection?.backend || "auto").toUpperCase();
       $("gpuVramText").textContent = memTotMib > 0 ? `${usedG} / ${totG} GiB (${vramPct}%)` : "—";
 
@@ -2625,10 +2655,10 @@
       const pcieW = hwGpu.pcie_width || gpu.pcie_width;
       $("gpuClockPill").textContent = smClk ? `${smClk} MHz${pcieGen ? ` · PCIe ${pcieGen}x${pcieW || "?"}` : ""}` : (gpu.source || "GPU");
 
-      const utilVal = gpu.util != null ? gpu.util : hwGpu.util;
-      const pwrVal = gpu.power != null ? gpu.power : hwGpu.power;
+      const utilVal = useEngineGpu ? (hwGpu.util != null ? hwGpu.util : gpu.util) : (gpu.util != null ? gpu.util : hwGpu.util);
+      const pwrVal = useEngineGpu ? (hwGpu.power != null ? hwGpu.power : gpu.power) : (gpu.power != null ? gpu.power : hwGpu.power);
       const pwrLim = hwGpu.power_limit || gpu.power_limit;
-      const tempVal = gpu.temp != null ? gpu.temp : hwGpu.temp;
+      const tempVal = useEngineGpu ? (hwGpu.temp != null ? hwGpu.temp : gpu.temp) : (gpu.temp != null ? gpu.temp : hwGpu.temp);
       const fanVal = gpu.fan;
       $("gpuUtil").textContent = utilVal != null ? `${Math.round(utilVal)}%` : "—";
       $("gpuUtilSub").textContent = hwGpu.throttle ? `Throttle: ${hwGpu.throttle}` : "No thermal throttle";
@@ -2748,8 +2778,11 @@
       ).join("");
 
       // Per-Position Draft Acceptance Bars (groups long n-gram tails past P8 when > 12 positions)
-      const perPos = m.per_pos || [];
-      $("specRatePill").textContent = tot.drafted ? `${(tot.accept_pct || 0).toFixed(1)}% · ${meanAcc ? meanAcc.toFixed(2) + " tok/step" : ""}` : "No drafts yet";
+      $("specRatePill").textContent = tot.drafted
+        ? `${(tot.accept_pct || 0).toFixed(1)}%${meanAcc ? " · " + meanAcc.toFixed(2) + " tok/step" : ""}`
+        : (liveAccPct > 0
+          ? `Live ${liveAccPct.toFixed(1)}%${meanAcc ? " · " + meanAcc.toFixed(2) + " tok/step" : ""}`
+          : "No drafts yet");
       const posBars = [];
       if (perPos.length <= 12) {
         for (let i = 0; i < perPos.length; i++) {

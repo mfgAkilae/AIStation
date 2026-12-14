@@ -169,11 +169,11 @@ class Glm5BasaltTest(unittest.TestCase):
             self.assertIn("--route-tail-skip", cmd)
             self.assertEqual(cmd[cmd.index("--route-tail-skip") + 1], "7")
             self.assertIn("--spec", cmd)
-            self.assertEqual(cmd[cmd.index("--spec") + 1], "2")
+            self.assertEqual(cmd[cmd.index("--spec") + 1], "3")
             self.assertEqual(env.get("CUDA_VISIBLE_DEVICES"), "0,1")
             self.assertEqual(env.get("AI_STATION_BASALT_COMMIT_AWARE"), "1")
 
-            # Exact routing (0) + pinned blk.45 MTP (--spec 2) is the default on loop2; disabling spec sets --spec 0.
+            # Exact routing (0) + pinned blk.45 MTP (--spec 3) is the default on loop2; disabling spec sets --spec 0.
             cfg_exact = cfg_mod.Config(model="glm-steam-320b-nvfp4", basalt_route_tail_skip=0)
             cmd_exact, env_exact = basalt_engine.build_command(
                 cfg_exact, root, mdir, boot,
@@ -184,7 +184,7 @@ class Glm5BasaltTest(unittest.TestCase):
             )
             self.assertNotIn("--route-tail-skip", cmd_exact)
             self.assertNotIn("--gpu-mode", cmd_exact)
-            self.assertEqual(cmd_exact[cmd_exact.index("--spec") + 1], "2")
+            self.assertEqual(cmd_exact[cmd_exact.index("--spec") + 1], "3")
             self.assertEqual(env_exact.get("CUDA_VISIBLE_DEVICES"), "0")
 
             cfg_nospec = cfg_mod.Config(model="glm-steam-320b-nvfp4", spec_enabled=False)
@@ -269,6 +269,91 @@ class Glm5BasaltTest(unittest.TestCase):
         self.assertEqual(snap2["kv_pool"]["kv_dtype"], "")
         self.assertEqual(snap2["engine_info"]["expert_cache_mib"], 20418)
         self.assertEqual(snap2["engine_info"]["ram_experts_mib"], 118000)
+
+    def test_basalt_engine_gpu_identity_and_live_speculative_decode_metrics(self) -> None:
+        tracker = metrics.Tracker()
+        # Simulate GpuMonitor passing the wrong card (RTX 3080 Ti, 12 GiB) while Basalt runs on RTX 5090 (32 GiB)
+        wrong_monitor_gpu = {
+            "index": 1, "name": "NVIDIA GeForce RTX 3080 Ti", "short_name": "RTX 3080 Ti",
+            "util": 11.0, "mem_used": 4300.0, "mem_total": 12288.0,
+            "power": 27.0, "power_limit": 350.0, "temp": 40.0, "fan": 0.0,
+        }
+        prom = (
+            "basalt_requests_running 1\n"
+            "basalt_draft_tokens_total 0\n"
+            "basalt_draft_tokens_accepted_total 0\n"
+            'basalt_draft_position_offered_total{model_name="glm",position="1"} 200\n'
+            'basalt_draft_position_accepted_total{model_name="glm",position="1"} 158\n'
+        )
+        payload = {
+            "engine": {"version": "0.7.3", "kv": "fp16", "mtp_max": 2, "batch_slots": 1, "max_context": 131072},
+            "hardware_static": {
+                "gpus": [
+                    {"index": 0, "name": "NVIDIA GeForce RTX 5090", "bus": "0000:01:00.0"},
+                    {"index": 1, "name": "NVIDIA GeForce RTX 3080 Ti", "bus": "0000:02:00.0"},
+                ]
+            },
+            "hardware": {
+                "gpus": [
+                    {
+                        "index": 0,
+                        "util": 92.0,
+                        "power": 340.0,
+                        "power_limit": 518.0,
+                        "temp": 61.0,
+                        "sm_clock": 2925,
+                        "pcie_gen": 5,
+                        "pcie_width": 8,
+                        "mem_used": 30924 << 20,
+                        "mem_total": 32607 << 20,
+                        "vram_parts": {"experts": 18708 << 20, "kv": 3389 << 20, "other": 8827 << 20},
+                    },
+                    {
+                        "index": 1,
+                        "util": 11.0,
+                        "power": 27.0,
+                        "power_limit": 350.0,
+                        "temp": 40.0,
+                        "mem_used": 4300 << 20,
+                        "mem_total": 12288 << 20,
+                        "vram_parts": None,
+                    },
+                ]
+            },
+            "live": {"state": "generating", "tok_s": 20.6, "slots": {"active": 1, "queue_depth": 0}},
+        }
+        slots = [
+            {
+                "id": 0, "state": "decoding", "is_processing": True,
+                "n_ctx": 131072, "ctx_used": 3600, "prompt_tokens": 3184, "generated": 416,
+                "tok_s": 20.6, "ttft_s": 12.9, "accept_pos": [0.79],
+            }
+        ]
+        tracker.ingest_basalt(prom_text=prom, slots_data=slots, json_metrics=payload, gpu=wrong_monitor_gpu, now=2000.0)
+        snap = tracker.snapshot()
+
+        # Engine GPU must anchor to RTX 5090 and never inherit RTX 3080 Ti sensors
+        hw_gpu = snap["hardware_ext"]["gpu"]
+        self.assertTrue(hw_gpu["engine_gpu"])
+        self.assertFalse(hw_gpu["matches_monitor"])
+        self.assertEqual(hw_gpu["name"], "NVIDIA GeForce RTX 5090")
+        self.assertEqual(hw_gpu["short_name"], "RTX 5090")
+        self.assertEqual(hw_gpu["mem_total_mib"], 32607.0)
+        self.assertEqual(hw_gpu["power"], 340)
+        self.assertNotIn("fan", hw_gpu)
+
+        # History point uses RTX 5090 telemetry, not the mismatched 3080 Ti monitor row
+        pt = snap["history"][-1]
+        self.assertEqual(pt["util"], 92.0)
+        self.assertEqual(pt["power"], 340.0)
+        self.assertGreater(pt["mem_pct"], 90.0)
+
+        # Live speculative decode counters update during active generation before any request finishes
+        self.assertEqual(snap["totals"]["drafted"], 200)
+        self.assertEqual(snap["totals"]["accepted"], 158)
+        self.assertEqual(snap["totals"]["accept_pct"], 79.0)
+        self.assertEqual(snap["live"]["accept_pct"], 79.0)
+        self.assertEqual(snap["live"]["mean_accept"], 1.79)
 
 
 if __name__ == "__main__":

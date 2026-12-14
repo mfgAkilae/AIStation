@@ -175,19 +175,19 @@ def compute_autotune(
                 patch["context_size"] = 32_768
                 reasons.append(
                     "Max Speed on Basalt 0.7.3 GLM-Steam 320B NVFP4: 32K FP16 KDA/MLA context + Q5_K/Q6_K dense (~6.0 GiB) + "
-                    "pinned blk.45 MTP (--spec 2) for ~18.5–19.4+ tok/s exact Top-8 NVFP4 decode (opt-in --route-tail-skip 7 in GLM-5 settings)."
+                    "pinned blk.45 MTP (--spec 3) for ~19.2–20.8 tok/s exact Top-8 NVFP4 decode (opt-in --route-tail-skip 7 in GLM-5 settings)."
                 )
             elif eff_mode == "max_context":
                 patch["context_size"] = 262_144
                 reasons.append(
                     "Max Context on Basalt 0.7.3 GLM-Steam 320B NVFP4: 256K FP16 KDA/MLA context with ~6.0 GiB Q5_K/Q6_K dense + "
-                    "pinned blk.45 MTP (--spec 2) in VRAM and 159.5 GiB routed experts in host RAM."
+                    "pinned blk.45 MTP (--spec 3) in VRAM and 159.5 GiB routed experts in host RAM."
                 )
             else:
                 patch["context_size"] = 65_536
                 reasons.append(
                     f"Balanced on Basalt 0.7.3 GLM-Steam 320B NVFP4: 64K FP16 KDA/MLA context, ~6.0 GiB Q5_K/Q6_K dense + "
-                    f"copies-only NVFP4 VRAM cache + pinned blk.45 MTP (--spec 2), 159.5 GiB routed experts in host RAM ({host_ram_gib:.0f} GiB RAM), 1 slot."
+                    f"copies-only NVFP4 VRAM cache + pinned blk.45 MTP (--spec 3), 159.5 GiB routed experts in host RAM ({host_ram_gib:.0f} GiB RAM), 1 slot."
                 )
         elif is_mxfp8:
             if eff_mode == "max_speed":

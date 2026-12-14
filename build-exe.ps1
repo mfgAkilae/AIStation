@@ -9,7 +9,8 @@ param(
     [switch]$Release,
     [switch]$CompileBootloader,
     [switch]$SkipTests,
-    [string]$Python = 'python'
+    [string]$Python = 'python',
+    [string]$InnoCompiler = ''
 )
 $ErrorActionPreference = 'Stop'
 Set-Location $PSScriptRoot
@@ -47,6 +48,8 @@ function Import-MsvcEnv {
 }
 
 function Find-InnoSetupCompiler {
+    if ($InnoCompiler -and (Test-Path -LiteralPath $InnoCompiler)) { return $InnoCompiler }
+    if ($env:INNO_SETUP_ISCC -and (Test-Path -LiteralPath $env:INNO_SETUP_ISCC)) { return $env:INNO_SETUP_ISCC }
     $cmd = Get-Command iscc.exe -ErrorAction SilentlyContinue
     if ($cmd) { return $cmd.Source }
     $cmd2 = Get-Command iscc -ErrorAction SilentlyContinue
@@ -56,6 +59,16 @@ function Find-InnoSetupCompiler {
         (Join-Path $env:ProgramFiles 'Inno Setup 6\ISCC.exe'),
         (Join-Path $env:LOCALAPPDATA 'Programs\Inno Setup 6\ISCC.exe')
     )
+    foreach ($regPath in @(
+        'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Inno Setup 6_is1',
+        'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Inno Setup 6_is1',
+        'HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\Inno Setup 6_is1'
+    )) {
+        try {
+            $loc = (Get-ItemProperty -LiteralPath $regPath -ErrorAction Stop).InstallLocation
+            if ($loc) { $candidates += (Join-Path $loc 'ISCC.exe') }
+        } catch {}
+    }
     foreach ($cand in $candidates) {
         if ($cand -and (Test-Path -LiteralPath $cand)) {
             return $cand

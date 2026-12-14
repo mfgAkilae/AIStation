@@ -437,7 +437,7 @@ def _query_nvidia(timeout: float = 5.0) -> list[dict]:
             ["nvidia-smi", f"--query-gpu={','.join(_NV_FIELDS)}", "--format=csv,noheader,nounits"],
             capture_output=True, text=True, timeout=timeout, creationflags=NO_WINDOW,
         )
-    except OSError:
+    except (OSError, subprocess.TimeoutExpired):
         return []
     if result.returncode != 0:
         return []
@@ -864,6 +864,7 @@ class GpuMonitor:
         self.error: str | None = None
         self._active_name: str = ""
         self._poll_count = 0
+        self._miss_streak = 0
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, name="gpu-monitor", daemon=True)
@@ -884,6 +885,7 @@ class GpuMonitor:
             if card is not None:
                 card["t"] = round(time.time(), 3)
             with self._lock:
+                self._miss_streak = 0
                 self.all_gpus = sel["all_gpus"]
                 self.selection = sel
                 self.latest = card
@@ -903,6 +905,7 @@ class GpuMonitor:
         with self._lock:
             self.match = match
             self._active_name = ""
+            self._miss_streak = 0
         return self.discover_now()
 
     def start(self) -> None:
@@ -911,59 +914,111 @@ class GpuMonitor:
     def stop(self) -> None:
         self._stop.set()
 
+    def _poll_once(self) -> None:
+        if self._poll_count % 10 == 0:
+            self.host = host_profile()
+        with self._lock:
+            cur = self.latest
+            match = self.match
+            active_name = self._active_name
+            prev_all = list(self.all_gpus)
+        if not active_name:
+            self.discover_now(timeout=8.0)
+            self._poll_count += 1
+            return
+
+        full_scan = (self._poll_count % 20 == 0) or (cur is None) or (cur.get("vendor") != "nvidia")
+        rows = query_once(match or active_name, timeout=8.0, include_all=full_scan)
+
+        # Merge fast NVIDIA-only polls without ever colliding raw indices across sources
+        # (Windows DXGI/WDDM puts monitor-attached GPUs at index 0, while nvidia-smi uses CUDA indices).
+        if not full_scan and prev_all:
+            nv_rows = [r for r in rows if r.get("vendor") == "nvidia"]
+            if nv_rows:
+                non_nv = [dict(g) for g in prev_all if g.get("vendor") != "nvidia"]
+                rows = _merge_windows_rows(nv_rows, non_nv)
+            elif any(g.get("vendor") == "nvidia" for g in prev_all):
+                rows = []
+
+        # If nvidia-smi previously worked and a full_scan transiently fell back to WDDM-only rows
+        # (e.g. nvidia-smi timed out during heavy VRAM allocation), keep last known good state
+        # rather than corrupting CUDA indices or dropping power/temp/fan telemetry.
+        if (
+            full_scan
+            and cur is not None
+            and cur.get("source") == "nvidia-smi"
+            and rows
+            and not any(r.get("source") == "nvidia-smi" for r in rows)
+        ):
+            rows = []
+
+        if not rows:
+            with self._lock:
+                self._miss_streak += 1
+                if self._miss_streak >= 3:
+                    self.error = f"GPU '{match or active_name}' temporarily unavailable"
+            self._poll_count += 1
+            return
+
+        sel = select_relevant_gpu(
+            rows, match=match, requested_backend=self.requested_backend,
+            host_ram_gib=self.host["ram_total_gib"], avail_ram_gib=self.host["ram_avail_gib"],
+            library=self._lib(),
+        )
+        annotated = sel["all_gpus"]
+        card = sel["card"]
+
+        # Never latch onto a fallback GPU (e.g. RTX 3080 Ti) when the configured or primary GPU
+        # (e.g. RTX 5090) transiently drops out for a poll:
+        # - With an explicit match, keep the last matched GPU instead of replacing it with an auto fallback.
+        # - In auto mode, wait for 3 consecutive misses before downgrading, and always snap back
+        #   immediately on the first poll where the higher-ranked GPU reappears.
+        if match and sel["auto"]:
+            with self._lock:
+                self._miss_streak += 1
+                if cur is not None:
+                    if self._miss_streak >= 3:
+                        self.error = f"Selected GPU '{match}' not found"
+                    self._poll_count += 1
+                    return
+        elif (
+            not match
+            and cur is not None
+            and card is not None
+            and card["name"].lower() != cur["name"].lower()
+            and not any(r["name"].lower() == cur["name"].lower() for r in annotated)
+        ):
+            with self._lock:
+                self._miss_streak += 1
+                if self._miss_streak < 3:
+                    self._poll_count += 1
+                    return
+
+        if card is not None:
+            card["selected"] = True
+            card["role"] = "primary"
+            card["t"] = round(time.time(), 3)
+            with self._lock:
+                self._miss_streak = 0
+                self.all_gpus = annotated
+                self.latest = card
+                self.selection = sel
+                self._active_name = card["name"]
+                self.error = None
+        else:
+            with self._lock:
+                self._miss_streak += 1
+                self.error = f"GPU '{match or active_name}' not found"
+        self._poll_count += 1
+
     def _run(self) -> None:
         while not self._stop.is_set():
             started = time.time()
             try:
-                if self._poll_count % 10 == 0:
-                    self.host = host_profile()
-                with self._lock:
-                    cur = self.latest
-                    match = self.match
-                    active_name = self._active_name
-                if not active_name:
-                    self.discover_now(timeout=8.0)
-                else:
-                    full_scan = (self._poll_count % 20 == 0) or (cur is None) or (cur.get("vendor") != "nvidia")
-                    rows = query_once(match or active_name, timeout=8.0, include_all=full_scan)
-                    if not full_scan and self.all_gpus:
-                        nv_by_idx = {r["index"]: r for r in rows if r.get("vendor") == "nvidia"}
-                        rows = [nv_by_idx.get(g["index"], g) if g.get("vendor") == "nvidia" else g for g in self.all_gpus]
-                    annotated = annotate_gpus(
-                        rows, requested_backend=self.requested_backend,
-                        host_ram_gib=self.host["ram_total_gib"], avail_ram_gib=self.host["ram_avail_gib"],
-                        library=self._lib(),
-                    )
-                    card = next((r for r in annotated if r["name"].lower() == active_name.lower()), None)
-                    if card is None and annotated:
-                        sel = select_relevant_gpu(
-                            rows, match=match, requested_backend=self.requested_backend,
-                            host_ram_gib=self.host["ram_total_gib"], avail_ram_gib=self.host["ram_avail_gib"],
-                            library=self._lib(),
-                        )
-                        card = sel["card"]
-                        with self._lock:
-                            self.selection = sel
-                    if card is not None:
-                        card["selected"] = True
-                        card["role"] = "primary"
-                        card["t"] = round(time.time(), 3)
-                        with self._lock:
-                            self.all_gpus = annotated
-                            self.latest = card
-                            if self.selection is not None:
-                                self.selection["card"] = card
-                                self.selection["all_gpus"] = annotated
-                                self.selection["recommended_model"] = card["recommended_model"]
-                                self.selection["recommendation"] = card["recommendation"]
-                            self._active_name = card["name"]
-                            self.error = None
-                    else:
-                        with self._lock:
-                            self.error = f"GPU '{active_name}' not found"
+                self._poll_once()
             except Exception as exc:
                 with self._lock:
                     self.error = f"GPU query failed: {exc}"
-            self._poll_count += 1
+                self._poll_count += 1
             wait = max(0.2, self.interval - (time.time() - started))
             self._stop.wait(wait)

@@ -118,6 +118,78 @@ class HardwareRecommendTests(unittest.TestCase):
             self.assertEqual(len(sysfs), 1)
             self.assertIn("6800 XT", sysfs[0]["name"])
 
+    def test_gpu_monitor_never_latches_onto_fallback_gpu_or_wddm_index_collision(self) -> None:
+        from unittest import mock
+
+        rtx_5090_nv = {
+            "index": 0, "name": "NVIDIA GeForce RTX 5090", "vendor": "nvidia",
+            "util": 88.0, "mem_used": 30200.0, "mem_total": 32607.0, "mem_free": 2407.0,
+            "power": 320.0, "power_limit": 518.0, "temp": 58.0, "fan": 45.0,
+            "source": "nvidia-smi",
+        }
+        rtx_3080_nv = {
+            "index": 1, "name": "NVIDIA GeForce RTX 3080 Ti", "vendor": "nvidia",
+            "util": 11.0, "mem_used": 4300.0, "mem_total": 12288.0, "mem_free": 7988.0,
+            "power": 27.0, "power_limit": 350.0, "temp": 40.0, "fan": 0.0,
+            "source": "nvidia-smi",
+        }
+        amd_igpu = {
+            "index": 2, "name": "AMD Radeon(TM) Graphics", "vendor": "amd",
+            "util": 0.0, "mem_used": 100.0, "mem_total": 512.0, "mem_free": 412.0,
+            "source": "windows-wddm",
+        }
+        # Windows DXGI/WDDM puts monitor-attached 3080 Ti at index 0 and 5090 at index 2!
+        wddm_only = [
+            {"index": 0, "name": "NVIDIA GeForce RTX 3080 Ti", "vendor": "nvidia", "util": 11.0, "mem_used": 4300.0, "mem_total": 12288.0, "mem_free": 7988.0, "source": "windows-wddm"},
+            {"index": 1, "name": "AMD Radeon(TM) Graphics", "vendor": "amd", "util": 0.0, "mem_used": 100.0, "mem_total": 512.0, "mem_free": 412.0, "source": "windows-wddm"},
+            {"index": 2, "name": "NVIDIA GeForce RTX 5090", "vendor": "nvidia", "util": 0.0, "mem_used": 30200.0, "mem_total": 32607.0, "mem_free": 2407.0, "source": "windows-wddm"},
+        ]
+
+        # 1) Explicit match="NVIDIA GeForce RTX 5090": single dropout & WDDM fallback must keep RTX 5090.
+        mon = hardware.GpuMonitor(match="NVIDIA GeForce RTX 5090")
+        responses = [
+            [dict(rtx_5090_nv), dict(rtx_3080_nv), dict(amd_igpu)],  # discover_now
+            [dict(rtx_3080_nv)],                                     # poll 1: transient 5090 dropout
+            [dict(r) for r in wddm_only],                            # poll 2: transient nvidia-smi timeout -> WDDM
+            [dict(rtx_5090_nv, util=95.0), dict(rtx_3080_nv)],       # poll 3: 5090 returns
+        ]
+        with mock.patch.object(hardware, "query_once", side_effect=responses):
+            mon.discover_now()
+            self.assertEqual(mon.latest["name"], "NVIDIA GeForce RTX 5090")
+            mon._poll_once()
+            self.assertEqual(mon.latest["name"], "NVIDIA GeForce RTX 5090")
+            mon._poll_count = 20  # force full_scan
+            mon._poll_once()
+            self.assertEqual(mon.latest["name"], "NVIDIA GeForce RTX 5090")
+            mon._poll_once()
+            self.assertEqual(mon.latest["name"], "NVIDIA GeForce RTX 5090")
+            self.assertEqual(mon.latest["util"], 95.0)
+            # Non-NVIDIA iGPU preserved without index collision
+            nv_cards = [g for g in mon.all_gpus if g["vendor"] == "nvidia"]
+            self.assertEqual([g["index"] for g in nv_cards], [0, 1])
+
+        # 2) Auto mode (match=""): transient dropout doesn't flap, and even after 3 misses it snaps back to 5090.
+        mon_auto = hardware.GpuMonitor(match="")
+        auto_responses = [
+            [dict(rtx_5090_nv), dict(rtx_3080_nv)],  # discover_now -> 5090
+            [dict(rtx_3080_nv)],                     # miss 1 -> stays 5090
+            [dict(rtx_3080_nv)],                     # miss 2 -> stays 5090
+            [dict(rtx_3080_nv)],                     # miss 3 -> temporary fallback 3080 Ti
+            [dict(rtx_5090_nv), dict(rtx_3080_nv)],  # 5090 returns -> snaps back immediately!
+        ]
+        with mock.patch.object(hardware, "query_once", side_effect=auto_responses):
+            mon_auto.discover_now()
+            self.assertEqual(mon_auto.latest["name"], "NVIDIA GeForce RTX 5090")
+            mon_auto._poll_once()
+            self.assertEqual(mon_auto.latest["name"], "NVIDIA GeForce RTX 5090")
+            mon_auto._poll_once()
+            self.assertEqual(mon_auto.latest["name"], "NVIDIA GeForce RTX 5090")
+            mon_auto._poll_once()
+            self.assertEqual(mon_auto.latest["name"], "NVIDIA GeForce RTX 3080 Ti")
+            mon_auto._poll_once()
+            self.assertEqual(mon_auto.latest["name"], "NVIDIA GeForce RTX 5090")
+
+
 
 if __name__ == "__main__":
     unittest.main()
