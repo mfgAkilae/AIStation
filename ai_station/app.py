@@ -29,6 +29,7 @@ from . import (
     catalog,
     clients,
     gguf_meta,
+    github_account,
     hardware,
     installer,
     metrics,
@@ -191,7 +192,10 @@ class Station:
         self.vram_guard = vram_guard.VramGuard()
         self.library = config.scan_library()
         self.setup = setup_mod.SetupManager(config)
-        self.updates = updater.UpdateChecker(enabled=config.check_updates and not config.mock, config=config)
+        self.github = github_account.GitHubAccount(persist=not config.mock)
+        self.updates = updater.UpdateChecker(
+            enabled=config.check_updates and not config.mock, config=config, account=self.github,
+        )
 
         if config.mock:
             self.gpu_monitor = mock_mod.MockGpuMonitor(
@@ -748,6 +752,7 @@ class Station:
 
     def start_background(self, *, auto_start_model: bool = True) -> None:
         self.gpu_monitor.start()
+        threading.Thread(target=self.github.load, name="github-account", daemon=True).start()
         self.updates.check_async()
         threading.Thread(target=self._poll_metrics_loop, name="metrics-poller", daemon=True).start()
 
@@ -1374,6 +1379,7 @@ class Station:
             "metrics": self.tracker.snapshot(),
             "agents": clients.agent_status(self.config, results=getattr(self.supervisor, "agent_results", None)),
             "update": self.updates.snapshot(),
+            "github": self.github.snapshot(),
             "migration": None if self.config.mock else migrate.read_migration_notice(),
             "settings": settings_mod.export_settings(self.config, active_model_id=self.active_model_id),
             "library": {
@@ -1505,6 +1511,7 @@ def make_http_server(station: Station, on_quit=None) -> ThreadingHTTPServer:
                     values = (payload.get("settings") or {}).get("values")
                     if isinstance(values, dict) and "api_key" in values:
                         values["api_key"] = ""
+                    payload["github"] = None
                 self._send_json(200, payload)
                 return
             if path == "/api/catalog":
@@ -1871,6 +1878,24 @@ def make_http_server(station: Station, on_quit=None) -> ThreadingHTTPServer:
             if path == "/api/update/check":
                 station.updates.check_async(manual=True)
                 self._send_json(200, {"ok": True, "update": station.updates.snapshot()})
+                return
+            if path in ("/api/github/connect", "/api/github/disconnect"):
+                # This HTTP API is unencrypted, so a token must never cross the network, not even with an API key.
+                if not _is_loopback_ip(self.client_address[0] if self.client_address else ""):
+                    self._send_json(403, {"ok": False, "error": "The GitHub account can only be changed on this PC."})
+                    return
+                try:
+                    if path == "/api/github/disconnect":
+                        snap = station.github.disconnect()
+                    else:
+                        use_gh = _opt_bool(body, "use_gh", False)
+                        token = github_account.gh_cli_token() if use_gh else str(body.get("token") or "")
+                        snap = station.github.connect(token)
+                        station.updates.check_async(manual=True)
+                except ValueError as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                    return
+                self._send_json(200, {"ok": True, "github": snap})
                 return
             if path == "/api/update/dismiss":
                 station.updates.dismiss()
