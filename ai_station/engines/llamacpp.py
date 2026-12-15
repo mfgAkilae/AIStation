@@ -18,6 +18,8 @@ import time
 from pathlib import Path
 from typing import Callable
 
+from . import runtime_store
+
 from ..config import (
     Config,
     canonical_template_path,
@@ -103,9 +105,14 @@ def llama_server_version(server: Path) -> str:
     if key not in _version_cache:
         text = ""
         try:
+            env = dict(os.environ)
+            if os.name != "nt":
+                env["LD_LIBRARY_PATH"] = linux_ld_library_path(env.get("LD_LIBRARY_PATH"), server.parent)
             result = subprocess.run(
-                [str(server), "--version"], capture_output=True, text=True, timeout=15, creationflags=NO_WINDOW,
+                [str(server), "--version"], capture_output=True, text=True, timeout=15, creationflags=NO_WINDOW, env=env,
             )
+            if result.returncode:
+                return ""
             for line in ((result.stderr or "") + "\n" + (result.stdout or "")).splitlines():
                 if line.lower().startswith("version:"):
                     text = line.split(":", 1)[1].strip()
@@ -129,6 +136,9 @@ def find_llama_server(config: Config, backend: str = "vulkan") -> Path | None:
         p = Path(config.llama_server_bin)
         return p if p.is_file() else None
 
+    managed = runtime_store.llama_server(config.resolved_work_dir(), backend)
+    if managed:
+        return managed
     sub = "rocm-gfx1030" if backend == "rocm" else f"{LLAMA_CPP_TAG}-{backend}"
     own = backend_bin_dir(config, backend)
     folders = [own, *(root / sub for root in discover_sibling_assets()["llama_bin_roots"])]
@@ -150,6 +160,10 @@ def installed_server(config: Config, backend: str) -> Path | None:
     if config.mock:
         return None
     key = (backend, str(config.llama_server_bin), str(config.resolved_bin_dir()))
+    if not config.llama_server_bin:
+        managed = runtime_store.llama_server(config.resolved_work_dir(), backend)
+        if managed:
+            return managed
     cached = _engine_cache.get(key)
     now = time.monotonic()
     if cached and now - cached[0] < 30.0 and cached[1].is_file():

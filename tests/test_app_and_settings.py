@@ -467,6 +467,9 @@ class AppIntegrationTests(unittest.TestCase):
                     self.assertEqual(code, 200)
                     self.assertEqual(station.last_poll, 0.0)
 
+                    code, _ = _req(f"{base}/api/engines/update", {"action": "check"})
+                    self.assertEqual(code, 403)
+
                     # Unauth remote auto_download & persist are rejected with 403
                     code, _ = _req(f"{base}/api/start", {"auto_download": True})
                     self.assertEqual(code, 403)

@@ -13,6 +13,8 @@ import zipfile
 from dataclasses import dataclass, replace
 from pathlib import Path
 
+from . import runtime_store
+
 from ..config import discover_sibling_assets, linux_ld_library_path
 from . import llamacpp as llamacpp_engine
 from .runtime_download import download_verified, replace_dir_with_retry
@@ -371,8 +373,14 @@ def find_executable(own_prefix: Path, *, key: str | None = None, backend: str = 
     exe = "llama-server.exe" if os.name == "nt" else "llama-server"
     if is_ista_profile(key):
         rt = "cuda" if backend == "cuda" else "vulkan"
+        managed = runtime_store.llama_server(own_prefix, rt)
+        if managed:
+            return managed
         cand = own_prefix / "engine" / f"llama-{ISTA_BUILD}-{rt}" / exe
         return cand if cand.is_file() else None
+    managed = runtime_store.llama_server(own_prefix, "nvfp4")
+    if managed:
+        return managed
     candidates = [own_prefix / "engine" / f"llama-{RUNTIME}" / exe]
     for sib in discover_sibling_assets()["qwen_prefixes"]:
         candidates.append(sib / "engine" / f"llama-{RUNTIME}" / exe)

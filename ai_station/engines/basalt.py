@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import shlex
 import shutil
 import sys
@@ -10,6 +11,8 @@ import tarfile
 import tempfile
 import zipfile
 from pathlib import Path
+
+from . import runtime_store
 
 from ..config import discover_sibling_assets, linux_ld_library_path
 from . import basalt_ista
@@ -281,7 +284,8 @@ def is_loop2_v073_runtime(root: Path | None) -> bool:
     if root is None:
         return False
     name = root.name.lower()
-    return not name.startswith("basalt-0.6") and any(tok in name for tok in ("loop2", "loop3", "loop4"))
+    match = re.search(r"-loop(\d+)", name)
+    return not name.startswith("basalt-0.6") and match is not None and int(match[1]) >= 2
 
 
 def find_expert_profile(pack_path: Path, runtime_root: Path | None = None) -> Path | None:
@@ -480,6 +484,10 @@ def find_runtime(own_prefix: Path, *, need_loop: bool = False) -> Path | None:
     is False, also reuses stock `basalt-0.7.3` zero-copy; when `need_loop` is True, requires a loop build.
     """
     roots = [own_prefix, *discover_sibling_assets()["qwen_prefixes"]]
+    for key in (("basalt-loop",) if need_loop else ("basalt", "basalt-loop")):
+        managed = runtime_store.selected(own_prefix, key)
+        if managed and _has_core(managed) and find_py_env(own_prefix, managed):
+            return managed
     for build_name in ("basalt-0.7.3-loop2", BUILD):
         for root in roots:
             cand = root / "engine" / build_name
