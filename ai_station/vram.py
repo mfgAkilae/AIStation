@@ -675,6 +675,13 @@ def _resolve_gemma_drafter(
     return None, "ngram-mod" if config.gemma_spec_mode == "auto" else config.gemma_spec_mode
 
 
+BASALT_NVFP4_EXPERTS_MIB = 10240 * 27 // 16
+
+
+def basalt_headroom_mib(loop_mode: str) -> int:
+    return 6656 if loop_mode != "off" else 6144
+
+
 def plan_fit(
     config: Config,
     model_id: str,
@@ -753,7 +760,7 @@ def plan_fit(
             )
         loop_mode = "off" if is_glm5 else config.basalt_loop
         is_v073 = True
-        reserve_mib = 6656 if loop_mode != "off" else 6144
+        reserve_mib = basalt_headroom_mib(loop_mode)
         cache_slots = (
             max(1, min(10240, (int(free_mib) - reserve_mib) * 16 // 27))
             if (not is_mxfp8 and not is_ista and not is_glm5 and free_mib > reserve_mib)

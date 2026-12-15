@@ -20,6 +20,8 @@ AI Station includes **57 curated models** across **5 model families** plus autom
 | `qwen4-q6` | llama.cpp b12977 | Q6_K + Q8 MTP | High-precision 6-bit Qwen4 on 32 GB GPU + 64+ GB RAM |
 | `qwen4-q8` | llama.cpp b12977 | Q8_0 + Q8 MTP | Reference 8-bit Qwen4 on 32 GB GPU + 96+ GB RAM |
 
+On single-GPU `qwen4-basalt`, Max Speed waits up to 30 seconds for enough free VRAM to fit all 10,240 experts before launch. If memory stays busy, Basalt starts with adaptive GPU/RAM placement. Check **Expert Cache (GPU)** after startup. If the count is low after another workload exits, restart the model when idle to resize the cache.
+
 ## 2. GLM-5.3 / Steam 320B (1 model · Basalt 0.7.3 `glm5next` · RTX 5090 + 192–256 GB RAM)
 
 | Model ID | Engine | Quant | Best For |
