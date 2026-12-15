@@ -364,9 +364,20 @@
       display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
     }
     .q4-profiles-title {
-      display: flex; align-items: center; gap: 8px;
+      display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
       font-size: 13px; font-weight: 700; color: var(--text);
     }
+    .q4-prof-tabs {
+      display: inline-flex; gap: 2px; padding: 2px;
+      background: var(--bg2); border: 1px solid var(--border); border-radius: 7px;
+    }
+    .q4-prof-tab {
+      border: 0; background: transparent; color: var(--muted);
+      padding: 2px 8px; border-radius: 5px; font-size: 11.5px; font-weight: 700;
+      cursor: pointer; transition: background .14s, color .14s;
+    }
+    .q4-prof-tab:hover { color: var(--text); }
+    .q4-prof-tab.active { background: var(--panel3); color: var(--text); }
     .q4-profiles-sub { font-size: 11.5px; color: var(--muted); }
     .q4-profiles-grid {
       display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 9px;
@@ -894,11 +905,15 @@
         <div class="fam-quick-bar" id="familyStrip"></div>
       </div>
 
-      <!-- Compact 1-Click Qwen4 Default Profiles Strip -->
-      <section class="q4-profiles-wrap hidden" id="qwen4ProfilesPanel" aria-label="Qwen4 Default Profiles">
+      <!-- Compact 1-Click Qwen4 & Inkling 2 Default Profiles Strip -->
+      <section class="q4-profiles-wrap hidden" id="qwen4ProfilesPanel" aria-label="Default Profiles">
         <div class="q4-profiles-head">
           <div class="q4-profiles-title">
-            <span>Qwen4 Default Profiles</span>
+            <span id="qwen4ProfilesTitleText">Qwen4 Default Profiles</span>
+            <div class="q4-prof-tabs" id="profileFamilyTabs" role="tablist" aria-label="Profile family">
+              <button type="button" class="q4-prof-tab active" data-profile-tab="qwen4" id="profileTabQwen4">Qwen4</button>
+              <button type="button" class="q4-prof-tab" data-profile-tab="inkling" id="profileTabInkling">Inkling 2</button>
+            </div>
             <span class="pill accent" style="font-size:10.5px;padding:1px 7px">1-Click Tuned</span>
           </div>
           <span class="q4-profiles-sub" id="qwen4ProfilesSub"></span>
@@ -1656,6 +1671,7 @@
       selectedModel: "",
       view: "studio",
       famFilter: "all",
+      profileTab: "qwen4",
       catFilter: "all",
       onlyFits: false,
       onlyReady: false,
@@ -2102,12 +2118,25 @@
       const panel = $("qwen4ProfilesPanel");
       const grid = $("qwen4ProfilesGrid");
       if (!panel || !grid) return;
-      const profiles = (d && d.qwen4_profiles) || [];
-      if (!profiles.length) {
+      const q4Profiles = (d && d.qwen4_profiles) || [];
+      const inkProfiles = (d && d.inkling_profiles) || [];
+      if (!q4Profiles.length && !inkProfiles.length) {
         panel.classList.add("hidden");
         return;
       }
+      if (state.profileTab === "inkling" && !inkProfiles.length) state.profileTab = "qwen4";
+      const isInk = state.profileTab === "inkling";
+      const profiles = isInk ? inkProfiles : q4Profiles;
       panel.classList.remove("hidden");
+      const titleEl = $("qwen4ProfilesTitleText");
+      if (titleEl) titleEl.textContent = isInk ? "Inkling 2 Default Profiles" : "Qwen4 Default Profiles";
+      const tabBox = $("profileFamilyTabs");
+      if (tabBox) {
+        tabBox.classList.toggle("hidden", !inkProfiles.length);
+        tabBox.querySelectorAll("[data-profile-tab]").forEach((btn) => {
+          btn.classList.toggle("active", btn.dataset.profileTab === state.profileTab);
+        });
+      }
       const subParts = [];
       if (d.gpu) subParts.push(`${d.gpu.short_name} (${((d.gpu.mem_free || d.gpu.mem_total || 0) / 1024).toFixed(1)} GiB free)`);
       if (d.host && d.host.ram_total_gib) subParts.push(`${d.host.ram_total_gib} GiB RAM`);
@@ -2119,7 +2148,7 @@
         const ready = p.ready != null ? p.ready : !!(catItem && catItem.ready);
         const missingGb = p.missing_gb != null ? p.missing_gb : (catItem ? catItem.missing_gb : 0);
         const isRunning = p.active && srvState === "running";
-        const badgeCls = p.recommended ? "pill good" : (p.id === "qwen4_deep" ? "pill warn" : "pill accent");
+        const badgeCls = p.recommended ? "pill good" : ((p.id === "qwen4_deep" || p.id === "inkling_long") ? "pill warn" : "pill accent");
         let tagHtml = `<span class="q4-prof-tag">${ready ? "On disk" : (missingGb > 0 ? `${missingGb} GB` : "Setup")}</span>`;
         if (isRunning) tagHtml = `<span class="q4-prof-tag accent">Running</span>`;
         else if (p.active) tagHtml = `<span class="q4-prof-tag accent">Active</span>`;
@@ -2210,6 +2239,11 @@
       $("familyStrip").querySelectorAll("[data-pick]").forEach((btn) => {
         btn.onclick = () => {
           state.selectedModel = btn.dataset.pick;
+          const picked = state.catalog.find((x) => x.id === state.selectedModel);
+          if (picked && (picked.family === "inkling" || picked.family === "qwen4")) {
+            state.profileTab = picked.family;
+            if (state.data) renderQwen4Profiles(state.data);
+          }
           renderStudio();
           renderFamilyStrip();
         };
@@ -3218,10 +3252,21 @@
       window.close();
     };
 
+    $("profileFamilyTabs").querySelectorAll("[data-profile-tab]").forEach((btn) => {
+      btn.onclick = () => {
+        state.profileTab = btn.dataset.profileTab;
+        if (state.data) renderQwen4Profiles(state.data);
+      };
+    });
+
     $("familyChips").querySelectorAll(".fam-tab").forEach((c) => {
       c.onclick = () => {
         state.famFilter = c.dataset.fam;
         $("familyChips").querySelectorAll(".fam-tab").forEach((x) => x.classList.toggle("active", x === c));
+        if (c.dataset.fam === "inkling" || c.dataset.fam === "qwen4") {
+          state.profileTab = c.dataset.fam;
+          if (state.data) renderQwen4Profiles(state.data);
+        }
         renderStudio();
       };
     });

@@ -394,6 +394,18 @@ class Station:
             library=self.library,
         )
 
+    def inkling_profiles(self, *, include_catalog: bool = True) -> list[dict]:
+        card, rows = self.planning_cards()
+        cat_items = self.get_catalog(force=False) if include_catalog else None
+        return autotune_mod.build_inkling_profiles(
+            self.config, card,
+            active_model_id=self.active_model_id,
+            host=self.gpu_monitor.host,
+            all_gpus=rows,
+            catalog_items=cat_items,
+            library=self.library,
+        )
+
     def apply_preset(
         self,
         preset_id: str,
@@ -403,7 +415,7 @@ class Station:
         auto_download: bool = True,
     ) -> dict:
         card, rows = self.planning_cards()
-        prof = autotune_mod.get_qwen4_profile(
+        prof = autotune_mod.get_profile(
             preset_id, self.config, card,
             active_model_id=self.active_model_id,
             host=self.gpu_monitor.host,
@@ -1292,6 +1304,7 @@ class Station:
             },
             "recommendation": rec,
             "qwen4_profiles": self.qwen4_profiles(include_catalog=True),
+            "inkling_profiles": self.inkling_profiles(include_catalog=True),
             "active_model_id": self.active_model_id,
             "active_model": active_spec,
             "families": catalog.FAMILIES,
@@ -1449,6 +1462,7 @@ def make_http_server(station: Station, on_quit=None) -> ThreadingHTTPServer:
                 self._send_json(200, {
                     "ok": True,
                     "qwen4_profiles": station.qwen4_profiles(include_catalog=True),
+                    "inkling_profiles": station.inkling_profiles(include_catalog=True),
                     "recommendation": station.recommendation(),
                 })
                 return

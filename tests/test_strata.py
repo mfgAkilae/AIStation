@@ -1207,6 +1207,127 @@ strata:last_hit_rate{model_name="qwen4-35b-a3b-compact"} 0.945
             self.assertFalse(at["patch"]["second_gpu"], mid)
             self.assertFalse(at["plan"]["split"], mid)
 
+    def test_qwen4_cuda_calibration_matches_all_measured_runs(self) -> None:
+        """Predicted CUDA peak VRAM must never undershoot measured llama.cpp b13171-cuda runs and stay tight."""
+        measured = [
+            ("qwen4-ista-iq2s", 65_536, "q4_0", 0, False, 12_755),
+            ("qwen4-ista-iq2s", 131_072, "q4_0", 0, False, 13_391),
+            ("qwen4-ista-iq2s", 262_144, "q4_0", 0, False, 14_505),
+            ("qwen4-ista-iq2s", 524_288, "q4_0", 0, False, 16_885),
+            ("qwen4-ista-iq2s", 1_048_576, "q4_0", 0, False, 21_645),
+            ("qwen4-ista-iq2s", 131_072, "q4_0", 0, True, 14_495),
+            ("qwen4-ista-iq2s", 262_144, "q4_0", 0, True, 16_007),
+            ("qwen4-ista-iq2s", 131_072, "q8_0", 0, True, 15_375),
+            ("qwen4-ista-iq2s", 65_536, "q4_0", 11, False, 10_515),
+            ("qwen4-ista-iq2s", 131_072, "q4_0", 14, False, 10_465),
+            ("qwen4-ista-iq2s", 131_072, "q4_0", 19, True, 10_349),
+            ("qwen4-ista-iq3xxs", 131_072, "q4_0", 0, True, 16_545),
+            ("qwen4-ista-iq3xxs", 262_144, "q8_0", 0, True, 20_135),
+            ("qwen4-ista-iq3xxs", 131_072, "q4_0", 19, False, 10_405),
+            ("qwen4-ista-iq3xxs", 131_072, "q4_0", 23, True, 10_253),
+        ]
+        for mid, ctx, kv, ncm, mtp, meas in measured:
+            pred = qwen4_engine.ista_cuda_peak_mib(mid, ctx, kv, kv, cpu_layers=ncm, mtp=mtp, slots=1)
+            self.assertGreaterEqual(pred, meas, f"Undershoot on {mid} ctx={ctx} {kv} ncm={ncm} mtp={mtp}")
+            self.assertLessEqual(pred - meas, 260.0, f"Overly pessimistic on {mid} ctx={ctx} {kv} ncm={ncm} mtp={mtp}")
+
+    def test_rtx4070ti_12gb_qwen4_and_inkling_profiles_and_preset_api(self) -> None:
+        """RTX 4070 Ti (12 GB VRAM) gets 4 calibrated Qwen4 profiles and 4 looped-aware Inkling 2 profiles."""
+        host_32 = {"ram_total_gib": 32.0, "ram_avail_gib": 24.0, "cpu_cores": 16}
+        loop_core = set(range(6, 18))
+
+        for free_mib in (11_469.0, 10_752.0, 10_035.0):
+            card = {
+                "index": 0, "name": "NVIDIA GeForce RTX 4070 Ti", "vendor": "nvidia",
+                "mem_total": 12_288.0, "mem_free": free_mib, "mem_used": 12_288.0 - free_mib,
+                "mem_budget": 11_520.0,
+            }
+            q4_profs = {p["id"]: p for p in autotune.build_qwen4_profiles(Config(), card, host=host_32, plat="windows")}
+            self.assertEqual(tuple(q4_profs.keys()), autotune.QWEN4_DEFAULT_PROFILE_IDS)
+            for pid, p in q4_profs.items():
+                self.assertTrue(p["ok"], f"{pid} failed at {free_mib} MiB free: {p['summary']}")
+            self.assertEqual(q4_profs["qwen4_fast"]["model_id"], "qwen4-strata-compact")
+            self.assertEqual(q4_profs["qwen4_balanced"]["model_id"], "qwen4-ista-iq2s")
+            self.assertTrue(q4_profs["qwen4_balanced"]["recommended"])
+            self.assertEqual(q4_profs["qwen4_balanced"]["plan"]["spec_type"], "ngram-mod")
+            self.assertEqual(q4_profs["qwen4_balanced"]["plan"]["context"], 131_072)
+            self.assertGreaterEqual(q4_profs["qwen4_balanced"]["plan"]["gpu_expert_pct"], 50)
+            self.assertNotIn("DFlash-2", q4_profs["qwen4_balanced"]["detail"])
+            self.assertEqual(q4_profs["qwen4_precision"]["model_id"], "qwen4-ista-iq3xxs")
+            self.assertEqual(q4_profs["qwen4_precision"]["plan"]["spec_type"], "ngram-mod")
+            self.assertEqual(q4_profs["qwen4_deep"]["model_id"], "qwen4-strata-compact")
+            self.assertEqual(q4_profs["qwen4_deep"]["patch"]["strata_loop"], "t2")
+
+            ink_profs = {p["id"]: p for p in autotune.build_inkling_profiles(Config(), card, host=host_32, plat="windows")}
+            self.assertEqual(tuple(ink_profs.keys()), autotune.INKLING_DEFAULT_PROFILE_IDS)
+            for pid, p in ink_profs.items():
+                self.assertTrue(p["ok"], f"{pid} failed at {free_mib} MiB free: {p['summary']}")
+                offloaded = set(p["plan"].get("cpu_moe_blocks") or ())
+                self.assertTrue(offloaded.isdisjoint(loop_core), f"{pid} offloaded Loop Core blocks: {offloaded}")
+            self.assertEqual(ink_profs["inkling_fast"]["model_id"], "iq2-128k-dflash2")
+            self.assertEqual(ink_profs["inkling_balanced"]["model_id"], "q2xl-dflash2-12g")
+            self.assertTrue(ink_profs["inkling_balanced"]["recommended"])
+            self.assertEqual(ink_profs["inkling_precision"]["model_id"], "iq3-dflash2")
+            self.assertEqual(ink_profs["inkling_precision"]["plan"]["context"], 65_536)
+            self.assertEqual(ink_profs["inkling_long"]["model_id"], "iq2-128k-dflash2")
+            self.assertEqual(ink_profs["inkling_long"]["plan"]["context"], 262_144)
+
+        # At 11.2 GiB free, Inkling Speed (UD-IQ2_XXS) fits 100% in VRAM with 0 CPU blocks; giant 32 GB Inkling still fails
+        card_112 = {
+            "index": 0, "name": "NVIDIA GeForce RTX 4070 Ti", "vendor": "nvidia",
+            "mem_total": 12_288.0, "mem_free": 11_469.0, "mem_used": 819.0, "mem_budget": 11_520.0,
+        }
+        ink_112 = {p["id"]: p for p in autotune.build_inkling_profiles(Config(), card_112, host=host_32, plat="windows")}
+        self.assertEqual(ink_112["inkling_fast"]["plan"]["cpu_layers"], 0)
+        self.assertIn("100% VRAM", ink_112["inkling_fast"]["summary"])
+        for giant_mid in ("q8xl-dflash2-32g", "unbound-q6k-32g", "nvfp4-dflash2-32g"):
+            self.assertFalse(vram.plan_fit(Config(model=giant_mid), giant_mid, card_112, host_ram_gib=32.0)["ok"], giant_mid)
+
+        # Live HTTP API & UI verification on an RTX 4070 Ti (12 GB) mock Station
+        with isolated_env() as tmp, mock.patch("ai_station.mock.MOCK_GPUS", [dict(card_112)]):
+            cfg = Config(mock=True, station_port=0, storage_dir=str(tmp / "s"), models_dir=str(tmp / "m"), scan_dirs=[])
+            station = app.Station(cfg)
+            station.gpu_monitor.host = dict(host_32)
+            self.assertEqual(station.active_model_id, "qwen4-ista-iq2s")
+
+            httpd = app.make_http_server(station)
+            port = httpd.server_address[1]
+            threading.Thread(target=httpd.serve_forever, daemon=True).start()
+            base = f"http://127.0.0.1:{port}"
+            try:
+                code, html = _http_req(f"{base}/")
+                self.assertEqual(code, 200)
+                self.assertIn("profileTabQwen4", html)
+                self.assertIn("profileTabInkling", html)
+
+                code, pres_raw = _http_req(f"{base}/api/presets")
+                self.assertEqual(code, 200)
+                pres = json.loads(pres_raw)
+                self.assertEqual(len(pres["qwen4_profiles"]), 4)
+                self.assertEqual(len(pres["inkling_profiles"]), 4)
+
+                code, st_raw = _http_req(f"{base}/api/state")
+                self.assertEqual(code, 200)
+                st = json.loads(st_raw)
+                self.assertEqual(len(st["inkling_profiles"]), 4)
+
+                for pid, expected_mid in (
+                    ("inkling_balanced", "q2xl-dflash2-12g"),
+                    ("inkling_precision", "iq3-dflash2"),
+                    ("inkling_long", "iq2-128k-dflash2"),
+                    ("qwen4_balanced", "qwen4-ista-iq2s"),
+                ):
+                    code, ap_raw = _http_req(f"{base}/api/preset", {"preset": pid, "load": False})
+                    self.assertEqual(code, 200, f"{pid}: {ap_raw}")
+                    ap = json.loads(ap_raw)
+                    self.assertTrue(ap["ok"], pid)
+                    self.assertEqual(ap["model_id"], expected_mid, pid)
+                    self.assertEqual(station.active_model_id, expected_mid, pid)
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+                station.shutdown()
+
 
 if __name__ == "__main__":
     unittest.main()

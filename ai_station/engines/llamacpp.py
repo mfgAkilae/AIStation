@@ -500,6 +500,15 @@ def build_gemma_command(
     return cmd, _common_env(config, server_bin, backend, gpu_index, second_gpu_index)
 
 
+def inkling_cpu_moe_override(blocks: tuple[int, ...] | list[int]) -> str:
+    """Build llama.cpp `-ot` regex offloading ONLY the specified Inkling Prelude/Coda MoE blocks to CPU."""
+    cleaned = [int(b) for b in blocks if 0 <= int(b) < 24]
+    if not cleaned:
+        return ""
+    alts = "|".join(str(b) for b in cleaned)
+    return rf"blk\.({alts})\.ffn_.*_exps\.=CPU"
+
+
 def build_inkling_command(
     config: Config,
     server_bin: Path,
@@ -519,6 +528,7 @@ def build_inkling_command(
     mmproj_path: Path | None = None,
     gpu_index: int | None = None,
     device_id: str | None = None,
+    cpu_moe_blocks: tuple[int, ...] = (),
 ) -> tuple[list[str], dict[str, str]]:
     """Build tuned llama-server command line for Inkling 2 Mini (CUDA 13.5 / Vulkan / ROCm)."""
     slots = max(1, min(4, int(config.slots)))
@@ -538,6 +548,9 @@ def build_inkling_command(
     ]
     if slots > 1:
         cmd += ["--kv-unified"]
+    ot_override = inkling_cpu_moe_override(cpu_moe_blocks)
+    if ot_override:
+        cmd += ["-ot", ot_override, "--threads", str(min(8, os.cpu_count() or 1))]
     if config.api_key:
         cmd += ["--api-key-file", str(config.key_file_path)]
     if device_id:

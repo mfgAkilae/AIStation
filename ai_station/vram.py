@@ -84,12 +84,23 @@ INK_DFLASH2_KV_BYTES_PER_TOKEN: dict[tuple[str, str], int] = {
     ("nvfp4", "nvfp4"): 1_000,
     ("iq4_nl", "iq4_nl"): 400,
 }
+INK_TOTAL_BLOCKS = 24
+# Looped-aware offload order: 6 Prelude blocks (blk.0..5, 1x/tok) then 6 Coda blocks (blk.18..23, 1x/tok).
+# Auto offload NEVER touches the 12 Loop Core blocks (blk.6..17, executed 3x/tok = 75% of decode compute).
+# Measured on llama-b12910-cuda (Q6_K): Prelude+Coda `-ot` frees 10.05 GiB and runs +49% faster than `--n-cpu-moe 12`
+# (36.4 vs 24.4 tok/s, while `--n-cpu-moe 12` only freed 5.18 GiB).
+INK_MOE_OFFLOAD_ORDER: tuple[int, ...] = (0, 1, 2, 3, 4, 5, 18, 19, 20, 21, 22, 23)
+INK_MAX_AUTO_CPU_BLOCKS = len(INK_MOE_OFFLOAD_ORDER)
+INK_NON_MOE_GIB = 1.45
+INK_SPLIT_OVERHEAD_GIB = 0.15
+INK_RUNTIME_SHORT_CTX_GIB = 1.00
 INK_RUNTIME_BASE_GIB = 1.25
 INK_DRAFTER_RUNTIME_GIB = 0.25
 INK_EXTRA_SLOT_GIB = 0.35
 INK_VISION_RUNTIME_GIB = 0.72
-INK_OS_HEADROOM_WIN_GIB = 0.85
-INK_OS_HEADROOM_LINUX_GIB = 0.45
+INK_OS_HEADROOM_WIN_GIB = 0.70
+INK_OS_HEADROOM_LINUX_GIB = 0.40
+INK_BUDGET_MARGIN_MIB = 384
 
 # ---- Calibrated Qwen3.8 q27 0.8.1 VRAM constants ----
 Q27_KV_CALIBRATION: dict[str, tuple[float, int]] = {
@@ -466,6 +477,18 @@ def inkling_draft_kv_types(kv_k: str, kv_v: str, spec_type: str = "") -> tuple[s
     return kv_k, kv_v
 
 
+def inkling_moe_block_gib(weight_bytes: int) -> float:
+    """Average VRAM footprint (GiB) of one Inkling 2 Mini MoE expert block (24 physical blocks total)."""
+    moe_gib = max(0.0, weight_bytes / (1024 ** 3) - INK_NON_MOE_GIB)
+    return moe_gib / INK_TOTAL_BLOCKS
+
+
+def inkling_cpu_moe_blocks(cpu_layers: int) -> tuple[int, ...]:
+    """Return Prelude+Coda block indices to offload to RAM (never auto-offloads Loop Core blk.6..17)."""
+    n = max(0, min(INK_MAX_AUTO_CPU_BLOCKS, int(cpu_layers)))
+    return INK_MOE_OFFLOAD_ORDER[:n]
+
+
 def fit_inkling_context(
     free_mib: float,
     spec: dict,
@@ -478,6 +501,7 @@ def fit_inkling_context(
     spec_enabled: bool = True,
     card: dict | None = None,
     os_headroom_gib: float | None = None,
+    cpu_layers: int = 0,
 ) -> dict | None:
     wanted_ctx = min(NATIVE_MAX_CONTEXT, target_ctx or int(spec.get("context", 262_144)))
     if os_headroom_gib is not None:
@@ -486,49 +510,88 @@ def fit_inkling_context(
         headroom = 1.15
     else:
         headroom = INK_OS_HEADROOM_WIN_GIB if os.name == "nt" else INK_OS_HEADROOM_LINUX_GIB
+
+    usable_gib = free_mib / 1024.0 - headroom
+    if os.name == "nt" and card and os_headroom_gib is None:
+        total_mib = float(card.get("mem_total") or 0.0)
+        budget_mib = float(card.get("mem_budget") or 0.0)
+        if 0.0 < budget_mib <= total_mib:
+            budget_cap = max(0.0, budget_mib - INK_BUDGET_MARGIN_MIB) / 1024.0
+            if budget_cap < usable_gib:
+                usable_gib = budget_cap
+                headroom = max(0.0, free_mib / 1024.0 - usable_gib)
+
     b, ub = inkling_effective_batch_sizes(spec, wanted_ctx)
 
     weight_bytes = int(spec.get("bytes") or 0)
     if spec.get("target") in catalog.ALL_ARTIFACTS:
         weight_bytes = catalog.ALL_ARTIFACTS[spec["target"]]["bytes"]
-    runtime = INK_RUNTIME_BASE_GIB
+    offload_blocks = inkling_cpu_moe_blocks(cpu_layers)
+    n_cpu = len(offload_blocks)
+    offload_gib = n_cpu * inkling_moe_block_gib(weight_bytes)
+
+    extra_runtime = 0.0
     if ub > 512:
-        runtime += 1.75 * ((ub - 512) / 512.0)
+        extra_runtime += 1.75 * ((ub - 512) / 512.0)
+    if n_cpu > 0:
+        extra_runtime += INK_SPLIT_OVERHEAD_GIB
 
     drafter_key = spec.get("drafter") if spec_enabled else None
     drafter_bytes = catalog.ALL_ARTIFACTS[drafter_key]["bytes"] if drafter_key in catalog.ALL_ARTIFACTS else 0
     if drafter_bytes:
-        runtime += INK_DRAFTER_RUNTIME_GIB
+        extra_runtime += INK_DRAFTER_RUNTIME_GIB
     if vision:
-        runtime += INK_VISION_RUNTIME_GIB
-    runtime += max(0, int(slots) - 1) * INK_EXTRA_SLOT_GIB
-    fixed_gib = (weight_bytes + drafter_bytes) / (1024 ** 3) + runtime
+        extra_runtime += INK_VISION_RUNTIME_GIB
+    extra_runtime += max(0, int(slots) - 1) * INK_EXTRA_SLOT_GIB
 
-    avail_for_kv = free_mib / 1024.0 - fixed_gib - headroom
-    if avail_for_kv <= 0:
+    gpu_weights_gib = max(0.0, (weight_bytes + drafter_bytes) / (1024 ** 3) - offload_gib)
+    fixed_short_gib = gpu_weights_gib + INK_RUNTIME_SHORT_CTX_GIB + extra_runtime
+    fixed_long_gib = gpu_weights_gib + INK_RUNTIME_BASE_GIB + extra_runtime
+
+    if usable_gib - fixed_short_gib <= 0:
         return None
 
     default_k, default_v = kv_for_card(spec.get("kv_k", "q8_0"), spec.get("kv_v", "q4_0"), card)
     kv_k, kv_v = kv_override if kv_override else (default_k, default_v)
     dflash2 = spec_enabled and ("dflash" in str(spec.get("spec_type") or "").lower())
+    gpu_pct = int(round(100.0 * (INK_TOTAL_BLOCKS - n_cpu) / INK_TOTAL_BLOCKS))
 
     def try_pair(k_t: str, v_t: str, downgraded: bool = False) -> dict | None:
         bpt = inkling_kv_bytes_per_token(k_t, v_t, dflash2=dflash2)
-        raw_tokens = int((avail_for_kv * (1024 ** 3)) / (bpt * 1.05))
-        fitted = wanted_ctx if raw_tokens >= wanted_ctx else (raw_tokens // FIT_STEP) * FIT_STEP
+        fitted = 0
+        fixed_used = fixed_long_gib
+        if wanted_ctx > 65_536 and usable_gib > fixed_long_gib:
+            avail_long = usable_gib - fixed_long_gib
+            raw_long = int((avail_long * (1024 ** 3)) / (bpt * 1.05))
+            cand_long = wanted_ctx if raw_long >= wanted_ctx else (raw_long // FIT_STEP) * FIT_STEP
+            if cand_long > 65_536:
+                fitted = cand_long
+                fixed_used = fixed_long_gib
+        if fitted == 0:
+            avail_short = usable_gib - fixed_short_gib
+            if avail_short <= 0:
+                return None
+            raw_short = int((avail_short * (1024 ** 3)) / (bpt * 1.05))
+            cap_short = min(wanted_ctx, 65_536)
+            fitted = cap_short if raw_short >= cap_short else (raw_short // FIT_STEP) * FIT_STEP
+            fixed_used = fixed_short_gib
         if fitted < MIN_FIT_CONTEXT:
             return None
         kv_gib = (fitted * bpt) / (1024 ** 3)
         return {
             "context": fitted,
             "kv_gib": round(kv_gib, 2),
-            "fixed_gib": round(fixed_gib, 2),
-            "needed_gib": round(fixed_gib + kv_gib + headroom, 2),
+            "fixed_gib": round(fixed_used, 2),
+            "needed_gib": round(fixed_used + kv_gib + headroom, 2),
             "kv_k": k_t,
             "kv_v": v_t,
             "kv_downgraded": downgraded,
             "batch_size": b,
             "ubatch_size": ub,
+            "cpu_layers": n_cpu,
+            "cpu_moe_blocks": offload_blocks,
+            "gpu_expert_pct": gpu_pct,
+            "offload_gib": round(offload_gib, 2),
             "split": False,
         }
 
@@ -1009,28 +1072,91 @@ def plan_fit(
         if not has_fp4(card) and "nvfp4" in kv_pair:
             kv_pair = kv_for_card(kv_pair[0], kv_pair[1], card)
             notes.append("NVFP4 KV swapped to Q4_0 on non-Blackwell GPU/backend")
-        target_ctx = config.context_size if config.context_size > 0 else int(spec.get("context", 262_144))
-        if config.context_size == 0 and config.autotune_mode == "max_context":
-            target_ctx = NATIVE_MAX_CONTEXT
+        explicit_ctx = config.context_size > 0
+        at_mode = str(config.autotune_mode or "balanced").strip().lower()
+        total_gib = total_mib / 1024.0
+        tight_vram = (total_gib > 0.0 and total_gib < 14.5) or (free_mib / 1024.0 < 12.2)
+
+        if explicit_ctx:
+            target_ctx = min(NATIVE_MAX_CONTEXT, int(config.context_size))
+        elif at_mode == "max_context":
+            target_ctx = 262_144 if tight_vram else NATIVE_MAX_CONTEXT
             if not kv_explicit:
                 kv_pair = kv_for_card("nvfp4", "nvfp4", card)
+        elif tight_vram:
+            target_ctx = min(65_536, int(spec.get("context", 65_536)))
+            if not kv_explicit:
+                kv_pair = kv_for_card("nvfp4", "nvfp4", card)
+        else:
+            target_ctx = int(spec.get("context", 262_144))
+
         eff_free = free_mib if card else 16_000.0
-        fit = fit_inkling_context(
-            eff_free, spec,
-            target_ctx=target_ctx,
-            kv_override=kv_pair,
-            kv_explicit=kv_explicit,
-            vision=config.vision,
-            slots=slots,
-            spec_enabled=config.spec_enabled,
-            card=card,
-        )
+        has_neural_drafter = bool(config.spec_enabled and spec.get("drafter"))
+
+        def _fit_ink(cpu_n: int, *, use_spec: bool) -> dict | None:
+            return fit_inkling_context(
+                eff_free, spec,
+                target_ctx=target_ctx,
+                kv_override=kv_pair,
+                kv_explicit=kv_explicit,
+                vision=config.vision,
+                slots=slots,
+                spec_enabled=use_spec,
+                card=card,
+                cpu_layers=cpu_n,
+            )
+
+        def _search_prelude_coda(goal_ctx: int, *, use_spec: bool) -> dict | None:
+            best_c: dict | None = None
+            for n_cpu in range(0, INK_MAX_AUTO_CPU_BLOCKS + 1):
+                cand = _fit_ink(n_cpu, use_spec=use_spec)
+                if cand is None:
+                    continue
+                if cand["context"] >= goal_ctx:
+                    return cand
+                if best_c is None or cand["context"] > best_c["context"]:
+                    best_c = cand
+            return best_c
+
+        fit = _fit_ink(0, use_spec=config.spec_enabled)
+        drafter_dropped = False
+
+        if config.fit_context:
+            goal_ctx = (
+                target_ctx if (explicit_ctx or at_mode == "max_context")
+                else min(target_ctx, 65_536)
+            )
+            need_offload = (
+                fit is None
+                or fit["context"] < goal_ctx
+            )
+            if need_offload:
+                offloaded = _search_prelude_coda(goal_ctx, use_spec=config.spec_enabled)
+                if offloaded is not None and (fit is None or offloaded["context"] > fit["context"]):
+                    fit = offloaded
+
+            # Automatic drafter fallback (DFlash2 -> zero-VRAM ngram-mod) when tight VRAM still fails
+            # or prevents reaching the requested / max_context goal even after Prelude+Coda offload.
+            if has_neural_drafter and (
+                fit is None
+                or ((at_mode == "max_context" or explicit_ctx) and fit["context"] < goal_ctx)
+                or (fit["context"] < MIN_COMFORT_CONTEXT)
+            ):
+                no_draft = _search_prelude_coda(goal_ctx, use_spec=False)
+                if no_draft is not None and (
+                    fit is None
+                    or (fit["context"] < goal_ctx and no_draft["context"] >= goal_ctx)
+                    or (fit["context"] < MIN_COMFORT_CONTEXT and no_draft["context"] > fit["context"])
+                ):
+                    fit = no_draft
+                    drafter_dropped = True
+
         if not config.fit_context and (fit is None or fit["context"] < target_ctx):
             b, ub = inkling_effective_batch_sizes(spec, target_ctx)
             weight_bytes = catalog.ALL_ARTIFACTS[spec["target"]]["bytes"] if spec.get("target") in catalog.ALL_ARTIFACTS else int(spec.get("bytes") or 0)
             drafter_key = spec.get("drafter") if config.spec_enabled else None
             drafter_bytes = catalog.ALL_ARTIFACTS[drafter_key]["bytes"] if drafter_key in catalog.ALL_ARTIFACTS else 0
-            runtime = INK_RUNTIME_BASE_GIB + (1.75 * ((ub - 512) / 512.0) if ub > 512 else 0.0)
+            runtime = (INK_RUNTIME_SHORT_CTX_GIB if target_ctx <= 65_536 else INK_RUNTIME_BASE_GIB) + (1.75 * ((ub - 512) / 512.0) if ub > 512 else 0.0)
             if drafter_bytes:
                 runtime += INK_DRAFTER_RUNTIME_GIB
             if config.vision:
@@ -1050,6 +1176,10 @@ def plan_fit(
                 "kv_downgraded": False,
                 "batch_size": b,
                 "ubatch_size": ub,
+                "cpu_layers": 0,
+                "cpu_moe_blocks": (),
+                "gpu_expert_pct": 100,
+                "offload_gib": 0.0,
                 "split": False,
             }
             warnings.append(
@@ -1070,18 +1200,45 @@ def plan_fit(
                 "kv_gib": 0.0,
                 "needed_gib": round(spec.get("bytes", 0) / (1024 ** 3) + INK_RUNTIME_BASE_GIB + 1.5, 2),
                 "free_gib": round(free_mib / 1024.0, 2),
+                "cpu_layers": 0,
+                "cpu_moe_blocks": (),
+                "gpu_expert_pct": 0,
                 "spec_type": spec.get("spec_type", "none") if config.spec_enabled else "none",
+                "drafter_dropped": False,
                 "split": False,
                 "notes": notes,
                 "warnings": warnings,
                 "error": f"Not enough free VRAM for {spec['short']} ({free_mib / 1024:.1f} GiB free)",
             }
-        spec_type = str(spec.get("spec_type") or "none") if config.spec_enabled else "none"
+        if not config.spec_enabled:
+            spec_type = "none"
+        elif drafter_dropped:
+            spec_type = "ngram-mod"
+            notes.append("DFlash2 drafter skipped to preserve context/VRAM; using zero-VRAM ngram-mod")
+        else:
+            spec_type = str(spec.get("spec_type") or "none")
+        cpu_layers = int(fit.get("cpu_layers") or 0)
+        cpu_moe_blocks = tuple(fit.get("cpu_moe_blocks") or ())
+        gpu_pct = int(fit.get("gpu_expert_pct") if fit.get("gpu_expert_pct") is not None else 100)
+        if cpu_layers > 0:
+            pre_n = sum(1 for b_idx in cpu_moe_blocks if b_idx < 6)
+            coda_n = sum(1 for b_idx in cpu_moe_blocks if b_idx >= 18)
+            where = f"{pre_n} Prelude" + (f" + {coda_n} Coda" if coda_n else "")
+            notes.append(
+                f"Looped-aware MoE offload: {where} block(s) in RAM ({gpu_pct}% GPU); "
+                "all 12 Loop Core blocks (blk.6..17, 3× compute) stay 100% on GPU"
+            )
+            offload_gib = float(fit.get("offload_gib") or 0.0)
+            if avail_ram_gib > 0 and avail_ram_gib < offload_gib + 2.0:
+                warnings.append(
+                    f"Low available host RAM ({avail_ram_gib:.1f} GiB free vs ~{offload_gib:.1f} GiB offloaded MoE blocks)."
+                )
         if fit.get("kv_downgraded"):
             notes.append(f"KV cache stepped down to {fit['kv_k']}/{fit['kv_v']} to fit {fit['context']:,} tokens")
         if "dflash" in spec_type.lower():
             notes.append("DFlash2 draft KV pinned to F16/F16 (+26.8% draft acceptance)")
         sub_ctx, sub_fits = compute_subagent_context(fit["context"], slots, config.main_first, config.subagent_context)
+        default_draft_n = DEFAULT_NGRAM_DRAFT_TOKENS if drafter_dropped else int(spec.get("draft_n_max", 7))
         return {
             "ok": True,
             "model_id": mid,
@@ -1101,8 +1258,12 @@ def plan_fit(
             "kv_gib": fit["kv_gib"],
             "needed_gib": fit["needed_gib"],
             "free_gib": round(free_mib / 1024.0, 2),
+            "cpu_layers": cpu_layers,
+            "cpu_moe_blocks": cpu_moe_blocks,
+            "gpu_expert_pct": gpu_pct,
             "spec_type": spec_type,
-            "draft_max": config.draft_tokens or int(spec.get("draft_n_max", 7)),
+            "drafter_dropped": drafter_dropped,
+            "draft_max": config.draft_tokens or default_draft_n,
             "split": False,
             "notes": notes,
             "warnings": warnings,
@@ -1301,6 +1462,9 @@ def describe_plan(plan: dict) -> str:
             parts.append(f"{plan['strata_placement']} (~{pct}% GPU experts)")
         else:
             parts.append(str(plan["strata_placement"]))
+    elif plan.get("engine") == "llama_inkling" and int(plan.get("cpu_layers") or 0) > 0:
+        pct = int(plan.get("gpu_expert_pct") or 100)
+        parts.append(f"{pct}% GPU (Core 100%)")
     if plan.get("split"):
         parts.append("2-GPU split")
     return " · ".join(parts)

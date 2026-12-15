@@ -12,7 +12,7 @@ import os
 
 from . import catalog, hardware, vram
 from .config import AUTOTUNE_MODES, Config, is_blackwell, resolve_backend
-from .engines import basalt as basalt_engine, qwen4 as qwen4_engine, strata as strata_engine
+from .engines import basalt as basalt_engine, llamacpp as llamacpp_engine, qwen4 as qwen4_engine, strata as strata_engine
 from .gguf_meta import LocalLibrary
 
 AUTOTUNE_PROFILES: dict[str, dict[str, str]] = {
@@ -260,15 +260,22 @@ def compute_autotune(
             patch["vision"] = False
             rt_be = qwen4_engine.effective_runtime_backend(mid, "auto", card)
             be_lbl = "CUDA 13.5" if rt_be == "cuda" else "Vulkan"
+            tight_cuda = rt_be == "cuda" and total_gib > 0.0 and total_gib < 14.5
             if eff_mode == "max_speed":
                 patch["qwen4_profile"] = "throughput"
-                reasons.append(
-                    f"Max Speed on ISTA GSQ-RCO ({be_lbl}): 1 slot, 128K auto context & embedded Dec 7 MTP for peak decode tok/s."
-                )
+                if tight_cuda:
+                    reasons.append(
+                        f"Max Speed on {total_gib:.0f} GiB CUDA ISTA GSQ-RCO: 1 slot, 64K context & zero-VRAM n-gram "
+                        "(frees ~1.1 GiB vs MTP for higher GPU expert residency & +19% faster decode on 12 GB)."
+                    )
+                else:
+                    reasons.append(
+                        f"Max Speed on ISTA GSQ-RCO ({be_lbl}): 1 slot, 128K auto context & embedded Dec 7 MTP for peak decode tok/s."
+                    )
             elif eff_mode == "max_context":
                 patch["qwen4_profile"] = "coding"
                 reasons.append(
-                    f"Max Context on ISTA GSQ-RCO ({be_lbl}): stretches to 1M context with safe Q4_0 KV (zero WDDM spill on 32 GB) & SSD-mmap Q8_0 PLE."
+                    f"Max Context on ISTA GSQ-RCO ({be_lbl}): stretches to {'512K' if tight_cuda else '1M'} context with safe Q4_0 KV & SSD-mmap Q8_0 PLE."
                 )
             else:
                 patch["qwen4_profile"] = "coding"
@@ -279,6 +286,11 @@ def compute_autotune(
                 elif total_gib >= 22.0:
                     reasons.append(
                         f"Balanced on 24 GiB GPU ({be_lbl}): 256K context, 1 slot, ~95–100% experts in VRAM & SSD-mmap Q8_0 PLE."
+                    )
+                elif tight_cuda:
+                    reasons.append(
+                        f"Balanced on {total_gib:.0f} GiB CUDA ({be_lbl}): 128K Q4_0 KV, 1 slot, calibrated dynamic --n-cpu-moe, "
+                        "SSD-mmap Q8_0 PLE (0 GiB VRAM) & zero-VRAM n-gram for peak 12 GB speed."
                     )
                 else:
                     reasons.append(
@@ -360,17 +372,37 @@ def compute_autotune(
             patch["kv_cache"] = "nvfp4/nvfp4" if (blackwell and resolve_backend("auto", card) == "cuda" and is_win) else "q4_0/q4_0"
             if total_gib <= 16.5:
                 patch["vision"] = False
-            reasons.append(f"Max Context: {patch['kv_cache']} quantized KV (never FP8 on Gemma 4) + 1 slot to stretch context window.")
+            if engine == "llama_inkling":
+                reasons.append(
+                    f"Max Context on Inkling 2 Mini: {patch['kv_cache']} KV + 1 slot + looped-aware Prelude/Coda offload "
+                    "(all 12 Loop Core blocks stay 100% on GPU)."
+                )
+            else:
+                reasons.append(f"Max Context: {patch['kv_cache']} quantized KV (never FP8 on Gemma 4) + 1 slot to stretch context window.")
         elif eff_mode == "max_speed":
-            patch["kv_cache"] = "auto"
-            patch["vision"] = False
-            reasons.append("Max Speed: 1 slot, auto high-speed KV + full speculative drafter enabled.")
+            if engine == "llama_inkling" and total_gib > 0.0 and total_gib < 14.5:
+                patch["kv_cache"] = "nvfp4/nvfp4" if (blackwell and resolve_backend("auto", card) == "cuda" and is_win) else "q4_0/q4_0"
+                patch["context_size"] = 65_536
+                patch["vision"] = False
+                reasons.append("Max Speed on 12 GB Inkling: 64K Q4_0 KV + DFlash-2 keeps up to 100% of blocks in VRAM (Loop Core always 100% on GPU).")
+            else:
+                patch["kv_cache"] = "auto"
+                patch["vision"] = False
+                reasons.append("Max Speed: 1 slot, auto high-speed KV + full speculative drafter enabled.")
         else:
-            patch["kv_cache"] = "auto"
-            reasons.append(
-                f"Balanced: 1 slot, auto-fit context into {free_gib:.1f} GiB free VRAM with safe WDDM headroom "
-                f"({patch['ram_cache_gib']} GiB RAM prompt cache)."
-            )
+            if engine == "llama_inkling" and total_gib > 0.0 and total_gib < 14.5:
+                patch["kv_cache"] = "nvfp4/nvfp4" if (blackwell and resolve_backend("auto", card) == "cuda" and is_win) else "q4_0/q4_0"
+                patch["vision"] = False
+                reasons.append(
+                    f"Balanced on {total_gib:.0f} GiB Inkling: 64K Q4_0 KV + DFlash-2 with looped-aware Prelude/Coda offload "
+                    f"(all 12 Loop Core blocks stay 100% on GPU; {patch['ram_cache_gib']} GiB RAM prompt cache)."
+                )
+            else:
+                patch["kv_cache"] = "auto"
+                reasons.append(
+                    f"Balanced: 1 slot, auto-fit context into {free_gib:.1f} GiB free VRAM with safe WDDM headroom "
+                    f"({patch['ram_cache_gib']} GiB RAM prompt cache)."
+                )
 
     # Preview resulting launch plan cleanly without mutating caller's config
     cand = copy.deepcopy(base_cfg)
@@ -408,6 +440,13 @@ QWEN4_DEFAULT_PROFILE_IDS: tuple[str, ...] = (
     "qwen4_deep",
 )
 
+INKLING_DEFAULT_PROFILE_IDS: tuple[str, ...] = (
+    "inkling_fast",
+    "inkling_balanced",
+    "inkling_precision",
+    "inkling_long",
+)
+
 
 def _fmt_ctx_short(ctx: int) -> str:
     if not ctx:
@@ -417,7 +456,7 @@ def _fmt_ctx_short(ctx: int) -> str:
     return f"{int(round(ctx / 1024))}K"
 
 
-def _profile_engine_short(engine: str, plan: dict) -> str:
+def _profile_engine_short(engine: str, plan: dict, card: dict | None = None) -> str:
     if engine == "basalt":
         mid = plan.get("model_id")
         if basalt_engine.is_glm5(mid):
@@ -437,6 +476,10 @@ def _profile_engine_short(engine: str, plan: dict) -> str:
     if engine == "llama_qwen4":
         rt = str(plan.get("runtime_backend") or "cuda")
         return f"Vulkan {qwen4_engine.ISTA_BUILD}" if rt == "vulkan" else f"CUDA {qwen4_engine.ISTA_BUILD}"
+    if engine == "llama_inkling":
+        be = resolve_backend("auto", card) if card is not None else "cuda"
+        be_lbl = {"cuda": "CUDA", "rocm": "ROCm", "vulkan": "Vulkan"}.get(be, be.upper())
+        return f"{be_lbl} {llamacpp_engine.LLAMA_CPP_TAG}"
     return engine
 
 
@@ -444,9 +487,10 @@ def _profile_plan_line(engine: str, plan: dict) -> str:
     if not plan.get("ok"):
         return str(plan.get("error") or "Does not fit")
     bits = [_fmt_ctx_short(int(plan.get("context") or 0))]
-    kv = str(plan.get("kv_k") or "").upper()
-    if kv:
-        bits.append(kv)
+    kv_k = str(plan.get("kv_k") or "").upper()
+    kv_v = str(plan.get("kv_v") or "").upper()
+    if kv_k:
+        bits.append(kv_k if (not kv_v or kv_k == kv_v) else f"{kv_k}/{kv_v}")
     if engine == "strata":
         if plan.get("strata_loop") == "t2":
             bits.append("Loop T=2")
@@ -485,6 +529,20 @@ def _profile_plan_line(engine: str, plan: dict) -> str:
                 bits.append("n-gram")
         pct = int(plan.get("gpu_expert_pct") if plan.get("gpu_expert_pct") is not None else 100)
         bits.append("100% VRAM" if pct >= 99 else f"{pct}% GPU")
+    elif engine == "llama_inkling":
+        spec = str(plan.get("spec_type") or "")
+        if spec and spec != "none":
+            if "dflash" in spec:
+                bits.append("DFlash-2")
+            elif "dspark" in spec:
+                bits.append("DSpark")
+            else:
+                bits.append("n-gram")
+        if int(plan.get("slots") or 1) > 1:
+            bits.append(f"{plan['slots']} slots")
+        cpu_l = int(plan.get("cpu_layers") or 0)
+        pct = int(plan.get("gpu_expert_pct") if plan.get("gpu_expert_pct") is not None else 100)
+        bits.append("100% VRAM" if cpu_l <= 0 else f"{pct}% GPU · Core 100%")
     return " · ".join(bits)
 
 
@@ -495,7 +553,7 @@ def _profile_matches_config(config: Config, active_model_id: str, model_id: str,
     for key in ("autotune_mode", "strata_loop", "basalt_loop"):
         if key in patch and getattr(cfg, key, None) != patch[key]:
             return False
-    if "slots" in patch and model_id == "qwen4-basalt" and cfg.slots != patch["slots"]:
+    if "slots" in patch and model_id in ("qwen4-basalt", "nvfp4-dflash2-32g") and cfg.slots != patch["slots"]:
         return False
     return True
 
@@ -555,12 +613,17 @@ def build_qwen4_profiles(
             },
         }
     elif strata_ok and (not nvidia or total_gib >= 11.5):
+        fast_detail = (
+            "Fastest Qwen4 decode on 12 GB GPU: native CUDA/HIP Strata Compact + MTP with dynamic GPU expert cache (~70–80% GPU)."
+            if total_gib < 14.5
+            else "Fastest Qwen4 decode on GPU: native HIP/CUDA + MTP, 0 CPU layers on 16 GB+."
+        )
         fast_def = {
             "id": "qwen4_fast",
             "name": "Speed",
             "badge": "100% VRAM",
             "model_id": "qwen4-strata-compact",
-            "detail": "Fastest Qwen4 decode on GPU: native HIP/CUDA + MTP, 0 CPU layers on 16 GB+.",
+            "detail": fast_detail,
             "patch": {
                 "autotune_mode": "max_speed",
                 "backend": "auto",
@@ -659,13 +722,18 @@ def build_qwen4_profiles(
             },
         }
     else:
-        # RX 6800 XT (16 GB AMD / 32 GB RAM), 8–12 GB GPUs, Intel Vulkan: ISTA IQ2_S sweet spot
+        # RX 6800 XT (16 GB AMD / 32 GB RAM), 8–12 GB GPUs (RTX 4070 Ti / 3080 Ti / 4070), Intel Vulkan: ISTA IQ2_S sweet spot
+        bal_detail = (
+            "GSQ-RCO 2.75-bit on CUDA 13.5 + Q8_0 PLE (0 GiB VRAM) + zero-VRAM n-gram: calibrated 128K sweet spot on 12 GB."
+            if nvidia
+            else "GSQ-RCO 2.75-bit + Q8_0 PLE + DFlash-2 parallel drafter: 100% GPU on 16 GB cards."
+        )
         bal_def = {
             "id": "qwen4_balanced",
             "name": "Allrounder",
             "badge": "Fast + Precise",
             "model_id": "qwen4-ista-iq2s",
-            "detail": "GSQ-RCO 2.75-bit + Q8_0 PLE + DFlash-2 parallel drafter: 100% GPU on 16 GB cards.",
+            "detail": bal_detail,
             "patch": {
                 "autotune_mode": "balanced",
                 "backend": "auto",
@@ -723,16 +791,18 @@ def build_qwen4_profiles(
             },
         }
     else:
+        if nvidia and total_gib < 14.5:
+            prec_detail = "GSQ-RCO 3.25-bit (near-BF16) on CUDA 13.5 + Q8_0 PLE + zero-VRAM n-gram: 128K max accuracy on 12 GB."
+        elif nvidia:
+            prec_detail = "GSQ-RCO 3.25-bit + Q8_0 PLE + MTP: beats standard Q4 quants without SSD spill."
+        else:
+            prec_detail = "GSQ-RCO 3.25-bit + Q8_0 PLE + DFlash-2 parallel drafter: beats standard Q4 quants without SSD spill."
         prec_def = {
             "id": "qwen4_precision",
             "name": "Max Precision",
             "badge": "Near-BF16",
             "model_id": "qwen4-ista-iq3xxs",
-            "detail": (
-                "GSQ-RCO 3.25-bit + Q8_0 PLE + MTP: beats standard Q4 quants without SSD spill."
-                if nvidia
-                else "GSQ-RCO 3.25-bit + Q8_0 PLE + DFlash-2 parallel drafter: beats standard Q4 quants without SSD spill."
-            ),
+            "detail": prec_detail,
             "patch": {
                 "autotune_mode": "balanced",
                 "backend": "auto",
@@ -857,7 +927,278 @@ def build_qwen4_profiles(
             "model_short": spec.get("short", mid),
             "model_title": spec.get("title", mid),
             "engine": engine,
-            "engine_short": _profile_engine_short(engine, plan),
+            "engine_short": _profile_engine_short(engine, plan, card),
+            "summary": _profile_plan_line(engine, plan),
+            "detail": raw["detail"],
+            "ok": bool(plan.get("ok")),
+            "ready": bool(cat_item.get("ready")) if cat_item else None,
+            "missing_gb": float(cat_item.get("missing_gb") or 0.0) if cat_item else None,
+            "patch": dict(raw["patch"]),
+            "plan": plan,
+        })
+    return profiles
+
+
+def build_inkling_profiles(
+    config: Config,
+    card: dict | None,
+    *,
+    active_model_id: str = "",
+    host: dict | None = None,
+    all_gpus: list[dict] | None = None,
+    catalog_items: list[dict] | None = None,
+    library: LocalLibrary | None = None,
+    plat: str | None = None,
+) -> list[dict]:
+    """Build 4 hardware-adapted 1-click Inkling 2 Mini default profiles (Speed, Allrounder, Max Precision, Long Context)."""
+    p = plat or ("windows" if os.name == "nt" else "linux")
+    is_win = p == "windows"
+    h = host or {}
+    host_ram_gib = float(h.get("ram_total_gib") or 0.0)
+    avail_ram_gib = float(h.get("ram_avail_gib") or 0.0)
+    mem_total_mib = float(card.get("mem_total") or 0.0) if card else 0.0
+    total_gib = mem_total_mib / 1024.0
+    blackwell = is_blackwell(card)
+    fp4_kv = blackwell and resolve_backend("auto", card) == "cuda" and is_win
+    compact_kv = "nvfp4/nvfp4" if fp4_kv else "q4_0/q4_0"
+    ram_cache = 8 if host_ram_gib >= 64.0 else (4 if host_ram_gib >= 28.0 else 0)
+    rows = all_gpus or ([card] if card else [])
+    sec = hardware.second_card(rows, card)
+
+    def _base_patch(mode: str, *, ctx: int = 0, kv: str = "auto", slots: int = 1, main_first: bool = False) -> dict:
+        return {
+            "autotune_mode": mode,
+            "backend": "auto",
+            "context_size": ctx,
+            "kv_cache": kv,
+            "fit_context": True,
+            "slots": slots,
+            "main_first": main_first,
+            "vision": False,
+            "spec_enabled": True,
+            "second_gpu": False,
+            "ram_cache_gib": ram_cache,
+        }
+
+    if blackwell and total_gib >= 27.5:
+        rec_id = "inkling_fast"
+        defs = [
+            {
+                "id": "inkling_fast",
+                "name": "Speed",
+                "badge": "Solo Peak",
+                "model_id": "nvfp4-dflash2-32g",
+                "detail": "Official NVFP4 + DFlash-2 Q8 + tensor-core NVFP4 KV: 270+ tok/s solo peak on RTX 5090.",
+                "patch": _base_patch("max_speed", kv="nvfp4/nvfp4"),
+            },
+            {
+                "id": "inkling_balanced",
+                "name": "Allrounder",
+                "badge": "262K · 2 Slots",
+                "model_id": "nvfp4-dflash2-32g",
+                "detail": "Official NVFP4 + DFlash-2 Q8 with 2 unified slots for parallel agent & subagent coding.",
+                "patch": _base_patch("balanced", kv="nvfp4/nvfp4", slots=2, main_first=True),
+            },
+            {
+                "id": "inkling_precision",
+                "name": "Max Precision",
+                "badge": "8-Bit Ref",
+                "model_id": "q8xl-dflash2-32g",
+                "detail": "Full 8-bit dynamic weights + unquantized BF16 DFlash-2 reference drafter (262K).",
+                "patch": _base_patch("balanced", kv="auto"),
+            },
+            {
+                "id": "inkling_long",
+                "name": "Long Context",
+                "badge": "512K–1M",
+                "model_id": "nvfp4-dflash2-32g",
+                "detail": "Stretches Inkling NVFP4 + DFlash-2 Q8 to 512K–1M repo context via NVFP4 KV.",
+                "patch": _base_patch("max_context", kv="nvfp4/nvfp4"),
+            },
+        ]
+    elif total_gib >= 27.5:
+        rec_id = "inkling_balanced"
+        defs = [
+            {
+                "id": "inkling_fast",
+                "name": "Speed",
+                "badge": "Compact 4-Bit",
+                "model_id": "iq4xs-dflash2-24g",
+                "detail": "Compact 4-bit UD-IQ4_XS + DFlash-2 Q8 + Q4_0 KV for peak decode throughput on 32 GB.",
+                "patch": _base_patch("max_speed", kv="q4_0/q4_0"),
+            },
+            {
+                "id": "inkling_balanced",
+                "name": "Allrounder",
+                "badge": "Universal 4-Bit",
+                "model_id": "q4xl-dflash2-32g",
+                "detail": "Unsloth Dynamic 4-bit XL + DFlash-2 Q8 + ngram-mod: 262K coding sweet spot on 32 GB.",
+                "patch": _base_patch("balanced", kv="auto"),
+            },
+            {
+                "id": "inkling_precision",
+                "name": "Max Precision",
+                "badge": "8-Bit Ref",
+                "model_id": "q8xl-dflash2-32g",
+                "detail": "Full 8-bit dynamic weights + unquantized BF16 DFlash-2 reference drafter.",
+                "patch": _base_patch("balanced", kv="auto"),
+            },
+            {
+                "id": "inkling_long",
+                "name": "Long Context",
+                "badge": "Max Context",
+                "model_id": "q4xl-dflash2-32g",
+                "detail": "Stretches UD-Q4_K_XL + DFlash-2 Q8 to maximum repo context with compact Q4_0 KV.",
+                "patch": _base_patch("max_context", kv="q4_0/q4_0"),
+            },
+        ]
+    elif total_gib >= 22.0:
+        rec_id = "inkling_balanced"
+        defs = [
+            {
+                "id": "inkling_fast",
+                "name": "Speed",
+                "badge": "Fast 4-Bit",
+                "model_id": "iq4xs-dflash2-24g",
+                "detail": "UD-IQ4_XS + DFlash-2 Q8 + 128K compact KV for peak 24 GB decode with wide VRAM headroom.",
+                "patch": _base_patch("max_speed", ctx=131_072, kv=compact_kv),
+            },
+            {
+                "id": "inkling_balanced",
+                "name": "Allrounder",
+                "badge": "24 GB Best",
+                "model_id": "iq4xs-dflash2-24g",
+                "detail": "UD-IQ4_XS + DFlash-2 Q8 + ngram-mod: 100% VRAM with full 262K repo context on 24 GB.",
+                "patch": _base_patch("balanced", kv="auto"),
+            },
+            {
+                "id": "inkling_precision",
+                "name": "Max Precision",
+                "badge": "Official IQ4",
+                "model_id": "iq4nl-dflash2-24g",
+                "detail": "Official ggml-org imatrix IQ4_NL (KLD 0.0095) + Q8_0 attention + DFlash-2 Q8.",
+                "patch": _base_patch("balanced", kv="auto"),
+            },
+            {
+                "id": "inkling_long",
+                "name": "Long Context",
+                "badge": "Max Context",
+                "model_id": "iq4xs-dflash2-24g",
+                "detail": "Stretches UD-IQ4_XS beyond 262K on 24 GB with compact quantized KV.",
+                "patch": _base_patch("max_context", kv=compact_kv),
+            },
+        ]
+    elif total_gib >= 14.5:
+        rec_id = "inkling_balanced"
+        defs = [
+            {
+                "id": "inkling_fast",
+                "name": "Speed",
+                "badge": "100% VRAM",
+                "model_id": "q2xl-dflash2-12g",
+                "detail": "UD-Q2_K_XL + DFlash-2 Q4: 100% VRAM with huge headroom & 128K context on 16 GB.",
+                "patch": _base_patch("max_speed", kv=compact_kv),
+            },
+            {
+                "id": "inkling_balanced",
+                "name": "Allrounder",
+                "badge": "16 GB Best",
+                "model_id": "iq3-dflash2",
+                "detail": "3-bit UD-IQ3_XXS + DFlash-2 Q4 + ngram-mod: 100% VRAM coding sweet spot on 16 GB.",
+                "patch": _base_patch("balanced", kv="auto"),
+            },
+            {
+                "id": "inkling_precision",
+                "name": "Max Precision",
+                "badge": "3-Bit XL",
+                "model_id": "q3xl-ngram",
+                "detail": "Highest 3-bit XL precision (13.6 GB) + zero-VRAM ngram-mod for hard refactors on 16 GB.",
+                "patch": _base_patch("balanced", kv="auto"),
+            },
+            {
+                "id": "inkling_long",
+                "name": "Long Context",
+                "badge": "256K+",
+                "model_id": "q2xl-dflash2-12g",
+                "detail": "Stretches UD-Q2_K_XL to 256K+ repo context in 16 GB VRAM.",
+                "patch": _base_patch("max_context", kv=compact_kv),
+            },
+        ]
+    else:
+        # 12 GB class (RTX 4070 Ti 12 GB, RTX 3080 Ti, RTX 4070, RTX 5070, RX 6700 XT) & tight GPUs:
+        # Uses looped-aware Prelude+Coda MoE offload so all 12 Loop Core blocks (75% compute) stay 100% on GPU!
+        rec_id = "inkling_balanced"
+        defs = [
+            {
+                "id": "inkling_fast",
+                "name": "Speed",
+                "badge": "100% VRAM",
+                "model_id": "iq2-128k-dflash2",
+                "detail": "Smallest 8.5 GB UD-IQ2_XXS + DFlash-2 Q8: 64K at up to 100% VRAM on 12 GB (Loop Core always 100% GPU).",
+                "patch": _base_patch("max_speed", ctx=65_536, kv=compact_kv),
+            },
+            {
+                "id": "inkling_balanced",
+                "name": "Allrounder",
+                "badge": "12 GB Best",
+                "model_id": "q2xl-dflash2-12g",
+                "detail": "UD-Q2_K_XL (attention above 2-bit) + DFlash-2 Q4: ~83–92% GPU with 100% Loop Core on GPU (64K).",
+                "patch": _base_patch("balanced", kv=compact_kv),
+            },
+            {
+                "id": "inkling_precision",
+                "name": "Max Precision",
+                "badge": "3-Bit · Core GPU",
+                "model_id": "iq3-dflash2",
+                "detail": "3-bit UD-IQ3_XXS + DFlash-2 Q4 on 12 GB via Prelude/Coda offload: all 12 Loop Core blocks stay 100% GPU.",
+                "patch": _base_patch("balanced", kv=compact_kv),
+            },
+            {
+                "id": "inkling_long",
+                "name": "Long Context",
+                "badge": "256K Context",
+                "model_id": "iq2-128k-dflash2",
+                "detail": "Stretches UD-IQ2_XXS to 256K repo context on 12 GB via Prelude/Coda offload + auto drafter fallback.",
+                "patch": _base_patch("max_context", kv=compact_kv),
+            },
+        ]
+
+    cat_by_id = {item["id"]: item for item in (catalog_items or []) if isinstance(item, dict) and item.get("id")}
+    profiles: list[dict] = []
+    for raw in defs:
+        mid = raw["model_id"]
+        spec = catalog.get_model(mid, library) or {}
+        engine = str(spec.get("engine") or "llama_inkling")
+        cand = config.for_model(mid)
+        for k, v in raw["patch"].items():
+            setattr(cand, k, v)
+        cand.model = mid
+        cand.validate()
+        plan_sec = sec if cand.second_gpu else None
+        plan = vram.plan_fit(
+            cand, mid, card,
+            host_ram_gib=host_ram_gib,
+            avail_ram_gib=avail_ram_gib,
+            second_card=plan_sec,
+            library=library,
+        )
+        cat_item = cat_by_id.get(mid)
+        badge = raw["badge"]
+        if raw["id"] == "inkling_fast" and total_gib < 14.5 and plan.get("ok"):
+            cpu_l = int(plan.get("cpu_layers") or 0)
+            pct = int(plan.get("gpu_expert_pct") or 100)
+            badge = "100% VRAM" if cpu_l <= 0 else f"{pct}% GPU"
+        profiles.append({
+            "id": raw["id"],
+            "name": raw["name"],
+            "badge": badge,
+            "recommended": raw["id"] == rec_id,
+            "active": _profile_matches_config(config, active_model_id, mid, raw["patch"]),
+            "model_id": mid,
+            "model_short": spec.get("short", mid),
+            "model_title": spec.get("title", mid),
+            "engine": engine,
+            "engine_short": _profile_engine_short(engine, plan, card),
             "summary": _profile_plan_line(engine, plan),
             "detail": raw["detail"],
             "ok": bool(plan.get("ok")),
@@ -894,3 +1235,65 @@ def get_qwen4_profile(
         if prof["id"] == key:
             return prof
     return None
+
+
+def get_inkling_profile(
+    preset_id: str,
+    config: Config,
+    card: dict | None,
+    *,
+    active_model_id: str = "",
+    host: dict | None = None,
+    all_gpus: list[dict] | None = None,
+    catalog_items: list[dict] | None = None,
+    library: LocalLibrary | None = None,
+    plat: str | None = None,
+) -> dict | None:
+    key = str(preset_id or "").strip().lower()
+    for prof in build_inkling_profiles(
+        config, card,
+        active_model_id=active_model_id,
+        host=host,
+        all_gpus=all_gpus,
+        catalog_items=catalog_items,
+        library=library,
+        plat=plat,
+    ):
+        if prof["id"] == key:
+            return prof
+    return None
+
+
+def get_profile(
+    preset_id: str,
+    config: Config,
+    card: dict | None,
+    *,
+    active_model_id: str = "",
+    host: dict | None = None,
+    all_gpus: list[dict] | None = None,
+    catalog_items: list[dict] | None = None,
+    library: LocalLibrary | None = None,
+    plat: str | None = None,
+) -> dict | None:
+    """Resolve any 1-click default profile (`qwen4_*` or `inkling_*`)."""
+    key = str(preset_id or "").strip().lower()
+    if key.startswith("inkling_"):
+        return get_inkling_profile(
+            key, config, card,
+            active_model_id=active_model_id,
+            host=host,
+            all_gpus=all_gpus,
+            catalog_items=catalog_items,
+            library=library,
+            plat=plat,
+        )
+    return get_qwen4_profile(
+        key, config, card,
+        active_model_id=active_model_id,
+        host=host,
+        all_gpus=all_gpus,
+        catalog_items=catalog_items,
+        library=library,
+        plat=plat,
+    )
