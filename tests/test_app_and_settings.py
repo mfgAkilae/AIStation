@@ -32,6 +32,55 @@ def _req(url: str, body: dict | None = None, headers: dict | None = None):
 
 
 class AppIntegrationTests(unittest.TestCase):
+    def test_auto_preset_rechecks_hardware_download_and_saved_settings(self) -> None:
+        with isolated_env():
+            station = app.Station(Config(mock=True, open_window=False, scan_dirs=[]))
+            try:
+                first = station.gpu_preset()
+                self.assertTrue(first["ok"], first)
+                self.assertEqual(first["model_id"], station.recommendation()["model_id"])
+                station.switch_gpu("6800 XT")
+                mid = station.recommendation()["model_id"]
+                station.config.set_model_overrides(mid, {"slots": 3})
+                current = station.gpu_preset()
+                self.assertTrue(current["ok"], current)
+                self.assertEqual(current["model_id"], mid)
+                self.assertEqual(current["plan"]["slots"], 1)
+                for stale in (None, first, dict(current, missing_gb=42)):
+                    rejected = station.apply_preset("gpu_auto", expected=stale, persist=False)
+                    self.assertFalse(rejected["ok"])
+                    self.assertEqual(station.config.for_model(mid).slots, 3)
+                result = station.apply_preset("gpu_auto", expected=current, persist=False)
+                self.assertTrue(result["loaded"], result)
+                self.assertEqual(station.supervisor.snapshot()["model_id"], mid)
+                self.assertEqual(station.config.for_model(mid).slots, current["plan"]["slots"])
+                self.assertTrue(station.gpu_preset()["configured"])
+                station.stop_model()
+                self.assertEqual(station.gpu_preset()["model_id"], mid)
+            finally:
+                station.shutdown()
+
+    def test_auto_preset_handles_missing_gpu_and_rejected_plans(self) -> None:
+        with isolated_env():
+            station = app.Station(Config(mock=True, open_window=False, scan_dirs=[]))
+            try:
+                with mock.patch.object(station, "planning_cards", return_value=(None, [])):
+                    self.assertFalse(station.gpu_preset()["ok"])
+                initial = station.active_model_id
+                rejected = {"ok": False, "plan": {"error": "Insufficient VRAM"}}
+                preview = station.preview_plan
+                with mock.patch.object(station, "preview_plan", return_value=rejected):
+                    self.assertFalse(station.gpu_preset()["ok"])
+                with mock.patch.object(station, "preview_plan", side_effect=lambda patch:
+                        rejected if patch["model"] == initial else preview(patch)):
+                    fallback = station.gpu_preset()
+                self.assertTrue(fallback["ok"], fallback)
+                self.assertTrue(fallback["fallback"])
+                self.assertNotEqual(fallback["model_id"], initial)
+                self.assertEqual(station.active_model_id, initial)
+            finally:
+                station.shutdown()
+
     def test_mock_http_lifecycle_and_hardware_switch(self) -> None:
         with isolated_env():
             cfg = Config(mock=True, station_port=0, api_port=8003, open_window=False, scan_dirs=[])
@@ -99,6 +148,13 @@ class AppIntegrationTests(unittest.TestCase):
                 # Stop server
                 _, stop_raw = _req(f"{base}/api/stop", {})
                 self.assertTrue(json.loads(stop_raw)["ok"])
+
+                _, presets_raw = _req(f"{base}/api/presets")
+                preset = json.loads(presets_raw)["gpu_preset"]
+                self.assertEqual(preset["model_id"], gpu_res["selection"]["recommended_model"])
+                code, applied = _req(f"{base}/api/preset", {"preset": "gpu_auto", "expected": preset})
+                self.assertEqual(code, 200)
+                self.assertTrue(json.loads(applied)["loaded"])
             finally:
                 httpd.shutdown()
                 httpd.server_close()
