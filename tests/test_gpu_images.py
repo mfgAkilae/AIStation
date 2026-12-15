@@ -77,10 +77,24 @@ class GPUImageTests(unittest.TestCase):
         cards = [{"name": name} if name else None for name in cases]
         cards.extend({"name": name} for name in _AMD_PCI_IDS.values())
         cards.append({"name": "AMD Radeon(TM) Graphics", "discrete": False, "role": "integrated"})
+        integrated = len(cards) - 1
+        variants = [
+            ("RTX 5090", "ZOTAC GAMING SOLID OC", "rtx-5090-solid", "water-5090-solid"),
+            ("RTX 5090", "ASUS TUF Gaming OC", "rtx-5090-tuf", "water-5090-tuf"),
+            ("RTX 5090", "ASUS ROG Astral", "rtx-5090-astral", "water-5090-astral"),
+            ("RTX 5090", None, "rtx-50", "water-blackwell"),
+            ("RTX 3080 Ti", None, "rtx-30", "water-geforce"),
+            ("AMD Radeon RX 7900 XTX", None, "rx-7000", "water-radeon"),
+            ("Intel Arc B580", None, "arc", "water"),
+            ("RTX 5090 Laptop GPU", None, "chip", "chip"),
+        ]
+        for name, board, _, _ in variants:
+            cards.extend([{"name": name, "board": board}, {"name": name, "board": board, "cooling": "loop"}])
         script = selector + "\nconsole.log(JSON.stringify(" + json.dumps(cards) + ".map(gpuImage)));"
         result = subprocess.run(["node", "-"], input=script, text=True, capture_output=True, check=True, timeout=10)
         actual = json.loads(result.stdout)
         self.assertEqual(actual[:len(cases)], list(cases.values()))
         self.assertTrue(all(actual[len(cases):]))
-        self.assertEqual(actual[-1], "chip")
+        self.assertEqual(actual[integrated], "chip")
+        self.assertEqual(actual[integrated + 1:], [image for row in variants for image in row[2:]])
         self.assertEqual(set(actual) - {""}, {image.stem for image in IMAGES.glob("*.webp")})

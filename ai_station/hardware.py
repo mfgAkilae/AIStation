@@ -11,7 +11,7 @@ import threading
 import time
 from pathlib import Path
 
-from . import catalog, vram, wddm
+from . import catalog, cooling, vram, wddm
 from .config import is_blackwell, resolve_backend
 from .engines import strata as strata_engine
 from .gguf_meta import LocalLibrary
@@ -135,7 +135,17 @@ _NV_FIELDS = (
     "index", "name", "utilization.gpu", "memory.used", "memory.total",
     "memory.free", "power.draw", "power.limit", "temperature.gpu", "fan.speed",
     "clocks.gr", "clocks.mem", "pcie.link.gen.current", "pcie.link.width.current",
+    "pci.sub_device_id",
 )
+
+# nvidia-smi reports the subsystem device followed by the subsystem vendor.
+_RTX_5090_BOARDS = {
+    "176119DA": "ZOTAC GAMING SOLID OC",
+    "89EE1043": "ASUS TUF Gaming OC",
+    "89EF1043": "ASUS TUF Gaming",
+    "89E31043": "ASUS ROG Astral OC",
+    "89E41043": "ASUS ROG Astral",
+}
 
 
 # =============================================================================
@@ -441,6 +451,10 @@ def parse_nvidia_line(line: str) -> dict | None:
             row["pcie_gen"] = int(round(pg))
         if pw is not None:
             row["pcie_width"] = int(round(pw))
+    if len(parts) >= 15 and re.search(r"\bRTX\s*5090\b", row["name"], re.I):
+        board = _RTX_5090_BOARDS.get(parts[14].upper().removeprefix("0X"))
+        if board:
+            row["board"] = board
     return row
 
 
@@ -458,16 +472,20 @@ def _nvidia_smi_exe() -> str:
 
 
 def _query_nvidia(timeout: float = 5.0) -> list[dict]:
-    try:
-        result = subprocess.run(
-            [_nvidia_smi_exe(), f"--query-gpu={','.join(_NV_FIELDS)}", "--format=csv,noheader,nounits"],
-            capture_output=True, text=True, timeout=timeout, creationflags=NO_WINDOW,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return []
-    if result.returncode != 0:
-        return []
-    return [row for row in (parse_nvidia_line(line) for line in result.stdout.splitlines()) if row]
+    for fields in (_NV_FIELDS, _NV_FIELDS[:-1]):
+        try:
+            result = subprocess.run(
+                [_nvidia_smi_exe(), f"--query-gpu={','.join(fields)}", "--format=csv,noheader,nounits"],
+                capture_output=True, text=True, timeout=timeout, creationflags=NO_WINDOW,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return []
+        if result.returncode == 0:
+            return [row for row in (parse_nvidia_line(line) for line in result.stdout.splitlines()) if row]
+        # An older driver may reject the optional PCI subsystem field.
+        if "pci.sub_device_id" not in (result.stdout + result.stderr):
+            break
+    return []
 
 
 def _guess_vendor(name: str) -> str:
@@ -646,10 +664,15 @@ def query_linux_sysfs(drm_root: Path = Path("/sys/class/drm")) -> list[dict]:
         mem_total = round(int(vram_total_s) / (1024 * 1024), 1)
         mem_used = round(int(vram_used_s) / (1024 * 1024), 1)
         util = _number(_read_text(dev / "gpu_busy_percent"))
-        temp = power = power_limit = None
+        temp = power = power_limit = fan_rpm = coolant = None
         hwmon_dir = dev / "hwmon"
         if hwmon_dir.is_dir():
             for hm in sorted(hwmon_dir.glob("hwmon*")):
+                water = cooling.hwmon_water(hm)
+                if water:
+                    coolant = water[0][1]
+                speeds = [_number(_read_text(path)) for path in hm.glob("fan*_input")]
+                fan_rpm = max((v for v in speeds if v is not None and 0 <= v < 20_000), default=fan_rpm)
                 t_raw = _read_text(hm / "temp1_input")
                 if t_raw and temp is None:
                     temp = round(int(t_raw) / 1000.0, 1)
@@ -669,6 +692,7 @@ def query_linux_sysfs(drm_root: Path = Path("/sys/class/drm")) -> list[dict]:
             "mem_total": mem_total,
             "mem_free": round(max(0.0, mem_total - mem_used), 1),
             "power": power, "power_limit": power_limit, "temp": temp, "fan": None,
+            "fan_rpm": fan_rpm, "device_coolant": coolant,
             "source": "amdgpu-sysfs",
         })
     return rows
@@ -894,6 +918,18 @@ class GpuMonitor:
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, name="gpu-monitor", daemon=True)
+        self._cooling: dict[str, cooling.CoolingState] = {}
+
+    def _update_cooling(self, cards: list[dict], *, nvidia_only: bool = False) -> None:
+        sensors = cooling.read_sensors()
+        now = time.monotonic()
+        single = sum(bool(g.get("discrete")) for g in cards) == 1
+        for card in cards:
+            if nvidia_only and card.get("vendor") != "nvidia":
+                continue  # Carried over from the previous full scan.
+            key = gpu_key(card)
+            state = self._cooling.setdefault(key, cooling.CoolingState())
+            state.update(card, sensors, now, single=single)
 
     def _lib(self) -> LocalLibrary | None:
         return self._library_provider() if self._library_provider else None
@@ -912,6 +948,7 @@ class GpuMonitor:
                 card["t"] = round(time.time(), 3)
             with self._lock:
                 self._miss_streak = 0
+                self._update_cooling(sel["all_gpus"])
                 self.all_gpus = sel["all_gpus"]
                 self.selection = sel
                 self.latest = card
@@ -958,11 +995,13 @@ class GpuMonitor:
 
         # Merge fast NVIDIA-only polls without ever colliding raw indices across sources
         # (Windows DXGI/WDDM puts monitor-attached GPUs at index 0, while nvidia-smi uses CUDA indices).
+        nvidia_only = False
         if not full_scan and prev_all:
             nv_rows = [r for r in rows if r.get("vendor") == "nvidia"]
             if nv_rows:
                 non_nv = [dict(g) for g in prev_all if g.get("vendor") != "nvidia"]
                 rows = _merge_windows_rows(nv_rows, non_nv)
+                nvidia_only = True
             elif any(g.get("vendor") == "nvidia" for g in prev_all):
                 rows = []
 
@@ -1026,6 +1065,7 @@ class GpuMonitor:
             card["t"] = round(time.time(), 3)
             with self._lock:
                 self._miss_streak = 0
+                self._update_cooling(annotated, nvidia_only=nvidia_only)
                 self.all_gpus = annotated
                 self.latest = card
                 self.selection = sel

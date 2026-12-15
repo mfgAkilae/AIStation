@@ -808,14 +808,41 @@
     .eyebrow { color: var(--data); font-weight: 650; font-size: 12px; text-transform: uppercase; letter-spacing: .1em; }
     .preset-body h2 { font-size: clamp(32px, 4vw, 50px); line-height: 1.12; margin: 16px 0 8px; letter-spacing: -.045em; }
     #homeHardware, #sessionPhase, .session-footer code, #dataAge { color: var(--muted); font-variant-numeric: tabular-nums; }
+    #gpuCooling { margin-top: 10px; font-size: 13px; font-weight: 550; color: var(--sub);
+      display: flex; align-items: center; gap: 6px; }
+    #gpuCooling svg { flex: 0 0 16px; }
+    #gpuCoolingText, #homeHardware { text-wrap: pretty; }
+    @media (min-width: 1101px) { .preset-card:has(#gpuCooling:not(.hidden)) .gpu-art { top: 32px; } }
     .preset-plan { font-size: 15px; font-weight: 500; margin: 26px 0 16px; }
+    #gpuCooling:not(.hidden) + .preset-plan { margin-top: 16px; }
     .preset-body .btn { min-height: 42px; padding-inline: 18px; font-size: 14px; white-space: normal; }
     #presetNotice:not(:empty) { margin-top: 12px; color: var(--muted); font-size: 13px; }
     #presetInfo { margin: 0 4% 24px; padding-top: 16px; border-top: 1px solid var(--border2); color: var(--muted); line-height: 1.65; }
     .gpu-art { position: absolute; width: 46%; top: 17px; right: 2%; z-index: -1;
       filter: drop-shadow(0 22px 18px #09071f55); }
     .gpu-art > * { display: block; width: 100%; aspect-ratio: 540 / 310; max-height: 272px; object-fit: contain; }
-    #gpuPhoto:not(.hidden) + svg { display: none; }
+    #gpuPhoto:not(.hidden) + svg, #gpuPhoto.hidden ~ #gpuFlow { display: none; }
+    #gpuFlow { position: absolute; inset: 0; height: 100%; pointer-events: none;
+      fill: none; stroke-linejoin: round; stroke-linecap: round; }
+    #gpuFlow .channel { stroke: var(--fluid, #008dc9); stroke-width: 5; opacity: .7; }
+    #gpuFlow .current { stroke: #e5ffff; stroke-width: 2.4; stroke-dasharray: 8 6 1 21;
+      filter: drop-shadow(0 0 1.6px #00d9ff); animation: circulate var(--period, 1s) linear infinite; }
+    @keyframes circulate { to { stroke-dashoffset: -36; } }
+    #gpuFlow.core .channel { stroke: #3abfff; stroke-width: 17; opacity: .15; }
+    #gpuFlow.core .current { stroke: #cefaff; stroke-width: 3.5; stroke-dasharray: 17 12 1 43 5 38; opacity: .85;
+      filter: drop-shadow(0 0 4px #00daff); animation: circulateCore calc(var(--period) * 1.6) linear infinite; }
+    #gpuFlow.core .reflection { stroke: #7eeaff; stroke-width: 8; stroke-dasharray: 22 58; opacity: .48;
+      filter: blur(3px); animation: drift calc(var(--period) * 1.25) linear infinite; }
+    #gpuFlow:not(.core) .reflection { display: none; }
+    @keyframes circulateCore { to { stroke-dashoffset: -116; } }
+    @keyframes drift { from { stroke-dashoffset: 35; } to { stroke-dashoffset: -45; } }
+    #gpuFlow:not(.core) #waterVolume, #gpuFlow.stopped use { display: none; }
+    #gpuFlow.stopped #waterVolume { opacity: .62; }
+    #gpuFlow.stopped { --fluid: var(--bad); }
+    #gpuFlow[data-design="water-radeon"]:not(.stopped) { --fluid: #ff754f; }
+    #gpuFlow[data-design="water"]:not(.stopped) { --fluid: #ae7fff; }
+    #gpuCooling.stopped { color: var(--bad); }
+    @media (prefers-reduced-motion: reduce) { #gpuFlow use { animation: none !important; } }
     .session { margin-top: 30px; }
     .session .page-head { margin-bottom: 12px; }
     .session .btn.ghost { color: var(--data); }
@@ -1021,6 +1048,13 @@
           <div class="eyebrow"><svg class="icon" aria-hidden="true"><use href="#spark"/></svg> Automatic GPU preset</div>
           <h2 id="gpuName">Detecting GPU…</h2>
           <div id="homeHardware"></div>
+          <div id="gpuCooling" class="hidden">
+            <svg width="16" height="18" viewBox="0 0 16 18" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+              <path d="M8 1.5C6 5 2.5 8.3 2.5 11a5.5 5.5 0 0 0 11 0C13.5 8.3 10 5 8 1.5Z"/>
+              <path d="M5 11a3 3 0 0 0 3 3"/>
+            </svg>
+            <span id="gpuCoolingText"></span>
+          </div>
           <div class="preset-plan" id="autoPlan">Checking available memory…</div>
           <div class="actions">
             <button type="button" class="btn primary" id="runPreset" disabled>Checking preset…</button>
@@ -1068,6 +1102,51 @@
               <path d="M-13 12H-5V208H-13ZM-13 12H-38V6H-13Z" stroke="#bdb1f9" fill="#524886"/>
               <path d="M-9 37v28m0 12v28m0 12v28" stroke="#191933" stroke-width="4"/>
               <g fill="#e1d9ff"><circle cx="12" cy="22" r="2"/><circle cx="410" cy="22" r="2"/><circle cx="12" cy="160" r="2"/><circle cx="410" cy="160" r="2"/></g>
+            </g>
+          </svg>
+          <svg id="gpuFlow" class="hidden" viewBox="0 0 465 310">
+            <defs>
+              <linearGradient id="coolant" x1="0" y1="0" x2=".95" y2=".6">
+                <stop stop-color="#106de1" stop-opacity=".85"/>
+                <stop offset=".35" stop-color="#0782e8" stop-opacity=".69"/>
+                <stop offset=".6" stop-color="#134cd9" stop-opacity=".82"/>
+                <stop offset="1" stop-color="#049ae9" stop-opacity=".76"/>
+              </linearGradient>
+              <!-- White is the wetted area inside the gasket. Black preserves the exposed metal. -->
+              <mask id="coreCavity" maskUnits="userSpaceOnUse" x="0" y="0" width="930" height="620">
+                <path fill="white" d="M183 266Q178 255 193 251L379 207L356 160L437 141L456 188L488 181L468 133L553 114L571 158L631 143Q642 141 649 154L748 340Q754 349 741 352L279 477Q267 481 263 467Z"/>
+                <g stroke="black" stroke-width="12" fill="none" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M293 250L235 264Q219 268 225 284L294 438Q299 450 314 446L377 432
+                    M549 194L599 181Q613 177 620 192L700 331Q710 348 694 352L639 368"/>
+                  <path d="M341 260L293 273Q276 277 283 292L334 403Q340 419 357 415L402 405L416 412L486 394
+                    M518 391L579 375L592 361L636 350Q653 345 645 329L585 218Q579 207 568 210L526 220"/>
+                  <path d="M294 282L321 276L342 320M314 311L335 306M345 300L397 287
+                    M321 352L370 339M355 345L375 394M372 345L381 377L419 368
+                    M502 267L536 257L555 274M554 245L586 237
+                    M553 299L613 285M570 302L582 329L548 338
+                    M543 345L574 353L421 395"/>
+                  <path d="M343 235L377 226L389 245M451 204L485 196L502 227"/>
+                  <path fill="black" stroke-width="5" d="M382 267L495 239L545 343L426 374Z"/>
+                  <path stroke-width="6" d="M391 201L442 188M397 214L448 201M403 226L453 213M498 185L544 173"/>
+                </g>
+              </mask>
+              <mask id="refCavity" maskUnits="userSpaceOnUse" x="0" y="0" width="930" height="620">
+                <path fill="white" d="M197 248Q193 238 206 235L385 206L362 146L439 133L460 192L505 183L487 124L561 112L579 168L643 154L664 160L729 149Q741 147 745 159L823 343Q829 356 813 358L282 470Q267 474 262 461Z"/>
+                <g fill="none" stroke="black" stroke-width="13" stroke-linejoin="round">
+                  <path d="M385 246L275 265Q248 269 255 291L295 410Q303 439 335 432L447 411L458 418L633 384
+                    M567 211L681 191Q697 188 706 208L762 320Q770 339 748 345L632 372
+                    M418 276L322 293Q303 295 314 319M272 354L386 335M330 358Q336 400 361 393L443 381L462 392L593 367L610 352L706 320L696 292
+                    M554 246L640 232L650 265M631 285L748 261M390 205L403 230L459 218M505 188L520 212L552 206"/>
+                  <path fill="black" stroke-width="6" d="M420 253L551 228L598 348L460 375Z"/>
+                </g>
+              </mask>
+              <path id="flowRoute"/>
+            </defs>
+            <g id="waterLayer">
+              <rect id="waterVolume" x="0" y="0" width="930" height="620" fill="url(#coolant)"/>
+              <use class="channel" href="#flowRoute"/>
+              <use class="reflection" href="#flowRoute"/>
+              <use class="current" href="#flowRoute"/>
             </g>
           </svg>
         </div>
@@ -1314,6 +1393,7 @@
           <div class="chip-group" id="hardwareChips">
             <button class="chip active" data-hardware="gpu">GPU</button>
             <button class="chip" data-hardware="host">CPU &amp; RAM</button>
+            <button class="chip hidden" id="flowChartButton" data-hardware="flow">Flow</button>
             <div class="chart-legend" id="gpuLegend"></div>
           </div>
           <div class="chart-box sm" id="gpuChart" tabindex="0" aria-label="Hardware over time. Use left and right arrows to inspect samples."></div>
@@ -2029,14 +2109,26 @@
       `<path transform="rotate(${i * 360 / 13})" d="M-9-22Q-42-49-25-75Q-11-81 8-80Q-17-63 2-23Z"/>`
     ).join("");
 
-    // Drivers report the GPU, but rarely identify the board partner or cooler.
-    // Keep the exact model in the heading and use a representative family image.
+    // Board names come from known PCI subsystem IDs or the driver.
+    // Pick only bundled illustrations, never a path from the hardware payload.
     function gpuImage(card) {
       const name = (card?.name || card?.short_name || "").toUpperCase()
         .replace(/\((R|TM)\)|[®™]/g, "").replace(/[-_\s]+/g, " ").trim();
       if (card?.role === "integrated" || card?.discrete === false) return "chip";
       if (/\b(LAPTOP|MOBILE|MAX Q|NOTEBOOK|STRIX HALO|RYZEN AI MAX|GFX1151|80[456]0S|GB10|APU|INTEGRATED|IRIS|UHD|\d{3,4}M|[AB]\d{2,3}M)\b/.test(name)) {
         return "chip";
+      }
+      if (/\bRTX\s*5090\b/.test(name)) {
+        const board = (card.board || name).toUpperCase();
+        const variant = /\bSOLID\b/.test(board) ? "solid" : /\bTUF\b/.test(board) ? "tuf"
+          : /\bASTRAL\b/.test(board) ? "astral" : "";
+        if (variant) return (card.cooling ? "water-" : "rtx-") + "5090-" + variant;
+        if (card.cooling) return "water-blackwell";
+      }
+      if (card?.cooling) {
+        if (/\b(RADEON|RX|AMD)\b/.test(name) || card.vendor === "amd") return "water-radeon";
+        if (/\b(GEFORCE|RTX|GTX)\b/.test(name)) return "water-geforce";
+        return "water";
       }
       if (/\bARC\s*(PRO )?[AB]\d/.test(name)) return "arc";
       if (/\b(TESLA|INSTINCT|SERVER EDITION|[AVHBLP]\d{2,3}[AS]?|MI\d{2,3}[A-Z]*)\b/.test(name)) {
@@ -2058,10 +2150,55 @@
       return "";
     }
 
+    // Each Core mask excludes the raised dividers and opaque jet cover.
+    // The animation suggests motion in the open chambers. It does not
+    // model hidden passages, pressure, or the split between parallel paths.
+    const coreFlow = [
+      "M397 153L440 253",
+      "M392 305L359 313L346 284L309 290 M413 349L385 355L366 313",
+      "M387 321L308 340 M411 357L384 393L352 400",
+      "M518 281L545 275L533 242L565 233 M535 318L562 312L569 326L617 313",
+      "M354 245L304 255 M267 280L322 414 M598 211L659 331",
+      "M329 236L210 264Q198 267 204 281L272 449Q277 464 295 459L470 414",
+      "M491 411L702 359Q745 350 728 324L645 177Q633 153 614 159L526 181L504 126",
+    ].join(" ");
+    const coreMasks = {
+      "water-5090-solid": "scale(.5)",
+      "water-5090-tuf": "scale(.5) matrix(.987 .01 0 1.029 -3 -24)",
+      "water-5090-astral": "scale(.5) matrix(.938 .005 .02 .986 -10 -10)",
+      "water-blackwell": "scale(.5)",
+    };
+    const flowRoutes = {
+      "water-blackwell": [
+        "M401 143L437 249 M426 306L343 320 M439 355L367 371L344 351",
+        "M577 263L610 253L628 269 M593 318L660 305",
+        "M358 225L231 248Q213 250 220 272L278 433Q286 455 310 450L484 415",
+        "M527 407L790 354Q812 351 800 328L737 178Q729 162 707 168L647 177L540 193L519 119",
+      ].join(" "),
+      "water-geforce": "M193 83L193 132M192 90L191 111L140 118Q132 120 125 135L111 152L111 192Q111 213 135 210L152 207L163 215L263 196L279 186L359 172Q377 169 376 151Q376 132 359 136L304 147Q285 152 285 135Q285 120 304 118L359 108Q376 105 376 90Q375 74 357 79L282 92L272 86L235 93L235 129",
+      "water-radeon": "M224 80L224 111Q224 124 201 126Q182 129 182 144L182 191M189 189L276 180Q298 178 298 160L298 133Q298 117 280 116Q269 115 269 99L269 72M286 87L387 77Q407 76 405 92Q405 106 388 107L356 111Q335 112 335 128Q335 144 354 140L384 137Q404 135 402 150Q402 163 386 165L346 169Q337 169 326 185Q320 196 306 197L233 208",
+      water: "M242 95L195 103Q178 104 178 121Q178 138 158 141L133 145Q124 146 124 162L124 208Q124 225 145 220L367 184Q394 180 390 157M331 179L329 136Q328 113 345 111L380 105Q396 102 393 83Q392 70 375 73L265 91",
+    };
+
     function renderGpuArt(card) {
       const art = $("gpuArt");
       const image = gpuImage(card);
+      const flow = card?.flow_lph;
+      const overlay = $("gpuFlow");
+      const core = coreMasks[image];
+      const route = flowRoutes[image] || (core && coreFlow);
+      overlay.classList.toggle("hidden", !route);
+      overlay.classList.toggle("stopped", flow === 0);
+      const period = Number.isFinite(flow) && flow > 0 ? Math.min(4, Math.max(.35, 90 / flow)) : 1.2;
+      overlay.style.setProperty("--period", period + "s");
       if (art.dataset.image === image && art.hidden === !card) return;
+      overlay.dataset.design = image;
+      overlay.classList.toggle("core", !!core);
+      const layer = $("waterLayer");
+      layer.setAttribute("transform", core || "");
+      if (core) layer.setAttribute("mask", image === "water-blackwell" ? "url(#refCavity)" : "url(#coreCavity)");
+      else layer.removeAttribute("mask");
+      $("flowRoute").setAttribute("d", route || "");
       art.hidden = !card;
       art.dataset.image = image;
       const photo = $("gpuPhoto");
@@ -2104,7 +2241,19 @@
       const btn = $("runPreset");
       renderGpuArt(card);
       $("gpuName").textContent = card?.short_name || card?.name || "GPU unavailable";
+      const cooling = card?.cooling;
+      $("gpuCooling").classList.toggle("hidden", !cooling);
+      $("gpuCoolingText").textContent = !cooling ? "" : [
+        cooling === "sensor" ? "Water-cooled" : "Likely water-cooled",
+        Number.isFinite(card.coolant_temp) && `Coolant ${card.coolant_temp} °C`,
+        Number.isFinite(card.flow_lph) ? `${card.flow_lph} L/h` : "Illustrative flow",
+      ].filter(Boolean).join("  ·  ");
+      $("gpuCooling").classList.toggle("stopped", card?.flow_lph === 0);
+      $("gpuCooling").title = cooling === "loop" ? "Shared loop sensor. No active GPU fan detected."
+        : cooling === "sensor" ? "A coolant sensor is associated with this GPU."
+        : "Estimated from sustained load. Missing fan data can also indicate a sensor or fan issue.";
       $("homeHardware").textContent = [
+        card?.board,
         card?.mem_total && `${(card.mem_total / 1024).toFixed(1)} GiB VRAM`,
         d.host?.ram_total_gib && `${d.host.ram_total_gib} GiB RAM`,
         d.host?.cpu_cores && `${d.host.cpu_cores} CPU threads`,
@@ -3257,13 +3406,18 @@
       const pwrVal = useEngineGpu ? (hwGpu.power != null ? hwGpu.power : gpu.power) : (gpu.power != null ? gpu.power : hwGpu.power);
       const pwrLim = hwGpu.power_limit || gpu.power_limit;
       const tempVal = useEngineGpu ? (hwGpu.temp != null ? hwGpu.temp : gpu.temp) : (gpu.temp != null ? gpu.temp : hwGpu.temp);
-      const fanVal = gpu.fan;
+      const fanVal = gpu.fan, rpm = gpu.fan_rpm;
       $("gpuUtil").textContent = utilVal != null ? `${Math.round(utilVal)}%` : "—";
       $("gpuUtilSub").textContent = hwGpu.throttle ? `Throttle: ${hwGpu.throttle}` : "No thermal throttle";
       $("gpuPower").textContent = pwrVal != null ? `${Math.round(pwrVal)} W` : "—";
       $("gpuPowerSub").textContent = pwrLim ? `Limit ${Math.round(pwrLim)} W (${pwrVal != null ? Math.round(100 * pwrVal / pwrLim) : 0}%)` : "—";
       $("gpuTemp").textContent = tempVal != null ? `${Math.round(tempVal)} °C` : "—";
-      $("gpuFanSub").textContent = fanVal != null ? `Fan ${Math.round(fanVal)}%` : "—";
+      $("gpuFanSub").textContent = [
+        Number.isFinite(gpu.coolant_temp) && `Coolant ${gpu.coolant_temp} °C`,
+        Number.isFinite(gpu.flow_lph) && `${gpu.flow_lph} L/h`,
+        fanVal != null ? `Fan ${Math.round(fanVal)}%` : rpm == null && "Fan unavailable",
+        rpm != null && `${Math.round(rpm)} RPM`,
+      ].filter(Boolean).join(" · ");
       $("gpuClocks").textContent = smClk ? `${smClk} MHz` : "—";
       const pcieIo = hwGpu.pcie_rx_mb != null ? `RX ${hwGpu.pcie_rx_mb.toFixed(0)} / TX ${(hwGpu.pcie_tx_mb || 0).toFixed(0)} MB/s` : (memClk ? `Mem ${memClk} MHz` : "—");
       $("gpuPcieSub").textContent = pcieIo;
@@ -3564,16 +3718,24 @@
       const start = pts.length > 1 ? pts[0].t : end - state.chartWindow;
       const span = Math.max(1, end - start);
       const host = state.hardwareChart === "host";
-      const sensors = host ? [
+      const hasFlow = pts.some(p => Number.isFinite(p.flow_lph));
+      const flow = state.hardwareChart === "flow";
+      $("flowChartButton").classList.toggle("hidden", !hasFlow && !flow);
+      const sensors = flow ? [
+        ["Flow", "L/h", "sub", p => p.flow_lph],
+      ] : host ? [
         ["CPU", "%", "data", p => p.cpu], ["RAM", "%", "sub", p => p.ram_pct],
       ] : [
         ["GPU", "%", "data", p => p.util], ["VRAM", "%", "sub", p => p.mem_pct],
         ["Temp", "°C", "bad", p => p.temp],
         ["Power", "%", "warn", p => p.power == null || !powerLimit ? null : 100 * p.power / powerLimit],
       ];
+      if (!host && !flow && pts.some(p => Number.isFinite(p.coolant_temp))) {
+        sensors.push(["Coolant", "°C", "good", p => p.coolant_temp]);
+      }
       $("gpuLegend").innerHTML = sensors.map(([label, u, c]) =>
         `<span class="leg-item"><i class="leg-dot" style="background:var(--${c})"></i>${label} ${u}</span>`).join("") +
-        (!host && !powerLimit ? "Power limit unavailable" : "");
+        (flow && !hasFlow ? "No flow samples" : !host && !flow && !powerLimit ? "Power limit unavailable" : "");
 
       function draw(box, limit, series, baseline) {
         if (box.clientWidth <= 0) return;
@@ -3605,7 +3767,8 @@
         };
       }
       draw(charts[0], maxY, [[name, unit, color, read]], ref);
-      draw(charts[1], 100, sensors);
+      const flowMax = flow ? Math.max(10, Math.ceil(Math.max(0, ...pts.map(p => p.flow_lph ?? 0)) / 10) * 10) : 0;
+      draw(charts[1], flow ? flowMax : 100, sensors);
       showCursor(cursorTime);
     }
 
@@ -3640,8 +3803,8 @@
     };
     $("export").onclick = () => {
       if (!chartPoints.length) return toast("No data in this window.");
-      const fields = ["gen","prompt","kv","kv_active","kv_cache","running","waiting","draft_len","util","mem_pct","mem_used","power","temp","cpu","ram_pct"];
-      const lines = ["time_utc,decode_tok_s,prefill_tok_s,kv_pct,kv_active_pct,kv_cache_pct,running,waiting,draft_len,gpu_pct,vram_pct,vram_mib,power_w,temp_c,cpu_pct,ram_pct"];
+      const fields = ["gen","prompt","kv","kv_active","kv_cache","running","waiting","draft_len","util","mem_pct","mem_used","power","temp","cpu","ram_pct","coolant_temp","fan","fan_rpm","flow_lph"];
+      const lines = ["time_utc,decode_tok_s,prefill_tok_s,kv_pct,kv_active_pct,kv_cache_pct,running,waiting,draft_len,gpu_pct,vram_pct,vram_mib,power_w,temp_c,cpu_pct,ram_pct,coolant_c,fan_pct,fan_rpm,flow_lph"];
       for (const p of chartPoints) {
         lines.push([new Date(p.t*1000).toISOString(), ...fields.map((k,i) =>
           (p.hardware_only && i < 8) || !Number.isFinite(p[k]) ? "" : p[k])].join(","));

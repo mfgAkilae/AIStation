@@ -516,8 +516,8 @@ class Tracker:
         g_src = gpu or {}
         hw_gpu = (hw_ext or {}).get("gpu") if isinstance(hw_ext, dict) else None
         use_engine_gpu = isinstance(hw_gpu, dict) and bool(hw_gpu.get("engine_gpu"))
+        same_gpu = not use_engine_gpu or bool(hw_gpu.get("matches_monitor", True))
         if use_engine_gpu:
-            same_gpu = bool(hw_gpu.get("matches_monitor", True))
             util = hw_gpu.get("util") if hw_gpu.get("util") is not None else (g_src.get("util") if same_gpu else None)
             power = hw_gpu.get("power") if hw_gpu.get("power") is not None else (g_src.get("power") if same_gpu else None)
             temp = hw_gpu.get("temp") if hw_gpu.get("temp") is not None else (g_src.get("temp") if same_gpu else None)
@@ -541,6 +541,10 @@ class Tracker:
             point["power"] = round(float(power), 1)
         if temp is not None:
             point["temp"] = round(float(temp), 1)
+        if same_gpu:
+            for field in ("coolant_temp", "flow_lph", "fan", "fan_rpm"):
+                if g_src.get(field) is not None:
+                    point[field] = round(float(g_src[field]), 1)
         if mem_used is not None:
             point["mem_used"] = round(float(mem_used), 1)
             if mem_total and float(mem_total) > 0:
@@ -578,7 +582,8 @@ class Tracker:
                 g["short_name"] = str(gpu.get("short_name") or self._short_gpu_name(gpu["name"]))
             if gpu.get("index") is not None:
                 g["index"] = gpu["index"]
-            for k in ("util", "power", "power_limit", "temp", "fan", "sm_clock", "mem_clock", "pcie_gen", "pcie_width"):
+            for k in ("util", "power", "power_limit", "temp", "fan", "fan_rpm", "coolant_temp", "flow_lph",
+                      "sm_clock", "mem_clock", "pcie_gen", "pcie_width"):
                 if gpu.get(k) is not None:
                     g[k] = gpu[k]
             if gpu.get("mem_used") is not None:
