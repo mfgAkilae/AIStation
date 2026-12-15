@@ -131,7 +131,8 @@ def _newer(key: str, latest: str, current: str) -> bool:
 class EngineUpdates:
     INTERVAL = 24 * 3600
 
-    def __init__(self, config: Config, card, changed):
+    def __init__(self, config: Config, card, changed, *, account=None):
+        self.account = account
         self.config = config
         self.card = card
         self.changed = changed
@@ -225,23 +226,23 @@ class EngineUpdates:
         if platform.machine().lower() not in ("x86_64", "amd64"):
             raise ValueError("Engine updates currently require x64")
         self.pkg = strata.select_engine_package(self.card())
-        sources = {"basalt": ("Basalt", feeds.basalt_release),
-                   "basalt-loop": ("Basalt Loop", feeds.loop_release)}
+        sources = {"basalt": ("Basalt", lambda: feeds.basalt_release(self.account)),
+                   "basalt-loop": ("Basalt Loop", lambda: feeds.loop_release(self.account))}
         if self.pkg:
-            sources[strata.update_key(self.pkg)] = (f"Strata · {self.pkg['variant']}", lambda: feeds.strata_release(self.pkg))
+            sources[strata.update_key(self.pkg)] = (f"Strata · {self.pkg['variant']}", lambda: feeds.strata_release(self.pkg, self.account))
         builds = None
 
         def llama(backend):
             nonlocal builds
             if builds is None:
-                builds = feeds._json("https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=10")
+                builds = feeds._json("https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=10", account=self.account)
             return feeds.llama_release(backend, builds)
 
         sources["llama-cuda"] = ("llama.cpp · CUDA", lambda: llama("cuda"))
         sources["llama-vulkan"] = ("llama.cpp · Vulkan", lambda: llama("vulkan"))
-        sources["llama-nvfp4"] = ("llama.cpp · Qwen4 NVFP4 KV", feeds.nvfp4_release)
+        sources["llama-nvfp4"] = ("llama.cpp · Qwen4 NVFP4 KV", lambda: feeds.nvfp4_release(self.account))
         if feeds.WIN and not (os.getenv("AI_STATION_Q27_DIR") or os.getenv("QWEN_STATION_Q27_DIR")):
-            sources["q27"] = ("q27", feeds.q27_release)
+            sources["q27"] = ("q27", lambda: feeds.q27_release(self.account))
         with self.lock:
             self.rows = {key: {"id": key, "label": label} for key, (label, _) in sources.items()}
             self.releases.clear()

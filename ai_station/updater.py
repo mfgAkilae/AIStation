@@ -23,10 +23,13 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
-from typing import Callable
+from typing import TYPE_CHECKING, Callable
 
 from . import __version__, installer
 from .config import Config, data_dir
+
+if TYPE_CHECKING:
+    from .github_account import GitHubAccount
 
 LOG = logging.getLogger("ai-station")
 
@@ -255,7 +258,13 @@ def cleanup_old_updates(folder: Path | None = None) -> None:
 def _http_open(url: str, headers: dict[str, str] | None = None, timeout: int = 30):
     _validate_url(url)
     hdrs = {"User-Agent": USER_AGENT, **(headers or {})}
+    authorization = hdrs.pop("Authorization", "")
     req = urllib.request.Request(url, headers=hdrs)
+    if authorization:
+        if urllib.parse.urlsplit(url).hostname != "api.github.com":
+            raise ValueError("Refusing to send GitHub credentials to another host")
+        # Unredirected: urllib would otherwise forward the token to whatever host a redirect names.
+        req.add_unredirected_header("Authorization", authorization)
     resp = urllib.request.urlopen(req, timeout=timeout)
     try:
         final_url = resp.geturl()
@@ -694,6 +703,36 @@ def spawn_handoff(
     )
 
 
+def _rate_limit_error(exc: urllib.error.HTTPError, authenticated: bool) -> str:
+    """User-facing message when an HTTP error is an exhausted GitHub rate limit, else ''."""
+    if exc.code not in (403, 429) or not exc.headers or exc.headers.get("X-RateLimit-Remaining") != "0":
+        return ""
+    reset = str(exc.headers.get("X-RateLimit-Reset") or "")
+    when = f"after {time.strftime('%H:%M', time.localtime(int(reset)))}" if reset.isdigit() else "later"
+    hint = "" if authenticated else " Connect a GitHub account in Settings > App & Advanced for a higher limit."
+    return f"GitHub API rate limit reached; try again {when}.{hint}"
+
+
+def open_release_api(url: str, headers: dict[str, str], account: GitHubAccount | None = None):
+    """Use the connected account for release metadata only, retrying rejected tokens anonymously."""
+    token = account.token() if account else ""
+    try:
+        if token:
+            try:
+                return _http_open(url, {**headers, "Authorization": f"Bearer {token}"}, timeout=20)
+            except urllib.error.HTTPError as exc:
+                if exc.code != 401:
+                    raise
+                LOG.warning("GitHub rejected the stored token; checking for updates anonymously")
+                account.mark_rejected(token)
+                token = ""
+        return _http_open(url, headers, timeout=20)
+    except urllib.error.HTTPError as exc:
+        if limited := _rate_limit_error(exc, bool(token)):
+            raise RuntimeError(limited) from exc
+        raise
+
+
 class UpdateChecker:
     """Thread-safe release checker and verified 1-click self-updater."""
 
@@ -705,8 +744,10 @@ class UpdateChecker:
         current_version: str = __version__,
         api_url: str = RELEASES_API,
         allow_self_update: bool | None = None,
+        account: GitHubAccount | None = None,
     ) -> None:
         self.enabled = enabled
+        self.account = account
         self.config = config
         self.current_version = current_version
         self.api_url = api_url
@@ -792,7 +833,7 @@ class UpdateChecker:
                 new_etag = etag
                 rel = None
                 try:
-                    with _http_open(self.api_url, headers, timeout=20) as resp:
+                    with open_release_api(self.api_url, headers, self.account) as resp:
                         new_etag = str(resp.headers.get("ETag") or etag)
                         payload = json.loads(resp.read().decode("utf-8", "replace"))
                     if not isinstance(payload, list):
@@ -801,8 +842,6 @@ class UpdateChecker:
                 except urllib.error.HTTPError as exc:
                     if exc.code == 304:
                         not_modified = True
-                    elif exc.code == 403 and exc.headers and exc.headers.get("X-RateLimit-Remaining") == "0":
-                        raise RuntimeError("GitHub API rate limit reached; try again later.") from exc
                     else:
                         raise
             with self._lock:

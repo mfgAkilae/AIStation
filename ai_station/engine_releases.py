@@ -6,10 +6,9 @@ import hashlib
 import json
 import os
 import re
-import urllib.request
 from dataclasses import dataclass
 
-from .engines.runtime_download import USER_AGENT
+from . import updater
 
 WIN = os.name == "nt"
 PLATFORM = "windows" if WIN else "linux"
@@ -39,9 +38,8 @@ def numbers(version: str) -> tuple[int, ...]:
     return tuple(map(int, re.findall(r"\d+", version)))
 
 
-def _json(url: str, digest: str = ""):
-    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-    with urllib.request.urlopen(req, timeout=20) as response:
+def _json(url: str, digest: str = "", *, account=None):
+    with updater.open_release_api(url, {}, account) as response:
         raw = response.read(8 * 1024 * 1024)
     if digest and hashlib.sha256(raw).hexdigest() != digest:
         raise ValueError("Invalid release feed SHA-256")
@@ -59,24 +57,24 @@ def _asset(repo: str, release: dict, name: str) -> Asset:
     return Asset(url, digest[7:], int(item["size"]))
 
 
-def _latest(repo: str) -> dict:
-    release = _json(f"https://api.github.com/repos/{repo}/releases/latest")
+def _latest(repo: str, account=None) -> dict:
+    release = _json(f"https://api.github.com/repos/{repo}/releases/latest", account=account)
     if release.get("draft") or release.get("prerelease") or not re.fullmatch("v" + SEMVER, release["tag_name"]):
         raise ValueError(f"No stable release for {repo}")
     return release
 
 
-def basalt_release() -> Release:
+def basalt_release(account=None) -> Release:
     repo = "jesdga95/basalt"
-    release = _latest(repo)
+    release = _latest(repo, account)
     tag = release["tag_name"]
     asset = _asset(repo, release, f"basalt-{tag}-{PLATFORM}-x64.{SUFFIX}")
     return Release(tag[1:], (asset,))
 
 
-def loop_release() -> Release:
+def loop_release(account=None) -> Release:
     repo = "mfgAkilae/AIStation"
-    releases = _json(f"https://api.github.com/repos/{repo}/releases?per_page=100")
+    releases = _json(f"https://api.github.com/repos/{repo}/releases?per_page=100", account=account)
     builds = [r for r in releases if not r.get("draft") and not r.get("prerelease")
               and re.fullmatch(r"runtime-basalt-" + SEMVER + r"-loop\d+", r["tag_name"])]
     if not builds:
@@ -86,17 +84,17 @@ def loop_release() -> Release:
     return Release(version, (_asset(repo, release, f"basalt-{version}-{PLATFORM}-x64.{SUFFIX}"),))
 
 
-def q27_release() -> Release:
+def q27_release(account=None) -> Release:
     repo = "mkyt/qwen3-27b-5090"
-    release = _latest(repo)
+    release = _latest(repo, account)
     tag = release["tag_name"]
     return Release(tag[1:], (_asset(repo, release, f"qwen3-27b-5090-{tag}-windows-x64.zip"),))
 
 
-def nvfp4_release() -> Release:
+def nvfp4_release(account=None) -> Release:
     """Only the custom build has the KV formats required by legacy Qwen4 profiles."""
     repo = "mfgAkilae/QwenStation"
-    releases = _json(f"https://api.github.com/repos/{repo}/releases?per_page=50")
+    releases = _json(f"https://api.github.com/repos/{repo}/releases?per_page=50", account=account)
     tail = ("win" if WIN else "linux") + "-x64." + SUFFIX
     builds = []
     for release in releases:
@@ -110,7 +108,7 @@ def nvfp4_release() -> Release:
         raise ValueError("No compatible NVFP4 KV build")
     tag, release, name = max(builds, key=lambda b: numbers(b[0]))
     upstream = "ggml-org/llama.cpp"
-    runtime = _json(f"https://api.github.com/repos/{upstream}/releases/tags/{tag}")
+    runtime = _json(f"https://api.github.com/repos/{upstream}/releases/tags/{tag}", account=account)
     if runtime["tag_name"] != tag:
         raise ValueError("Mismatched CUDA build")
     cuda = ("cudart-llama-bin-win-cuda-13.5-x64.zip" if WIN
@@ -137,8 +135,8 @@ def llama_release(backend: str, releases: list[dict]) -> Release:
     raise ValueError(f"No complete SHA-256 verified llama.cpp {backend} build")
 
 
-def strata_release(pkg: dict) -> Release:
-    release = _latest(STRATA)
+def strata_release(pkg: dict, account=None) -> Release:
+    release = _latest(STRATA, account)
     feed = _asset(STRATA, release, "strata-feed.json")
     data = _json(feed.url, feed.sha256)
     platform = pkg["platform_tag"]

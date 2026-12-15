@@ -1856,6 +1856,20 @@
                   <span id="updateCheckNote" style="font-size:12px;color:var(--muted);margin-top:4px"></span>
                 </div>
               </div>
+              <div class="field" id="githubAccount">
+                <label for="githubToken">GitHub Account (optional)</label>
+                <div class="input-row" id="githubConnected">
+                  <span id="githubStatus" style="font-size:13px"></span>
+                  <button type="button" class="btn sm" id="btnGithubDisconnect">Disconnect</button>
+                </div>
+                <div class="input-row" id="githubConnect">
+                  <input id="githubToken" type="password" placeholder="Paste a GitHub token" autocomplete="off" spellcheck="false" />
+                  <button type="button" class="btn sm" id="btnGithubConnect">Connect</button>
+                  <button type="button" class="btn sm" id="btnGithubCli">Use GitHub CLI Login</button>
+                </div>
+                <span id="githubError" role="alert" style="font-size:12px;color:var(--bad)"></span>
+                <span class="help" id="githubHelp">Raises the release check limit from 60 to 5,000 requests per hour. <a href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noopener" style="color:var(--data)">Create a token</a> without any extra permissions. It is stored in your system's credential store, not in the settings file.</span>
+              </div>
             </div>
           </div>
 
@@ -2211,6 +2225,7 @@
         renderSetupBanner(d);
         renderUpdateBanner(d);
         renderEngineUpdates(d.engine_updates);
+        renderGithubAccount(d);
         renderMigrationBanner(d);
         if (state.view === "home") renderHome(d);
         else if (state.view === "telemetry" && !state.frozen) updateMonitor();
@@ -2384,6 +2399,23 @@
           </label>
         </div>`;
       }).join("");
+    }
+
+    function renderGithubAccount(d) {
+      const g = d.github;
+      $("githubAccount").classList.toggle("hidden", !g);
+      if (!g) return;
+      $("githubConnected").classList.toggle("hidden", !g.connected);
+      $("githubConnect").classList.toggle("hidden", g.connected && !g.rejected);
+      $("githubHelp").classList.toggle("hidden", g.connected && !g.rejected);
+      $("btnGithubCli").classList.toggle("hidden", !g.gh_available);
+      const status = $("githubStatus");
+      status.style.color = g.rejected ? "var(--bad)" : "var(--good)";
+      status.textContent = g.rejected
+        ? `GitHub no longer accepts the token for ${g.login}. Connect again.`
+        : `Connected as ${g.login}`
+          + (g.rate_limit ? ` · ${g.rate_limit.toLocaleString("en-US")} requests per hour` : "")
+          + (g.saved ? "" : " · kept until you quit");
     }
 
     function renderUpdateBanner(d) {
@@ -4102,6 +4134,8 @@
       $("s_custom_models").value = (v.custom_models || []).join("\n");
       $("s_api_key").type = "password";
       $("btnToggleKeyVis").textContent = "Show";
+      $("githubToken").value = "";
+      $("githubError").textContent = "";
 
       const fam = targetModel.family || "qwen4";
       $("settingsActiveModelBadge").textContent = `Per-model · ${modelShort}`;
@@ -4240,6 +4274,37 @@
       $("btnToggleKeyVis").textContent = "Hide";
       toast("Generated API key — save to apply");
     };
+    async function changeGithubAccount(action, body, done) {
+      const buttons = [$("btnGithubConnect"), $("btnGithubCli"), $("btnGithubDisconnect")];
+      buttons.forEach((b) => { b.disabled = true; });
+      $("githubError").textContent = "";
+      try {
+        const res = await api(`/api/github/${action}`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        });
+        $("githubToken").value = "";
+        toast(done(res.github), "good");
+        pollState();
+      } catch (e) {
+        // Inline, because toasts render behind the open settings dialog.
+        $("githubError").textContent = e.message;
+      } finally {
+        buttons.forEach((b) => { b.disabled = false; });
+      }
+    }
+    const connectGithubToken = () => {
+      const token = $("githubToken").value.trim();
+      if (!token) { $("githubToken").focus(); return; }
+      changeGithubAccount("connect", { token }, (g) => `Connected to GitHub as ${g.login}`);
+    };
+    $("btnGithubConnect").onclick = connectGithubToken;
+    $("githubToken").addEventListener("keydown", (e) => {
+      if (e.key === "Enter") { e.preventDefault(); connectGithubToken(); }
+    });
+    $("btnGithubCli").onclick = () => changeGithubAccount("connect", { use_gh: true }, (g) => `Connected to GitHub as ${g.login}`);
+    $("btnGithubDisconnect").onclick = () => changeGithubAccount("disconnect", {}, () => "GitHub account disconnected");
     $("btnCheckUpdates").onclick = async () => {
       try {
         state.manualUpdateCheck = true;

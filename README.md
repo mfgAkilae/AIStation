@@ -59,7 +59,9 @@ turns off automatic installation for that channel.
 With **Check GitHub for updates** enabled, AI Station checks at startup and every 24 hours
 while running. The **Auto** switch saves immediately for each channel and defaults to off.
 Automatic checks install newer builds only for opted-in, installed engines. Manual checks
-never install anything. GitHub rate limits and missing checksums appear in the affected row.
+never install anything. The optional GitHub account also applies to engine release checks.
+Package downloads and the Strata feed stay anonymous. GitHub rate limits and missing
+checksums appear in the affected row.
 
 - Basalt tracks upstream releases. Loop-enabled models use separate AI Station Loop builds.
 - Strata selects Control and the matching q4_lite GPU package from the same feed and activates them together.
@@ -168,5 +170,6 @@ python run-station.py --mock
 - **Basalt conversation cache** parks idle conversations in host RAM, so agents running more conversations than slots resume from cache instead of reading their whole prompt again (Qwen4 on an RTX 5090: 1.0 s instead of 4.7 s for a 38K-token follow-up with Looped-Qwen4 T=3 + LoopCD). Auto sizes it to a quarter of the RAM left beside the model and a 16 GiB OS headroom, at most 32 GiB; Basalt parks only while 2.5 GiB of physical RAM stay free. Set it in Settings or with `--basalt-conversation-cache GIB` (`0` turns it off).
 - **Coding agents are strictly opt-in** (`agents: []` by default) with per-family reasoning levels and compatibility flags.
 - **Zero-GPU dashboard window** runs Chromium/Edge with `--disable-gpu --disable-gpu-compositing` so the UI consumes 0 MiB of VRAM.
+- **Optional GitHub account** (Settings > App & Advanced) raises the release check limit from 60 to 5,000 requests per hour. Paste a token without extra permissions or reuse your GitHub CLI login. The token is stored in Windows Credential Manager or the Linux Secret Service (`secret-tool`), is sent only to `api.github.com`, and can be changed only from the PC itself.
 - **Non-destructive file safety** with SHA-256 verification and `publish_no_replace`.
 - **LAN Control Plane & VRAM Lifecycle API:** When `--lan` (`"lan": true`) is enabled, both `api_port` (`8003`) and `station_port` (`8013`) bind to `0.0.0.0`. External coordinators (such as CharGen sharing the GPU with ComfyUI) can inspect residency and perform safe blocking unload/load cycles via `GET /api/ping`, `GET /api/lifecycle/status`, `POST /api/lifecycle/unload`, and `POST /api/lifecycle/load`. Setting `api_key` enforces `Authorization: Bearer <key>` on all remote control-plane requests (except `/api/ping`); without a key, remote host-administration routes (`/api/settings`, `/api/quit`, `/api/library/add`, `/api/setup/start`) remain loopback-only.

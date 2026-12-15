@@ -4,8 +4,12 @@ from __future__ import annotations
 
 import os
 import tempfile
+import uuid
 from contextlib import contextmanager
 from pathlib import Path
+from unittest import mock
+
+from ai_station import github_account
 
 
 @contextmanager
@@ -26,8 +30,11 @@ def isolated_env():
         os.environ["XDG_DATA_HOME"] = str(root / "xdg_data")
         os.environ.pop("PI_CODING_AGENT_DIR", None)
         os.environ.pop("DSH_HOME", None)
+        # The OS credential store ignores these variables, so tests get their own credential name.
+        target = f"AIStation-test/{uuid.uuid4()}"
         try:
-            yield root
+            with mock.patch.object(github_account, "CREDENTIAL_TARGET", target):
+                yield root
         finally:
             for k, v in old.items():
                 if v is None:
