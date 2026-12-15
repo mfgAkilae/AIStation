@@ -135,6 +135,29 @@ def probe_api(config: Config, timeout: float = 1.5, *, require_ready: bool = Fal
     return None
 
 
+def _wait_for_basalt_experts(plan: dict, mode: str, card: dict | None, cancel: threading.Event, log) -> None:
+    """Give a departing GPU workload time to release VRAM before Basalt sizes its cache."""
+    if (mode != "max_speed" or plan.get("model_id") != basalt_engine.KEY
+            or plan.get("split") or not card or card.get("index") is None):
+        return
+    target = vram.BASALT_NVFP4_EXPERTS_MIB + vram.basalt_headroom_mib(plan.get("basalt_loop", "off"))
+    # The dashboard snapshot may predate the previous engine's shutdown.
+    deadline = time.monotonic() + 30
+    for attempt in range(31):
+        rows = hardware._query_nvidia(timeout=1.0)
+        free = next((r.get("mem_free") for r in rows if hardware.gpu_key(r) == hardware.gpu_key(card)), None)
+        if free is None or free >= target:
+            return
+        if not attempt:
+            log(f"Max Speed: waiting up to 30s for {target} MiB free on {card.get('name') or 'GPU'} to fit all experts.")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or attempt == 30:
+            log(f"Max Speed: only {free:.0f} MiB free. Starting with adaptive GPU/RAM placement.")
+            return
+        if cancel.wait(min(1.0, remaining)):
+            return
+
+
 def build_launch_spec(
     config: Config,
     model_id: str,
@@ -980,6 +1003,9 @@ class Supervisor:
                 else:
                     popen_kw["start_new_session"] = True
 
+                _wait_for_basalt_experts(launch["plan"], model_cfg.autotune_mode, card, cancel_ev, self._append_log)
+                if _stale():
+                    return
                 proc = subprocess.Popen(launch["cmd"], **popen_kw)
                 job = _WinJobObject()
                 job.assign(proc)

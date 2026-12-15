@@ -63,6 +63,32 @@ class EngineCommandTests(unittest.TestCase):
         self.assertEqual(cmd[k_idx + 1], "f16")
         self.assertEqual(cmd[v_idx + 1], "f16")
 
+    def test_basalt_speed_waits_for_selected_gpu_before_sizing_experts(self) -> None:
+        card = {"index": 0, "name": "RTX 5090", "mem_free": 32187}
+        busy = dict(card, mem_free=19500)
+        other = dict(card, index=1)
+        plan = {"model_id": "qwen4-basalt", "basalt_cache_slots": 10240}
+        cancel = mock.Mock()
+        cancel.wait.return_value = False
+        log = mock.Mock()
+        with mock.patch.object(sup_mod.hardware, "_query_nvidia", side_effect=[
+            [other, busy], [other, busy], [other, card],
+        ]) as query:
+            sup_mod._wait_for_basalt_experts(plan, "max_speed", card, cancel, log)
+            self.assertEqual(query.call_count, 3)
+            self.assertEqual(cancel.wait.call_count, 2)
+        with mock.patch.object(sup_mod.hardware, "_query_nvidia", return_value=[busy]) as query:
+            sup_mod._wait_for_basalt_experts(plan, "balanced", card, cancel, log)
+            sup_mod._wait_for_basalt_experts(dict(plan, split=True), "max_speed", card, cancel, log)
+            sup_mod._wait_for_basalt_experts(dict(plan, model_id="qwen4-basalt-mxfp8"), "max_speed", card, cancel, log)
+            query.assert_not_called()
+            cancel.wait.return_value = True
+            sup_mod._wait_for_basalt_experts(plan, "max_speed", card, cancel, log)
+            self.assertEqual(query.call_count, 1)
+            cancel.wait.return_value = False
+            sup_mod._wait_for_basalt_experts(plan, "max_speed", card, cancel, log)
+            self.assertIn("RAM", log.call_args.args[0])
+
     def test_basalt_command_caps_expert_cache_and_api_key(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
