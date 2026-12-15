@@ -8,6 +8,14 @@ One unified desktop app and CLI for **Qwen4 35B A3B**, **GLM-5.3 / Steam 320B**,
 
 ---
 
+## Start with your GPU
+
+Open **Overview** and keep **GPU: Auto (Best)** or select a specific GPU. AI Station picks a model and engine, tunes the launch settings, and checks the plan against available VRAM. If the first choice does not fit, it checks smaller alternatives. **Preset details** explains the choice.
+
+Choose **Start preset** to save tuning for that model and start it. The button shows the download size when files are missing. Starting a different preset replaces the current session. Use **Models** for manual selection, Qwen4 and Inkling profiles, local GGUFs, and advanced tuning.
+
+**Telemetry** shows performance, slots and engine details, requests, and logs with coding agents. Choose a window from 1 to 30 minutes. Move the pointer across either chart or focus it and use the arrow keys to inspect both charts at the same time. **Pause** freezes the display while collection continues. **Export CSV** saves the selected window of numeric samples with UTC timestamps. Gaps in engine data stay blank, even when GPU readings continue.
+
 ## Features
 
 | Feature | What you get |
@@ -15,7 +23,7 @@ One unified desktop app and CLI for **Qwen4 35B A3B**, **GLM-5.3 / Steam 320B**,
 | **57 Curated Models + Any Local GGUF** | Switch between **Qwen4 35B A3B** (1M context on Blackwell **Basalt 0.7.3 NVFP4, 8-bit MXFP8 & native ISTA GSQ-RCO IQ3_XXS / IQ2_S** with built-in pure-Python auto-converter, cross-vendor AMD HIP / CUDA Strata with Q8_0 PLE, or **ISTA GSQ-RCO** on `llama.cpp b13171` CUDA/Vulkan), **GLM-5.3 / Steam 320B A18B v2** (native **Basalt 0.7.3** NVFP4 + Q8_0 dense on RTX 5090 + 192–256 GB RAM), **Qwen3.8 27B** (500+ tok/s), **Gemma 4** (31B / 26B-A4B / 12B / E4B + Artemis v1.2, Sprinkle Vanilla, Heretic), and **Inkling 2 Mini** (Standard, Cybersecurity, Unbound v3.1). Drop in any local `.gguf`: a built-in pure-Python GGUF v3 header parser computes exact VRAM/KV budgets and auto-pairs compatible MTP/DFlash drafters and vision `mmproj` projectors ([MODELS.md](MODELS.md)). |
 | **Hardware Auto-Tuning (`Balanced` / `Max Context` / `Max Speed`)** | Inspects your GPU(s) (NVIDIA CUDA & Blackwell `sm_120`, AMD HIP/RDNA2–4, Intel/AMD Vulkan), live free VRAM & desktop VRAM load, Host RAM, and CPU threads to auto-select the ideal model and 1-click tune context (256K–1M), KV cache, desktop VRAM reserve, slots, PLE table, and multi-GPU split for your exact PC. |
 | **Pre-Launch VRAM Planner & Engine Safeguards** | Computes exact weights + KV cache fit before loading, with a live start-plan preview inside Settings. Automatically applies battle-tested engine rules: **Basalt 0.7.3** tensor-core batched NVFP4 KV across solo & multi-slot windows + DFlash-2 (and 8-bit MXFP8 + INT8 KV for RTX 5090 Max Precision), **Gemma 4** auto-KV that never picks FP8 (preserving full MTP acceptance), **Inkling** FP16 draft-KV pinning, and WDDM VRAM protection against shared-memory spill. |
-| **Deep Live Telemetry Dashboard** | Live decode/prefill/KV time-series charts (`5m` / `15m` / `30m`), 6 primary KPIs (Decode speed, TTFT & Prefill, Prefix Cache Hits, Speculative Decode, KV Cache Pool, Session Volume), multi-series GPU & host telemetry (Util, Power, Temp/Fan, Clocks, PCIe I/O, VRAM breakdown, Host RAM & CPU), active slot residency, engine internals, per-position draft acceptance bars, 12-cell session analytics, and a 12-column recent-requests table. |
+| **Live telemetry** | Decode, prefill, KV cache, running and queued requests, and draft length alongside GPU and host readings. Includes TTFT, cache hits, speculative decoding, slot residency, engine internals, per-position draft acceptance, session analytics, and a 12-column recent-requests table. |
 | **Clean Workspace & `Ctrl+K` Quick Switcher** | Streamlined **Models** workspace with single-row filtering, inline local GGUF import, a `Ctrl+K` / `⌘K` command palette to jump to any model, GPU, or action, context-aware Settings showing only the active model family first, and a zero-GPU Chromium/Edge app window (0 MiB VRAM overhead). |
 | **Zero-Copy Sibling Asset Reuse** | Automatically discovers and reuses existing engines and model weights from **Qwen Station**, **Gemma Station**, **Inkling Station**, LM Studio, Hugging Face cache, and custom read-only scan folders without copying a single byte. |
 | **Multi-Slot Concurrency, Vision & Subagents** | Up to **8 concurrent slots** (4 on llama.cpp) sharing a unified KV pool, multimodal vision input (including 0-VRAM host-streamed vision on `q27`), optional `main-first` subagent alias on the same loaded weights (zero extra VRAM), and optional idle VRAM unload. |

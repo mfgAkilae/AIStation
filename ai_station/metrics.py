@@ -494,6 +494,7 @@ class Tracker:
         kv_cache_pct: float,
         running: int,
         waiting: int,
+        hardware_only: bool = False,
         draft_len: float | None = None,
         gpu: dict | None = None,
         hw_ext: dict | None = None,
@@ -508,6 +509,8 @@ class Tracker:
             "running": int(running),
             "waiting": int(waiting),
         }
+        if hardware_only:
+            point["hardware_only"] = True
         if draft_len is not None and draft_len > 0:
             point["draft_len"] = round(draft_len, 2)
         g_src = gpu or {}
@@ -2778,6 +2781,7 @@ class Tracker:
             self._hardware_ext = hw_ext
             self._append_history_locked(
                 now,
+                hardware_only=True,
                 gen_tps=0.0,
                 prompt_tps=0.0,
                 kv_pct=float(self._live.get("kv_pct") or 0.0),
@@ -3013,6 +3017,7 @@ class Tracker:
             ]
             return {
                 "engine": self._engine,
+                "sampled_at": time.time(),
                 "live": dict(self._live),
                 "totals": dict(self._totals),
                 "history": list(self._history),

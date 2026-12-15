@@ -212,6 +212,8 @@ class Station:
         self._lifecycle_lock = threading.Lock()
         self._switch_lock = threading.Lock()
         self._switching_to: str = ""
+        self._launch_gpu: str | None = None
+        self._stopped_at = 0.0
         self._switch_gen: int = 0
         self.window_opened_at: float = 0.0
         self.last_poll: float = 0.0
@@ -339,6 +341,9 @@ class Station:
             mid = catalog.resolve_model_id(str(overrides["model"]))
         cand = self.config.for_model(mid)
         if overrides:
+            # The planner resolves for_model again. Keep the resolved values and
+            # avoid reapplying saved overrides on top of the preview patch.
+            cand.model_settings.pop(mid, None)
             patch = settings_mod.coerce_patch(overrides)
             for k, v in patch.items():
                 setattr(cand, k, v)
@@ -355,6 +360,7 @@ class Station:
             avail_ram_gib=float(host.get("ram_avail_gib") or 0.0),
             second_card=sec,
             library=self.library,
+            extra_vram_reserve_mib=int(self.vram_guard.extra_reserve_mib or 0),
         )
         inst = provision.check_installation(
             cand, mid, backend, library=self.library, plan=plan,
@@ -410,6 +416,47 @@ class Station:
             library=self.library,
         )
 
+    def gpu_preset(self) -> dict:
+        """Resolve a single launchable preset without changing the model or settings."""
+        card, _ = self.planning_cards()
+        if not card or not card.get("mem_total"):
+            return {"ok": False, "error": "No GPU memory detected. Check the driver or choose a model manually."}
+        if card.get("t") and card["t"] < self._stopped_at:
+            return {"ok": False, "pending": True, "error": "Refreshing available GPU memory…"}
+        rec = self.recommendation()
+        picks = rec["family_picks"]
+        candidates = [rec["model_id"], picks.get("qwen4"), picks.get("gemma4"), "gemma4-e4b-q8-12g"]
+        first_error = ""
+        for mid in dict.fromkeys(filter(None, candidates)):
+            fast = mid == rec["model_id"] and rec["recommended_preset"] == "qwen4_fast"
+            mode = "max_speed" if fast else "balanced"
+            tuned = self.preview_autotune(mid, mode)
+            if not tuned.get("ok"):
+                first_error = first_error or tuned.get("error")
+                continue
+            preview = self.preview_plan({**tuned["patch"], "model": mid})
+            plan = preview["plan"]
+            if not preview["ok"]:
+                first_error = first_error or plan.get("error")
+                continue
+            spec = catalog.get_model(mid, self.library)
+            install = preview["install"]
+            cfg = self.config.for_model(mid)
+            return {
+                "id": "gpu_auto", "ok": True, "name": "GPU preset",
+                "gpu": hardware.gpu_key(card), "model_id": mid, "model_short": spec["short"],
+                "model_title": spec["title"], "mode": tuned["mode_label"],
+                "fallback": mid != rec["model_id"], "reason": first_error,
+                "patch": tuned["patch"], "plan": plan, "summary": preview["summary"],
+                "ready": self.config.mock or install["ready"],
+                "missing_gb": 0.0 if self.config.mock else install["missing_gb"],
+                "configured": (
+                    mid == self.active_model_id and self._launch_gpu == hardware.gpu_key(card)
+                    and all(getattr(cfg, k) == v for k, v in tuned["patch"].items())
+                ),
+            }
+        return {"ok": False, "error": first_error or "No preset fits. Free GPU memory and try again."}
+
     def apply_preset(
         self,
         preset_id: str,
@@ -417,9 +464,10 @@ class Station:
         persist: bool = True,
         load: bool = True,
         auto_download: bool = True,
+        expected: dict | None = None,
     ) -> dict:
         card, rows = self.planning_cards()
-        prof = autotune_mod.get_profile(
+        prof = self.gpu_preset() if preset_id == "gpu_auto" else autotune_mod.get_profile(
             preset_id, self.config, card,
             active_model_id=self.active_model_id,
             host=self.gpu_monitor.host,
@@ -430,7 +478,14 @@ class Station:
         if prof is None:
             return {"ok": False, "error": f"Unknown preset: {preset_id}"}
         if not prof.get("ok"):
-            return {"ok": False, "error": prof.get("summary") or "Preset does not fit this GPU", "profile": prof}
+            return {"ok": False, "error": prof.get("error") or prof.get("summary") or "Preset does not fit this GPU", "profile": prof}
+        if preset_id == "gpu_auto":
+            if not isinstance(expected, dict) or any(
+                expected.get(k) != prof[k] for k in ("gpu", "model_id", "missing_gb", "ready")
+            ):
+                return {"ok": False, "error": "GPU or download changed. Review the refreshed preset and try again."}
+            if load and self.setup.snapshot()["state"] == "running":
+                return {"ok": False, "error": "Download already in progress"}
         patch = {**prof["patch"], "model": prof["model_id"]}
         res = settings_mod.apply_settings(
             self.config, patch,
@@ -445,7 +500,7 @@ class Station:
         self.vram_guard.clear_event()
         self.invalidate_catalog()
         loaded = False
-        msg = f"Applied Qwen4 {prof['name']} profile ({prof['model_short']})"
+        msg = f"Applied {prof['name']} ({prof['model_short']})"
         if load:
             ok, load_msg = self.switch_model(
                 prof["model_id"],
@@ -550,6 +605,7 @@ class Station:
             card, rows = self.planning_cards()
             backend = self.effective_backend(card, model_id=mid)
         self.tracker.reset()
+        self._launch_gpu = hardware.gpu_key(card) if card else None
         return self.supervisor.start(
             mid, backend, card,
             all_gpus=rows,
@@ -577,6 +633,10 @@ class Station:
             self.setup.cancel()
             self.vram_guard.clear_event()
             ok, msg = self.supervisor.stop()
+            if ok:
+                self._stopped_at = round(time.time(), 3)
+                if self.config.mock:
+                    self.gpu_monitor.discover_now()
             is_ext = bool(self.supervisor.snapshot().get("external"))
             return ok, msg, is_ext
 
@@ -1470,6 +1530,7 @@ def make_http_server(station: Station, on_quit=None) -> ThreadingHTTPServer:
                     "ok": True,
                     "qwen4_profiles": station.qwen4_profiles(include_catalog=True),
                     "inkling_profiles": station.inkling_profiles(include_catalog=True),
+                    "gpu_preset": station.gpu_preset(),
                     "recommendation": station.recommendation(),
                 })
                 return
@@ -1575,6 +1636,7 @@ def make_http_server(station: Station, on_quit=None) -> ThreadingHTTPServer:
                     persist=True,
                     load=load_flag,
                     auto_download=auto_dl,
+                    expected=body.get("expected"),
                 )
                 self._send_json(200 if res.get("ok") else 400, res)
                 return

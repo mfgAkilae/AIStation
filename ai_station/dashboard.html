@@ -6,42 +6,44 @@
   <title>AI Station</title>
   <style>
     :root {
-      --bg: #0b1920;
-      --bg2: #0e2029;
-      --panel: #10242e;
-      --panel2: #152e3b;
-      --panel3: #1b3948;
-      --border: #214254;
-      --border2: #2d576e;
-      --text: #e6f2f6;
-      --muted: #8fb0bf;
-      --dim: #638596;
-      --data: #5cc8d6;
-      --good: #45c486;
-      --warn: #e2a93b;
-      --sub: #a78bfa;
-      --bad: #ef6461;
+      color-scheme: dark; --button-ink: #17132a;
+      --bg: #0e0f15;
+      --bg2: #13141c;
+      --panel: #191b25;
+      --panel2: #21232f;
+      --panel3: #2b2e3e;
+      --border: #2e3040;
+      --border2: #43475c;
+      --text: #f2f3fc;
+      --muted: #b1b5cb;
+      --dim: #959cb7;
+      --data: #b2a1ff;
+      --good: #5cddbb;
+      --warn: #ffbf74;
+      --sub: #71bfff;
+      --bad: #ff858e;
       --shadow: 0 12px 32px rgba(0, 0, 0, .35);
       --radius: 12px;
       --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
       --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Cascadia Code", monospace;
     }
     html[data-theme="light"] {
-      --bg: #f1f6f8;
-      --bg2: #e6eff3;
+      color-scheme: light; --button-ink: white;
+      --bg: #f5f6fb;
+      --bg2: #f0f1f8;
       --panel: #ffffff;
-      --panel2: #f4f9fb;
-      --panel3: #e7f1f5;
-      --border: #cfe0e8;
-      --border2: #b4ceda;
-      --text: #0f2530;
-      --muted: #4b6c7b;
-      --dim: #6e8d9c;
-      --data: #0c8a9b;
-      --good: #188c58;
-      --warn: #b87a0e;
-      --sub: #6d4cd6;
-      --bad: #c93b39;
+      --panel2: #f6f7fb;
+      --panel3: #edeafb;
+      --border: #dee1ec;
+      --border2: #c4c7da;
+      --text: #1b1b31;
+      --muted: #505470;
+      --dim: #656980;
+      --data: #6249c6;
+      --good: #057357;
+      --warn: #935500;
+      --sub: #1768ac;
+      --bad: #b52445;
       --shadow: 0 8px 24px rgba(15, 37, 48, .08);
     }
     * { box-sizing: border-box; }
@@ -64,32 +66,24 @@
     header.topbar {
       position: sticky; top: 0; z-index: 40;
       display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
-      min-height: 56px;
-      padding: 8px 18px;
+      min-height: 66px;
+      padding: 0 clamp(16px, 3vw, 52px);
       background: color-mix(in srgb, var(--bg2) 92%, transparent);
       backdrop-filter: blur(12px);
       border-bottom: 1px solid var(--border);
     }
-    .brand { display: flex; align-items: center; gap: 9px; font-weight: 700; font-size: 15px; letter-spacing: -.01em; }
-    .brand svg { width: 26px; height: 26px; flex: none; }
+    .brand { display: flex; align-items: center; gap: 9px; font-weight: 700; font-size: 18px; letter-spacing: -.01em; }
+    .brand svg { width: 30px; height: 30px; flex: none; }
     .ver { font-size: 11px; color: var(--dim); font-family: var(--font-mono); font-weight: 500; }
 
-    .nav-tabs {
-      display: inline-flex; gap: 2px;
-      background: var(--panel); padding: 3px; border-radius: 9px;
-      border: 1px solid var(--border);
-    }
+    .nav-tabs { display: flex; align-self: stretch; gap: 6px; margin-inline: 1vw; }
     .nav-tab {
-      display: inline-flex; align-items: center; gap: 6px;
-      border: 0; background: transparent; color: var(--muted);
-      padding: 5px 12px; border-radius: 6px; font-weight: 600; font-size: 13px;
-      transition: background .15s, color .15s;
+      display: inline-flex; align-items: center; gap: 8px; padding: 0 12px;
+      background: transparent; color: var(--muted); font-weight: 600;
+      border: 0; border-bottom: 2px solid transparent;
     }
     .nav-tab:hover { color: var(--text); }
-    .nav-tab.active {
-      background: var(--panel3); color: var(--text);
-      box-shadow: inset 0 0 0 1px var(--border2);
-    }
+    .nav-tab.active { color: var(--data); border-color: var(--data); }
     .tab-live-dot {
       width: 6px; height: 6px; border-radius: 50%; background: var(--good);
       box-shadow: 0 0 8px var(--good); display: none;
@@ -154,7 +148,7 @@
     /* ---- Main Container ---- */
     main {
       max-width: 1420px; margin: 0 auto;
-      padding: 16px 18px 40px;
+      padding: 30px 28px 40px;
       display: flex; flex-direction: column; gap: 14px;
     }
 
@@ -191,7 +185,7 @@
     .pill.bad { color: var(--bad); border-color: color-mix(in srgb, var(--bad) 40%, var(--border)); background: color-mix(in srgb, var(--bad) 10%, var(--panel)); }
 
     /* =========================================================================
-       LIVE TELEMETRY STYLES (PRESERVED AS-IS)
+       LIVE TELEMETRY
        ========================================================================= */
     .panel {
       background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius);
@@ -210,8 +204,8 @@
       background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
       padding: 11px 13px; display: flex; flex-direction: column; gap: 4px;
     }
-    .kpi-label { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; font-weight: 700; display: flex; justify-content: space-between; align-items: center; gap: 6px; }
-    .kpi-val { font-size: 20px; font-weight: 800; font-family: var(--font-mono); line-height: 1.15; }
+    .kpi-label { font-size: 13px; color: var(--muted); font-weight: 600; display: flex; justify-content: space-between; align-items: center; gap: 6px; }
+    .kpi-val { font-size: 23px; font-weight: 650; font-variant-numeric: tabular-nums; line-height: 1.15; }
     .kpi-sub { font-size: 11.5px; color: var(--dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
     .telem-ribbon {
@@ -222,8 +216,8 @@
     .hero-tps { display: flex; align-items: baseline; gap: 18px; flex-wrap: wrap; margin-bottom: 10px; }
     .tps-big { font-size: 36px; font-weight: 800; font-family: var(--font-mono); color: var(--data); line-height: 1; }
     .tps-unit { font-size: 12.5px; color: var(--muted); margin-left: 4px; font-weight: 600; }
-    .chart-box { width: 100%; height: 175px; background: var(--bg2); border: 1px solid var(--border); border-radius: 9px; overflow: hidden; }
-    .chart-box.sm { height: 132px; }
+    .chart-box { width: 100%; height: 230px; background: var(--bg2); border: 1px solid var(--border); border-radius: 9px; overflow: hidden; }
+    .chart-box.sm { height: 156px; }
     .chart-box svg { width: 100%; height: 100%; display: block; }
     .chart-legend { display: flex; gap: 12px; flex-wrap: wrap; font-size: 11.5px; color: var(--muted); margin-top: 7px; }
     .leg-item { display: inline-flex; align-items: center; gap: 5px; }
@@ -281,7 +275,7 @@
     .chip-group { display: flex; gap: 5px; flex-wrap: wrap; }
     .chip {
       border: 1px solid var(--border); background: var(--panel2); color: var(--muted);
-      padding: 4px 10px; border-radius: 999px; font-size: 12px; font-weight: 600; transition: .15s;
+      padding: 5px 9px; border-radius: 7px; font-size: 12px; font-weight: 600; transition: .15s;
     }
     .chip:hover { color: var(--text); border-color: var(--border2); }
     .chip.active { background: color-mix(in srgb, var(--data) 18%, var(--panel2)); color: var(--data); border-color: var(--data); }
@@ -508,11 +502,11 @@
     }
     .model-list {
       display: flex; flex-direction: column;
-      max-height: 620px; overflow-y: auto;
+      max-height: clamp(480px, 100dvh - 290px, 860px); overflow-y: auto;
     }
     .m-row {
       display: flex; flex-direction: column; gap: 3px;
-      padding: 11px 14px; text-align: left; width: 100%;
+      padding: 15px 18px; text-align: left; width: 100%;
       background: transparent; border: 0;
       border-bottom: 1px solid color-mix(in srgb, var(--border) 55%, transparent);
       border-left: 3px solid transparent;
@@ -527,7 +521,7 @@
     .m-row.too-large { opacity: .55; }
     .m-row-top { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
     .m-title {
-      font-weight: 600; font-size: 13.5px; color: var(--text);
+      font-weight: 600; font-size: 14.5px; color: var(--text);
       white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
     }
     .m-status {
@@ -557,7 +551,7 @@
       display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
       font-size: 12px; color: var(--muted);
     }
-    .detail-title { margin: 0; font-size: 19px; font-weight: 700; letter-spacing: -.01em; line-height: 1.25; }
+    .detail-title { margin: 0; font-size: 23px; font-weight: 650; letter-spacing: -.01em; line-height: 1.25; }
     .detail-tagline { margin: 0; font-size: 13.5px; color: var(--muted); line-height: 1.5; }
     .detail-cta-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 
@@ -782,16 +776,146 @@
     .toast-item.bad .toast-dot { background: var(--bad); }
     @keyframes toastIn { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: translateY(0); } }
     @media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important; } }
+    /* GPU preset and session overview */
+    body:has(#viewHome:not(.hidden)) #btnStart { display: none; }
+    .s-section-head { flex-wrap: wrap; }
+    .s-section-head .pill, .telem-ribbon .pill, .panel .pill { white-space: normal; max-width: 100%; }
+    .telem-ribbon > *, .s-section-head > * { min-width: 0; overflow-wrap: anywhere; }
+    .s-section-head h3 { flex-shrink: 0; }
+    .icon { width: 17px; height: 17px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linejoin: round; stroke-linecap: round; }
+    .home { width: 100%; max-width: 1136px; margin: 0 auto; }
+    h1, h2 { margin: 0; font-weight: 650; letter-spacing: -.025em; }
+    h1 { font-size: 26px; }
+    h2 { font-size: 20px; }
+    .page-head, .session-footer, .actions, .eyebrow {
+      display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+    }
+    .page-head { justify-content: space-between; }
+    .home .page-head { margin: 0 0 18px; }
+    .home .gpu-inline-select { height: 36px; border-radius: 9px; font-size: 13px; padding: 0 12px; }
+    .preset-card {
+      position: relative; isolation: isolate; overflow: hidden;
+      border-radius: 20px; border: 1px solid color-mix(in srgb, var(--data) 25%, var(--border));
+      background: radial-gradient(ellipse 52% 130% at 79% 70%, color-mix(in srgb, var(--data) 23%, transparent), transparent),
+                  linear-gradient(110deg, var(--panel), color-mix(in srgb, var(--data) 8%, var(--bg2)));
+    }
+    .preset-card::before {
+      content: ""; position: absolute; inset: 0; z-index: -2;
+      background: radial-gradient(circle, var(--data) .85px, transparent 1px) 0 0 / 16px 16px;
+      opacity: .24; mask-image: linear-gradient(90deg, transparent 33%, black 70%);
+    }
+    .preset-body { padding: clamp(24px, 3.2vw, 44px); width: 56%; min-height: 306px; }
+    .eyebrow { color: var(--data); font-weight: 650; font-size: 12px; text-transform: uppercase; letter-spacing: .1em; }
+    .preset-body h2 { font-size: clamp(32px, 4vw, 50px); line-height: 1.12; margin: 16px 0 8px; letter-spacing: -.045em; }
+    #homeHardware, #sessionPhase, .session-footer code, #dataAge { color: var(--muted); font-variant-numeric: tabular-nums; }
+    .preset-plan { font-size: 15px; font-weight: 500; margin: 26px 0 16px; }
+    .preset-body .btn { min-height: 42px; padding-inline: 18px; font-size: 14px; white-space: normal; }
+    #presetNotice:not(:empty) { margin-top: 12px; color: var(--muted); font-size: 13px; }
+    #presetInfo { margin: 0 4% 24px; padding-top: 16px; border-top: 1px solid var(--border2); color: var(--muted); line-height: 1.65; }
+    .gpu-art { position: absolute; width: 46%; max-height: 304px; top: 10px; right: 2%; z-index: -1;
+      filter: drop-shadow(0 22px 18px #09071f55); }
+    .session { margin-top: 30px; }
+    .session .page-head { margin-bottom: 12px; }
+    .session .btn.ghost { color: var(--data); }
+    .overview-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; }
+    .summary-metric, .session-footer {
+      background: var(--panel); border: 1px solid var(--border); border-radius: 14px;
+      padding: 18px 20px; color: var(--muted); font-size: 13px; overflow: hidden;
+    }
+    .summary-metric div { display: flex; align-items: center; gap: 8px; font-size: 14px; font-weight: 500; }
+    .summary-metric div::before { content: ""; width: 8px; height: 8px; background: var(--ink); border-radius: 50%; }
+    .summary-metric strong { display: inline-block; font-size: 29px; font-weight: 600; color: var(--text); margin: 6px 2px 6px 0; font-variant-numeric: tabular-nums; }
+    .summary-metric svg { display: block; width: 100%; height: 48px; color: var(--ink); background: linear-gradient(transparent 96%,var(--border) 96%) 0 0/100% 16px; }
+    .session-footer { margin-top: 14px; padding: 14px 20px; }
+    .session-footer strong { color: var(--text); font-size: 14px; }
+    .monitor-section, #viewTelemetry { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
+    .monitor-nav { gap: 8px; border-bottom: 1px solid var(--border); }
+    .monitor-nav .fam-tab { font-size: 14px; padding: 10px 12px; border-radius: 0; border-bottom: 2px solid transparent; }
+    .monitor-nav .fam-tab.active { color: var(--data); border-color: var(--data); background: none; }
+    #requestLoad { color: var(--muted); margin: 18px 0 8px; }
+    #hardwareChips { margin: 15px 0 8px; align-items: center; }
+    #gpuLegend { margin: 0 0 0 6px; }
+    .chart-box { position: relative; cursor: crosshair; }
+    .chart-box svg { font: 11px var(--font-mono); fill: var(--muted); }
+    .cursor { position: absolute; top: 10px; bottom: 24px; border-left: 1px dashed var(--text); }
+    .chart-box output { position: absolute; top: 6px; background: var(--panel3); border: 1px solid var(--border2);
+      max-width: 80%; padding: 6px 10px; font-size: 12px; border-radius: 7px; pointer-events: none; }
+    .panel-title, .kpi-label { flex-wrap: wrap; }
+    .stat-mini .v, .stat-mini .s, .kpi-sub, .kpi-val, .panel, .detail-pane, #kpiApi { white-space: normal; overflow-wrap: anywhere; }
+    .tbl { white-space: nowrap; overflow-wrap: normal; }
+    .monitor-section .tbl th { position: sticky; top: 0; background: var(--panel); }
+    .m-row:focus-visible { outline-offset: -3px; }
+    .detail-pane { scroll-margin-top: 140px; }
+    .btn.primary, .btn.good { color: var(--button-ink); }
+    .btn[aria-expanded="true"], .btn[aria-pressed="true"] { border-color: var(--data); color: var(--data); }
+    @media (max-width: 1100px) {
+      .brand .ver, .status-trigger .kbd { display: none; }
+      .status-trigger { max-width: 184px; }
+      .gpu-art { top: 28px; }
+    }
+    @media (max-width: 980px) {
+      .nav-tabs { order: 5; width: 100%; justify-content: center; }
+      .nav-tab { flex: 1; justify-content: center; min-height: 42px; }
+      .model-list { max-height: 42vh; }
+      .overview-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .models-controls { margin: 0; }
+      .gpu-art { top: 50px; }
+    }
+    @media (max-width: 720px) {
+      header.topbar { padding: 8px 12px 0; gap: 6px; position: relative; }
+      .topbar .spacer { display: none; }
+      .top-actions { margin-left: auto; gap: 4px; }
+      .top-actions .btn { padding: 6px 8px; }
+      .status-trigger { order: 4; width: 100%; max-width: none; justify-content: center; }
+      .nav-tab { font-size: 13px; padding: 6px 4px; }
+      main { padding: 18px 12px 32px; }
+      .preset-body { width: 100%; min-height: 0; padding: 24px 20px; }
+      .gpu-art { width: 30%; top: 10px; right: 1%; }
+      .preset-body h2 { max-width: 70%; font-size: 28px; }
+      .preset-plan { margin-top: 18px; font-size: 14px; }
+      .home .gpu-inline-select { max-width: 50%; }
+      .summary-metric { padding: 14px; }
+      .overview-grid { gap: 10px; }
+      .summary-metric strong { font-size: 23px; }
+      .session-footer .spacer { flex-basis: 100%; }
+      .models-search { width: 100%; order: -1; }
+      .stat-rows { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .monitor-nav { gap: 2px; }
+      .monitor-nav .fam-tab { font-size: 13px; padding: 9px 5px; }
+      .detail-pane { scroll-margin-top: 0; }
+      .dlg-layout, .dlg-head, .dlg-foot, .dlg-nav, .field { min-width: 0; overflow-wrap: anywhere; }
+      .dlg-layout { grid-template-columns: minmax(0, 1fr); }
+      .dlg-foot .btn, .s-card .btn, .switch-row .btn { white-space: normal; }
+      .preset-pill, .chip, .fam-tab, .btn, .filter-toggle { min-height: 38px; }
+      .btn.icon-only { min-width: 32px; }
+    }
+    @media (max-width: 440px) {
+      .brand { gap: 5px; font-size: 14px; }
+      .brand svg { width: 22px; }
+      .top-actions .btn svg:not(.icon-only svg), .nav-tab .icon { display: none; }
+      .brand .pill { font-size: 9px; padding: 2px 4px; }
+      .top-actions .btn { font-size: 12px; }
+      .top-actions .icon-only { padding: 0; width: 28px; min-width: 28px; }
+      .session-footer { padding: 12px; gap: 6px; }
+      .session-footer code { font-size: 11px; }
+      .gpu-art { top: 18px; }
+      .kpi { padding: 10px; }
+      .kpi-val { font-size: 18px; }
+      .local-drawer input { min-width: 0; flex-basis: 100%; }
+    }
+
   </style>
 </head>
 <body>
+  <svg width="0" height="0" style="position:absolute" aria-hidden="true">
+    <symbol id="spark" viewBox="0 0 24 24"><path d="m10 3 2.4 7L19 12.5l-6.6 2.4L10 22l-2.4-7.1L1 12.5 7.6 10ZM19 2v6m-3-3h6"/></symbol>
+    <symbol id="arrow" viewBox="0 0 24 24"><path d="M4 12h16m-7-7 7 7-7 7"/></symbol>
+  </svg>
   <header class="topbar">
     <div class="brand">
       <svg viewBox="0 0 36 36" fill="none" aria-hidden="true">
-        <rect x="2" y="2" width="32" height="32" rx="9" fill="#0d2633" stroke="#5cc8d6" stroke-width="1.6"/>
-        <polygon points="18,7 28,13 28,23 18,29 8,23 8,13" fill="none" stroke="#5cc8d6" stroke-width="1.6"/>
-        <circle cx="18" cy="18" r="3.4" fill="#45c486"/>
-        <path d="M18 7v7.5M28 13l-6.8 3.6M28 23l-6.8-3.6M18 29v-7.5M8 23l6.8-3.6M8 13l6.8 3.6" stroke="#5cc8d6" stroke-width="1.2" opacity=".75"/>
+        <rect width="36" height="36" rx="10" fill="#ab9bff"/>
+        <path d="M5 26 18 7l13 19M13 26l5-8 5 8" stroke="#18142e" stroke-width="3.3" stroke-linejoin="round" stroke-linecap="round"/>
       </svg>
       <span>AI Station</span>
       <span class="ver" id="verTag">v1.0.0</span>
@@ -799,20 +923,24 @@
     </div>
 
     <div class="nav-tabs" role="tablist" aria-label="Main sections">
-      <button class="nav-tab active" role="tab" aria-selected="true" data-view="studio" id="tabStudio">Models</button>
+      <button class="nav-tab active" role="tab" aria-selected="true" data-view="home" id="tabHome">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z"/></svg>Overview
+      </button>
+      <button class="nav-tab" role="tab" aria-selected="false" data-view="studio" id="tabStudio">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m12 2 10 5-10 5L2 7zM2 12l10 5 10-5M2 17l10 5 10-5"/></svg>Models
+      </button>
       <button class="nav-tab" role="tab" aria-selected="false" data-view="telemetry" id="tabTelemetry">
-        <span class="tab-live-dot" id="tabLiveDot"></span>Telemetry
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12h5l3-9 4 18 3-9h5"/></svg>Telemetry<span class="tab-live-dot" id="tabLiveDot"></span>
       </button>
     </div>
 
+    <div class="spacer"></div>
     <button type="button" class="status-trigger" id="statusPill" title="Quick switch models &amp; actions (Ctrl+K)">
       <span class="dot" id="statusDot"></span>
       <span class="status-model" id="statusModel">Checking hardware…</span>
       <span class="status-state-txt" id="statusState">idle</span>
       <span class="kbd">Ctrl K</span>
     </button>
-
-    <div class="spacer"></div>
 
     <div class="top-actions">
       <button class="btn good" id="btnStart">Start</button>
@@ -879,16 +1007,96 @@
     <!-- Server / Setup Error Banner -->
     <div class="err-banner hidden" id="errorBanner" role="alert"></div>
 
-    <!-- VIEW 1: SIMPLIFIED MODELS WORKSPACE -->
-    <section id="viewStudio" class="studio-wrap">
+    <section id="viewHome" class="home">
+      <div class="page-head">
+        <h1>Overview</h1>
+        <select class="gpu-inline-select hidden" id="gpuSelect" title="Select active GPU" aria-label="Select active GPU"></select>
+      </div>
+      <div class="preset-card">
+        <div class="preset-body">
+          <div class="eyebrow"><svg class="icon" aria-hidden="true"><use href="#spark"/></svg> Automatic GPU preset</div>
+          <h2 id="gpuName">Detecting GPU…</h2>
+          <div id="homeHardware"></div>
+          <div class="preset-plan" id="autoPlan">Checking available memory…</div>
+          <div class="actions">
+            <button type="button" class="btn primary" id="runPreset" disabled>Checking preset…</button>
+            <button type="button" class="btn" aria-expanded="false" aria-controls="presetInfo" id="explainPreset">Preset details</button>
+          </div>
+          <div id="presetNotice" role="status"></div>
+        </div>
+        <svg class="gpu-art" viewBox="0 0 540 310" fill="none" aria-hidden="true">
+          <defs>
+            <linearGradient id="frame" x2="1" y2="1">
+              <stop stop-color="#bcb2ff"/><stop offset=".32" stop-color="#60549e"/><stop offset=".55" stop-color="#383063"/><stop offset="1" stop-color="#8d75ff"/>
+            </linearGradient>
+            <linearGradient id="plate" x2="0.8" y2="1">
+              <stop stop-color="#4c467e"/><stop offset=".6" stop-color="#241f48"/><stop offset="1" stop-color="#18192f"/>
+            </linearGradient>
+            <linearGradient id="blade" x2="1" y2=".6">
+              <stop stop-color="#232043"/><stop offset=".68" stop-color="#564d8e"/><stop offset="1" stop-color="#9d90ed"/>
+            </linearGradient>
+            <pattern id="fins" width="5" height="6" patternUnits="userSpaceOnUse"><path d="M1 0V6" stroke="#9785ec" stroke-width="1.25"/></pattern>
+            <g id="rotor" stroke="#a297f8" stroke-width="1">
+              <circle r="88" fill="#14142b"/><circle r="84" stroke="#685cb3" stroke-width="2"/>
+              <g id="blades" fill="url(#blade)" stroke-width=".75"></g>
+              <circle r="26" fill="#242045" stroke-width="2"/><circle r="21" fill="url(#plate)"/>
+              <path d="M-11 7 0-10 11 7M-4 7 0 1 4 7" stroke="#d7ccff" stroke-width="3" stroke-linejoin="round"/>
+            </g>
+          </defs>
+          <g transform="matrix(.95 -.23 .38 .82 26 113)" stroke-linejoin="round">
+            <g stroke="#8576da" opacity=".55" stroke-width="1.1">
+              <path d="M-35 47H-120l-27 27h-56M-20 66h-75l-59 59h-60M40 195v45l-39 39v50M294 210v38l40 40v50M322 205v33l24 24v45M418 86h64l32-32h120M419 96h84l46-46h72"/>
+              <circle cx="-35" cy="47" r="3"/><circle cx="-20" cy="66" r="3"/><circle cx="482" cy="86" r="3"/>
+            </g>
+            <path d="M0 23h424v169l-18 17H16L-6 192V36Z" fill="#131225" stroke="#9284d6" stroke-width="2"/>
+            <path d="M14 179H415V202H14Z" fill="url(#fins)"/>
+            <path d="M27 190H393" stroke="#9e8aff" stroke-width="4"/>
+            <path d="M36 190H383" stroke="#e1d7ff" stroke-width="1.5"/>
+            <path d="M60 210v9h34v-9m4 0v9h142v-9" fill="#b3976c" stroke="#d9b685"/>
+            <path d="M-6 17 10 0H411L429 18V164L410 183H9L-6 165Z" fill="url(#frame)" stroke="#d4caff" stroke-width="1.5"/>
+            <path d="M0 21 15 6H405L422 21V159L406 176H12L0 162Z" fill="url(#plate)" stroke="#272049" stroke-width="2"/>
+            <path d="M10 14h140l110 155h145M410 14H264L157 169H12" stroke="url(#frame)" stroke-width="9"/>
+            <path d="M151 7l112 169M266 7 154 176" stroke="#c7baff" stroke-width="1.2"/>
+            <use href="#rotor" transform="translate(107 91) scale(.93)"/>
+            <use href="#rotor" transform="translate(313 91) scale(.93)"/>
+            <path d="M-13 12H-5V208H-13ZM-13 12H-38V6H-13Z" stroke="#bdb1f9" fill="#524886"/>
+            <path d="M-9 37v28m0 12v28m0 12v28" stroke="#191933" stroke-width="4"/>
+            <g fill="#e1d9ff"><circle cx="12" cy="22" r="2"/><circle cx="410" cy="22" r="2"/><circle cx="12" cy="160" r="2"/><circle cx="410" cy="160" r="2"/></g>
+          </g>
+        </svg>
+        <div id="presetInfo" class="hidden"></div>
+      </div>
+      <section class="session">
+        <div class="page-head">
+          <h2>Performance</h2>
+          <button class="btn ghost" id="openMonitor">View telemetry <svg class="icon" aria-hidden="true"><use href="#arrow"/></svg></button>
+        </div>
+        <div class="overview-grid" id="overviewMetrics"></div>
+        <div class="session-footer">
+          <span class="dot" id="sessionDot"></span><strong id="sessionName">Checking server…</strong>
+          <span id="sessionPhase"></span><div class="spacer"></div>
+          <code id="homeApi"></code><button class="btn sm" id="homeCopy">Copy URL</button>
+        </div>
+      </section>
+    </section>
+
+    <section id="viewStudio" class="studio-wrap hidden">
+      <div class="page-head">
+        <h1>Model library</h1>
+        <div class="actions">
+          <button class="btn" id="toggleRecommendations" aria-expanded="false" aria-controls="heroCard">Recommendations</button>
+          <button class="btn" id="toggleProfiles" aria-expanded="false" aria-controls="profileDrawer">Profiles</button>
+          <button type="button" class="btn primary" id="btnToggleLocal">+ Local GGUF</button>
+        </div>
+      </div>
       <!-- Compact Hardware & Recommendation Strip (only in Models view) -->
-      <div class="rec-strip" id="heroCard">
+      <div class="rec-strip hidden" id="heroCard">
         <div class="rec-main">
           <div class="rec-copy">
             <div class="rec-hw-line">
               <span id="heroHwText">Detecting hardware…</span>
               <span class="pill accent" id="heroTier" style="font-size:10.5px;padding:1px 7px">—</span>
-              <select class="gpu-inline-select hidden" id="gpuSelect" title="Select active GPU" aria-label="Select active GPU"></select>
+
             </div>
             <div class="rec-headline">
               <span class="rec-tag">Recommended</span>
@@ -905,7 +1113,7 @@
         <div class="fam-quick-bar" id="familyStrip"></div>
       </div>
 
-      <!-- Compact 1-Click Qwen4 & Inkling 2 Default Profiles Strip -->
+      <div id="profileDrawer" class="hidden">
       <section class="q4-profiles-wrap hidden" id="qwen4ProfilesPanel" aria-label="Default Profiles">
         <div class="q4-profiles-head">
           <div class="q4-profiles-title">
@@ -921,7 +1129,7 @@
         <div class="q4-profiles-grid" id="qwen4ProfilesGrid"></div>
       </section>
 
-      <!-- Unified Models Browser & Inspector -->
+      </div>
       <div class="models-shell">
         <div class="models-bar">
           <div class="fam-tabs" id="familyChips" role="tablist" aria-label="Model families">
@@ -945,7 +1153,7 @@
             <button type="button" class="filter-toggle" id="toggleFits" aria-pressed="false">Fits GPU</button>
             <button type="button" class="filter-toggle" id="toggleReady" aria-pressed="false">On Disk</button>
             <input class="models-search" id="searchInput" type="search" placeholder="Search models…" aria-label="Search models" />
-            <button type="button" class="btn sm" id="btnToggleLocal">+ Local GGUF</button>
+            <button type="button" class="btn sm ghost" id="clearFilters">Clear filters</button>
           </div>
         </div>
 
@@ -961,7 +1169,7 @@
           <div class="model-list-wrap">
             <div class="model-list-meta">
               <span id="modelCountText">Loading models…</span>
-              <span class="mono" style="font-size:11px">Click a model to inspect</span>
+              <span class="mono" style="font-size:11px">Select for details</span>
             </div>
             <div class="model-list" id="modelList"></div>
           </div>
@@ -972,8 +1180,21 @@
       </div>
     </section>
 
-    <!-- VIEW 2: LIVE TELEMETRY (UNTOUCHED — ALL METRICS & CHARTS PRESERVED AS-IS) -->
-    <section id="viewTelemetry" class="hidden" style="display:flex;flex-direction:column;gap:14px">
+    <section id="viewTelemetry" class="hidden">
+      <div class="page-head">
+        <h1>Telemetry</h1>
+        <div class="actions">
+          <span id="dataAge" role="status"></span>
+          <div class="chip-group" id="windowChips" aria-label="Chart window">
+            <button class="chip" data-win="60">1m</button>
+            <button class="chip active" data-win="300">5m</button>
+            <button class="chip" data-win="900">15m</button>
+            <button class="chip" data-win="1800">30m</button>
+          </div>
+          <button class="btn" id="freeze" aria-pressed="false">Pause</button>
+          <button class="btn" id="export" title="Export chart samples to CSV">Export CSV</button>
+        </div>
+      </div>
       <!-- Live Activity Ribbon -->
       <div class="telem-ribbon">
         <strong id="kpiModel" style="font-size:15px">—</strong>
@@ -988,7 +1209,13 @@
         <button class="btn sm" id="btnResetStats">Reset Stats</button>
       </div>
 
-      <!-- 6 Primary Performance KPIs -->
+      <div class="fam-tabs monitor-nav" role="group" aria-label="Telemetry sections">
+        <button class="fam-tab active" data-panel="performance" aria-pressed="true">Performance</button>
+        <button class="fam-tab" data-panel="engine" aria-pressed="false">Slots &amp; engine</button>
+        <button class="fam-tab" data-panel="requests" aria-pressed="false">Requests</button>
+        <button class="fam-tab" data-panel="logs" aria-pressed="false">Logs &amp; agents</button>
+      </div>
+      <div id="performance" class="monitor-section">
       <div class="kpi-grid">
         <div class="kpi">
           <div class="kpi-label"><span>Decode Speed</span><span id="kpiDecMode" style="color:var(--data)">LIVE</span></div>
@@ -1029,19 +1256,18 @@
         <div class="panel">
           <div class="panel-head">
             <div class="panel-title">
-              <span>Inference Telemetry</span>
-              <div class="chip-group" id="metricChips">
-                <button class="chip active" data-metric="gen">Decode tok/s</button>
-                <button class="chip" data-metric="prompt">Prefill tok/s</button>
-                <button class="chip" data-metric="kv">KV Cache %</button>
-              </div>
+              <span>Inference</span>
             </div>
-            <div class="chip-group" id="windowChips">
-              <button class="chip active" data-win="300">5m</button>
-              <button class="chip" data-win="900">15m</button>
-              <button class="chip" data-win="1800">30m</button>
+            <div class="chip-group" id="metricChips">
+              <button class="chip active" data-metric="gen">Decode</button>
+              <button class="chip" data-metric="prompt">Prefill</button>
+              <button class="chip" data-metric="kv">KV cache</button>
+              <button class="chip" data-metric="running">Running</button>
+              <button class="chip" data-metric="waiting">Queue</button>
+              <button class="chip" data-metric="draft_len">Draft</button>
             </div>
           </div>
+          <div id="requestLoad"></div>
           <div class="hero-tps">
             <div><span class="tps-big" id="liveGenTps">0.0</span><span class="tps-unit">tok/s decode</span></div>
             <div><span class="mono" style="font-size:18px;font-weight:700;color:var(--good)" id="livePromptTps">0.0</span><span class="tps-unit">tok/s prefill</span></div>
@@ -1054,7 +1280,7 @@
             </div>
             <div class="vram-bar thin"><div class="vram-seg-good" id="prefillStripBar" style="width:0%"></div></div>
           </div>
-          <div class="chart-box" id="tpsChart"></div>
+          <div class="chart-box" id="tpsChart" tabindex="0" aria-label="Inference over time. Use left and right arrows to inspect samples."></div>
           <div class="chart-legend" id="tpsChartLegend"></div>
         </div>
 
@@ -1078,13 +1304,12 @@
             </div>
             <div class="chart-legend" id="vramPartsLegend" style="margin-top:0"></div>
           </div>
-          <div class="chart-box sm" id="gpuChart" style="margin-top:10px"></div>
-          <div class="chart-legend">
-            <span class="leg-item"><i class="leg-dot" style="background:var(--data)"></i>Util %</span>
-            <span class="leg-item"><i class="leg-dot" style="background:var(--warn)"></i>Power %</span>
-            <span class="leg-item"><i class="leg-dot" style="background:var(--bad)"></i>Temp °C</span>
-            <span class="leg-item"><i class="leg-dot" style="background:var(--sub)"></i>VRAM %</span>
+          <div class="chip-group" id="hardwareChips">
+            <button class="chip active" data-hardware="gpu">GPU</button>
+            <button class="chip" data-hardware="host">CPU &amp; RAM</button>
+            <div class="chart-legend" id="gpuLegend"></div>
           </div>
+          <div class="chart-box sm" id="gpuChart" tabindex="0" aria-label="Hardware over time. Use left and right arrows to inspect samples."></div>
           <div class="stat-rows">
             <div class="stat-mini"><div class="k">GPU Util</div><div class="v" id="gpuUtil">—</div><div class="s" id="gpuUtilSub">—</div></div>
             <div class="stat-mini"><div class="k">Power</div><div class="v" id="gpuPower">—</div><div class="s" id="gpuPowerSub">—</div></div>
@@ -1097,6 +1322,8 @@
         </div>
       </div>
 
+      </div>
+      <div id="engine" class="monitor-section hidden">
       <!-- Row 3: Active Slots & Engine Internals + Speculative Acceptance & Session Statistics -->
       <div class="grid-2-eq">
         <div class="panel" style="display:flex;flex-direction:column;gap:12px">
@@ -1134,6 +1361,8 @@
         </div>
       </div>
 
+      </div>
+      <div id="requests" class="monitor-section hidden">
       <!-- Row 4: Full-Width Recent Requests Table -->
       <div class="panel">
         <div class="panel-head">
@@ -1163,6 +1392,8 @@
         </div>
       </div>
 
+      </div>
+      <div id="logs" class="monitor-section hidden">
       <!-- Row 5: Connected Coding Agents & Engine Log -->
       <div class="grid-2">
         <div class="panel">
@@ -1186,6 +1417,7 @@
           </div>
           <div id="agentsList" style="display:flex;flex-direction:column;gap:6px"></div>
         </div>
+      </div>
       </div>
     </section>
   </main>
@@ -1683,7 +1915,7 @@
       data: null,
       catalog: [],
       selectedModel: "",
-      view: "studio",
+      view: "home",
       famFilter: "all",
       profileTab: "qwen4",
       catFilter: "all",
@@ -1741,18 +1973,166 @@
       return data;
     }
 
+    const tabs = Array.from(document.querySelectorAll(".nav-tab"));
     function setView(v) {
       state.view = v;
-      $("viewStudio").classList.toggle("hidden", v !== "studio");
-      $("viewTelemetry").classList.toggle("hidden", v !== "telemetry");
-      $("tabStudio").classList.toggle("active", v === "studio");
-      $("tabStudio").setAttribute("aria-selected", String(v === "studio"));
-      $("tabTelemetry").classList.toggle("active", v === "telemetry");
-      $("tabTelemetry").setAttribute("aria-selected", String(v === "telemetry"));
+      for (const tab of tabs) {
+        const on = tab.dataset.view === v;
+        $(tab.id.replace("tab", "view")).classList.toggle("hidden", !on);
+        tab.classList.toggle("active", on);
+        tab.setAttribute("aria-selected", String(on));
+      }
+      if (state.data) {
+        if (v === "home") renderHome(state.data);
+        if (v === "telemetry") updateMonitor();
+      }
+      window.scrollTo(0,0);
+    }
+    tabs.forEach((tab, i) => {
+      tab.onclick = () => setView(tab.dataset.view);
+      tab.onkeydown = e => {
+        if (!["ArrowLeft","ArrowRight"].includes(e.key)) return;
+        const next = tabs[(i + (e.key === "ArrowRight" ? 1 : -1) + tabs.length) % tabs.length];
+        next.focus();
+        next.click();
+      };
+    });
+    for (const id of ["toggleRecommendations", "toggleProfiles"]) {
+      const btn = $(id);
+      btn.onclick = () => {
+        const hidden = $(btn.getAttribute("aria-controls")).classList.toggle("hidden");
+        btn.setAttribute("aria-expanded", String(!hidden));
+      };
     }
 
-    $("tabStudio").onclick = () => setView("studio");
-    $("tabTelemetry").onclick = () => setView("telemetry");
+    $("blades").innerHTML = Array.from({length: 13}, (_, i) =>
+      `<path transform="rotate(${i * 360 / 13})" d="M-9-22Q-42-49-25-75Q-11-81 8-80Q-17-63 2-23Z"/>`
+    ).join("");
+    $("explainPreset").onclick = () => {
+      const hidden = $("presetInfo").classList.toggle("hidden");
+      $("explainPreset").setAttribute("aria-expanded", String(!hidden));
+    };
+    $("openMonitor").onclick = () => setView("telemetry");
+    $("homeCopy").onclick = () => $("btnCopyApi").click();
+
+    // Refresh on hardware, setup or settings changes. A delayed preview for the old GPU must never win.
+    let presetKey = "", previewSeq = 0, previewTime = 0, preset = null, applying = false;
+    async function refreshPreset(d) {
+      const key = JSON.stringify([d.gpu?.index, d.gpu?.name, d.active_model_id, d.recommendation?.model_id,
+        d.setup?.state, d.server.state, d.settings?.model_settings?.[d.recommendation?.model_id]]);
+      if (key === presetKey && Date.now() - previewTime < (preset?.pending ? 1000 : 10000)) return;
+      if (key !== presetKey) preset = null;
+      presetKey = key;
+      previewTime = Date.now();
+      const seq = ++previewSeq;
+      try {
+        const data = await api("/api/presets");
+        if (seq !== previewSeq) return;
+        preset = data.gpu_preset;
+      } catch (e) {
+        if (seq !== previewSeq) return;
+        preset = {ok: false, error: "Could not check the preset. " + e.message};
+      }
+      renderPreset(state.data);
+    }
+
+    function renderPreset(d) {
+      const card = d.gpu, srv = d.server;
+      const btn = $("runPreset");
+      $("gpuName").textContent = card?.short_name || card?.name || "GPU unavailable";
+      $("homeHardware").textContent = [
+        card?.mem_total && `${(card.mem_total / 1024).toFixed(1)} GiB VRAM`,
+        d.host?.ram_total_gib && `${d.host.ram_total_gib} GiB RAM`,
+        d.host?.cpu_cores && `${d.host.cpu_cores} CPU threads`,
+      ].filter(Boolean).join("   ·   ");
+      const running = srv.state === "running";
+      const inUse = running && preset?.configured && srv.model_id === preset.model_id &&
+        srv.plan?.context === preset.plan.context;
+      const blocked = applying || d.setup?.state === "running" || ["starting","stopping"].includes(srv.state);
+      const plan = preset?.plan || {};
+      $("autoPlan").textContent = preset?.ok
+        ? `${preset.model_short}  ·  ${fmtCtx(plan.context)} context  ·  ~${plan.needed_gib} GiB VRAM`
+        : (preset?.error || "Checking available memory…");
+      $("presetInfo").textContent = preset?.ok
+        ? [preset.mode, preset.summary, ...(plan.warnings || []), preset.fallback ? preset.reason : d.recommendation?.reason].filter(Boolean).join(" · ")
+        : "You can also browse models and adjust settings in Models.";
+      $("presetNotice").textContent = preset?.ok && !inUse
+        ? [preset.fallback ? "Selected a smaller model to fit your GPU." : "",
+           running ? "Starting this preset replaces the current session." : "",
+           d.settings?.model_settings?.[preset.model_id] && !preset.configured ? "This updates saved tuning for this model." : ""].filter(Boolean).join(" ") : "";
+      btn.disabled = blocked || !preset || preset.pending || state.pollFailures >= 2;
+      btn.textContent = applying ? "Applying…" : d.setup?.state === "running" ? "Downloading…" :
+        blocked ? "Please wait…" : !preset || preset.pending ? "Checking preset…" : !preset.ok ? "Browse models" :
+        inUse ? "Open telemetry" : preset.ready ? (running ? "Switch to preset" : "Start preset") :
+        preset.missing_gb ? `Download ${preset.missing_gb} GB & start` : "Install & start";
+      btn.dataset.action = inUse ? "monitor" : !preset?.ok ? "models" : "start";
+      $("openMonitor").classList.toggle("hidden", Boolean(inUse));
+    }
+
+    $("runPreset").onclick = async () => {
+      const action = $("runPreset").dataset.action;
+      if (action === "monitor") return setView("telemetry");
+      if (action === "models") return setView("studio");
+      if (!preset?.ok || applying) return;
+      const {gpu, model_id, missing_gb, ready} = preset;
+      applying = true;
+      renderPreset(state.data);
+      try {
+        const result = await api("/api/preset", {
+          method: "POST", headers: {"Content-Type": "application/json"},
+          body: JSON.stringify({preset: "gpu_auto", load: true, auto_download: !ready,
+            expected: {gpu, model_id, missing_gb, ready}}),
+        });
+        if (!result.loaded) throw new Error(result.message || "Could not start preset");
+        state.selectedModel = result.model_id;
+        toast(result.message, "good");
+        setView("telemetry");
+      } catch (e) {
+        toast(e.message, "bad");
+      } finally {
+        applying = false;
+        presetKey = "";
+        await pollState();
+        refreshCatalog(true);
+      }
+    };
+
+    function renderHome(d) {
+      refreshPreset(d);
+      renderPreset(d);
+      const m = d.metrics || {}, srv = d.server;
+      const running = srv.state === "running";
+      const live = running && freshEngine(m);
+      const latest = m.history?.at(-1);
+      const gpu = running && latest && m.sampled_at - latest.t < 5 ? latest : d.gpu;
+      const used = gpu?.mem_used;
+      $("sessionName").textContent = running ? sessionModel(d) : "Server " + srv.state;
+      $("sessionDot").className = "dot " + srv.state;
+      $("sessionPhase").textContent = running ? (live ? `${m.live.activity} · ${m.live.running || 0} running · ${m.live.waiting || 0} queued` : "Waiting for engine data") : "";
+      $("homeApi").textContent = d.api_url;
+      const stats = [
+        ["Decode", live ? m.live.gen_tps : null, "tok/s", "gen", "data"],
+        ["GPU load", gpu?.util, "%", "util", "good"],
+        ["VRAM used", used != null ? used / 1024 : null, "GiB", "mem_pct", "sub"],
+        ["Power", gpu?.power, "W", "power", "warn"],
+      ];
+      const pts = (m.history || []).filter(p => m.sampled_at - p.t <= 60);
+      $("overviewMetrics").innerHTML = stats.map(([label, value, unit, key, color]) => {
+        const max = ["util", "mem_pct"].includes(key) ? 100 : Math.max(1, ...pts.map(p => p[key] || 0));
+        const path = seriesPath(pts, p => key === "gen" && p.hardware_only ? null : p[key],
+          t => 300 - (m.sampled_at - t) * 5, y => 48 - y / max * 44);
+        return `<div class="summary-metric" style="--ink:var(--${color})">
+          <div>${label}</div><strong>${value == null ? "—" : value.toFixed(key === "gen" || key === "mem_pct" ? 1 : 0)}</strong> ${unit}
+          <svg viewBox="0 0 300 52" preserveAspectRatio="none" aria-hidden="true">
+            <path d="${path}" stroke="currentColor" fill="none" stroke-width="2" vector-effect="non-scaling-stroke" stroke-linejoin="round"/>
+          </svg></div>`;
+      }).join("");
+    }
+
+    function freshEngine(m) {
+      const last = m.history?.at(-1);
+      return Boolean(last && !last.hardware_only && m.sampled_at - last.t < 5);
+    }
 
     $("btnTheme").onclick = () => {
       const next = document.documentElement.dataset.theme === "light" ? "dark" : "light";
@@ -1816,6 +2196,11 @@
         const prevSrvState = state.data && state.data.server ? state.data.server.state : "";
         const prevActive = state.data ? state.data.active_model_id : "";
         state.data = d;
+        if (state.frozen && (state.frozen.server.state !== d.server.state ||
+            state.frozen.server.model_id !== d.server.model_id ||
+            (d.server.uptime || 0) < (state.frozen.server.uptime || 0))) {
+          $("freeze").click();
+        }
         if (!state.selectedModel) state.selectedModel = d.active_model_id;
         renderTopbar(d);
         renderHero(d);
@@ -1824,7 +2209,8 @@
         renderUpdateBanner(d);
         renderGithubAccount(d);
         renderMigrationBanner(d);
-        renderTelemetry(d);
+        if (state.view === "home") renderHome(d);
+        else if (state.view === "telemetry" && !state.frozen) updateMonitor();
         if (!state.catalog.length || (prevSetup === "running" && d.setup.state !== "running")) {
           refreshCatalog(true);
         } else {
@@ -1864,7 +2250,11 @@
           $("statusState").textContent = "offline";
           return;
         }
-        if (state.pollFailures >= 3) {
+        if (state.pollFailures >= 2) {
+          $("dataAge").textContent = "Offline · last snapshot";
+          $("sessionPhase").textContent = "Offline · last snapshot";
+          $("runPreset").disabled = true;
+          $("tabLiveDot").classList.remove("on");
           const err = $("errorBanner");
           err.classList.remove("hidden");
           err.innerHTML = `<strong>Disconnected from AI Station backend.</strong> Restart AI Station or wait while reconnecting…`;
@@ -1883,7 +2273,7 @@
       $("verTag").textContent = "v" + d.version;
       $("mockTag").classList.toggle("hidden", !d.mock);
       const st = d.server.state || "stopped";
-      const topLive = (d.metrics && d.metrics.live) || {};
+      const topLive = freshEngine(d.metrics || {}) ? d.metrics.live : {};
       $("statusDot").className = "dot " + st;
       let topStateTxt = st;
       if (st === "running" && topLive.activity === "prefill") {
@@ -1892,14 +2282,14 @@
           : "prefill";
       }
       $("statusState").textContent = topStateTxt;
-      $("statusModel").textContent = (d.active_model && d.active_model.short) || d.active_model_id || "—";
+      $("statusModel").textContent = sessionModel(d);
 
       const running = st === "running" || st === "starting" || st === "sleeping";
       $("btnStart").classList.toggle("hidden", running);
       $("btnStop").classList.toggle("hidden", !running);
       $("tabLiveDot").classList.toggle("on", st === "running" || st === "starting");
 
-      // GPU selector (shown inline in Models strip only when 2+ GPUs exist)
+      // Automatic selection remains available on multi-GPU systems.
       const sel = $("gpuSelect");
       const gpus = d.all_gpus || [];
       sel.classList.toggle("hidden", gpus.length <= 1);
@@ -2129,11 +2519,11 @@
       if (recItem) {
         readyPill.classList.remove("hidden");
         const runningIdeal = d.active_model_id === rec.model_id && d.server.state === "running";
-        if (recItem.ready) {
+        if (runningIdeal || recItem.ready) {
           const src = recItem.reused_from && recItem.reused_from.length ? ` · reused from ${recItem.reused_from.join(", ")}` : "";
           readyPill.className = "pill good";
           readyPill.textContent = `Ready${src}`;
-          btnLoad.textContent = runningIdeal ? "Running" : `Load ${rec.model_short}`;
+          btnLoad.textContent = runningIdeal ? "View telemetry" : `Load ${rec.model_short}`;
           btnLoad.className = runningIdeal ? "btn good" : "btn primary";
         } else {
           readyPill.className = "pill warn";
@@ -2152,11 +2542,13 @@
       if (!panel || !grid) return;
       const q4Profiles = (d && d.qwen4_profiles) || [];
       const inkProfiles = (d && d.inkling_profiles) || [];
+      $("toggleProfiles").classList.toggle("hidden", !q4Profiles.length && !inkProfiles.length);
       if (!q4Profiles.length && !inkProfiles.length) {
         panel.classList.add("hidden");
         return;
       }
       if (state.profileTab === "inkling" && !inkProfiles.length) state.profileTab = "qwen4";
+      if (!q4Profiles.length) state.profileTab = "inkling";
       const isInk = state.profileTab === "inkling";
       const profiles = isInk ? inkProfiles : q4Profiles;
       panel.classList.remove("hidden");
@@ -2175,6 +2567,9 @@
       $("qwen4ProfilesSub").textContent = subParts.length ? `Tuned for ${subParts.join(" · ")}` : "Tuned for this PC";
 
       const srvState = (d.server && d.server.state) || "stopped";
+      const profileKey = JSON.stringify([srvState, profiles.map(p => [p.id, p.model_id, p.summary, p.ok, p.active, p.ready, p.missing_gb, p.recommended])]);
+      if (grid.dataset.key === profileKey) return;
+      grid.dataset.key = profileKey;
       grid.innerHTML = profiles.map((p) => {
         const catItem = state.catalog.find((x) => x.id === p.model_id);
         const ready = p.ready != null ? p.ready : !!(catItem && catItem.ready);
@@ -2199,7 +2594,7 @@
           <div class="q4-prof-desc">${esc(p.detail)}</div>
           <div class="q4-prof-foot">
             ${tagHtml}
-            <button type="button" class="${btnCls}" data-q4-apply="${esc(p.id)}" ${!p.ok ? "disabled" : ""}>${esc(btnLabel)}</button>
+            <button type="button" class="${btnCls}" data-q4-apply="${esc(p.id)}" ${!p.ok && !isRunning ? "disabled" : ""}>${esc(btnLabel)}</button>
           </div>
         </div>`;
       }).join("");
@@ -2207,6 +2602,7 @@
       grid.querySelectorAll("[data-q4-card]").forEach((cardEl) => {
         cardEl.onclick = (e) => {
           if (e.target.closest("[data-q4-apply]")) return;
+          $("clearFilters").click();
           state.selectedModel = cardEl.dataset.q4Mid;
           renderStudio();
           renderFamilyStrip();
@@ -2267,9 +2663,12 @@
           <span class="fq-dot"></span><span>${esc(fmeta.short)}:</span><b>${esc(item ? item.short : mid)}</b>
         </button>`;
       }).join("");
+      if (state.picksHtml === html) return;
+      state.picksHtml = html;
       $("familyStrip").innerHTML = html;
       $("familyStrip").querySelectorAll("[data-pick]").forEach((btn) => {
         btn.onclick = () => {
+          $("clearFilters").click();
           state.selectedModel = btn.dataset.pick;
           const picked = state.catalog.find((x) => x.id === state.selectedModel);
           if (picked && (picked.family === "inkling" || picked.family === "qwen4")) {
@@ -2306,6 +2705,8 @@
     function renderStudio() {
       const items = filteredCatalog();
       const total = state.catalog.length;
+      $("clearFilters").classList.toggle("hidden", !(state.search || state.onlyFits || state.onlyReady || state.famFilter !== "all" || state.catFilter !== "all"));
+      if (items.length && !items.some(x => x.id === state.selectedModel)) state.selectedModel = items[0].id;
       $("modelCountText").textContent = items.length === total
         ? `${total} models`
         : `${items.length} of ${total} models`;
@@ -2353,12 +2754,16 @@
         list.querySelectorAll(".m-row").forEach((el) => {
           el.onclick = () => {
             state.selectedModel = el.dataset.mid;
-            renderStudio();
+            list.querySelector(".selected")?.classList.remove("selected");
+            el.classList.add("selected");
+            renderDetailPane();
+            if (matchMedia("(max-width:980px)").matches) $("detailPane").scrollIntoView({block:"start"});
             renderFamilyStrip();
           };
         });
       }
-      renderDetailPane();
+      if (items.length) renderDetailPane();
+      else $("detailPane").textContent = total ? "Clear filters or try a different search." : "Loading models…";
     }
 
     function renderDetailPane() {
@@ -2368,7 +2773,7 @@
         pane.innerHTML = '<div style="color:var(--muted)">Loading catalog…</div>';
         return;
       }
-      const gpuTot = m.gpu_total_gib || 32;
+      const gpuTot = Number(m.gpu_total_gib) || state.data?.gpu?.mem_total / 1024 || 0;
       const activeRunning = state.data && state.data.active_model_id === m.id && state.data.server.state === "running";
       const livePlan = activeRunning && state.data && state.data.server ? state.data.server.plan : null;
       const dispVram = Number(
@@ -2387,8 +2792,8 @@
       const dispKvLabel = (livePlan && livePlan.kv_label)
         ? livePlan.kv_label
         : ((m.fits_now && m.kv_label_now) ? m.kv_label_now : (m.kv_label || "auto"));
-      const pctModel = Math.min(100, Math.round((Math.max(0, dispVram - dispKv) / gpuTot) * 100));
-      const pctKv = Math.min(100 - pctModel, Math.round((dispKv / gpuTot) * 100));
+      const pctModel = gpuTot ? Math.min(100, Math.round((Math.max(0, dispVram - dispKv) / gpuTot) * 100)) : 0;
+      const pctKv = gpuTot ? Math.min(100 - pctModel, Math.round((dispKv / gpuTot) * 100)) : 0;
       const fileRows = (m.files || []).map((f) => {
         const st = f.present
           ? (f.reused_from ? `<span class="pill accent">Reused (${esc(f.reused_from)})</span>` : '<span class="pill good">Installed</span>')
@@ -2417,7 +2822,7 @@
 
         <div class="detail-cta-row">
           <button type="button" class="btn ${activeRunning ? "good" : "primary"}" id="btnLoadSelected" ${!m.fits_gpu ? "disabled" : ""}>
-            ${activeRunning ? "Currently Running" : esc(actionLabel)}
+            ${activeRunning ? "View telemetry" : esc(actionLabel)}
           </button>
           <button type="button" class="btn" id="btnTuneSelected">${(state.data && state.data.settings && state.data.settings.model_settings && state.data.settings.model_settings[m.id]) ? "Tune Settings… (Tuned)" : "Tune Settings…"}</button>
         </div>
@@ -2427,7 +2832,7 @@
         <div class="detail-stats">
           <div class="detail-stat">
             <div class="k">VRAM Footprint</div>
-            <div class="v">${dispVram.toFixed(1)} / ${gpuTot} GiB</div>
+            <div class="v">${dispVram.toFixed(1)} / ${gpuTot ? gpuTot.toFixed(1) : "—"} GiB</div>
             <div class="s">${esc(dispKvLabel)} KV</div>
           </div>
           <div class="detail-stat">
@@ -2519,11 +2924,21 @@
       return `${v.toFixed(2)}s`;
     }
 
+    function sessionModel(d) {
+      const mid = d.server.state === "running" ? d.server.model_id : d.active_model_id;
+      if (mid === d.active_model_id) return d.active_model?.short || mid || "—";
+      return state.catalog.find(item => item.id === mid)?.short || mid || "—";
+    }
+
     function renderTelemetry(d) {
       const m = d.metrics || {};
-      const live = m.live || {};
+      const fresh = d.server.state === "running" && freshEngine(m);
+      const live = fresh ? m.live || {} : {};
+      $("dataAge").textContent = state.frozen ? "Paused · " + clockText(m.sampled_at) :
+        d.server.state === "running" ? (fresh ? "Live" : "Waiting for engine data") : d.server.state;
+      $("requestLoad").textContent = fresh ? `${live.running || 0} running · ${live.waiting || 0} queued` : "No live requests";
       const tot = m.totals || {};
-      const kvp = m.kv_pool || {};
+      const kvp = fresh ? m.kv_pool || {} : {};
       const engInfo = m.engine_info || {};
       const hwExt = m.hardware_ext || {};
       const hwGpu = hwExt.gpu || {};
@@ -2531,10 +2946,10 @@
       const srv = d.server || {};
 
       // Top Ribbon
-      $("kpiModel").textContent = (d.active_model && d.active_model.short) || d.active_model_id || "—";
+      $("kpiModel").textContent = sessionModel(d);
       $("kpiEngine").textContent = srv.engine_label || (d.active_model && d.families[d.active_model.family]?.engine_label) || "—";
       $("kpiApi").textContent = d.api_url || "—";
-      const act = srv.state !== "running" ? (srv.state || "stopped") : (live.activity || "idle");
+      const act = srv.state !== "running" ? (srv.state || "stopped") : (fresh ? live.activity || "idle" : "waiting");
       const actPill = $("liveActivityPill");
       actPill.className = "pill " + (act === "decode" ? "good" : act === "prefill" ? "accent" : act === "starting" ? "warn" : "");
       const pfPct = act === "prefill" && live.prefill_progress != null
@@ -2561,7 +2976,7 @@
       // 6 Primary KPI Cards
       const showLiveDec = (live.gen_tps || 0) > 0.1;
       const decDisplay = showLiveDec ? live.gen_tps : (tot.avg_gen_tps || tot.last_gen_tps || 0);
-      $("kpiDecMode").textContent = showLiveDec ? "LIVE" : (tot.avg_gen_tps ? "AVG" : "IDLE");
+      $("kpiDecMode").textContent = showLiveDec ? (state.frozen ? "PAUSED" : "LIVE") : (tot.avg_gen_tps ? "AVG" : "IDLE");
       $("kpiDecode").innerHTML = `${Number(decDisplay).toFixed(1)} <span style="font-size:12px;font-weight:600;color:var(--muted)">t/s</span>`;
       $("kpiDecodeSub").textContent = `Avg ${tot.avg_gen_tps != null ? tot.avg_gen_tps.toFixed(1) : "—"} · Peak ${(tot.peak_gen_tps || 0).toFixed(1)} t/s`;
 
@@ -2644,7 +3059,7 @@
       const kvActPct = kvp.active_pct != null ? kvp.active_pct : (live.kv_active_pct || 0);
       const kvCachePct = kvp.cache_pct != null ? kvp.cache_pct : (live.kv_cache_pct || 0);
       $("kpiKvType").textContent = kvp.kv_dtype || (srv.plan && srv.plan.kv_label) || "";
-      $("kpiKv").textContent = `${(live.kv_pct || 0).toFixed(1)}%`;
+      $("kpiKv").textContent = live.kv_pct == null ? "—" : `${live.kv_pct.toFixed(1)}%`;
       $("kvBarActive").style.width = `${Math.min(100, kvActPct)}%`;
       $("kvBarCache").style.width = `${Math.min(100 - Math.min(100, kvActPct), kvCachePct)}%`;
       $("kpiKvSub").textContent = `${fmtTok(kvp.active_tokens || 0)} act · ${fmtTok(kvp.cache_tokens || 0)} warm / ${fmtTok(kvp.total || live.kv_capacity || 0)}`;
@@ -2654,8 +3069,8 @@
       $("kpiReqs").textContent = `${tot.requests || 0} reqs${finSummary ? ` (${finSummary})` : ""}${tot.tpot_avg_ms ? ` · ${tot.tpot_avg_ms} ms/t` : ""}`;
 
       // Throughput Header
-      $("liveGenTps").textContent = (live.gen_tps || 0).toFixed(1);
-      $("livePromptTps").textContent = Math.round(live.prompt_tps || 0).toLocaleString();
+      $("liveGenTps").textContent = live.gen_tps == null ? "—" : live.gen_tps.toFixed(1);
+      $("livePromptTps").textContent = live.prompt_tps == null ? "—" : Math.round(live.prompt_tps).toLocaleString();
       $("avgGenTps").textContent = tot.avg_gen_tps != null ? `${tot.avg_gen_tps.toFixed(1)} t/s` : "—";
       $("peakTps").textContent = `${(tot.peak_gen_tps || 0).toFixed(1)} t/s`;
       $("tpotVal").textContent = tot.tpot_avg_ms != null ? `${tot.tpot_avg_ms.toFixed(2)} ms` : "—";
@@ -2746,13 +3161,11 @@
       $("planSummaryLine").textContent = (srv.plan_text ? `Active plan: ${srv.plan_text}` : "Server stopped — pick a model or click Start.") + guardMsg;
 
       // Charts
-      const hist = m.history || [];
-      renderChart(hist, tot);
-      renderGpuChart(hist, pwrLim || 500);
+      renderCharts(d, pwrLim);
 
       // Active Slots & Engine Internals
       $("slotsBadge").textContent = `${live.running || 0} running · ${live.waiting || 0} queued`;
-      const seqs = m.seqs || [];
+      const seqs = fresh ? m.seqs || [] : [];
       $("slotList").innerHTML = seqs.length
         ? seqs.map((s) => {
             const isRun = s.state === "running";
@@ -2990,92 +3403,139 @@
       if (atBottom) logBox.scrollTop = logBox.scrollHeight;
     }
 
-    function renderChart(history, totals) {
-      const box = $("tpsChart");
-      const leg = $("tpsChartLegend");
-      const now = Date.now() / 1000;
-      const pts = history.filter((p) => !p.t || now - p.t <= state.chartWindow);
-      const w = 680, h = 175, pad = 16;
-      const metric = state.chartMetric || "gen";
-      const cfg = {
-        gen: { key: "gen", unit: "tok/s", color: "var(--data)", minMax: 50, ref: totals && totals.avg_gen_tps, refLbl: "Session avg" },
-        prompt: { key: "prompt", unit: "tok/s", color: "var(--good)", minMax: 500, ref: totals && totals.avg_prompt_tps, refLbl: "Prefill avg" },
-        kv: { key: "kv", unit: "%", color: "var(--sub)", minMax: 100, fixedMax: 100, ref: null, refLbl: "" },
-      }[metric] || { key: "gen", unit: "tok/s", color: "var(--data)", minMax: 50 };
-
-      if (pts.length < 2) {
-        box.innerHTML = `<svg viewBox="0 0 ${w} ${h}"><text x="${w / 2}" y="${h / 2}" fill="var(--dim)" text-anchor="middle" font-size="13">Start a model to stream live telemetry</text></svg>`;
-        leg.innerHTML = "";
-        return;
+    // Each gap starts a new path. Hardware-only ticks are never inference zeroes.
+    function seriesPath(points, read, x, y) {
+      let path = "", last = null;
+      for (const p of points) {
+        const value = read(p);
+        if (!Number.isFinite(value)) { last = null; continue; }
+        path += (last == null || p.t - last > 4 ? "M" : "L") + x(p.t).toFixed(1) + "," + y(value).toFixed(1);
+        last = p.t;
       }
-      const vals = pts.map((p) => Number(p[cfg.key] || 0));
-      const nonZero = vals.filter((v) => v > 0.1);
-      const maxVal = Math.max(...vals, 0);
-      const maxY = cfg.fixedMax || (Math.max(cfg.minMax, maxVal) * 1.15);
-      const coords = vals.map((v, i) => {
-        const x = pad + (i / (vals.length - 1)) * (w - pad * 2);
-        const y = h - pad - (Math.min(v, maxY) / maxY) * (h - pad * 2);
-        return [x.toFixed(1), y.toFixed(1)];
-      });
-      const line = coords.map((c) => c.join(",")).join(" ");
-      const area = `${pad},${h - pad} ${line} ${w - pad},${h - pad}`;
-      let refLine = "";
-      if (cfg.ref && cfg.ref > 0 && cfg.ref <= maxY) {
-        const ry = (h - pad - (cfg.ref / maxY) * (h - pad * 2)).toFixed(1);
-        refLine = `<line x1="${pad}" y1="${ry}" x2="${w - pad}" y2="${ry}" stroke="var(--good)" stroke-dasharray="4 4" opacity="0.7"/>
-          <text x="${pad + 4}" y="${Math.max(pad + 10, ry - 4)}" fill="var(--good)" font-size="10.5" font-family="var(--font-mono)">${cfg.refLbl}: ${cfg.ref.toFixed(1)} ${cfg.unit}</text>`;
-      }
-      box.innerHTML = `<svg viewBox="0 0 ${w} ${h}" preserveAspectRatio="none">
-        <defs><linearGradient id="gFill" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="${cfg.color}" stop-opacity="0.34"/><stop offset="100%" stop-color="${cfg.color}" stop-opacity="0.02"/></linearGradient></defs>
-        <line x1="${pad}" y1="${pad}" x2="${w - pad}" y2="${pad}" stroke="var(--border)" stroke-dasharray="3 3"/>
-        <line x1="${pad}" y1="${h / 2}" x2="${w - pad}" y2="${h / 2}" stroke="var(--border)" stroke-dasharray="3 3"/>
-        <line x1="${pad}" y1="${h - pad}" x2="${w - pad}" y2="${h - pad}" stroke="var(--border)"/>
-        ${refLine}
-        <polygon points="${area}" fill="url(#gFill)"/>
-        <polyline points="${line}" fill="none" stroke="${cfg.color}" stroke-width="2.2" stroke-linejoin="round"/>
-        <text x="${w - pad - 4}" y="${pad + 12}" fill="var(--muted)" font-size="11" text-anchor="end" font-family="var(--font-mono)">${Math.round(maxY)} ${cfg.unit}</text>
-        <text x="${w - pad - 4}" y="${h / 2 - 4}" fill="var(--dim)" font-size="10" text-anchor="end" font-family="var(--font-mono)">${Math.round(maxY / 2)} ${cfg.unit}</text>
-      </svg>`;
-      const avgActive = nonZero.length ? (nonZero.reduce((a, b) => a + b, 0) / nonZero.length) : 0;
-      leg.innerHTML = `
-        <span class="leg-item"><i class="leg-dot" style="background:${cfg.color}"></i>Window max: <strong class="mono">${maxVal.toFixed(1)} ${cfg.unit}</strong></span>
-        <span class="leg-item">Active mean: <strong class="mono">${avgActive.toFixed(1)} ${cfg.unit}</strong></span>
-        <span class="leg-item">Samples: <strong class="mono">${pts.length}</strong></span>`;
+      return path;
     }
 
-    function renderGpuChart(history, powerLimit) {
-      const box = $("gpuChart");
-      const now = Date.now() / 1000;
-      const pts = history.filter((p) => (!p.t || now - p.t <= state.chartWindow) && (p.util != null || p.temp != null || p.power != null));
-      const w = 520, h = 132, pad = 12;
-      if (pts.length < 2) {
-        box.innerHTML = `<svg viewBox="0 0 ${w} ${h}"><text x="${w / 2}" y="${h / 2}" fill="var(--dim)" text-anchor="middle" font-size="12">Collecting GPU telemetry…</text></svg>`;
-        return;
+    function clockText(t) {
+      return new Date(t * 1000).toLocaleTimeString([], {hour12: false});
+    }
+
+    const metrics = {
+      gen: ["Decode", "tok/s", "data"], prompt: ["Prefill", "tok/s", "good"],
+      kv: ["KV cache", "%", "sub"], waiting: ["Queued", "requests", "warn"],
+      running: ["Running", "requests", "data"], draft_len: ["Draft", "tok/step", "sub"],
+    };
+    let chartPoints = [], cursorTime = null;
+    const charts = [$("tpsChart"), $("gpuChart")];
+
+    function renderCharts(d, powerLimit) {
+      const m = d.metrics || {}, end = m.sampled_at;
+      const pts = (m.history || []).filter(p => p.t >= end - state.chartWindow && p.t <= end + .1);
+      chartPoints = pts;
+      const key = state.chartMetric;
+      const [name, unit, color] = metrics[key];
+      const read = p => p.hardware_only ? null : p[key];
+      const vals = pts.map(read).filter(Number.isFinite);
+      const max = Math.max(0, ...vals);
+      const active = vals.filter(v => v > 0);
+      const ref = key === "gen" ? m.totals?.avg_gen_tps : key === "prompt" ? m.totals?.avg_prompt_tps : null;
+      const maxY = key === "kv" ? 100 : Math.max(1, Math.ceil(Math.max(max, ref || 0) * 1.1));
+      const mean = active.length ? (active.reduce((a,b) => a+b, 0) / active.length).toFixed(1) : "—";
+      $("tpsChartLegend").textContent = vals.length
+        ? `Peak ${max.toFixed(1)} ${unit}  ·  Active mean ${mean}  ·  ${vals.length} sample${vals.length === 1 ? "" : "s"}` +
+          (ref ? `  ·  Session avg ${ref.toFixed(1)} (dashed)` : "")
+        : "No samples for this metric in the selected window.";
+      const start = pts.length > 1 ? pts[0].t : end - state.chartWindow;
+      const span = Math.max(1, end - start);
+      const host = state.hardwareChart === "host";
+      const sensors = host ? [
+        ["CPU", "%", "data", p => p.cpu], ["RAM", "%", "sub", p => p.ram_pct],
+      ] : [
+        ["GPU", "%", "data", p => p.util], ["VRAM", "%", "sub", p => p.mem_pct],
+        ["Temp", "°C", "bad", p => p.temp],
+        ["Power", "%", "warn", p => p.power == null || !powerLimit ? null : 100 * p.power / powerLimit],
+      ];
+      $("gpuLegend").innerHTML = sensors.map(([label, u, c]) =>
+        `<span class="leg-item"><i class="leg-dot" style="background:var(--${c})"></i>${label} ${u}</span>`).join("") +
+        (!host && !powerLimit ? "Power limit unavailable" : "");
+
+      function draw(box, limit, series, baseline) {
+        if (box.clientWidth <= 0) return;
+        const w = box.clientWidth, h = box.clientHeight, left = 46, width = w - left - 12;
+        const x = t => left + Math.min(1, (t - start) / span) * width;
+        const y = v => h - 26 - (h - 42) * Math.max(0, Math.min(1, v / limit));
+        const precision = limit < 10 ? 1 : 0;
+        const grid = [0,.5,1].map(f => `<path d="M${left} ${y(f*limit)}h${width}" stroke="var(--border)" stroke-dasharray="3 4"/>
+          <text x="${left-7}" y="${y(f*limit)+4}" text-anchor="end">${(f*limit).toFixed(precision)}</text>
+          <text x="${left+width*f}" y="${h-4}" text-anchor="${f===0?"start":f===1?"end":"middle"}">${clockText(start+span*f)}</text>`).join("");
+        const paths = series.map(([, , c, fn]) => {
+          const line = seriesPath(pts, fn, x, y);
+          return line ? `<path d="${line}" fill="none" stroke="var(--${c})" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>` : "";
+        }).join("");
+        const avg = baseline ? `<path d="M${left} ${y(baseline)}h${width}" stroke="var(--muted)" stroke-dasharray="6 5"/>` : "";
+        box.innerHTML = `<svg aria-hidden="true">${grid}${avg}${paths}</svg><div class="cursor" hidden></div><output hidden></output>`;
+        box.pointTime = px => start + (px-left) / width * span;
+        box.showSample = p => {
+          const mark = box.querySelector(".cursor"), tip = box.querySelector("output");
+          mark.hidden = tip.hidden = !p;
+          if (!p) return;
+          mark.style.left = x(p.t) + "px";
+          tip.style[x(p.t) > w/2 ? "left" : "right"] = "6px";
+          tip.style[x(p.t) > w/2 ? "right" : "left"] = "auto";
+          tip.textContent = clockText(p.t) + "  ·  " + series.map(([label,u,,fn]) => {
+            const v = fn(p);
+            return `${label} ${Number.isFinite(v) ? v.toFixed(1)+" "+u : "—"}`;
+          }).join("  ·  ");
+        };
       }
-      const mkLine = (getter, color) => {
-        const coords = [];
-        pts.forEach((p, i) => {
-          const v = getter(p);
-          if (v == null || isNaN(v)) return;
-          const x = pad + (i / (pts.length - 1)) * (w - pad * 2);
-          const y = h - pad - (Math.min(100, Math.max(0, v)) / 100) * (h - pad * 2);
-          coords.push(`${x.toFixed(1)},${y.toFixed(1)}`);
-        });
-        return coords.length >= 2 ? `<polyline points="${coords.join(" ")}" fill="none" stroke="${color}" stroke-width="1.8" stroke-linejoin="round"/>` : "";
+      draw(charts[0], maxY, [[name, unit, color, read]], ref);
+      draw(charts[1], 100, sensors);
+      showCursor(cursorTime);
+    }
+
+    function showCursor(t) {
+      const p = t == null ? null : chartPoints.reduce((a,b) => !a || Math.abs(b.t-t) < Math.abs(a.t-t) ? b : a, null);
+      cursorTime = p?.t ?? null;
+      charts.forEach(box => box.showSample?.(p));
+    }
+    for (const box of charts) {
+      box.onpointermove = box.onpointerdown = e => showCursor(box.pointTime?.(e.clientX-box.getBoundingClientRect().left));
+      box.onpointerleave = box.onblur = () => showCursor(null);
+      box.onkeydown = e => {
+        if (e.key === "Escape") showCursor(null);
+        if (!["ArrowLeft","ArrowRight"].includes(e.key) || !chartPoints.length) return;
+        e.preventDefault();
+        const i = chartPoints.findIndex(p => p.t === cursorTime);
+        const j = i < 0 ? chartPoints.length-1 : i + (e.key === "ArrowRight" ? 1 : -1);
+        showCursor(chartPoints[Math.max(0, Math.min(chartPoints.length-1,j))].t);
       };
-      const pLim = Math.max(100, Number(powerLimit) || 500);
-      box.innerHTML = `<svg viewBox="0 0 ${w} ${h}" preserveAspectRatio="none">
-        <line x1="${pad}" y1="${pad}" x2="${w - pad}" y2="${pad}" stroke="var(--border)" stroke-dasharray="3 3"/>
-        <line x1="${pad}" y1="${h / 2}" x2="${w - pad}" y2="${h / 2}" stroke="var(--border)" stroke-dasharray="3 3"/>
-        <line x1="${pad}" y1="${h - pad}" x2="${w - pad}" y2="${h - pad}" stroke="var(--border)"/>
-        ${mkLine((p) => p.mem_pct, "var(--sub)")}
-        ${mkLine((p) => p.power != null ? (100 * p.power / pLim) : null, "var(--warn)")}
-        ${mkLine((p) => p.temp, "var(--bad)")}
-        ${mkLine((p) => p.util, "var(--data)")}
-        <text x="${w - pad - 3}" y="${pad + 10}" fill="var(--dim)" font-size="10" text-anchor="end" font-family="var(--font-mono)">100% / 100°C</text>
-        <text x="${w - pad - 3}" y="${h / 2 - 3}" fill="var(--dim)" font-size="9.5" text-anchor="end" font-family="var(--font-mono)">50</text>
-      </svg>`;
     }
+
+    function updateMonitor() {
+      if (state.view !== "telemetry" || !state.data) return;
+      renderTelemetry(state.frozen || state.data);
+    }
+    new ResizeObserver(() => updateMonitor()).observe($("tpsChart"));
+    $("freeze").onclick = () => {
+      state.frozen = state.frozen ? null : state.data;
+      $("freeze").textContent = state.frozen ? "Resume" : "Pause";
+      $("freeze").setAttribute("aria-pressed", String(!!state.frozen));
+      updateMonitor();
+    };
+    $("export").onclick = () => {
+      if (!chartPoints.length) return toast("No data in this window.");
+      const fields = ["gen","prompt","kv","kv_active","kv_cache","running","waiting","draft_len","util","mem_pct","mem_used","power","temp","cpu","ram_pct"];
+      const lines = ["time_utc,decode_tok_s,prefill_tok_s,kv_pct,kv_active_pct,kv_cache_pct,running,waiting,draft_len,gpu_pct,vram_pct,vram_mib,power_w,temp_c,cpu_pct,ram_pct"];
+      for (const p of chartPoints) {
+        lines.push([new Date(p.t*1000).toISOString(), ...fields.map((k,i) =>
+          (p.hardware_only && i < 8) || !Number.isFinite(p[k]) ? "" : p[k])].join(","));
+      }
+      const url = URL.createObjectURL(new Blob([lines.join("\r\n")], {type:"text/csv"}));
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = "ai-station-" + Math.floor(chartPoints.at(-1).t) + ".csv";
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    };
 
     // ---- Command Palette (Ctrl+K / ⌘K) ----
     const cmdDialog = $("cmdDialog");
@@ -3087,6 +3547,7 @@
       const groups = [];
 
       const actions = [
+        { label: "GPU preset", sub: "Open Overview", run: () => setView("home") },
         { label: running ? "Stop active model" : "Start active model", sub: d?.active_model?.short || "", run: () => (running ? $("btnStop").click() : $("btnStart").click()) },
         { label: "Switch to Models", sub: "Browse & load models", run: () => setView("studio") },
         { label: "Switch to Telemetry", sub: "Live metrics & charts", run: () => setView("telemetry") },
@@ -3126,6 +3587,7 @@
           label: m.title,
           sub: `${m.family_label} · ${m.vram_gib} GiB · ${fmtCtx(m.context_fit_gpu)} · ${m.ready ? "Ready" : (m.fits_gpu ? `${m.missing_gb} GB` : "Too large")}`,
           run: () => {
+            $("clearFilters").click();
             state.selectedModel = m.id;
             setView("studio");
             renderStudio();
@@ -3267,6 +3729,7 @@
 
     $("btnInspectIdeal").onclick = () => {
       if (!state.data || !state.data.recommendation) return;
+      $("clearFilters").click();
       state.selectedModel = state.data.recommendation.model_id;
       renderStudio();
       renderFamilyStrip();
@@ -3315,6 +3778,15 @@
     };
     $("searchInput").oninput = (e) => { state.search = e.target.value; renderStudio(); };
 
+    $("clearFilters").onclick = () => {
+      state.search = $("searchInput").value = "";
+      state.catFilter = $("catSelect").value = "all";
+      state.onlyFits = state.onlyReady = false;
+      $("toggleFits").setAttribute("aria-pressed", "false");
+      $("toggleReady").setAttribute("aria-pressed", "false");
+      $("familyChips").querySelector("[data-fam=all]").click();
+    };
+
     // Inline local GGUF drawer
     $("btnToggleLocal").onclick = () => {
       const box = $("localDrawer");
@@ -3348,31 +3820,34 @@
     };
 
     // Telemetry controls
-    $("windowChips").querySelectorAll(".chip").forEach((c) => {
-      c.onclick = () => {
-        state.chartWindow = Number(c.dataset.win) || 300;
-        $("windowChips").querySelectorAll(".chip").forEach((x) => x.classList.toggle("active", x === c));
-        if (state.data) {
-          const m = state.data.metrics || {};
-          renderChart(m.history || [], m.totals || {});
-          const pLim = (m.hardware_ext?.gpu?.power_limit) || (state.data.gpu?.power_limit) || 500;
-          renderGpuChart(m.history || [], pLim);
-        }
-      };
+    for (const [id, attr, key] of [["windowChips","win","chartWindow"],["metricChips","metric","chartMetric"],["hardwareChips","hardware","hardwareChart"]]) {
+      const chips = $(id).querySelectorAll(".chip");
+      for (const chip of chips) {
+        chip.setAttribute("aria-pressed", String(chip.classList.contains("active")));
+        chip.onclick = () => {
+          state[key] = attr === "win" ? Number(chip.dataset.win) : chip.dataset[attr];
+          chips.forEach(x => {
+            x.classList.toggle("active", x === chip);
+            x.setAttribute("aria-pressed", String(x === chip));
+          });
+          updateMonitor();
+        };
+      }
+    }
+    const panels = document.querySelectorAll("[data-panel]");
+    panels.forEach(btn => btn.onclick = () => {
+      panels.forEach(b => {
+        $(b.dataset.panel).classList.toggle("hidden", b !== btn);
+        b.classList.toggle("active", b === btn);
+        b.setAttribute("aria-pressed", String(b === btn));
+      });
+      updateMonitor();
     });
-    $("metricChips").querySelectorAll(".chip").forEach((c) => {
-      c.onclick = () => {
-        state.chartMetric = c.dataset.metric || "gen";
-        $("metricChips").querySelectorAll(".chip").forEach((x) => x.classList.toggle("active", x === c));
-        if (state.data) {
-          const m = state.data.metrics || {};
-          renderChart(m.history || [], m.totals || {});
-        }
-      };
-    });
+    $("logFilter").oninput = updateMonitor;
     $("btnResetStats").onclick = async () => {
       try {
         await api("/api/metrics/reset", { method: "POST" });
+        if (state.frozen) $("freeze").click();
         toast("Session statistics reset");
         pollState();
       } catch (e) { toast("Reset failed: " + e.message, "bad"); }
@@ -3943,7 +4418,7 @@
     $("btnSaveRestart").onclick = () => saveSettings(true);
 
     // Boot
-    pollState().then(() => refreshCatalog(true));
+    pollState();
     setInterval(pollState, 1200);
   })();
   </script>

@@ -471,6 +471,8 @@ class PollerResilienceTests(unittest.TestCase):
         history = station.tracker.snapshot()["history"]
         self.assertEqual(len(history), 1)
         self.assertEqual((history[0]["util"], history[0]["temp"], history[0]["power"]), (96.0, 71.0, 233.0))
+        self.assertTrue(history[0]["hardware_only"])
+        self.assertGreaterEqual(station.tracker.snapshot()["sampled_at"] + 0.1, history[0]["t"])
 
     def test_hardware_tick_fills_in_when_the_engine_returns_nothing(self) -> None:
         station = self._station("running", lambda snap, gpu, host: None)
@@ -487,6 +489,7 @@ class PollerResilienceTests(unittest.TestCase):
         history = station.tracker.snapshot()["history"]
         self.assertEqual(len(history), 1)
         self.assertEqual(history[0]["gen"], 60.0)
+        self.assertFalse(history[0].get("hardware_only"))
 
     def test_host_only_sample_still_reaches_the_history(self) -> None:
         station = self._station("stopped", lambda snap, gpu, host: None)
