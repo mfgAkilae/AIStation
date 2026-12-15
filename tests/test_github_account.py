@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import email.message
+import hashlib
 import io
 import json
 import os
@@ -13,7 +14,7 @@ import urllib.error
 import urllib.request
 from unittest import mock
 
-from ai_station import app, github_account, updater
+from ai_station import app, engine_releases, github_account, updater
 from ai_station.config import Config
 from tests.isolation import isolated_env
 
@@ -61,6 +62,31 @@ class GitHubAccountTests(unittest.TestCase):
             connected = account.connect(f"  {TOKEN}\n")
             self.assertEqual((connected["login"], connected["rate_limit"]), ("octocat", 5000))
             self.assertEqual(checker.check_sync(manual=True)["status"], "up_to_date")
+
+    def test_engine_checks_share_account_and_leave_strata_feed_anonymous(self) -> None:
+        with isolated_env(), mock.patch.object(updater, "_http_open", side_effect=_fake_github):
+            station = app.Station(Config(mock=True, scan_dirs=[]))
+            account = station.engine_updates.account
+            self.assertIs(account, station.github)
+            with self.assertRaisesRegex(RuntimeError, "Connect a GitHub account"):
+                engine_releases.basalt_release(account)
+            account.connect(TOKEN)
+
+        feed = b'{"control":{"packages":[]},"shape_engines":{"packages":[]}}'
+        release = {"tag_name": "v0.2.31", "assets": [{
+            "name": "strata-feed.json", "size": len(feed),
+            "digest": "sha256:" + hashlib.sha256(feed).hexdigest(),
+        }]}
+        with mock.patch.object(updater, "_http_open", side_effect=[
+            _Response(json.dumps(release).encode(), updater.RELEASES_API),
+            _Response(feed, "https://github.com/Niko1221/Strata"),
+        ]) as opened:
+            with self.assertRaisesRegex(ValueError, "No Strata package"):
+                engine_releases.strata_release({"platform_tag": "windows-x86_64"}, account)
+        api, download = opened.call_args_list
+        self.assertTrue(api.args[0].startswith("https://api.github.com/"))
+        self.assertEqual(api.args[1]["Authorization"], f"Bearer {TOKEN}")
+        self.assertNotIn("Authorization", download.args[1])
 
     def test_revoked_token_falls_back_to_anonymous_check(self) -> None:
         seen: list[str | None] = []

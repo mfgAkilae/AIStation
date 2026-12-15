@@ -18,6 +18,8 @@ import zipfile
 from pathlib import Path
 from typing import Callable
 
+from . import runtime_store
+
 from .. import __version__, installer
 from ..config import discover_sibling_assets, linux_ld_library_path, resource_path
 from .runtime_download import replace_dir_with_retry
@@ -228,6 +230,9 @@ def find_runtime(own_prefix: Path) -> Path | None:
     env_dir = os.environ.get("AI_STATION_Q27_DIR") or os.environ.get("QWEN_STATION_Q27_DIR")
     if env_dir:
         candidates.append(Path(env_dir))
+    managed = runtime_store.selected(own_prefix, "q27")
+    if managed:
+        candidates.append(managed)
     candidates.append(own_prefix / "engine" / "q27")
     bundled_root = installer.installed_app_root()
     if bundled_root is not None:

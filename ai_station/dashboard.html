@@ -1873,6 +1873,19 @@
             </div>
           </div>
 
+          <div class="s-section">
+            <div class="s-section-head">
+              <h3>Engine Updates</h3>
+              <button type="button" class="btn sm" id="engineCheck">Check Engines</button>
+            </div>
+            <div class="s-card">
+              <span class="help">Checks daily while GitHub checks are enabled. Auto-update is per engine and only downloads updates for installed runtimes. Changes take effect on the next model start.</span>
+              <span class="help">CUDA and Vulkan use numbered llama.cpp builds, including rolling prereleases. Legacy Qwen4 NVFP4 has its own channel. Custom paths take precedence.</span>
+              <div id="engineRows" style="display:grid;gap:12px"></div>
+              <span class="help" id="engineMessage" role="status" style="overflow-wrap:anywhere"></span>
+            </div>
+          </div>
+
           <details class="disclosure">
             <summary>Advanced Engine Overrides</summary>
             <div class="disc-body" style="display:flex;flex-direction:column;gap:12px">
@@ -2194,6 +2207,10 @@
         }
         const prevSetup = state.data && state.data.setup ? state.data.setup.state : "";
         const prevSrvState = state.data && state.data.server ? state.data.server.state : "";
+        const enginesChanged = !d.engine_updates?.busy && (
+          state.data?.engine_updates?.busy ||
+          state.data?.engine_updates?.engines.map(e => e.current).join() !== d.engine_updates?.engines.map(e => e.current).join()
+        );
         const prevActive = state.data ? state.data.active_model_id : "";
         state.data = d;
         if (state.frozen && (state.frozen.server.state !== d.server.state ||
@@ -2207,11 +2224,12 @@
         renderQwen4Profiles(d);
         renderSetupBanner(d);
         renderUpdateBanner(d);
+        renderEngineUpdates(d.engine_updates);
         renderGithubAccount(d);
         renderMigrationBanner(d);
         if (state.view === "home") renderHome(d);
         else if (state.view === "telemetry" && !state.frozen) updateMonitor();
-        if (!state.catalog.length || (prevSetup === "running" && d.setup.state !== "running")) {
+        if (enginesChanged || !state.catalog.length || (prevSetup === "running" && d.setup.state !== "running")) {
           refreshCatalog(true);
         } else {
           renderFamilyStrip();
@@ -2333,6 +2351,54 @@
       } else {
         box.classList.remove("show");
       }
+    }
+
+    let lastEngineRows = "";
+    async function engineAction(action, engine, enabled) {
+      try {
+        await api("/api/engines/update", {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ action, engine, enabled }),
+        });
+      } catch (e) { toast(e.message, "bad"); }
+      lastEngineRows = "";
+      pollState();
+    }
+    $("engineCheck").onclick = () => engineAction($("engineCheck").dataset.action);
+    $("engineRows").onclick = (event) => {
+      const button = event.target.closest("button[data-action]");
+      if (button) engineAction(button.dataset.action, button.dataset.engine);
+    };
+    $("engineRows").onchange = (event) => {
+      const input = event.target;
+      if (input.dataset.engine) engineAction("auto", input.dataset.engine, input.checked);
+    };
+
+    function renderEngineUpdates(u) {
+      if (!u) return;
+      $("engineMessage").textContent = u.message || "Check for available releases to manage engines.";
+      $("engineCheck").textContent = u.busy ? "Cancel" : "Check Engines";
+      $("engineCheck").dataset.action = u.busy ? "cancel" : "check";
+      const signature = JSON.stringify([u.busy, u.engines]);
+      if (signature === lastEngineRows) return;
+      lastEngineRows = signature;
+      const disabled = u.busy ? "disabled" : "";
+      $("engineRows").innerHTML = u.engines.map(e => {
+        const version = e.current || (e.current === "" ? "Not managed" : "Checking…");
+        const latest = e.latest && e.latest !== e.current ? " · Latest " + e.latest : "";
+        const id = esc(e.id);
+        return `<div class="switch-row" style="flex-wrap:wrap;gap:8px">
+          <span class="switch-copy" style="flex:1 1 190px;overflow-wrap:anywhere">
+            <strong>${esc(e.label)}</strong><span>${esc(version + latest)}</span>
+            ${e.error ? `<span>${esc(e.error)}</span>` : ""}
+          </span>
+          ${e.rollback ? `<button type="button" class="btn sm" data-action="rollback" data-engine="${id}" ${disabled}>Roll Back</button>` : ""}
+          ${e.available ? `<button type="button" class="btn sm primary" data-action="install" data-engine="${id}" ${disabled}>${e.current ? "Update" : "Install"} · ${Math.ceil(e.size / 1e6)} MB</button>` : ""}
+          <label style="display:flex;align-items:center;gap:6px;font-size:12px">Auto
+            <input type="checkbox" class="switch" role="switch" data-engine="${id}" aria-label="Auto-update ${esc(e.label)}" ${e.auto ? "checked" : ""} ${disabled}>
+          </label>
+        </div>`;
+      }).join("");
     }
 
     function renderGithubAccount(d) {

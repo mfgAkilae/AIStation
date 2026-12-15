@@ -13,7 +13,7 @@ from typing import Callable
 from . import catalog, gguf_meta, hardware, vram
 from .config import Config, data_dir, discover_sibling_assets, is_blackwell, resource_path
 from .engines import basalt as basalt_engine
-from .engines import basalt_ista
+from .engines import basalt_ista, runtime_store
 from .engines import llamacpp as llamacpp_engine
 from .engines import q27 as q27_engine
 from .engines import qwen4 as qwen4_engine
@@ -323,7 +323,8 @@ def resolve_model_assets(
             "engine_path": str(rt) if rt else "",
             "py_env_path": str(py_env) if py_env else "",
             "engine_reused_from": rt_src,
-            "engine_label": basalt_engine.engine_label_for(need_loop=need_loop),
+            "engine_label": (f"Basalt {runtime_store.version(rt)}" if rt and runtime_store.managed(rt)
+                             else basalt_engine.engine_label_for(need_loop=need_loop)),
             "cuda_lib_dir": str(cuda_dir.parent) if cuda_dir else "",
             "model_dir": str(mdir) if mdir else "",
             "target_path": str(pack_path) if pack_path else "",
@@ -339,8 +340,6 @@ def resolve_model_assets(
     # ---- Strata (Qwen4-35B-A3B cross-vendor AMD HIP / NVIDIA CUDA) ----
     if engine == "strata":
         build = strata_engine.BUILDS[mid]
-        control = strata_engine.find_control(own_work)
-        ctrl_src = _track_reuse(control)
         pkg = (plan or {}).get("strata_pkg")
         if pkg is None and card is not None:
             pkg = strata_engine.select_engine_package(card)
@@ -348,10 +347,11 @@ def resolve_model_assets(
             # Best-effort reuse check when caller didn't pass card/plan
             cur_plat = strata_engine.current_platform()
             for (p_plat, _p_be, _p_var), cand_pkg in strata_engine.ENGINE_PACKAGES.items():
-                if p_plat == cur_plat and strata_engine.find_engine(own_work, cand_pkg)[0] is not None:
+                if p_plat == cur_plat and strata_engine.resolve_runtime(own_work, cand_pkg)[1] is not None:
                     pkg = cand_pkg
                     break
-        eng_dir, comp_dir = strata_engine.find_engine(own_work, pkg)
+        control, eng_dir, comp_dir, pkg = strata_engine.resolve_runtime(own_work, pkg)
+        ctrl_src = _track_reuse(control)
         eng_src = _track_reuse(eng_dir)
 
         pack_name = build["file"]
@@ -556,7 +556,9 @@ def resolve_model_assets(
             "engine_ready": exe is not None,
             "engine_path": str(exe) if exe else "",
             "engine_reused_from": exe_src,
-            "engine_label": qwen4_engine.engine_label_for(mid, rt_backend, card),
+            "engine_label": (f"llama.cpp {runtime_store.version(exe.parent)} ({rt_backend})"
+                             if exe and runtime_store.managed(exe.parent)
+                             else qwen4_engine.engine_label_for(mid, rt_backend, card)),
             "runtime_backend": rt_backend,
             "model_dir": resolved_dir,
             "target_path": base_path,
@@ -606,7 +608,8 @@ def resolve_model_assets(
             "engine_ready": rt is not None,
             "engine_path": str(rt) if rt else "",
             "engine_reused_from": rt_src,
-            "engine_label": q27_engine.ENGINE_LABEL,
+            "engine_label": (f"q27 {runtime_store.version(rt)}" if rt and runtime_store.managed(rt)
+                             else q27_engine.ENGINE_LABEL),
             "model_dir": str(wdir) if wdir else "",
             "target_path": str(wdir) if wdir else "",
             "drafter_path": str(sdir) if sdir else "",
@@ -765,6 +768,8 @@ def check_installation(
         assets["engine_ready"] = server is not None
         assets["engine_path"] = str(server) if server else ""
         if server is not None:
+            if runtime_store.managed(server.parent):
+                assets["engine_label"] = f"llama.cpp {runtime_store.version(server.parent)}"
             src = _source_label(server, config.resolved_work_dir())
             assets["engine_reused_from"] = src
             if src and src not in assets["reused_from"]:
@@ -902,7 +907,8 @@ def provision_model(
         pkg = (plan or {}).get("strata_pkg") or strata_engine.select_engine_package(card)
         if pkg is None:
             raise RuntimeError(strata_engine.unsupported_card_reason(card))
-        if strata_engine.find_control(own_work) is None:
+        control, shape, _, _ = strata_engine.resolve_runtime(own_work, pkg)
+        if control is None:
             emit("engine", 0, 1, f"Installing Strata Control {strata_engine.CONTROL_VERSION}")
             strata_engine.install_control(
                 own_work,
@@ -912,7 +918,7 @@ def provision_model(
             )
         if cancelled():
             raise DownloadCancelled("Setup cancelled")
-        if strata_engine.find_engine(own_work, pkg)[0] is None:
+        if shape is None:
             emit("engine", 0, 1, f"Installing {pkg['label']}")
             strata_engine.install_engine(
                 own_work,
@@ -1121,7 +1127,7 @@ def provision_model(
                     raise
             done_b += fsize
         # Compile HF tokenizer.json -> Strata vocab.json / merges.txt / token_type.json right after download
-        ctrl_root = strata_engine.find_control(own_work)
+        ctrl_root = strata_engine.resolve_runtime(own_work, pkg)[0]
         raw_tok = strata_engine.find_tokenizer_dir(own_models)
         if ctrl_root is not None and raw_tok is not None and not strata_engine.is_compiled_tokenizer_dir(raw_tok):
             try:
@@ -1253,17 +1259,15 @@ def build_catalog(
     own_work = config.resolved_work_dir()
     need_pinned = basalt_engine.needs_pinned_build(config.for_model("qwen4-basalt"))
     strata_pkg = strata_engine.select_engine_package(card)
-    strata_ready = (
-        strata_pkg is not None
-        and strata_engine.find_control(own_work) is not None
-        and strata_engine.find_engine(own_work, strata_pkg)[0] is not None
-    )
+    control, shape, _, _ = strata_engine.resolve_runtime(own_work, strata_pkg)
+    strata_ready = control is not None and shape is not None
+    server = llamacpp_engine.installed_server(config, backend)
     engine_ready_map = {
         "basalt": basalt_engine.ready(own_work, need_loop=need_pinned),
         "strata": strata_ready,
         "llama_qwen4": qwen4_engine.find_executable(own_work) is not None,
         "q27": q27_engine.find_runtime(own_work) is not None,
-        "llama_b12910": llamacpp_engine.installed_server(config, backend) is not None,
+        "llama": server is not None,
     }
 
     items: list[dict] = []
@@ -1286,8 +1290,10 @@ def build_catalog(
         if engine in ("llama_qwen4", "basalt"):
             eng_ready = bool(assets.get("engine_ready"))
         else:
-            eng_key = engine if engine in engine_ready_map else "llama_b12910"
+            eng_key = engine if engine in engine_ready_map else "llama"
             eng_ready = engine_ready_map[eng_key]
+            if eng_key == "llama" and server and runtime_store.managed(server.parent):
+                assets["engine_label"] = f"llama.cpp {runtime_store.version(server.parent)}"
 
         missing_bytes = sum(int(f.get("bytes") or 0) for f in assets.get("missing") or [])
         reused_bytes = sum(int(f.get("bytes") or 0) for f in assets.get("files") or [] if f.get("present") and f.get("reused_from"))

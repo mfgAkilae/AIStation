@@ -18,6 +18,8 @@ import tempfile
 from pathlib import Path
 from typing import Callable
 
+from . import runtime_store
+
 from ..config import data_dir, discover_sibling_assets, linux_ld_library_path
 from .runtime_download import (
     DownloadCancelled,
@@ -548,6 +550,22 @@ def find_engine(own_prefix: Path, pkg: dict | None) -> tuple[Path | None, Path |
                 if found is not None:
                     return found, comp
     return None, None
+
+
+def update_key(pkg: dict) -> str:
+    return f"strata-{pkg['backend']}-{pkg['variant']}"
+
+
+def resolve_runtime(prefix: Path, pkg: dict | None):
+    """Select Control and q4_lite together, including during an atomic update."""
+    if pkg:
+        root = runtime_store.selected(prefix, update_key(pkg))
+        if root and _control_complete(root / "control") and _engine_complete(root / "shape"):
+            control, version = runtime_store.version(root).split("-")
+            label = f"Strata q4_lite {version} ({pkg['variant']}) / Control {control}"
+            return root / "control", root / "shape", root, dict(pkg, version=version, label=label)
+    engine, comp = find_engine(prefix, pkg)
+    return find_control(prefix), engine, comp, pkg
 
 
 def candidate_model_dirs(own_models_dir: Path) -> list[Path]:

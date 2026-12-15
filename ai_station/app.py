@@ -35,6 +35,7 @@ from . import (
     metrics,
     migrate,
     mock as mock_mod,
+    engine_updates,
     provision,
     settings as settings_mod,
     setup as setup_mod,
@@ -193,6 +194,9 @@ class Station:
         self.library = config.scan_library()
         self.setup = setup_mod.SetupManager(config)
         self.github = github_account.GitHubAccount(persist=not config.mock)
+        self.engine_updates = engine_updates.EngineUpdates(
+            config, self.current_card, self.invalidate_catalog, account=self.github,
+        )
         self.updates = updater.UpdateChecker(
             enabled=config.check_updates and not config.mock, config=config, account=self.github,
         )
@@ -774,6 +778,7 @@ class Station:
                 if not self.config.mock:
                     self._poll_metrics_once()
                 self.updates.maybe_check_periodic()
+                self.engine_updates.periodic()
                 failures = 0
             except Exception:
                 failures += 1
@@ -1379,6 +1384,7 @@ class Station:
             "metrics": self.tracker.snapshot(),
             "agents": clients.agent_status(self.config, results=getattr(self.supervisor, "agent_results", None)),
             "update": self.updates.snapshot(),
+            "engine_updates": self.engine_updates.snapshot(),
             "github": self.github.snapshot(),
             "migration": None if self.config.mock else migrate.read_migration_notice(),
             "settings": settings_mod.export_settings(self.config, active_model_id=self.active_model_id),
@@ -1874,6 +1880,23 @@ def make_http_server(station: Station, on_quit=None) -> ThreadingHTTPServer:
                     self._send_json(200, {"ok": True, "kind": "dir", "path": s, "models_count": len(lib.models)})
                     return
                 self._send_json(400, {"ok": False, "error": f"Path not found or not a .gguf / folder: {raw_path}"})
+                return
+            if path == "/api/engines/update":
+                if self.headers.get_content_type() != "application/json":
+                    self._send_json(415, {"ok": False, "error": "Expected JSON"})
+                    return
+                try:
+                    if body.get("action") == "cancel":
+                        station.engine_updates.cancel.set()
+                    elif not station.engine_updates.start(
+                        body.get("action"), body.get("engine", ""), enabled=body.get("enabled")
+                    ):
+                        self._send_json(409, {"ok": False, "error": "An engine update is in progress"})
+                        return
+                except ValueError as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                    return
+                self._send_json(202, {"ok": True})
                 return
             if path == "/api/update/check":
                 station.updates.check_async(manual=True)
@@ -2411,6 +2434,7 @@ def main(argv: list[str] | None = None) -> int:
                 config.open_window
                 and config.close_action == "stop"
                 and not station.updates.is_busy()
+                and not station.engine_updates.busy
                 and station.window_gone()
             ):
                 LOG.info("Dashboard window closed; stopping AI Station.")

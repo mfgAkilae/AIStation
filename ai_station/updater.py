@@ -713,6 +713,26 @@ def _rate_limit_error(exc: urllib.error.HTTPError, authenticated: bool) -> str:
     return f"GitHub API rate limit reached; try again {when}.{hint}"
 
 
+def open_release_api(url: str, headers: dict[str, str], account: GitHubAccount | None = None):
+    """Use the connected account for release metadata only, retrying rejected tokens anonymously."""
+    token = account.token() if account else ""
+    try:
+        if token:
+            try:
+                return _http_open(url, {**headers, "Authorization": f"Bearer {token}"}, timeout=20)
+            except urllib.error.HTTPError as exc:
+                if exc.code != 401:
+                    raise
+                LOG.warning("GitHub rejected the stored token; checking for updates anonymously")
+                account.mark_rejected(token)
+                token = ""
+        return _http_open(url, headers, timeout=20)
+    except urllib.error.HTTPError as exc:
+        if limited := _rate_limit_error(exc, bool(token)):
+            raise RuntimeError(limited) from exc
+        raise
+
+
 class UpdateChecker:
     """Thread-safe release checker and verified 1-click self-updater."""
 
@@ -796,19 +816,6 @@ class UpdateChecker:
         threading.Thread(target=self.check_sync, kwargs={"manual": manual}, name="update-check", daemon=True).start()
         return True
 
-    def _open_releases(self, headers: dict[str, str]):
-        """Open the releases API, signed in when possible. A rejected token falls back to an anonymous request."""
-        token = self.account.token() if self.account else ""
-        if token:
-            try:
-                return _http_open(self.api_url, {**headers, "Authorization": f"Bearer {token}"}, timeout=20)
-            except urllib.error.HTTPError as exc:
-                if exc.code != 401:
-                    raise
-                LOG.warning("GitHub rejected the stored token; checking for updates anonymously")
-                self.account.mark_rejected(token)
-        return _http_open(self.api_url, headers, timeout=20)
-
     def check_sync(self, manual: bool = False) -> dict:
         now_mono = time.monotonic()
         with self._lock:
@@ -826,7 +833,7 @@ class UpdateChecker:
                 new_etag = etag
                 rel = None
                 try:
-                    with self._open_releases(headers) as resp:
+                    with open_release_api(self.api_url, headers, self.account) as resp:
                         new_etag = str(resp.headers.get("ETag") or etag)
                         payload = json.loads(resp.read().decode("utf-8", "replace"))
                     if not isinstance(payload, list):
@@ -835,8 +842,6 @@ class UpdateChecker:
                 except urllib.error.HTTPError as exc:
                     if exc.code == 304:
                         not_modified = True
-                    elif limited := _rate_limit_error(exc, bool(self.account and self.account.token())):
-                        raise RuntimeError(limited) from exc
                     else:
                         raise
             with self._lock:

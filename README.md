@@ -48,6 +48,35 @@ See [MODELS.md](MODELS.md) for the complete catalog across all families.
 
 ---
 
+## Engine updates
+
+Open **Settings > App & Advanced > Engine Updates** and select **Check Engines**.
+Each row shows the selected version, the latest compatible package and the download size.
+Use **Install** or **Update** to select a build for the next model start. Running models
+continue using their current files. **Roll Back** restores the previous selection and
+turns off automatic installation for that channel.
+
+With **Check GitHub for updates** enabled, AI Station checks at startup and every 24 hours
+while running. The **Auto** switch saves immediately for each channel and defaults to off.
+Automatic checks install newer builds only for opted-in, installed engines. Manual checks
+never install anything. The optional GitHub account also applies to engine release checks.
+Package downloads and the Strata feed stay anonymous. GitHub rate limits and missing
+checksums appear in the affected row.
+
+- Basalt tracks upstream releases. Loop-enabled models use separate AI Station Loop builds.
+- Strata selects Control and the matching q4_lite GPU package from the same feed and activates them together.
+- llama.cpp CUDA 13.5 and Vulkan use numbered rolling builds, including prereleases, for
+  generic GGUF and Qwen4 ISTA. Stock builds may fall back to standard KV formats.
+  Legacy Qwen4 profiles use the separate NVFP4 KV channel.
+- q27 tracks Windows x64 releases. Linux q27 uses the existing OCI installer.
+  Custom llama-server and q27 paths take precedence.
+
+Downloads require SHA-256 from the publisher's GitHub release metadata or the verified
+Strata feed. AI Station stages updates under `engine/updates/<channel>` in the storage
+directory. Each channel has an atomic `selection.json`. Older downloads remain on disk.
+The versions in the model tables are the tested setup defaults and remain usable after rollback.
+No model weights or sibling installations are replaced.
+
 ## Hardware-Ideal Default Matrix
 
 | Detected Machine Hardware | Automatic Ideal Default | Best Alternative Picks |
