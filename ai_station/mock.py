@@ -192,7 +192,7 @@ class MockSupervisor:
         all_gpus=None, host_ram_gib: float = 128.0, avail_ram_gib: float = 96.0, library=None,
         extra_vram_reserve_mib: int = 0,
     ) -> tuple[bool, str]:
-        del all_gpus
+        free_before = {hardware.gpu_key(g): float(g["mem_free"]) for g in all_gpus or [] if g.get("mem_free") is not None}
         mid = catalog.resolve_model_id(model_id)
         spec = catalog.get_model(mid, library) or catalog.get_model("qwen4-basalt")
         assert spec is not None
@@ -202,6 +202,7 @@ class MockSupervisor:
             extra_vram_reserve_mib=extra_vram_reserve_mib,
         )
         with self._lock:
+            self.free_before = free_before
             self.model_id = mid
             self.api_model_id = catalog.model_api_id(mid, library)
             self.engine = spec["engine"]
