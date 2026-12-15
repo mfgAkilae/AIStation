@@ -336,10 +336,18 @@ def recommend_for_hardware(
         else:
             model_id = "qwen4-ista-iq2s"
             recommended_preset = "qwen4_balanced"
-            reason = (
-                f"12 GB GPU: Qwen4 35B A3B ISTA GSQ-RCO IQ2_S (11.9 GB GPU) keeps ~80% of experts on-GPU with dynamic CPU MoE, "
-                "Q8_0 PLE (0 GiB VRAM), and embedded MTP. Inkling 2 Mini UD-Q2_K_XL is 1 click away; Gemma 4 12B for chat & prose."
-            )
+            if nvidia:
+                reason = (
+                    f"12 GB NVIDIA GPU ({gpu_name}): Qwen4 35B A3B ISTA GSQ-RCO IQ2_S on calibrated CUDA 13.5 keeps "
+                    "~60–72% of experts in VRAM with 128K context, Q8_0 PLE (0 GiB VRAM), and zero-VRAM n-gram "
+                    "(faster than MTP on 12 GB). Strata Compact (Loop T=2) and Inkling 2 Mini 12 GB profiles "
+                    "(100% Loop Core on GPU) are 1 click away."
+                )
+            else:
+                reason = (
+                    f"12 GB GPU: Qwen4 35B A3B ISTA GSQ-RCO IQ2_S (11.9 GB GPU) keeps ~70–80% of experts on-GPU with dynamic CPU MoE, "
+                    "Q8_0 PLE (0 GiB VRAM), and fast drafting. Inkling 2 Mini UD-Q2_K_XL is 1 click away; Gemma 4 12B for chat & prose."
+                )
         family_picks = {
             "qwen4": model_id,
             "qwen38": None,

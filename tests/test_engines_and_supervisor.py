@@ -62,6 +62,28 @@ class EngineCommandTests(unittest.TestCase):
         v_idx = cmd.index("--spec-draft-type-v")
         self.assertEqual(cmd[k_idx + 1], "f16")
         self.assertEqual(cmd[v_idx + 1], "f16")
+        self.assertNotIn("-ot", cmd)
+
+    def test_inkling_command_emits_looped_aware_prelude_coda_override_never_core(self) -> None:
+        cfg = Config(model="iq3-dflash2", reasoning_effort="high")
+        blocks = (0, 1, 2, 3, 4, 5, 18, 19)
+        cmd, _ = llamacpp_engine.build_inkling_command(
+            cfg, Path("/bin/llama-server"),
+            target_path=Path("/models/Inkling-2-Mini-UD-IQ3_XXS.gguf"),
+            model_id="inkling-2-mini", subagent_model_id="inkling-2-mini-subagent",
+            context=65536, kv_k="q4_0", kv_v="q4_0",
+            batch_size=2048, ubatch_size=512, backend="cuda",
+            spec_type="ngram-mod,draft-dflash2", drafter_path=Path("/models/dflash2-q4.gguf"),
+            draft_max=7, gpu_index=0, cpu_moe_blocks=blocks,
+        )
+        self.assertIn("-ot", cmd)
+        ot_val = cmd[cmd.index("-ot") + 1]
+        self.assertEqual(ot_val, r"blk\.(0|1|2|3|4|5|18|19)\.ffn_.*_exps\.=CPU")
+        self.assertIn("--threads", cmd)
+        self.assertNotIn("--n-cpu-moe", cmd)
+        # Ensure none of the 12 Loop Core blocks (6..17) appear in the override regex
+        for core_blk in range(6, 18):
+            self.assertNotRegex(ot_val, rf"(?<!\d){core_blk}(?!\d)")
 
     def test_basalt_speed_waits_for_selected_gpu_before_sizing_experts(self) -> None:
         card = {"index": 0, "name": "RTX 5090", "mem_free": 32187}

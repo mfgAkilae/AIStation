@@ -296,6 +296,7 @@ def build_launch_spec(
             mmproj_path=Path(assets["mmproj_path"]) if assets.get("mmproj_path") else None,
             gpu_index=gpu_idx,
             device_id=device_id,
+            cpu_moe_blocks=tuple(plan.get("cpu_moe_blocks") or ()),
         )
     else:
         server_bin = Path(assets["engine_path"])

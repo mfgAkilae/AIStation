@@ -13,8 +13,8 @@ AI Station includes **57 curated models** across **5 model families** plus autom
 | `qwen4-strata-compact` | Strata 0.2.29 (HIP / CUDA) | Compact pack (11.5 GB) + PLE Q8_0 (0 VRAM) + MTP | **12–16 GB AMD Radeon (RX 6800 XT / 9070 XT)** — native HIP + RDNA2 FP16 prefill, fits ~12–13 GiB free VRAM with desktop reserve |
 | `qwen4-strata-balanced` | Strata 0.2.29 (HIP / CUDA) | Balanced pack (22.6 GB) + PLE Q8_0 (0 VRAM) + MTP | **24 GB GPUs (RX 7900 XTX / RTX 4090) & 16 GB hybrid (>= 32–48 GB RAM)** — 96.8% BF16 top-1 match |
 | `qwen4-strata-ultra` | Strata 0.2.29 (HIP / CUDA) | Ultra pack (28.1 GB) + PLE Q8_0 (0 VRAM) + MTP | **32 GB AMD (R9700) & non-Blackwell CUDA** — 97.6% BF16 top-1 match (KL 0.013) |
-| `qwen4-ista-iq3xxs` | llama.cpp b13171 (CUDA / Vulkan) | ISTA GSQ-RCO 3.25-bit (14.0 GB GPU) + Q8_0 lazy PLE + `ngram-mod,draft-mtp` & backend sampling (CUDA) / DFlash-2 (Vulkan) | **8–24 GB NVIDIA (RTX 5070 Ti / 4090 / 3080 Ti / 3060), AMD Radeon Vulkan, & 100% VRAM-resident 1M on RTX 5090 (< 64 GB RAM) / R9700** — matches BF16 5-benchmark avg at 14 GB GPU |
-| `qwen4-ista-iq2s` | llama.cpp b13171 (CUDA / Vulkan) | ISTA GSQ-RCO 2.75-bit (11.9 GB GPU) + shared Q8_0 lazy PLE + DFlash-2 (Vulkan) | **8–12 GB GPUs & tight 16 GB desktop-VRAM setups (RX 6800 XT / RTX 4060 / 3080 Ti)** — 95.3% BF16 recovery, 100% GPU resident on 16 GB |
+| `qwen4-ista-iq3xxs` | llama.cpp b13171 (CUDA / Vulkan) | ISTA GSQ-RCO 3.25-bit (14.0 GB GPU) + Q8_0 lazy PLE + `ngram-mod,draft-mtp` (16–32 GB CUDA) / `ngram-mod` (12 GB CUDA) / DFlash-2 (Vulkan) | **8–24 GB NVIDIA (RTX 5070 Ti / 4090 / 4070 Ti / 3080 Ti / 3060), AMD Radeon Vulkan, & 100% VRAM-resident 1M on RTX 5090 (< 64 GB RAM) / R9700** — matches BF16 5-benchmark avg at 14 GB GPU |
+| `qwen4-ista-iq2s` | llama.cpp b13171 (CUDA / Vulkan) | ISTA GSQ-RCO 2.75-bit (11.9 GB GPU) + shared Q8_0 lazy PLE + calibrated CUDA `ngram-mod` (12 GB) / DFlash-2 (Vulkan) | **8–12 GB GPUs (RTX 4070 Ti / 3080 Ti / 4070 / 4060) & tight 16 GB desktop-VRAM setups (RX 6800 XT)** — 95.3% BF16 recovery, ~60–72% GPU on 12 GB CUDA / 100% GPU resident on 16 GB |
 | `qwen4-nvfp4` | llama.cpp b12977 | NVFP4 + PLE GGUF | llama.cpp 4-profile tuning (`coding`, `coding-ram`, `coding-agents`, `throughput`) |
 | `qwen4-q4` | llama.cpp b12977 | Q4_K_M + MTP | 1M context Qwen4 on 24–32 GB NVIDIA GPUs with dynamic `--n-cpu-moe` |
 | `qwen4-q6` | llama.cpp b12977 | Q6_K + Q8 MTP | High-precision 6-bit Qwen4 on 32 GB GPU + 64+ GB RAM |
@@ -50,7 +50,7 @@ On single-GPU `qwen4-basalt`, Max Speed waits up to 30 seconds for enough free V
 ## 5. Inkling 2 Mini (21 curated models · llama.cpp b12910 CUDA / Vulkan / ROCm)
 
 - **32 GB / 24 GB Standard:** `nvfp4-dflash2-32g`, `q8xl-dflash2-32g`, `q4xl-dflash2-32g`, `q4xl-dspark-32g`, `iq4xs-dflash2-24g`, `iq4nl-dflash2-24g`
-- **16 GB / 12 GB Standard:** `iq3-dflash2` (**16 GB Ideal Default**), `iq3-dflash2-q8`, `iq3-dspark`, `q3xl-ngram`, `q2xl-dflash2-12g`, `iq2-128k-dflash2`
+- **16 GB / 12 GB Standard:** `iq3-dflash2` (**16 GB Ideal Default** · **12 GB Max Precision via Prelude/Coda offload, 100% Loop Core GPU**), `iq3-dflash2-q8`, `iq3-dspark`, `q3xl-ngram`, `q2xl-dflash2-12g` (**12 GB Allrounder**), `iq2-128k-dflash2` (**12 GB Speed / 256K Long Context**)
 - **Cybersecurity:** `cyber-iq4nl-32g`, `cyber-iq3-16g`, `cyber-q2xl-12g`
 - **Uncensored / Unbound v3.1 (Prime anti-overthink):** `unbound-q4km-32g`, `uncensored-q4k-32g`, `unbound-q6k-32g`, `uncensored-iq3-16g`, `unbound-iq3m-16g`, `uncensored-iq2-12g`
 
