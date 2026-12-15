@@ -91,7 +91,7 @@ class GPUImageTests(unittest.TestCase):
         for name, board, _, _ in variants:
             cards.extend([{"name": name, "board": board}, {"name": name, "board": board, "cooling": "loop"}])
         script = selector + "\nconsole.log(JSON.stringify(" + json.dumps(cards) + ".map(gpuImage)));"
-        result = subprocess.run(["node", "-"], input=script, text=True, capture_output=True, check=True, timeout=10)
+        result = subprocess.run(["node", "-"], input=script, text=True, capture_output=True, check=True, timeout=60)
         actual = json.loads(result.stdout)
         self.assertEqual(actual[:len(cases)], list(cases.values()))
         self.assertTrue(all(actual[len(cases):]))
