@@ -74,10 +74,13 @@ class GPUImageTests(unittest.TestCase):
         }
         html = (ROOT / "dashboard.html").read_text(encoding="utf-8")
         selector = html[html.index("function gpuImage("):html.index("function renderGpuArt(")]
-        names = [*cases, *_AMD_PCI_IDS.values()]
-        script = selector + "\nconsole.log(JSON.stringify(" + json.dumps(names) + ".map(name => gpuImage(name && {name}))));"
+        cards = [{"name": name} if name else None for name in cases]
+        cards.extend({"name": name} for name in _AMD_PCI_IDS.values())
+        cards.append({"name": "AMD Radeon(TM) Graphics", "discrete": False, "role": "integrated"})
+        script = selector + "\nconsole.log(JSON.stringify(" + json.dumps(cards) + ".map(gpuImage)));"
         result = subprocess.run(["node", "-"], input=script, text=True, capture_output=True, check=True, timeout=10)
         actual = json.loads(result.stdout)
         self.assertEqual(actual[:len(cases)], list(cases.values()))
         self.assertTrue(all(actual[len(cases):]))
+        self.assertEqual(actual[-1], "chip")
         self.assertEqual(set(actual) - {""}, {image.stem for image in IMAGES.glob("*.webp")})

@@ -2034,6 +2034,7 @@
     function gpuImage(card) {
       const name = (card?.name || card?.short_name || "").toUpperCase()
         .replace(/\((R|TM)\)|[®™]/g, "").replace(/[-_\s]+/g, " ").trim();
+      if (card?.role === "integrated" || card?.discrete === false) return "chip";
       if (/\b(LAPTOP|MOBILE|MAX Q|NOTEBOOK|STRIX HALO|RYZEN AI MAX|GFX1151|80[456]0S|GB10|APU|INTEGRATED|IRIS|UHD|\d{3,4}M|[AB]\d{2,3}M)\b/.test(name)) {
         return "chip";
       }
