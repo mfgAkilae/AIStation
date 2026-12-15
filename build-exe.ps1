@@ -139,6 +139,7 @@ $distDir = Join-Path $PSScriptRoot 'dist'
 & $venvPython -m PyInstaller --noconfirm --clean --onedir --windowed --noupx `
     --name 'AI-Station' --icon $icon --version-file $versionFile `
     --add-data "$(Join-Path $PSScriptRoot 'ai_station\dashboard.html');ai_station" `
+    --add-data "$(Join-Path $PSScriptRoot 'ai_station\gpu_images');ai_station\gpu_images" `
     --add-data "$(Join-Path $PSScriptRoot 'ai_station\setup-lan.ps1');ai_station" `
     --add-data "$(Join-Path $PSScriptRoot 'ai_station\templates\gemma4-canonical-2026-07-09.jinja');ai_station\templates" `
     --add-data "$(Join-Path $PSScriptRoot 'ai_station\engines\basalt_runner.py');ai_station\engines" `
@@ -155,6 +156,11 @@ $exe = Join-Path $appDir 'AI-Station.exe'
 if (-not (Test-Path -LiteralPath $exe)) { throw "Expected built executable missing: $exe" }
 if (-not (Test-Path -LiteralPath (Join-Path $appDir '_internal\ai_station\dashboard.html'))) {
     throw "Expected --onedir data file missing under $appDir\_internal"
+}
+foreach ($image in Get-ChildItem -Path (Join-Path $PSScriptRoot 'ai_station\gpu_images\*.webp')) {
+    if (-not (Test-Path -LiteralPath (Join-Path $appDir "_internal\ai_station\gpu_images\$($image.Name)"))) {
+        throw "Missing bundled GPU image $($image.Name)"
+    }
 }
 $vi = (Get-Item -LiteralPath $exe).VersionInfo
 $dirMb = [math]::Round(((Get-ChildItem -LiteralPath $appDir -Recurse -File | Measure-Object -Property Length -Sum).Sum) / 1MB, 1)

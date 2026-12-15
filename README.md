@@ -12,6 +12,8 @@ One unified desktop app and CLI for **Qwen4 35B A3B**, **GLM-5.3 / Steam 320B**,
 
 Open **Overview** and keep **GPU: Auto (Best)** or select a specific GPU. AI Station picks a model and engine, tunes the launch settings, and checks the plan against available VRAM. If the first choice does not fit, it checks smaller alternatives. **Preset details** explains the choice.
 
+The [GPU illustration](docs/gpu-images.md) follows the selected GPU and works offline. It represents the hardware family. The heading shows the detected model.
+
 Choose **Start preset** to save tuning for that model and start it. The button shows the download size when files are missing. Starting a different preset replaces the current session. Use **Models** for manual selection, Qwen4 and Inkling profiles, local GGUFs, and advanced tuning.
 
 **Telemetry** shows performance, slots and engine details, requests, and logs with coding agents. Choose a window from 1 to 30 minutes. Move the pointer across either chart or focus it and use the arrow keys to inspect both charts at the same time. **Pause** freezes the display while collection continues. **Export CSV** saves the selected window of numeric samples with UTC timestamps. Gaps in engine data stay blank, even when GPU readings continue.
