@@ -812,8 +812,10 @@
     .preset-body .btn { min-height: 42px; padding-inline: 18px; font-size: 14px; white-space: normal; }
     #presetNotice:not(:empty) { margin-top: 12px; color: var(--muted); font-size: 13px; }
     #presetInfo { margin: 0 4% 24px; padding-top: 16px; border-top: 1px solid var(--border2); color: var(--muted); line-height: 1.65; }
-    .gpu-art { position: absolute; width: 46%; max-height: 304px; top: 10px; right: 2%; z-index: -1;
+    .gpu-art { position: absolute; width: 46%; top: 17px; right: 2%; z-index: -1;
       filter: drop-shadow(0 22px 18px #09071f55); }
+    .gpu-art > * { display: block; width: 100%; aspect-ratio: 540 / 310; max-height: 272px; object-fit: contain; }
+    #gpuPhoto:not(.hidden) + svg { display: none; }
     .session { margin-top: 30px; }
     .session .page-head { margin-bottom: 12px; }
     .session .btn.ghost { color: var(--data); }
@@ -871,6 +873,8 @@
       main { padding: 18px 12px 32px; }
       .preset-body { width: 100%; min-height: 0; padding: 24px 20px; }
       .gpu-art { width: 30%; top: 10px; right: 1%; }
+      .gpu-art > * { max-height: 84px; }
+      .preset-body .eyebrow { max-width: 70%; }
       .preset-body h2 { max-width: 70%; font-size: 28px; }
       .preset-plan { margin-top: 18px; font-size: 14px; }
       .home .gpu-inline-select { max-width: 50%; }
@@ -1024,46 +1028,49 @@
           </div>
           <div id="presetNotice" role="status"></div>
         </div>
-        <svg class="gpu-art" viewBox="0 0 540 310" fill="none" aria-hidden="true">
-          <defs>
-            <linearGradient id="frame" x2="1" y2="1">
-              <stop stop-color="#bcb2ff"/><stop offset=".32" stop-color="#60549e"/><stop offset=".55" stop-color="#383063"/><stop offset="1" stop-color="#8d75ff"/>
-            </linearGradient>
-            <linearGradient id="plate" x2="0.8" y2="1">
-              <stop stop-color="#4c467e"/><stop offset=".6" stop-color="#241f48"/><stop offset="1" stop-color="#18192f"/>
-            </linearGradient>
-            <linearGradient id="blade" x2="1" y2=".6">
-              <stop stop-color="#232043"/><stop offset=".68" stop-color="#564d8e"/><stop offset="1" stop-color="#9d90ed"/>
-            </linearGradient>
-            <pattern id="fins" width="5" height="6" patternUnits="userSpaceOnUse"><path d="M1 0V6" stroke="#9785ec" stroke-width="1.25"/></pattern>
-            <g id="rotor" stroke="#a297f8" stroke-width="1">
-              <circle r="88" fill="#14142b"/><circle r="84" stroke="#685cb3" stroke-width="2"/>
-              <g id="blades" fill="url(#blade)" stroke-width=".75"></g>
-              <circle r="26" fill="#242045" stroke-width="2"/><circle r="21" fill="url(#plate)"/>
-              <path d="M-11 7 0-10 11 7M-4 7 0 1 4 7" stroke="#d7ccff" stroke-width="3" stroke-linejoin="round"/>
+        <div id="gpuArt" class="gpu-art" hidden aria-hidden="true">
+          <img id="gpuPhoto" class="hidden" alt="">
+          <svg viewBox="0 0 540 310" fill="none">
+            <defs>
+              <linearGradient id="frame" x2="1" y2="1">
+                <stop stop-color="#bcb2ff"/><stop offset=".32" stop-color="#60549e"/><stop offset=".55" stop-color="#383063"/><stop offset="1" stop-color="#8d75ff"/>
+              </linearGradient>
+              <linearGradient id="plate" x2="0.8" y2="1">
+                <stop stop-color="#4c467e"/><stop offset=".6" stop-color="#241f48"/><stop offset="1" stop-color="#18192f"/>
+              </linearGradient>
+              <linearGradient id="blade" x2="1" y2=".6">
+                <stop stop-color="#232043"/><stop offset=".68" stop-color="#564d8e"/><stop offset="1" stop-color="#9d90ed"/>
+              </linearGradient>
+              <pattern id="fins" width="5" height="6" patternUnits="userSpaceOnUse"><path d="M1 0V6" stroke="#9785ec" stroke-width="1.25"/></pattern>
+              <g id="rotor" stroke="#a297f8" stroke-width="1">
+                <circle r="88" fill="#14142b"/><circle r="84" stroke="#685cb3" stroke-width="2"/>
+                <g id="blades" fill="url(#blade)" stroke-width=".75"></g>
+                <circle r="26" fill="#242045" stroke-width="2"/><circle r="21" fill="url(#plate)"/>
+                <path d="M-11 7 0-10 11 7M-4 7 0 1 4 7" stroke="#d7ccff" stroke-width="3" stroke-linejoin="round"/>
+              </g>
+            </defs>
+            <g transform="matrix(.95 -.23 .38 .82 26 113)" stroke-linejoin="round">
+              <g stroke="#8576da" opacity=".55" stroke-width="1.1">
+                <path d="M-35 47H-120l-27 27h-56M-20 66h-75l-59 59h-60M40 195v45l-39 39v50M294 210v38l40 40v50M322 205v33l24 24v45M418 86h64l32-32h120M419 96h84l46-46h72"/>
+                <circle cx="-35" cy="47" r="3"/><circle cx="-20" cy="66" r="3"/><circle cx="482" cy="86" r="3"/>
+              </g>
+              <path d="M0 23h424v169l-18 17H16L-6 192V36Z" fill="#131225" stroke="#9284d6" stroke-width="2"/>
+              <path d="M14 179H415V202H14Z" fill="url(#fins)"/>
+              <path d="M27 190H393" stroke="#9e8aff" stroke-width="4"/>
+              <path d="M36 190H383" stroke="#e1d7ff" stroke-width="1.5"/>
+              <path d="M60 210v9h34v-9m4 0v9h142v-9" fill="#b3976c" stroke="#d9b685"/>
+              <path d="M-6 17 10 0H411L429 18V164L410 183H9L-6 165Z" fill="url(#frame)" stroke="#d4caff" stroke-width="1.5"/>
+              <path d="M0 21 15 6H405L422 21V159L406 176H12L0 162Z" fill="url(#plate)" stroke="#272049" stroke-width="2"/>
+              <path d="M10 14h140l110 155h145M410 14H264L157 169H12" stroke="url(#frame)" stroke-width="9"/>
+              <path d="M151 7l112 169M266 7 154 176" stroke="#c7baff" stroke-width="1.2"/>
+              <use href="#rotor" transform="translate(107 91) scale(.93)"/>
+              <use href="#rotor" transform="translate(313 91) scale(.93)"/>
+              <path d="M-13 12H-5V208H-13ZM-13 12H-38V6H-13Z" stroke="#bdb1f9" fill="#524886"/>
+              <path d="M-9 37v28m0 12v28m0 12v28" stroke="#191933" stroke-width="4"/>
+              <g fill="#e1d9ff"><circle cx="12" cy="22" r="2"/><circle cx="410" cy="22" r="2"/><circle cx="12" cy="160" r="2"/><circle cx="410" cy="160" r="2"/></g>
             </g>
-          </defs>
-          <g transform="matrix(.95 -.23 .38 .82 26 113)" stroke-linejoin="round">
-            <g stroke="#8576da" opacity=".55" stroke-width="1.1">
-              <path d="M-35 47H-120l-27 27h-56M-20 66h-75l-59 59h-60M40 195v45l-39 39v50M294 210v38l40 40v50M322 205v33l24 24v45M418 86h64l32-32h120M419 96h84l46-46h72"/>
-              <circle cx="-35" cy="47" r="3"/><circle cx="-20" cy="66" r="3"/><circle cx="482" cy="86" r="3"/>
-            </g>
-            <path d="M0 23h424v169l-18 17H16L-6 192V36Z" fill="#131225" stroke="#9284d6" stroke-width="2"/>
-            <path d="M14 179H415V202H14Z" fill="url(#fins)"/>
-            <path d="M27 190H393" stroke="#9e8aff" stroke-width="4"/>
-            <path d="M36 190H383" stroke="#e1d7ff" stroke-width="1.5"/>
-            <path d="M60 210v9h34v-9m4 0v9h142v-9" fill="#b3976c" stroke="#d9b685"/>
-            <path d="M-6 17 10 0H411L429 18V164L410 183H9L-6 165Z" fill="url(#frame)" stroke="#d4caff" stroke-width="1.5"/>
-            <path d="M0 21 15 6H405L422 21V159L406 176H12L0 162Z" fill="url(#plate)" stroke="#272049" stroke-width="2"/>
-            <path d="M10 14h140l110 155h145M410 14H264L157 169H12" stroke="url(#frame)" stroke-width="9"/>
-            <path d="M151 7l112 169M266 7 154 176" stroke="#c7baff" stroke-width="1.2"/>
-            <use href="#rotor" transform="translate(107 91) scale(.93)"/>
-            <use href="#rotor" transform="translate(313 91) scale(.93)"/>
-            <path d="M-13 12H-5V208H-13ZM-13 12H-38V6H-13Z" stroke="#bdb1f9" fill="#524886"/>
-            <path d="M-9 37v28m0 12v28m0 12v28" stroke="#191933" stroke-width="4"/>
-            <g fill="#e1d9ff"><circle cx="12" cy="22" r="2"/><circle cx="410" cy="22" r="2"/><circle cx="12" cy="160" r="2"/><circle cx="410" cy="160" r="2"/></g>
-          </g>
-        </svg>
+          </svg>
+        </div>
         <div id="presetInfo" class="hidden"></div>
       </div>
       <section class="session">
@@ -2021,6 +2028,49 @@
     $("blades").innerHTML = Array.from({length: 13}, (_, i) =>
       `<path transform="rotate(${i * 360 / 13})" d="M-9-22Q-42-49-25-75Q-11-81 8-80Q-17-63 2-23Z"/>`
     ).join("");
+
+    // Drivers report the GPU, but rarely identify the board partner or cooler.
+    // Keep the exact model in the heading and use a representative family image.
+    function gpuImage(card) {
+      const name = (card?.name || card?.short_name || "").toUpperCase()
+        .replace(/\((R|TM)\)|[®™]/g, "").replace(/[-_\s]+/g, " ").trim();
+      if (card?.role === "integrated" || card?.discrete === false) return "chip";
+      if (/\b(LAPTOP|MOBILE|MAX Q|NOTEBOOK|STRIX HALO|RYZEN AI MAX|GFX1151|80[456]0S|GB10|APU|INTEGRATED|IRIS|UHD|\d{3,4}M|[AB]\d{2,3}M)\b/.test(name)) {
+        return "chip";
+      }
+      if (/\bARC\s*(PRO )?[AB]\d/.test(name)) return "arc";
+      if (/\b(TESLA|INSTINCT|SERVER EDITION|[AVHBLP]\d{2,3}[AS]?|MI\d{2,3}[A-Z]*)\b/.test(name)) {
+        return "compute";
+      }
+      if (/\b(RADEON (AI )?PRO|[WR][679]\d{3})\b/.test(name)) return "radeon-pro";
+      if (/\b(QUADRO|RTX (PRO|[A-Z]\d{4}|\d000|4500|3500|2500))\b/.test(name)) return "quadro";
+      if (/\b(GTX|TITAN [XV])/.test(name)) return "gtx";
+      if (/\bRTX\s*[45]070\s*TI/.test(name)) return "geforce";
+      if (/\bRTX\s*50/.test(name)) return "rtx-50";
+      if (/\bRTX\s*40[789]/.test(name)) return "rtx-40";
+      if (/\bRTX\s*30[89]/.test(name)) return "rtx-30";
+      if (/\b(RTX\s*20|TITAN RTX)/.test(name)) return "rtx-20";
+      if (/\bRTX\s*[34]0/.test(name)) return "geforce-dual";
+      if (/\b(RX\s*([67]6|906)|GFX1(032|102))/.test(name)) return "radeon-dual";
+      if (/\b(RX\s*9|GFX120)/.test(name)) return "rx-9000";
+      if (/\b(RX\s*7|GFX110)/.test(name)) return "rx-7000";
+      if (/\b(RX\s*6|GFX103)/.test(name)) return "rx-6000";
+      return "";
+    }
+
+    function renderGpuArt(card) {
+      const art = $("gpuArt");
+      const image = gpuImage(card);
+      if (art.dataset.image === image && art.hidden === !card) return;
+      art.hidden = !card;
+      art.dataset.image = image;
+      const photo = $("gpuPhoto");
+      photo.classList.add("hidden");
+      if (image) photo.src = "/gpu-images/" + image + ".webp";
+      else photo.removeAttribute("src");
+    }
+
+    $("gpuPhoto").onload = () => $("gpuPhoto").classList.remove("hidden");
     $("explainPreset").onclick = () => {
       const hidden = $("presetInfo").classList.toggle("hidden");
       $("explainPreset").setAttribute("aria-expanded", String(!hidden));
@@ -2052,6 +2102,7 @@
     function renderPreset(d) {
       const card = d.gpu, srv = d.server;
       const btn = $("runPreset");
+      renderGpuArt(card);
       $("gpuName").textContent = card?.short_name || card?.name || "GPU unavailable";
       $("homeHardware").textContent = [
         card?.mem_total && `${(card.mem_total / 1024).toFixed(1)} GiB VRAM`,

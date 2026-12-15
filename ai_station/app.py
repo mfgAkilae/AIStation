@@ -1405,6 +1405,12 @@ class Station:
 
 def make_http_server(station: Station, on_quit=None) -> ThreadingHTTPServer:
     dashboard_file = resource_path("dashboard.html")
+    # Only expose bundled illustrations. Never resolve a request path on disk.
+    gpu_images = {
+        f"/gpu-images/{image.name}": image
+        for image in (dashboard_file.parent / "gpu_images").glob("*.webp")
+        if image.is_file() and not image.is_symlink()
+    }
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args) -> None:
@@ -1436,7 +1442,7 @@ def make_http_server(station: Station, on_quit=None) -> ThreadingHTTPServer:
             return not _is_loopback_ip(client_ip) and not (station.config.api_key or "")
 
         def _authorize(self, method: str, path: str) -> bool:
-            if method == "GET" and path in _PUBLIC_GET_PATHS:
+            if method == "GET" and (path in _PUBLIC_GET_PATHS or path in gpu_images):
                 return True
             client_ip = self.client_address[0] if self.client_address else ""
             loopback = _is_loopback_ip(client_ip)
@@ -1481,14 +1487,17 @@ def make_http_server(station: Station, on_quit=None) -> ThreadingHTTPServer:
             path = self.path.split("?", 1)[0]
             if not self._authorize("GET", path):
                 return
-            if path in ("/", "/index.html"):
-                if not dashboard_file.is_file():
-                    self._send_json(500, {"error": "dashboard.html not found"})
+            if path in ("/", "/index.html") or path in gpu_images:
+                image = gpu_images.get(path)
+                try:
+                    body = (image or dashboard_file).read_bytes()
+                except OSError:
+                    self._send_json(404 if image else 500, {"error": "Resource unavailable"})
                     return
-                body = dashboard_file.read_bytes()
                 self.send_response(HTTPStatus.OK)
-                self.send_header("Content-Type", "text/html; charset=utf-8")
-                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Type", "image/webp" if image else "text/html; charset=utf-8")
+                self.send_header("Cache-Control", "public, max-age=86400" if image else "no-store")
+                self.send_header("X-Content-Type-Options", "nosniff")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
