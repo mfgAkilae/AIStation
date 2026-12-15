@@ -615,6 +615,199 @@ def _qwen4_models() -> dict[str, dict]:
             "best_for": "12–16 GB Blackwell GPUs (RTX 5070 / 5060 Ti / 5070 Ti) or RTX 5090 systems sharing VRAM with image/video models.",
             "tradeoff": "One-time ~2 min local conversion from ISTA GGUFs (0 GB download if ISTA GGUFs are already on disk); trades ~4.7% avg vs IQ3_XXS.",
         },
+        # ---- Qwen4 35B A3B Cybersecurity (Basalt 0.7.3 NVFP4 + ISTA GSQ-RCO IQ3_XXS) ----
+        "qwen4-basalt-cyber-rezraf": {
+            "family": "qwen4",
+            "engine": "basalt",
+            "category": "cybersecurity",
+            "tone": "warn",
+            "short": "rezraf Cyber NVFP4",
+            "title": "Qwen4 35B A3B · rezraf Cyber v3 (Basalt NVFP4)",
+            "quant_badge": "CYBER NVFP4",
+            "badge": "AppSec & Blue Team · 1M",
+            "label": "[32 GB Blackwell] Qwen4 rezraf Cyber v3 Basalt NVFP4 (YARA/Sigma/CVE, DFlash-2, 1M)",
+            "tier": "32gb",
+            "min_vram_gib": 28,
+            "blackwell_required": True,
+            "recommended_ram_gib": 48,
+            "api_model_id": "qwen4-35b-a3b-cyber-rezraf-basalt",
+            "context": 1_048_576,
+            "max_slots": 4,
+            "bytes": basalt_engine.CYBER_REZRAF_SIZE,
+            "vram_gib": 26.5,
+            "variant": "rezraf Qwen4 35B A3B Cyber v3 Basalt NVFP4",
+            "quality_label": "Calibrated IEEE-FP32 GPTQ NVFP4 + int8 dense + DFlash-2 & MTP · Basalt 0.7.3",
+            "tagline": (
+                "rezraf's Qwen4-35B-A3B-Cyber v3 on native Basalt 0.7.3 NVFP4: calibrated 1,200-conv GPTQ experts, "
+                "int8 dense projections, built-in RadixArk DFlash-2 & Dec-7 MTP, vision, and 1M context (MIT)."
+            ),
+            "why_choose": (
+                "Specializes in AppSec, secure coding, CVE remediation, YARA/Sigma rules, SOC/IR triage, and agentic "
+                "security engineering (Fable-5 coding) at full RTX 5090 Blackwell NVFP4 speed (~430–1,180+ tok/s)."
+            ),
+            "best_for": "Defensive AppSec, code audit, CVE patching, YARA/Sigma rule writing, and agentic security workflows on RTX 5090.",
+            "tradeoff": "Requires a 32 GB Blackwell GPU and a 34.4 GB pack (48+ GB RAM recommended for RAM PLE).",
+        },
+        "qwen4-basalt-cyber-sergiogmn": {
+            "family": "qwen4",
+            "engine": "basalt",
+            "category": "cybersecurity",
+            "tone": "warn",
+            "short": "sergiogmn Cyber NVFP4",
+            "title": "Qwen4 35B A3B · sergiogmn Cyber (Basalt NVFP4)",
+            "quant_badge": "CYBER NVFP4",
+            "badge": "Sec Research & Red Team · 1M",
+            "label": "[32 GB Blackwell] Qwen4 sergiogmn Cyber Basalt NVFP4 (Calibrated + Cyber-Frost DFlash-2)",
+            "tier": "32gb",
+            "min_vram_gib": 28,
+            "blackwell_required": True,
+            "recommended_ram_gib": 48,
+            "api_model_id": "qwen4-35b-a3b-cyber-sergiogmn-basalt",
+            "context": 1_048_576,
+            "max_slots": 4,
+            "bytes": basalt_engine.CYBER_SERGIOGMN_SIZE,
+            "vram_gib": 26.5,
+            "variant": "sergiogmn Qwen4 35B A3B Cyber Basalt NVFP4",
+            "quality_label": "Calibrated GPTQ NVFP4 + Multilingual Fix v3.2 + Cyber-Frost DFlash-2 & MTP · Basalt 0.7.3",
+            "tagline": (
+                "sergiogmn's Qwen4-35B-A3B-Cyber on calibrated Basalt 0.7.3 NVFP4 (johnlockejrr build): calibrated GPTQ "
+                "experts, Multilingual-Fix v3.2 lm_head, Cyber-Frost DFlash-2, Dec-7 MTP, vision, and 1M context (Apache-2.0)."
+            ),
+            "why_choose": (
+                "Trained for deep cybersecurity research, vulnerability analysis, exploit/defense mechanics, red-teaming, "
+                "and CTI with surgical abliteration and clean German/English output at full Blackwell NVFP4 speed."
+            ),
+            "best_for": "Vulnerability research, authorized pentesting/red-teaming, exploit analysis, and CTI on RTX 5090.",
+            "tradeoff": "Requires a 32 GB Blackwell GPU and a 34.4 GB pack (48+ GB RAM recommended for RAM PLE).",
+        },
+        "qwen4-basalt-cyber-rumiii": {
+            "family": "qwen4",
+            "engine": "basalt",
+            "category": "cybersecurity",
+            "tone": "warn",
+            "short": "Rumiii CyberDefence NVFP4",
+            "title": "Qwen4 35B A3B · Rumiii CyberDefence (Basalt NVFP4)",
+            "quant_badge": "CYBER NVFP4",
+            "badge": "Blue Team & SOC · 1M",
+            "label": "[32 GB Blackwell] Qwen4 Rumiii CyberDefence Basalt NVFP4 (MITRE/NIST/SOC, DFlash-2, 1M)",
+            "tier": "32gb",
+            "min_vram_gib": 28,
+            "blackwell_required": True,
+            "recommended_ram_gib": 48,
+            "api_model_id": "qwen4-35b-a3b-cyberdefence-rumiii-basalt",
+            "context": 1_048_576,
+            "max_slots": 4,
+            "bytes": basalt_engine.PACK_SIZE,
+            "vram_gib": 26.5,
+            "variant": "Rumiii Qwen4 35B A3B CyberDefence Basalt NVFP4",
+            "quality_label": "Rumiii BF16 attention splice + Calibrated GPTQ NVFP4 experts + DFlash-2 & MTP · Basalt 0.7.3",
+            "tagline": (
+                "Rumiii's Qwen4-35B-A3B-CyberDefence on native Basalt 0.7.3 NVFP4: splices Rumiii's 16-bit attention-only "
+                "fine-tune onto calibrated GPTQ NVFP4 routed experts, preserving DFlash-2, Dec-7 MTP, and vision (Apache-2.0)."
+            ),
+            "why_choose": (
+                "Purpose-built defensive security specialist (SOC triage, incident response, DFIR, MITRE ATT&CK, NIST/ISO "
+                "compliance, detection engineering) keeping 100% calibrated GPTQ NVFP4 expert accuracy at RTX 5090 speed."
+            ),
+            "best_for": "Blue-team defense, SOC playbooks, incident response, DFIR, threat hunting, and compliance analysis on RTX 5090.",
+            "tradeoff": "Downloads only the 6 modified BF16 shards (19.5 GB) and splices locally (~1 min) onto your calibrated Qwen4 NVFP4 pack.",
+        },
+        "qwen4-basalt-ista-cyber-rezraf": {
+            "family": "qwen4",
+            "engine": "basalt",
+            "category": "cybersecurity",
+            "tone": "warn",
+            "short": "rezraf Cyber ISTA IQ3",
+            "title": "Qwen4 35B A3B · rezraf Cyber v3 (Basalt ISTA IQ3_XXS)",
+            "quant_badge": "CYBER ISTA 3.25-BIT",
+            "badge": "16–32 GB Blackwell · RCO",
+            "label": "[16-32 GB Blackwell] Qwen4 rezraf Cyber v3 Basalt ISTA IQ3_XXS (14 GB GPU, MTP, 1M)",
+            "tier": "16gb",
+            "min_vram_gib": 15,
+            "blackwell_required": True,
+            "recommended_ram_gib": 36,
+            "api_model_id": "qwen4-35b-a3b-cyber-rezraf-basalt-ista",
+            "context": 1_048_576,
+            "max_slots": 4,
+            "bytes": basalt_engine.ISTA_IQ3_EST_SIZE,
+            "vram_gib": 18.5,
+            "variant": "rezraf Qwen4 35B A3B Cyber v3 Basalt ISTA IQ3_XXS",
+            "quality_label": "ISTA GSQ-RCO IQ3_XXS (3.25 bpw) + rezraf Q8_0 dense + Q8_0 PLE · Basalt 0.7.3",
+            "tagline": (
+                "rezraf Cyber v3 running natively on Basalt 0.7.3 with ISTA GSQ-RCO 3.25-bit non-uniform routed experts "
+                "(14 GB GPU), rezraf Q8_0 dense projections, Q8_0 PLE, Dec-7 MTP, DFlash-2, and 1M context."
+            ),
+            "why_choose": (
+                "Pairs AtomicChat 1.8's gradient-allocated ISTA RCO IQ3_XXS experts with rezraf's exact 8-bit Cyber v3 "
+                "dense weights and Q8_0 PLE for ~14 GB GPU footprint (~540+ tok/s on RTX 5090, fits 16 GB+ Blackwell)."
+            ),
+            "best_for": "16–32 GB Blackwell GPUs wanting rezraf Cyber v3 with compact ~14 GB VRAM footprint and ISTA RCO precision.",
+            "tradeoff": "One-time local conversion from AtomicChat 1.8 RCO IQ3_XXS + rezraf dense weights + shared Q8_0 PLE; requires Blackwell.",
+        },
+        "qwen4-basalt-ista-cyber-sergiogmn": {
+            "family": "qwen4",
+            "engine": "basalt",
+            "category": "cybersecurity",
+            "tone": "warn",
+            "short": "sergiogmn Cyber ISTA IQ3",
+            "title": "Qwen4 35B A3B · sergiogmn Cyber (Basalt ISTA IQ3_XXS)",
+            "quant_badge": "CYBER ISTA 3.25-BIT",
+            "badge": "16–32 GB Blackwell · Official ISTA",
+            "label": "[16-32 GB Blackwell] Qwen4 sergiogmn Cyber Basalt ISTA IQ3_XXS (Official ISTA, 14 GB GPU, 1M)",
+            "tier": "16gb",
+            "min_vram_gib": 15,
+            "blackwell_required": True,
+            "recommended_ram_gib": 36,
+            "api_model_id": "qwen4-35b-a3b-cyber-sergiogmn-basalt-ista",
+            "context": 1_048_576,
+            "max_slots": 4,
+            "bytes": basalt_engine.ISTA_IQ3_EST_SIZE,
+            "vram_gib": 18.5,
+            "variant": "sergiogmn Qwen4 35B A3B Cyber Basalt ISTA IQ3_XXS",
+            "quality_label": "Official ISTA GSQ-RCO IQ3_XXS (3.25 bpw) + Q8_0 PLE + Dec-7 MTP · Basalt 0.7.3",
+            "tagline": (
+                "sergiogmn's official ISTA GSQ-RCO 3.25-bit IQ3_XXS Cybersecurity weights converted bit-identically to "
+                "native Basalt 0.7.3 with shared Q8_0 PLE, Dec-7 MTP, grafted DFlash-2 & vision, and 1M context."
+            ),
+            "why_choose": (
+                "Bit-identical official sergiogmn ISTA GSQ-RCO IQ3_XXS tensors running on Basalt 0.7.3's CUDA-graph IQ "
+                "kernels (>2× faster than llama.cpp CUDA) with only ~14 GB GPU weight footprint and zero PLE re-download."
+            ),
+            "best_for": "16–32 GB Blackwell GPUs wanting sergiogmn's official ISTA GSQ-RCO IQ3_XXS precision at native Basalt speed.",
+            "tradeoff": "One-time ~2 min local conversion from sergiogmn's 15.5 GB ISTA shard + shared local Q8_0 PLE; requires Blackwell.",
+        },
+        "qwen4-basalt-ista-cyber-rumiii": {
+            "family": "qwen4",
+            "engine": "basalt",
+            "category": "cybersecurity",
+            "tone": "warn",
+            "short": "Rumiii CyberDefence ISTA IQ3",
+            "title": "Qwen4 35B A3B · Rumiii CyberDefence (Basalt ISTA IQ3_XXS)",
+            "quant_badge": "CYBER ISTA 3.25-BIT",
+            "badge": "16–32 GB Blackwell · RCO",
+            "label": "[16-32 GB Blackwell] Qwen4 Rumiii CyberDefence Basalt ISTA IQ3_XXS (14 GB GPU, MTP, 1M)",
+            "tier": "16gb",
+            "min_vram_gib": 15,
+            "blackwell_required": True,
+            "recommended_ram_gib": 36,
+            "api_model_id": "qwen4-35b-a3b-cyberdefence-rumiii-basalt-ista",
+            "context": 1_048_576,
+            "max_slots": 4,
+            "bytes": basalt_engine.ISTA_IQ3_EST_SIZE,
+            "vram_gib": 18.5,
+            "variant": "Rumiii Qwen4 35B A3B CyberDefence Basalt ISTA IQ3_XXS",
+            "quality_label": "ISTA GSQ-RCO IQ3_XXS (3.25 bpw) + Rumiii Q8_0 attn splice + Q8_0 PLE · Basalt 0.7.3",
+            "tagline": (
+                "Rumiii CyberDefence running natively on Basalt 0.7.3 with bit-identical ISTA GSQ-RCO IQ3_XXS routed "
+                "experts, Q8_0 Rumiii BF16 attention weights, Q8_0 PLE, Dec-7 MTP, grafted DFlash-2, and 1M context."
+            ),
+            "why_choose": (
+                "Because Rumiii CyberDefence only modifies attention layers, splicing its BF16 attention weights onto "
+                "official ISTA GSQ-RCO IQ3_XXS experts yields full ISTA precision at ~14 GB GPU footprint and >2× llama.cpp speed."
+            ),
+            "best_for": "16–32 GB Blackwell GPUs wanting Rumiii CyberDefence Blue-Team security with compact 14 GB VRAM and ISTA precision.",
+            "tradeoff": "One-time ~2 min local build from stock ISTA IQ3_XXS + 6 Rumiii BF16 shards (19.5 GB); requires Blackwell.",
+        },
     }
     for key, sb in strata_engine.BUILDS.items():
         out[key] = {
@@ -658,6 +851,13 @@ def _qwen4_models() -> dict[str, dict]:
             "8–12 GB NVIDIA & AMD Radeon GPUs or tight 16 GB desktop-VRAM systems wanting fast Qwen4 GGUF decode with minimal CPU MoE offload.",
             "Trades ~4.7% task average vs IQ3_XXS for 2.1 GB less VRAM; shares the same 21.8 GB Q8_0 n-gram table on disk.",
         ),
+        "qwen4-ista-cyber-sergiogmn": (
+            "sergiogmn Cyber ISTA", "Qwen4 35B A3B · sergiogmn Cyber ISTA IQ3_XXS", "CYBER ISTA 3.25-BIT", "14 GB GPU · CUDA/Vulkan",
+            "sergiogmn's official Qwen4-35B-A3B-Cyber ISTA GSQ-RCO 3.25-bit GGUF (14.0 GB on GPU) + shared Q8_0 lazy PLE & Dec-7 MTP on llama.cpp b13171.",
+            "Runs sergiogmn's official ISTA GSQ-RCO Cybersecurity GGUF across non-Blackwell NVIDIA CUDA and AMD Vulkan GPUs while sharing the exact same 21.8 GB Q8_0 PLE table zero-copy.",
+            "Non-Blackwell NVIDIA (RTX 4090 / 3090 / 4070 Ti) & AMD Radeon Vulkan GPUs wanting Qwen4 Cybersecurity research in 14 GB GPU.",
+            "15.5 GB download if Q8_0 PLE is already on disk; on RTX 50-series Blackwell prefer qwen4-basalt-ista-cyber-sergiogmn (>2× faster).",
+        ),
         "qwen4-nvfp4": (
             "NVFP4 GGUF", "Qwen4 35B A3B · NVFP4 GGUF", "QWEN4 NVFP4", "1M · llama.cpp",
             "Qwen4 35B A3B in NVFP4 GGUF + separate PLE on llama.cpp b12977-nvfp4kv (1M context, auto CPU/GPU MoE).",
@@ -690,11 +890,12 @@ def _qwen4_models() -> dict[str, dict]:
     for key, prof in qwen4_engine.GGUF_PROFILES.items():
         short, title, qbadge, badge, tagline, why, best_for, tradeoff = q4_meta[key]
         is_ista = bool(prof.get("ista"))
+        is_cyber = "cyber" in key
         out[key] = {
             "family": "qwen4",
             "engine": "llama_qwen4",
-            "category": "standard",
-            "tone": "good" if key in ("qwen4-ista-iq3xxs", "qwen4-nvfp4") else "accent",
+            "category": "cybersecurity" if is_cyber else "standard",
+            "tone": "warn" if is_cyber else ("good" if key in ("qwen4-ista-iq3xxs", "qwen4-nvfp4") else "accent"),
             "short": short,
             "title": title,
             "quant_badge": qbadge,
@@ -1364,6 +1565,17 @@ MODEL_ALIASES: dict[str, str] = {
     "ista-basalt": "qwen4-basalt-ista-iq3xxs",
     "basalt-ista-iq2": "qwen4-basalt-ista-iq2s",
     "basalt-iq2": "qwen4-basalt-ista-iq2s",
+    "cyber-rezraf": "qwen4-basalt-cyber-rezraf",
+    "rezraf": "qwen4-basalt-cyber-rezraf",
+    "cyber-sergiogmn": "qwen4-basalt-cyber-sergiogmn",
+    "sergiogmn": "qwen4-basalt-cyber-sergiogmn",
+    "cyber-rumiii": "qwen4-basalt-cyber-rumiii",
+    "cyberdefence": "qwen4-basalt-cyber-rumiii",
+    "rumiii": "qwen4-basalt-cyber-rumiii",
+    "cyber-rezraf-ista": "qwen4-basalt-ista-cyber-rezraf",
+    "cyber-sergiogmn-ista": "qwen4-basalt-ista-cyber-sergiogmn",
+    "cyber-rumiii-ista": "qwen4-basalt-ista-cyber-rumiii",
+    "sergiogmn-ista": "qwen4-ista-cyber-sergiogmn",
     "strata": "qwen4-strata-compact",
     "qwen4-strata": "qwen4-strata-compact",
     "qwen4-amd": "qwen4-strata-compact",

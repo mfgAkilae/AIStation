@@ -1,8 +1,8 @@
 # AI Station — Model Catalog
 
-AI Station includes **57 curated models** across **5 model families** plus automatic discovery of arbitrary **Local GGUFs**.
+AI Station includes **64 curated models** across **5 model families** plus automatic discovery of arbitrary **Local GGUFs**.
 
-## 1. Qwen4 35B A3B (13 models · 1M Context)
+## 1. Qwen4 35B A3B (20 models · 1M Context)
 
 | Model ID | Engine | Quant | Best For |
 | :--- | :--- | :--- | :--- |
@@ -10,11 +10,18 @@ AI Station includes **57 curated models** across **5 model families** plus autom
 | `qwen4-basalt-mxfp8` | Basalt 0.7.3 | 8-bit MXFP8 experts + Q8_0 dense/PLE (61.9 GB, DFlash-2 + MTP) | **32 GB Blackwell Max Precision (>= 64 GB RAM)** — KLD 0.039 / 95.4% BF16 Top-1, 1M ctx, INT8/NVFP4 KV, adaptive GPU/RAM experts, Looped-Qwen4 v2.2 T=2/T=3/LoopCD |
 | `qwen4-basalt-ista-iq3xxs` | Basalt 0.7.3 | Native ISTA GSQ-RCO IQ3_XXS (3.25 bpw, bit-identical experts) + Q8_0 PLE + Dec-7 MTP (auto-converted from ISTA GGUF) | **16–32 GB Blackwell (RTX 5060 Ti 16 GB / 5070 Ti / 5080 / 5090)** — 544 conv / 1,007 struct / 493 prose tok/s & 17K pp16k on RTX 5090 (>2× llama.cpp CUDA), 1M ctx, Looped-Qwen4 v2.2 T=2/T=3/LoopCD |
 | `qwen4-basalt-ista-iq2s` | Basalt 0.7.3 | Native ISTA GSQ-RCO IQ2_S (2.75 bpw, bit-identical experts) + Q8_0 PLE + Dec-7 MTP (auto-converted from ISTA GGUF) | **12–32 GB Blackwell (RTX 5070 / 5060 Ti / 5090 + ComfyUI)** — 562 conv / 1,096 struct / 502 prose tok/s & 16.9K pp16k on RTX 5090 (~14.5 GiB VRAM total), 1M ctx, Looped-Qwen4 v2.2 T=2/T=3/LoopCD |
+| `qwen4-basalt-cyber-rezraf` | Basalt 0.7.3 | Calibrated IEEE-FP32 GPTQ NVFP4 + int8 dense + DFlash-2 & MTP (34.4 GB, `rezraf/Qwen4-35B-A3B-Cyber` v3) | **Cybersecurity · AppSec, CVE Remediation, YARA/Sigma, SOC & Fable-5 Coding** on 32 GB Blackwell (1M ctx, MIT) |
+| `qwen4-basalt-cyber-sergiogmn` | Basalt 0.7.3 | Calibrated GPTQ NVFP4 + Multilingual Fix v3.2 + Cyber-Frost DFlash-2 & MTP (34.4 GB, `johnlockejrr/Qwen4-35B-A3B-Cyber-Basalt`) | **Cybersecurity · Vulnerability Research, Red-Teaming & CTI** on 32 GB Blackwell (1M ctx, Apache-2.0) |
+| `qwen4-basalt-cyber-rumiii` | Basalt 0.7.3 | Rumiii BF16 attention splice + Calibrated GPTQ NVFP4 experts + DFlash-2 & MTP (34.4 GB, `Rumiii/Qwen4-35B-A3B-CyberDefence`) | **Cybersecurity · Defensive Blue Team, SOC, MITRE ATT&CK, NIST & IR/DFIR** on 32 GB Blackwell (1M ctx, Apache-2.0) |
+| `qwen4-basalt-ista-cyber-rezraf` | Basalt 0.7.3 | ISTA GSQ-RCO IQ3_XXS (3.25 bpw, AtomicChat 1.8 RCO experts) + rezraf Q8_0 dense + Q8_0 PLE + Dec-7 MTP & DFlash-2 | **Cybersecurity · rezraf Cyber v3 in 14 GB GPU** on 16–32 GB Blackwell (1M ctx, native Basalt IQ kernels) |
+| `qwen4-basalt-ista-cyber-sergiogmn` | Basalt 0.7.3 | Official ISTA GSQ-RCO IQ3_XXS (3.25 bpw, `sergiogmn/Qwen4-35B-A3B-Cyber-GGUF`) + shared Q8_0 PLE + Dec-7 MTP & DFlash-2 | **Cybersecurity · Official sergiogmn ISTA IQ3_XXS** on 16–32 GB Blackwell (>2× llama.cpp CUDA, 14 GB GPU, 1M ctx) |
+| `qwen4-basalt-ista-cyber-rumiii` | Basalt 0.7.3 | ISTA GSQ-RCO IQ3_XXS (3.25 bpw) + Rumiii Q8_0 BF16 attention splice + Q8_0 PLE + Dec-7 MTP & DFlash-2 | **Cybersecurity · Rumiii CyberDefence in 14 GB GPU** on 16–32 GB Blackwell (1M ctx, bit-identical ISTA experts) |
 | `qwen4-strata-compact` | Strata 0.2.29 (HIP / CUDA) | Compact pack (11.5 GB) + PLE Q8_0 (0 VRAM) + MTP | **12–16 GB AMD Radeon (RX 6800 XT / 9070 XT)** — native HIP + RDNA2 FP16 prefill, fits ~12–13 GiB free VRAM with desktop reserve |
 | `qwen4-strata-balanced` | Strata 0.2.29 (HIP / CUDA) | Balanced pack (22.6 GB) + PLE Q8_0 (0 VRAM) + MTP | **24 GB GPUs (RX 7900 XTX / RTX 4090) & 16 GB hybrid (>= 32–48 GB RAM)** — 96.8% BF16 top-1 match |
 | `qwen4-strata-ultra` | Strata 0.2.29 (HIP / CUDA) | Ultra pack (28.1 GB) + PLE Q8_0 (0 VRAM) + MTP | **32 GB AMD (R9700) & non-Blackwell CUDA** — 97.6% BF16 top-1 match (KL 0.013) |
 | `qwen4-ista-iq3xxs` | llama.cpp b13171 (CUDA / Vulkan) | ISTA GSQ-RCO 3.25-bit (14.0 GB GPU) + Q8_0 lazy PLE + `ngram-mod,draft-mtp` (16–32 GB CUDA) / `ngram-mod` (12 GB CUDA) / DFlash-2 (Vulkan) | **8–24 GB NVIDIA (RTX 5070 Ti / 4090 / 4070 Ti / 3080 Ti / 3060), AMD Radeon Vulkan, & 100% VRAM-resident 1M on RTX 5090 (< 64 GB RAM) / R9700** — matches BF16 5-benchmark avg at 14 GB GPU |
 | `qwen4-ista-iq2s` | llama.cpp b13171 (CUDA / Vulkan) | ISTA GSQ-RCO 2.75-bit (11.9 GB GPU) + shared Q8_0 lazy PLE + calibrated CUDA `ngram-mod` (12 GB) / DFlash-2 (Vulkan) | **8–12 GB GPUs (RTX 4070 Ti / 3080 Ti / 4070 / 4060) & tight 16 GB desktop-VRAM setups (RX 6800 XT)** — 95.3% BF16 recovery, ~60–72% GPU on 12 GB CUDA / 100% GPU resident on 16 GB |
+| `qwen4-ista-cyber-sergiogmn` | llama.cpp b13171 (CUDA / Vulkan) | Official `sergiogmn` ISTA GSQ-RCO 3.25-bit (14.0 GB GPU) + shared Q8_0 lazy PLE + `ngram-mod,draft-mtp` | **Cybersecurity · Non-Blackwell CUDA & AMD Vulkan** — runs sergiogmn Cyber ISTA IQ3_XXS with zero-copy shared Q8_0 PLE |
 | `qwen4-nvfp4` | llama.cpp b12977 | NVFP4 + PLE GGUF | llama.cpp 4-profile tuning (`coding`, `coding-ram`, `coding-agents`, `throughput`) |
 | `qwen4-q4` | llama.cpp b12977 | Q4_K_M + MTP | 1M context Qwen4 on 24–32 GB NVIDIA GPUs with dynamic `--n-cpu-moe` |
 | `qwen4-q6` | llama.cpp b12977 | Q6_K + Q8 MTP | High-precision 6-bit Qwen4 on 32 GB GPU + 64+ GB RAM |

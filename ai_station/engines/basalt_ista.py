@@ -95,6 +95,67 @@ EXPERT_RE = re.compile(r"^blk\.(\d+)\.ffn_(gate|up|down)_exps\.weight$")
 MERGED_RE = re.compile(r"^(blk\.\d+\.)(attn_qkv_gate|ssm_beta_alpha|hc_attn_down_inject|hc_ffn_down_inject)\.weight$")
 
 REQUIRED_SECTIONS = frozenset({"meta", "dense", "dense.index", "experts", "experts.layout", "gguf", "hc8"})
+REQUIRED_NVFP4_SECTIONS = frozenset(
+    {"meta", "dense", "dense.index", "dense_i8", "experts", "experts.layout", "gguf", "hc_fp8", "head_i8"}
+)
+I8_ALIGN = 256
+
+# HF checkpoint tensor suffix -> (GGUF suffix, kind, transform) matching Basalt tools/convert/checkpoint.py
+HF_LAYER_MAP: dict[str, tuple[str, str, str]] = {
+    "attn_hyper_connection.block_inject_weight.weight": ("hc_attn_inject.weight", "BF16", "id"),
+    "attn_hyper_connection.hc_norm.weight": ("hc_attn_norm.weight", "F32", "norm"),
+    "attn_hyper_connection.input_mix_weight_down.weight": ("hc_attn_down.weight", "BF16", "id"),
+    "attn_hyper_connection.input_mix_weight_up.weight": ("hc_attn_up.weight", "BF16", "id"),
+    "mlp_hyper_connection.block_inject_weight.weight": ("hc_ffn_inject.weight", "BF16", "id"),
+    "mlp_hyper_connection.hc_norm.weight": ("hc_ffn_norm.weight", "F32", "norm"),
+    "mlp_hyper_connection.input_mix_weight_down.weight": ("hc_ffn_down.weight", "BF16", "id"),
+    "mlp_hyper_connection.input_mix_weight_up.weight": ("hc_ffn_up.weight", "BF16", "id"),
+    "linear_attn.A_log": ("ssm_a", "F32", "negexp"),
+    "linear_attn.conv1d.weight": ("ssm_conv1d.weight", "F32", "gconv"),
+    "linear_attn.dt_bias": ("ssm_dt.bias", "F32", "heads"),
+    "linear_attn.in_proj_a.weight": ("ssm_alpha.weight", "BF16", "heads"),
+    "linear_attn.in_proj_b.weight": ("ssm_beta.weight", "BF16", "heads"),
+    "linear_attn.in_proj_qkv.weight": ("attn_qkv.weight", "MAT", "vrows"),
+    "linear_attn.in_proj_z.weight": ("attn_gate.weight", "MAT", "zrows"),
+    "linear_attn.norm.weight": ("ssm_norm.weight", "F32", "id"),
+    "linear_attn.out_proj.weight": ("ssm_out.weight", "MAT", "vcols"),
+    "mlp.gate.weight": ("ffn_gate_inp.weight", "BF16", "id"),
+    "mlp.shared_expert.down_proj.weight": ("ffn_down_shexp.weight", "MAT", "id"),
+    "mlp.shared_expert.gate_proj.weight": ("ffn_gate_shexp.weight", "MAT", "id"),
+    "mlp.shared_expert.up_proj.weight": ("ffn_up_shexp.weight", "MAT", "id"),
+    "mlp.shared_expert_gate.weight": ("ffn_gate_inp_shexp.weight", "BF16", "id"),
+    "ple.conv1d.weight": ("ple_conv1d.weight", "F16", "conv"),
+    "ple.key_proj.weight": ("ple_key.weight", "BF16", "id"),
+    "ple.value_proj.weight": ("ple_value.weight", "BF16", "id"),
+    "ple.norm_conv.weight": ("ple_norm_conv.weight", "F32", "norm"),
+    "ple.norm_key.weight": ("ple_norm_key.weight", "F32", "norm"),
+    "ple.norm_query.weight": ("ple_norm_query.weight", "F32", "norm"),
+    "self_attn.indexer.k_layernorm.weight": ("indexer.k_norm.weight", "F32", "norm"),
+    "self_attn.indexer.q_layernorm.weight": ("indexer.q_norm.weight", "F32", "norm"),
+    "self_attn.k_norm.weight": ("attn_k_norm.weight", "F32", "norm"),
+    "self_attn.q_norm.weight": ("attn_q_norm.weight", "F32", "norm"),
+    "self_attn.k_proj.weight": ("attn_k.weight", "MAT", "id"),
+    "self_attn.o_proj.weight": ("attn_output.weight", "MAT", "id"),
+    "self_attn.q_proj.weight": ("attn_q.weight", "MAT", "id"),
+    "self_attn.v_proj.weight": ("attn_v.weight", "MAT", "id"),
+}
+HF_INDEXER_QK = "self_attn.indexer.index_qk_proj.weight"
+GGUF_TO_HF_LAYER: dict[str, tuple[str, str, str]] = {
+    gguf_suf: (hf_suf, kind, how) for hf_suf, (gguf_suf, kind, how) in HF_LAYER_MAP.items()
+}
+GGML_NAME_TO_ID: dict[str, int] = {name: tid for tid, (name, _, _) in GGML_TYPES.items()}
+PEFT_MODULE_TO_GGUF: dict[str, tuple[str, str]] = {
+    "self_attn.q_proj": ("attn_q.weight", "id"),
+    "self_attn.k_proj": ("attn_k.weight", "id"),
+    "self_attn.v_proj": ("attn_v.weight", "id"),
+    "self_attn.o_proj": ("attn_output.weight", "id"),
+    "mlp.shared_expert.gate_proj": ("ffn_gate_shexp.weight", "id"),
+    "mlp.shared_expert.up_proj": ("ffn_up_shexp.weight", "id"),
+    "mlp.shared_expert.down_proj": ("ffn_down_shexp.weight", "id"),
+    "linear_attn.in_proj_qkv": ("attn_qkv.weight", "vrows"),
+    "linear_attn.in_proj_z": ("attn_gate.weight", "zrows"),
+    "linear_attn.out_proj": ("ssm_out.weight", "vcols"),
+}
 
 # Minimum expected size for a valid converted ISTA Qwen4 pack (weights + Q8_0 PLE >= 30 GiB)
 MIN_ISTA_PACK_BYTES = 30 * (1024 ** 3)
@@ -314,9 +375,110 @@ def _form_of(name: str) -> str | None:
     return QWEN4_FORM.get(suf)
 
 
+def _index_safetensors_dir(st_dir: Path) -> dict[str, tuple[Path, int, str, list[int]]]:
+    """Index all `.safetensors` files in `st_dir` -> {tensor_name: (path, data_off, dtype, shape)}."""
+    out: dict[str, tuple[Path, int, str, list[int]]] = {}
+    for path in sorted(Path(st_dir).glob("*.safetensors")):
+        if not path.is_file():
+            continue
+        with path.open("rb") as fh:
+            raw_len = fh.read(8)
+            if len(raw_len) < 8:
+                continue
+            hlen = struct.unpack("<Q", raw_len)[0]
+            hdr = json.loads(fh.read(hlen).decode("utf-8"))
+        base = 8 + hlen
+        for name, info in hdr.items():
+            if name == "__metadata__":
+                continue
+            a, _ = info["data_offsets"]
+            out[name] = (path, base + int(a), str(info["dtype"]), [int(d) for d in info["shape"]])
+    return out
+
+
+def _read_safetensors_f32(entry: tuple[Path, int, str, list[int]], np):
+    path, off, dtype, shape = entry
+    count = math.prod(shape) if shape else 1
+    if dtype == "BF16":
+        u16 = np.fromfile(path, dtype="<u2", count=count, offset=off)
+        arr = (u16.astype(np.uint32) << 16).view(np.float32)
+    elif dtype == "F16":
+        arr = np.fromfile(path, dtype="<f2", count=count, offset=off).astype(np.float32)
+    elif dtype == "F32":
+        arr = np.fromfile(path, dtype="<f4", count=count, offset=off)
+    else:
+        raise ValueError(f"{path.name}: unsupported safetensors dtype {dtype}")
+    return arr.reshape(shape) if shape else arr
+
+
+def _gdn_block_source(v_heads: int, k_heads: int, np):
+    j = np.arange(v_heads)
+    return (j % k_heads) * (v_heads // k_heads) + j // k_heads
+
+
+def _gdn_index(n: int, first: int, v_heads: int, k_heads: int, head: int, np):
+    idx = np.arange(n)
+    blocks = (n - first) // head
+    idx[first:] = first + (_gdn_block_source(v_heads, k_heads, np)[:blocks, None] * head + np.arange(head)).reshape(-1)
+    return idx
+
+
+def _apply_hf_transform(arr, how: str, *, v_heads: int, k_heads: int, head: int, np):
+    if how == "id":
+        return np.ascontiguousarray(arr, dtype=np.float32)
+    if how == "norm":
+        return np.ascontiguousarray(arr.astype(np.float32) + np.float32(1.0), dtype=np.float32)
+    if how == "heads":
+        return np.ascontiguousarray(arr[_gdn_block_source(v_heads, k_heads, np)], dtype=np.float32)
+    if how == "negexp":
+        x = (-np.exp(arr.astype(np.float64))).astype(np.float32)
+        return np.ascontiguousarray(x[_gdn_block_source(v_heads, k_heads, np)], dtype=np.float32)
+    if how == "conv":
+        return np.ascontiguousarray(arr.reshape(arr.shape[0], -1), dtype=np.float32)
+    if how == "gconv":
+        c = arr.reshape(arr.shape[0], -1)
+        idx = _gdn_index(c.shape[0], 2 * k_heads * head, v_heads, k_heads, head, np)
+        return np.ascontiguousarray(c[idx], dtype=np.float32)
+    if how == "vrows":
+        idx = _gdn_index(arr.shape[0], 2 * k_heads * head, v_heads, k_heads, head, np)
+        return np.ascontiguousarray(arr[idx], dtype=np.float32)
+    if how == "zrows":
+        idx = _gdn_index(arr.shape[0], 0, v_heads, k_heads, head, np)
+        return np.ascontiguousarray(arr[idx], dtype=np.float32)
+    if how == "vcols":
+        idx = _gdn_index(arr.shape[1], 0, v_heads, k_heads, head, np)
+        return np.ascontiguousarray(arr[:, idx], dtype=np.float32)
+    raise ValueError(f"Unsupported HF transform: {how}")
+
+
+def _i8_quantize_rows(x, scale: str, np):
+    """Exact match to Basalt tools/convert/checkpoint.py:i8_quantize."""
+    sdt = np.float32 if scale == "fp32" else np.float16
+    sq = (np.abs(x).max(axis=1) / np.float32(127.0)).astype(sdt)
+    s = sq.astype(np.float32)
+    q = np.clip(np.rint(x / np.where(s > 0, s, np.float32(1.0))[:, None]), -127.0, 127.0) * (s > 0)[:, None]
+    return q.astype(np.int8), sq
+
+
+def _read_dense_i8_tensor(pack_path: Path, pack_mf, meta_d8: dict, tname: str, np):
+    """Decode one int8-row projection `[out, in]` from a `.basalt` pack's `dense_i8` section."""
+    rec = (meta_d8.get("tensors") or {}).get(tname)
+    if rec is None:
+        return None
+    sec_off, _ = pack_mf.section("dense_i8")
+    k = int(rec["in"])
+    n = int(rec["out"])
+    off = int(rec["offset"])
+    soff = int(rec["scales_offset"])
+    sdt = "<f2" if str(meta_d8.get("scale") or "fp32").lower() == "fp16" else "<f4"
+    codes = np.fromfile(pack_path, dtype=np.int8, count=n * k, offset=sec_off + off).reshape(n, k)
+    scales = np.fromfile(pack_path, dtype=sdt, count=n, offset=sec_off + soff).astype(np.float32)
+    return codes.astype(np.float32) * scales[:, None]
+
+
 def convert_ista_to_basalt(
     shard1: Path,
-    shard2: Path,
+    shard2: Path | None,
     out_path: Path,
     *,
     name: str,
@@ -324,10 +486,15 @@ def convert_ista_to_basalt(
     base_pack: Path | None = None,
     mmproj_path: Path | None = None,
     dflash2_dir: Path | None = None,
+    ple_shard: Path | None = None,
+    bf16_override_dir: Path | None = None,
+    dense_i8_source_pack: Path | None = None,
+    lora_dir: Path | None = None,
     progress_cb: Callable[[int, int, str], None] | None = None,
     cancel_check: Callable[[], bool] | None = None,
 ) -> Path:
-    """Convert an ISTA GSQ-RCO Qwen4 GGUF pair into a verified Basalt 0.7.3 `.basalt` pack."""
+    """Convert an ISTA GSQ-RCO Qwen4 GGUF (1 or 2 shards, optional Q8_0 PLE / BF16 / dense_i8 / LoRA overrides)
+    into a verified Basalt 0.7.3 `.basalt` pack."""
     import numpy as np
 
     tools_dir = basalt_root / "tools"
@@ -335,6 +502,10 @@ def convert_ista_to_basalt(
         sys.path.insert(0, str(tools_dir))
     from model_file import ModelFile, ModelWriter
     import tokenizer as basalt_tok
+    try:
+        import ggufq as basalt_ggufq
+    except ImportError:
+        basalt_ggufq = None
 
     def _emit(done: int, total: int, stage: str) -> None:
         if progress_cb:
@@ -444,7 +615,7 @@ def convert_ista_to_basalt(
             d_b[:, :, :2].tobytes(),
         ))
 
-    def dequant_tensor(raw: np.ndarray, tname: str) -> np.ndarray:
+    def dequant_tensor(raw: np.ndarray, tname: str, type_id: int | None = None) -> np.ndarray:
         if tname == "F32":
             return raw.view("<f4")
         if tname == "F16":
@@ -455,6 +626,10 @@ def convert_ista_to_basalt(
             return dequant_q8_0(raw)
         if tname == "Q4_K":
             return dequant_q4_k(raw)
+        if basalt_ggufq is not None:
+            tid = type_id if type_id is not None else GGML_NAME_TO_ID.get(tname)
+            if tid is not None:
+                return basalt_ggufq.dequantize(raw, basalt_ggufq.GGMLQuantizationType(tid)).reshape(-1)
         raise ValueError(f"Unsupported dequant type in converter: {tname}")
 
     def hc8_quantize(w_u16: np.ndarray) -> bytes:
@@ -492,8 +667,12 @@ def convert_ista_to_basalt(
     # ---- Step 1: Parse GGUF shards ----
     _emit(0, 100, "Reading ISTA GGUF headers")
     s1 = GgufShard(shard1)
-    s2 = GgufShard(shard2)
-    shards = [s1, s2]
+    shards = [s1]
+    if shard2 is not None and shard2 != shard1:
+        shards.append(GgufShard(shard2))
+    s_ple: GgufShard | None = None
+    if ple_shard is not None and ple_shard.is_file():
+        s_ple = GgufShard(ple_shard)
     mmaps: dict[Path, np.ndarray] = {}
 
     def raw_bytes(shard: GgufShard, t: GgufTensor) -> np.ndarray:
@@ -514,6 +693,10 @@ def convert_ista_to_basalt(
     for sh in shards:
         for t in sh.tensors:
             where_all[t.name] = (sh, t)
+    if s_ple is not None:
+        for t in s_ple.tensors:
+            if t.name == "per_layer_token_embd.weight":
+                where_all[t.name] = (s_ple, t)
 
     nextn_k = int(kv.get("qwen4exp.nextn_predict_layers") or 0)
     n_blocks_raw = int(kv.get("qwen4exp.block_count") or 0)
@@ -584,7 +767,9 @@ def convert_ista_to_basalt(
             base_has_mtp = "attn_hyper_connection.input_mix_weight_down.weight" in mtp_idx_txt
 
     # Compute total estimated output bytes for smooth progress reporting
-    total_est = shard1.stat().st_size + shard2.stat().st_size
+    total_est = shard1.stat().st_size + (shard2.stat().st_size if (shard2 is not None and shard2 != shard1) else 0)
+    if s_ple is not None:
+        total_est += ple_shard.stat().st_size
     if mmproj_path and mmproj_path.is_file() and not base_has_vision:
         total_est += mmproj_path.stat().st_size
     if base_has_dflash2:
@@ -612,12 +797,118 @@ def convert_ista_to_basalt(
                     w.add_file(f"tokenizer/{tp.name}", str(tp))
         _emit(min(done_bytes, total_est), total_est, "Packing dense weights")
 
-        # 2b. Convert the 20 BF16 attn_k / attn_v projections to Q8_0 (native_mmvq_supported)
+        # 2b. Convert the 20 BF16 attn_k / attn_v projections to Q8_0 (native_mmvq_supported),
+        #     and apply optional BF16 / dense_i8 / PEFT-LoRA dense overrides!
         q8_overrides: dict[str, bytes] = {}
+        float_overrides: dict[str, tuple[str, bytes]] = {}
+        override_notes: list[str] = []
+
         for tname, (sh, t) in where.items():
             if NATIVE_PROJECTION_RE.match(tname) and t.type_name in FLOAT_TYPES:
-                arr = dequant_tensor(raw_bytes(sh, t), t.type_name)
+                arr = dequant_tensor(raw_bytes(sh, t), t.type_name, t.type_id)
                 q8_overrides[tname] = quant_q8_0(arr)
+
+        if bf16_override_dir is not None and bf16_override_dir.is_dir():
+            _emit(min(done_bytes, total_est), total_est, "Splicing BF16 dense overrides")
+            hf_idx = _index_safetensors_dir(bf16_override_dir)
+            n_q8_ov = 0
+            n_flt_ov = 0
+            for tname, (sh, t) in where.items():
+                if EXPERT_RE.match(tname) or tname == "per_layer_token_embd.weight":
+                    continue
+                m = re.match(r"^blk\.(\d+)\.(.+)$", tname)
+                if not m:
+                    continue
+                layer_i, gsuf = int(m.group(1)), m.group(2)
+                if gsuf in ("indexer.q_proj.weight", "indexer.k_proj.weight"):
+                    hf_name = f"model.language_model.layers.{layer_i}.{HF_INDEXER_QK}"
+                    if hf_name not in hf_idx:
+                        continue
+                    _check_cancel()
+                    full = _read_safetensors_f32(hf_idx[hf_name], np)
+                    q_rows = int(kv.get("qwen4exp.indexer.head_count", 4)) * int(kv.get("qwen4exp.indexer.head_dim", 128))
+                    arr = np.ascontiguousarray(full[:q_rows] if gsuf.startswith("indexer.q_") else full[q_rows:], dtype=np.float32)
+                elif gsuf in GGUF_TO_HF_LAYER:
+                    hf_suf, _kind, how = GGUF_TO_HF_LAYER[gsuf]
+                    hf_name = f"model.language_model.layers.{layer_i}.{hf_suf}"
+                    if hf_name not in hf_idx:
+                        continue
+                    _check_cancel()
+                    arr = _read_safetensors_f32(hf_idx[hf_name], np)
+                    arr = _apply_hf_transform(arr, how, v_heads=v_heads, k_heads=k_heads, head=S_sz, np=np)
+                else:
+                    continue
+                if NATIVE_PROJECTION_RE.match(tname):
+                    q8_overrides[tname] = quant_q8_0(arr)
+                    n_q8_ov += 1
+                else:
+                    dst_form = _form_of(tname) or t.type_name
+                    if dst_form == "BF16":
+                        blob = f32_to_bf16_u16(arr).tobytes()
+                    elif dst_form == "F16":
+                        blob = arr.astype("<f2").tobytes()
+                    else:
+                        dst_form = "F32"
+                        blob = arr.astype("<f4").tobytes()
+                    float_overrides[tname] = (dst_form, blob)
+                    n_flt_ov += 1
+            override_notes.append(f"bf16_override({bf16_override_dir.name}: {n_q8_ov} q8 + {n_flt_ov} float)")
+
+        if dense_i8_source_pack is not None and dense_i8_source_pack.is_file():
+            _emit(min(done_bytes, total_est), total_est, "Importing 8-bit dense projections from Basalt pack")
+            d8_mf = ModelFile(str(dense_i8_source_pack))
+            d8_meta = json.loads(d8_mf.read("meta")).get("dense_i8") or {}
+            n_d8 = 0
+            for tname in where:
+                if not NATIVE_PROJECTION_RE.match(tname):
+                    continue
+                if tname not in (d8_meta.get("tensors") or {}):
+                    continue
+                _check_cancel()
+                w_f32 = _read_dense_i8_tensor(dense_i8_source_pack, d8_mf, d8_meta, tname, np)
+                if w_f32 is not None:
+                    q8_overrides[tname] = quant_q8_0(w_f32)
+                    n_d8 += 1
+            override_notes.append(f"dense_i8_source({dense_i8_source_pack.name}: {n_d8} q8)")
+
+        elif lora_dir is not None and (lora_dir / "adapter_model.safetensors").is_file():
+            _emit(min(done_bytes, total_est), total_est, "Merging PEFT LoRA dense deltas")
+            acfg = json.loads((lora_dir / "adapter_config.json").read_text(encoding="utf-8"))
+            lora_scale = float(acfg.get("lora_alpha", acfg.get("r", 1))) / max(1.0, float(acfg.get("r", 1)))
+            lora_idx = _index_safetensors_dir(lora_dir)
+            pairs: dict[str, tuple[str, str]] = {}
+            for k in lora_idx:
+                if k.endswith(".lora_A.weight"):
+                    stem = k[:-len(".lora_A.weight")]
+                    b_key = stem + ".lora_B.weight"
+                    if b_key in lora_idx:
+                        pairs[stem] = (k, b_key)
+            n_lora = 0
+            for stem, (ak, bk) in sorted(pairs.items()):
+                m = re.search(r"layers\.(\d+)\.(.+)$", stem)
+                if not m:
+                    continue
+                layer_i, mod = int(m.group(1)), m.group(2)
+                if mod not in PEFT_MODULE_TO_GGUF:
+                    continue
+                gsuf, how = PEFT_MODULE_TO_GGUF[mod]
+                tname = f"blk.{layer_i}.{gsuf}"
+                if tname not in where:
+                    continue
+                _check_cancel()
+                sh, t = where[tname]
+                ne0, ne1 = int(t.shape[0]), int(t.shape[1])
+                base_w = dequant_tensor(raw_bytes(sh, t), t.type_name, t.type_id).reshape(ne1, ne0)
+                la = _read_safetensors_f32(lora_idx[ak], np)
+                lb = _read_safetensors_f32(lora_idx[bk], np)
+                delta = (lb @ la) * np.float32(lora_scale)
+                if how != "id":
+                    delta = _apply_hf_transform(delta, how, v_heads=v_heads, k_heads=k_heads, head=S_sz, np=np)
+                if delta.shape != base_w.shape:
+                    raise ValueError(f"LoRA shape mismatch for {tname}: delta {delta.shape} vs base {base_w.shape}")
+                q8_overrides[tname] = quant_q8_0(base_w + delta)
+                n_lora += 1
+            override_notes.append(f"lora({lora_dir.name}: {n_lora} q8)")
 
         # 2c. Write `dense` pool & `dense.index` (and capture BF16 hyper-connection matrices for hc8)
         dense_rows: list[list[str]] = []
@@ -632,31 +923,36 @@ def convert_ista_to_basalt(
                 ne0 = int(t.shape[0])
                 ne1 = math.prod(int(d) for d in t.shape[1:]) if len(t.shape) > 1 else 0
                 form = _form_of(tname)
-                # Quantized projections (and our 20 Q8_0-converted attn_k/v) are served natively from `gguf`
+                # Quantized projections (and our Q8_0 overrides) are served natively from `gguf`
                 is_native = (tname in q8_overrides) or (t.type_name not in FLOAT_TYPES and form is None)
                 if is_native:
                     dense_rows.append([tname, "0", "0", "0", "0", "0", "0", str(ne0), str(ne1), "8", "0", "32"] + ["0"] * 7)
                     continue
-                raw = raw_bytes(sh, t)
-                if form is None or form == t.type_name:
-                    kind = DENSE_KIND[t.type_name]
-                    data = raw.tobytes()
-                elif form == "BF16":
-                    vals = dequant_tensor(raw, t.type_name)
-                    u16 = f32_to_bf16_u16(vals)
-                    data = u16.tobytes()
-                    kind = "4"
-                    conv_records.append({"name": tname, "src_type": t.type_name, "dst_type": "BF16"})
-                elif form == "F16":
-                    vals = dequant_tensor(raw, t.type_name)
-                    data = vals.astype("<f2").tobytes()
-                    kind = "5"
-                    conv_records.append({"name": tname, "src_type": t.type_name, "dst_type": "F16"})
-                else:  # F32
-                    vals = dequant_tensor(raw, t.type_name)
-                    data = vals.astype("<f4").tobytes()
-                    kind = "2"
-                    conv_records.append({"name": tname, "src_type": t.type_name, "dst_type": "F32"})
+                if tname in float_overrides:
+                    dst_form, data = float_overrides[tname]
+                    kind = DENSE_KIND[dst_form]
+                    conv_records.append({"name": tname, "src_type": "BF16_OVERRIDE", "dst_type": dst_form})
+                else:
+                    raw = raw_bytes(sh, t)
+                    if form is None or form == t.type_name:
+                        kind = DENSE_KIND[t.type_name]
+                        data = raw.tobytes()
+                    elif form == "BF16":
+                        vals = dequant_tensor(raw, t.type_name, t.type_id)
+                        u16 = f32_to_bf16_u16(vals)
+                        data = u16.tobytes()
+                        kind = "4"
+                        conv_records.append({"name": tname, "src_type": t.type_name, "dst_type": "BF16"})
+                    elif form == "F16":
+                        vals = dequant_tensor(raw, t.type_name, t.type_id)
+                        data = vals.astype("<f2").tobytes()
+                        kind = "5"
+                        conv_records.append({"name": tname, "src_type": t.type_name, "dst_type": "F16"})
+                    else:  # F32
+                        vals = dequant_tensor(raw, t.type_name, t.type_id)
+                        data = vals.astype("<f4").tobytes()
+                        kind = "2"
+                        conv_records.append({"name": tname, "src_type": t.type_name, "dst_type": "F32"})
 
                 # Capture BF16 hyper-connection matrices in memory for `hc8`
                 if kind == "4" and (".hc_" in tname or tname in ("output_hc_down.weight", "output_hc_up.weight")):
@@ -715,17 +1011,20 @@ def convert_ista_to_basalt(
             )
         w.add_bytes("experts.layout", el_txt.encode("utf-8"))
 
-        # 2e. Write `gguf` section (all non-expert tensors including Q8_0 PLE & our 20 Q8_0 attn_k/v)
+        # 2e. Write `gguf` section (all non-expert tensors including Q8_0 PLE & Q8_0 / float overrides)
         _check_cancel()
-        shard_order = {shard1: 0, shard2: 1}
+        all_shards = list(shards) + ([s_ple] if s_ple is not None else [])
+        shard_order = {sh.path: idx for idx, sh in enumerate(all_shards)}
         gguf_list: list[tuple[str, GgufShard, GgufTensor]] = [
             (tname, sh, t) for tname, (sh, t) in where.items() if not EXPERT_RE.match(tname)
         ]
-        gguf_list.sort(key=lambda item: (shard_order[item[1].path], item[2].offset))
+        gguf_list.sort(key=lambda item: (shard_order.get(item[1].path, 99), item[2].offset))
         parts = []
         for tname, sh, t in gguf_list:
             if tname in q8_overrides:
                 parts.append(q8_overrides[tname])
+            elif tname in float_overrides:
+                parts.append(float_overrides[tname][1])
             else:
                 parts.append((str(sh.path), sh.data_start + t.offset, t.expected_bytes()))
         _emit(min(done_bytes, total_est), total_est, "Copying Q8_0 PLE & dense tensors")
@@ -736,6 +1035,16 @@ def convert_ista_to_basalt(
                 nb = len(q8_overrides[tname])
                 tensor_meta[tname] = {"type": "Q8_0", "type_id": 8, "shape": [int(d) for d in t.shape], "bytes": nb, "offset": off}
                 conv_records.append({"name": tname, "src_type": t.type_name, "dst_type": "Q8_0"})
+            elif tname in float_overrides:
+                dst_form, blob = float_overrides[tname]
+                nb = len(blob)
+                tensor_meta[tname] = {
+                    "type": dst_form,
+                    "type_id": GGML_NAME_TO_ID[dst_form],
+                    "shape": [int(d) for d in t.shape],
+                    "bytes": nb,
+                    "offset": off,
+                }
             else:
                 nb = t.expected_bytes()
                 tensor_meta[tname] = {"type": t.type_name, "type_id": t.type_id, "shape": [int(d) for d in t.shape], "bytes": nb, "offset": off}
@@ -976,6 +1285,11 @@ def convert_ista_to_basalt(
         w.add_bytes("hc8", hc8_table(hc_copies))
 
         # 2h. Write `meta` JSON and close container
+        sources_list = [{"file": shard1.name, "bytes": shard1.stat().st_size}]
+        if shard2 is not None and shard2 != shard1:
+            sources_list.append({"file": shard2.name, "bytes": shard2.stat().st_size})
+        if s_ple is not None:
+            sources_list.append({"file": ple_shard.name, "bytes": ple_shard.stat().st_size})
         meta: dict = {
             "format": "basalt",
             "version": BASALT_VERSION,
@@ -984,10 +1298,11 @@ def convert_ista_to_basalt(
             "gguf_kv": kv,
             "tensors": tensor_meta,
             "conversions": {"tensors": conv_records},
-            "sources": [{"file": shard1.name, "bytes": shard1.stat().st_size},
-                        {"file": shard2.name, "bytes": shard2.stat().st_size}],
+            "sources": sources_list,
             "license": {"name": "Apache License 2.0", "text": "Apache-2.0 (Qwen/Qwen4-35B-A3B)"},
         }
+        if override_notes:
+            meta["overrides"] = override_notes
         if meta_mtp is not None:
             meta["mtp"] = meta_mtp
         if meta_dflash2 is not None:
@@ -1015,12 +1330,220 @@ def convert_ista_to_basalt(
     return out_path
 
 
+def splice_bf16_into_basalt_pack(
+    base_pack: Path,
+    bf16_dir: Path,
+    out_path: Path,
+    *,
+    name: str,
+    basalt_root: Path,
+    progress_cb: Callable[[int, int, str], None] | None = None,
+    cancel_check: Callable[[], bool] | None = None,
+) -> Path:
+    """Splice BF16 attention/dense weights from `bf16_dir` onto an existing calibrated `--one-copy` NVFP4 `.basalt` pack.
+
+    Preserves calibrated GPTQ NVFP4 routed experts, IQ4_NL PLE, int8 head, FP8 hyper-connections,
+    Dec-7 MTP, DFlash-2, vision tower, and tokenizer byte-for-byte while re-quantizing all present
+    main-layer dense projections (`dense_i8`) and small float tensors (`dense`) from BF16 using
+    Basalt's exact GDN head permutation and symmetric per-row int8 quantization.
+    """
+    import numpy as np
+
+    tools_dir = basalt_root / "tools"
+    if str(tools_dir) not in sys.path:
+        sys.path.insert(0, str(tools_dir))
+    from model_file import ModelFile, ModelWriter
+
+    def _emit(done: int, total: int, stage: str) -> None:
+        if progress_cb:
+            progress_cb(done, total, stage)
+
+    def _check_cancel() -> None:
+        if cancel_check and cancel_check():
+            raise InterruptedError("Splice cancelled")
+
+    def f32_to_bf16_u16(x: np.ndarray) -> np.ndarray:
+        u = np.asarray(x, dtype=np.float32).view(np.uint32)
+        lsb = (u >> 16) & np.uint32(1)
+        return ((u + np.uint32(0x7FFF) + lsb) >> 16).astype("<u2")
+
+    _emit(0, 100, "Reading base Basalt pack & BF16 shard headers")
+    mf = ModelFile(str(base_pack))
+    secs = set(mf.names())
+    if "dense_i8" not in secs or "dense" not in secs or "dense.index" not in secs:
+        raise ValueError(f"{base_pack.name}: expected --one-copy NVFP4 pack with dense_i8, dense, and dense.index")
+    meta = json.loads(mf.read("meta"))
+    kv = meta.get("gguf_kv") or {}
+    S_sz = int(kv.get("qwen4exp.ssm.state_size", 128))
+    k_heads = int(kv.get("qwen4exp.ssm.group_count", 16))
+    v_heads = int(kv.get("qwen4exp.ssm.time_step_rank", 32))
+
+    hf_idx = _index_safetensors_dir(bf16_dir)
+    if not hf_idx:
+        raise ValueError(f"{bf16_dir}: no .safetensors shards found")
+
+    def _resolve_hf_tensor(tname: str) -> np.ndarray | None:
+        m = re.match(r"^blk\.(\d+)\.(.+)$", tname)
+        if not m:
+            return None
+        layer_i, gsuf = int(m.group(1)), m.group(2)
+        if gsuf in ("indexer.q_proj.weight", "indexer.k_proj.weight"):
+            hf_name = f"model.language_model.layers.{layer_i}.{HF_INDEXER_QK}"
+            if hf_name not in hf_idx:
+                return None
+            full = _read_safetensors_f32(hf_idx[hf_name], np)
+            q_rows = int(kv.get("qwen4exp.indexer.head_count", 4)) * int(kv.get("qwen4exp.indexer.head_dim", 128))
+            return np.ascontiguousarray(full[:q_rows] if gsuf.startswith("indexer.q_") else full[q_rows:], dtype=np.float32)
+        if gsuf not in GGUF_TO_HF_LAYER:
+            return None
+        hf_suf, _kind, how = GGUF_TO_HF_LAYER[gsuf]
+        hf_name = f"model.language_model.layers.{layer_i}.{hf_suf}"
+        if hf_name not in hf_idx:
+            return None
+        arr = _read_safetensors_f32(hf_idx[hf_name], np)
+        return _apply_hf_transform(arr, how, v_heads=v_heads, k_heads=k_heads, head=S_sz, np=np)
+
+    total_est = base_pack.stat().st_size
+    done_bytes = 0
+
+    def _adv(n: int, stage: str) -> None:
+        nonlocal done_bytes
+        done_bytes += n
+        _emit(min(done_bytes, total_est), total_est, stage)
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    part_path = out_path.with_name(out_path.name + ".part")
+    part_path.unlink(missing_ok=True)
+    w = ModelWriter(str(part_path))
+    ok = False
+    try:
+        # 1. Copy every untouched section byte-for-byte (experts, gguf/PLE, head_i8, hc_fp8, mtp, dflash2, vision, tokenizer)
+        for sec in mf.names():
+            if sec in ("dense", "dense_i8", "meta"):
+                continue
+            _check_cancel()
+            soff, ssz = mf.section(sec)
+            w.add_file(sec, str(base_pack), soff, ssz)
+            _adv(ssz, f"Copying {sec}")
+
+        # 2. Rebuild `dense` pool with any modified small float tensors patched in-place (preserving exact dense.index layout)
+        _check_cancel()
+        _emit(min(done_bytes, total_est), total_est, "Splicing float dense tensors")
+        dense_off, dense_sz = mf.section("dense")
+        dense_buf = bytearray(mf.read("dense"))
+        dense_idx_lines = mf.read("dense.index").decode("utf-8").splitlines()
+        dense_patched = 0
+        for ln in dense_idx_lines:
+            if not ln or ln.startswith("#"):
+                continue
+            parts = ln.split()
+            if len(parts) < 9:
+                continue
+            tname = parts[0]
+            kind = parts[2]
+            src_off = int(parts[3])
+            src_sz = int(parts[4])
+            if src_sz <= 0 or kind not in ("2", "4", "5"):
+                continue
+            arr = _resolve_hf_tensor(tname)
+            if arr is None:
+                continue
+            if kind == "4":
+                blob = f32_to_bf16_u16(arr).tobytes()
+            elif kind == "5":
+                blob = arr.astype("<f2").tobytes()
+            else:
+                blob = arr.astype("<f4").tobytes()
+            if len(blob) != src_sz:
+                raise ValueError(f"{tname}: dense byte mismatch ({len(blob)} != {src_sz})")
+            if dense_buf[src_off:src_off + src_sz] != blob:
+                dense_buf[src_off:src_off + src_sz] = blob
+                dense_patched += 1
+        w.add_bytes("dense", bytes(dense_buf))
+        _adv(dense_sz, "Splicing float dense tensors")
+
+        # 3. Stream rebuilt `dense_i8` (preserving exact tensor offsets/scales_offset/alignment!)
+        _check_cancel()
+        d8_meta = json.loads(json.dumps(meta["dense_i8"]))
+        d8_sec_off, d8_sec_sz = mf.section("dense_i8")
+        d8_scale = str(d8_meta.get("scale") or "fp32").lower()
+        d8_align = int(d8_meta.get("align") or I8_ALIGN)
+        d8_scale_bytes = 2 if d8_scale == "fp16" else 4
+        d8_scale_dt = "<f2" if d8_scale == "fp16" else "<f4"
+        d8_items = sorted(d8_meta["tensors"].items(), key=lambda kv_item: int(kv_item[1]["offset"]))
+        d8_patched = 0
+
+        def _d8_chunks():
+            nonlocal d8_patched
+            at = 0
+            with base_pack.open("rb") as bfh:
+                for idx_i, (tname, rec) in enumerate(d8_items):
+                    _check_cancel()
+                    off = int(rec["offset"])
+                    k = int(rec["in"])
+                    n = int(rec["out"])
+                    soff = int(rec["scales_offset"])
+                    end = soff + d8_scale_bytes * n
+                    end_aligned = end + ((-end) % d8_align)
+                    if off != at:
+                        raise ValueError(f"dense_i8 layout gap before {tname}: expected {at}, got {off}")
+                    bfh.seek(d8_sec_off + off)
+                    orig_chunk = bfh.read(end_aligned - off)
+                    arr = _resolve_hf_tensor(tname)
+                    if arr is None:
+                        yield orig_chunk
+                    else:
+                        if arr.shape != (n, k):
+                            raise ValueError(f"dense_i8 {tname}: shape {arr.shape} != ({n}, {k})")
+                        q, sq = _i8_quantize_rows(arr, d8_scale, np)
+                        pad1 = soff - off - (n * k)
+                        sc_bytes = np.ascontiguousarray(sq, dtype=d8_scale_dt).tobytes()
+                        pad2 = end_aligned - end
+                        new_chunk = q.tobytes() + (b"\x00" * pad1) + sc_bytes + (b"\x00" * pad2)
+                        rec["scales_zero"] = int((sq == 0).sum())
+                        if new_chunk != orig_chunk:
+                            d8_patched += 1
+                        yield new_chunk
+                    at = end_aligned
+                    if (idx_i + 1) % 20 == 0 or idx_i + 1 == len(d8_items):
+                        _adv(end_aligned - off, f"Quantizing dense_i8 ({idx_i + 1}/{len(d8_items)})")
+            if at != d8_sec_sz:
+                raise ValueError(f"dense_i8 total size mismatch: wrote {at}, expected {d8_sec_sz}")
+
+        w.add_chunks("dense_i8", _d8_chunks())
+
+        # 4. Write updated `meta`
+        meta["name"] = name
+        meta["converter"] = "ai-station-basalt-bf16-splice"
+        meta["dense_i8"] = d8_meta
+        meta["splice"] = {
+            "base_pack": base_pack.name,
+            "bf16_dir": bf16_dir.name,
+            "dense_i8_modified": d8_patched,
+            "dense_float_modified": dense_patched,
+        }
+        w.add_bytes("meta", json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+        w.close()
+        ok = True
+    finally:
+        if not ok:
+            try:
+                w.f.close()
+            except OSError:
+                pass
+            part_path.unlink(missing_ok=True)
+
+    os.replace(part_path, out_path)
+    _emit(total_est, total_est, f"Ready ({d8_patched} dense_i8 + {dense_patched} float tensors spliced)")
+    return out_path
+
+
 def convert_via_basalt_python(
     py_exe: Path,
     vendor_dir: Path | None,
     basalt_root: Path,
     shard1: Path,
-    shard2: Path,
+    shard2: Path | None,
     out_path: Path,
     *,
     name: str,
@@ -1028,6 +1551,10 @@ def convert_via_basalt_python(
     base_pack: Path | None = None,
     mmproj_path: Path | None = None,
     dflash2_dir: Path | None = None,
+    ple_shard: Path | None = None,
+    bf16_override_dir: Path | None = None,
+    dense_i8_source_pack: Path | None = None,
+    lora_dir: Path | None = None,
     progress_cb: Callable[[int, int], None] | None = None,
     cancel_event: threading.Event | None = None,
     log_cb: Callable[[str], None] | None = None,
@@ -1037,11 +1564,12 @@ def convert_via_basalt_python(
     cmd = [
         str(py_exe), "-I", "-B", "-u", str(script),
         "--shard1", str(shard1),
-        "--shard2", str(shard2),
         "--out", str(out_path),
         "--name", name,
         "--basalt-root", str(basalt_root),
     ]
+    if shard2 is not None and shard2 != shard1:
+        cmd.extend(["--shard2", str(shard2)])
     if vendor_dir is not None and vendor_dir.is_dir():
         cmd.extend(["--vendor-dir", str(vendor_dir)])
     if base_pack is not None and base_pack.is_file():
@@ -1050,7 +1578,74 @@ def convert_via_basalt_python(
         cmd.extend(["--mmproj", str(mmproj_path)])
     if dflash2_dir is not None and dflash2_dir.is_dir():
         cmd.extend(["--dflash2-dir", str(dflash2_dir)])
+    if ple_shard is not None and ple_shard.is_file():
+        cmd.extend(["--ple-shard", str(ple_shard)])
+    if bf16_override_dir is not None and bf16_override_dir.is_dir():
+        cmd.extend(["--bf16-override-dir", str(bf16_override_dir)])
+    if dense_i8_source_pack is not None and dense_i8_source_pack.is_file():
+        cmd.extend(["--dense-i8-source-pack", str(dense_i8_source_pack)])
+    if lora_dir is not None and lora_dir.is_dir():
+        cmd.extend(["--lora-dir", str(lora_dir)])
 
+    return _run_basalt_subprocess(
+        cmd,
+        out_path,
+        required_sections=REQUIRED_SECTIONS,
+        err_prefix="ISTA -> Basalt pack conversion failed",
+        progress_cb=progress_cb,
+        cancel_event=cancel_event,
+        log_cb=log_cb,
+    )
+
+
+def splice_via_basalt_python(
+    py_exe: Path,
+    vendor_dir: Path | None,
+    basalt_root: Path,
+    base_pack: Path,
+    bf16_dir: Path,
+    out_path: Path,
+    *,
+    name: str,
+    script_path: Path | None = None,
+    progress_cb: Callable[[int, int], None] | None = None,
+    cancel_event: threading.Event | None = None,
+    log_cb: Callable[[str], None] | None = None,
+) -> Path:
+    """Invoke BF16 -> NVFP4 pack splice under Basalt's bundled Python + NumPy."""
+    script = (script_path or Path(__file__)).resolve()
+    cmd = [
+        str(py_exe), "-I", "-B", "-u", str(script),
+        "--mode", "splice-nvfp4",
+        "--base-pack", str(base_pack),
+        "--bf16-override-dir", str(bf16_dir),
+        "--out", str(out_path),
+        "--name", name,
+        "--basalt-root", str(basalt_root),
+    ]
+    if vendor_dir is not None and vendor_dir.is_dir():
+        cmd.extend(["--vendor-dir", str(vendor_dir)])
+    return _run_basalt_subprocess(
+        cmd,
+        out_path,
+        required_sections=REQUIRED_NVFP4_SECTIONS,
+        err_prefix="BF16 -> Basalt NVFP4 splice failed",
+        progress_cb=progress_cb,
+        cancel_event=cancel_event,
+        log_cb=log_cb,
+    )
+
+
+def _run_basalt_subprocess(
+    cmd: list[str],
+    out_path: Path,
+    *,
+    required_sections: frozenset[str],
+    err_prefix: str,
+    progress_cb: Callable[[int, int], None] | None = None,
+    cancel_event: threading.Event | None = None,
+    log_cb: Callable[[str], None] | None = None,
+) -> Path:
     creation = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     proc = subprocess.Popen(
         cmd,
@@ -1094,9 +1689,9 @@ def convert_via_basalt_python(
         rc = proc.wait()
         if cancel_event and cancel_event.is_set():
             raise InterruptedError("Conversion cancelled")
-        if rc != 0 or not verify_pack_header(out_path):
+        if rc != 0 or not verify_pack_header(out_path, required_sections=required_sections):
             tail = " | ".join(last_lines[-5:]) if last_lines else f"exit code {rc}"
-            raise RuntimeError(f"ISTA -> Basalt pack conversion failed: {tail}")
+            raise RuntimeError(f"{err_prefix}: {tail}")
         return out_path
     finally:
         if proc.poll() is None:
@@ -1108,9 +1703,10 @@ def convert_via_basalt_python(
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Convert ISTA GSQ-RCO Qwen4 GGUF to native Basalt 0.7.3 pack")
-    ap.add_argument("--shard1", required=True)
-    ap.add_argument("--shard2", required=True)
+    ap = argparse.ArgumentParser(description="Convert ISTA GSQ-RCO Qwen4 GGUF or splice BF16 dense weights into Basalt 0.7.3 pack")
+    ap.add_argument("--mode", default="ista", choices=("ista", "splice-nvfp4"))
+    ap.add_argument("--shard1", default="")
+    ap.add_argument("--shard2", default="")
     ap.add_argument("--out", required=True)
     ap.add_argument("--name", required=True)
     ap.add_argument("--basalt-root", required=True)
@@ -1118,6 +1714,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--base-pack", default="")
     ap.add_argument("--mmproj", default="")
     ap.add_argument("--dflash2-dir", default="")
+    ap.add_argument("--ple-shard", default="")
+    ap.add_argument("--bf16-override-dir", default="")
+    ap.add_argument("--dense-i8-source-pack", default="")
+    ap.add_argument("--lora-dir", default="")
     args = ap.parse_args(argv)
 
     if args.vendor_dir and os.path.isdir(args.vendor_dir):
@@ -1131,15 +1731,34 @@ def main(argv: list[str] | None = None) -> int:
             last_emit[0] = now
             print(json.dumps({"done": done, "total": total, "stage": stage}), flush=True)
 
+    if args.mode == "splice-nvfp4":
+        if not args.base_pack or not args.bf16_override_dir:
+            ap.error("--mode splice-nvfp4 requires --base-pack and --bf16-override-dir")
+        splice_bf16_into_basalt_pack(
+            Path(args.base_pack),
+            Path(args.bf16_override_dir),
+            Path(args.out),
+            name=args.name,
+            basalt_root=Path(args.basalt_root),
+            progress_cb=_prog,
+        )
+        return 0
+
+    if not args.shard1:
+        ap.error("--mode ista requires --shard1")
     convert_ista_to_basalt(
         Path(args.shard1),
-        Path(args.shard2),
+        Path(args.shard2) if args.shard2 else None,
         Path(args.out),
         name=args.name,
         basalt_root=Path(args.basalt_root),
         base_pack=Path(args.base_pack) if args.base_pack else None,
         mmproj_path=Path(args.mmproj) if args.mmproj else None,
         dflash2_dir=Path(args.dflash2_dir) if args.dflash2_dir else None,
+        ple_shard=Path(args.ple_shard) if args.ple_shard else None,
+        bf16_override_dir=Path(args.bf16_override_dir) if args.bf16_override_dir else None,
+        dense_i8_source_pack=Path(args.dense_i8_source_pack) if args.dense_i8_source_pack else None,
+        lora_dir=Path(args.lora_dir) if args.lora_dir else None,
         progress_cb=_prog,
     )
     return 0

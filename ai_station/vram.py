@@ -840,10 +840,10 @@ def plan_fit(
             pack_label = "GLM5-Next NVFP4"
         elif is_mxfp8:
             pack_label = "MXFP8 8-bit"
-        elif mid == basalt_engine.KEY_ISTA_IQ3:
-            pack_label = "ISTA IQ3_XXS"
         elif mid == basalt_engine.KEY_ISTA_IQ2:
             pack_label = "ISTA IQ2_S"
+        elif is_ista:
+            pack_label = "ISTA IQ3_XXS"
         else:
             pack_label = "NVFP4"
         eng_ver = "Basalt 0.7.3 Loop" if loop_mode != "off" else "Basalt 0.7.3"

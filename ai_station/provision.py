@@ -247,9 +247,46 @@ def resolve_model_assets(
         pack_src = _track_reuse(pack_path)
         mdir = pack_path.parent if pack_path is not None else None
         is_ista = basalt_engine.is_ista_basalt(mid)
+        is_splice = basalt_engine.is_local_nvfp4_splice(mid)
         base_pack_path: Path | None = None
 
-        if is_ista and pack_path is None:
+        if is_splice and pack_path is None:
+            bkey = str(spec_pack.get("base_pack_key") or basalt_engine.KEY)
+            bspec = basalt_engine.pack_spec(bkey)
+            base_pack_path = basalt_engine.find_model_file(own_models, bkey, need_loop=False)
+            files.append({
+                "key": f"basalt_base_{bkey}",
+                "name": bspec["file"],
+                "role": "target",
+                "bytes": int(bspec["size"]),
+                "gb": round(int(bspec["size"]) / 1e9, 2),
+                "present": base_pack_path is not None,
+                "path": str(base_pack_path) if base_pack_path else "",
+                "reused_from": _track_reuse(base_pack_path),
+            })
+            for fname, (_rem, fsize, _sha) in (spec_pack.get("bf16_files") or {}).items():
+                fp = basalt_engine.find_bf16_override_file(own_models, mid, fname)
+                files.append({
+                    "key": f"bf16_ov_{fname}",
+                    "name": fname,
+                    "role": "target",
+                    "bytes": int(fsize),
+                    "gb": round(int(fsize) / 1e9, 2),
+                    "present": fp is not None,
+                    "path": str(fp) if fp else "",
+                    "reused_from": _track_reuse(fp),
+                })
+            files.append({
+                "key": "basalt_splice_pack",
+                "name": f"{spec_pack['file']} (local splice ~1 min)",
+                "role": "target",
+                "bytes": 0,
+                "gb": 0.0,
+                "present": False,
+                "path": "",
+                "reused_from": "",
+            })
+        elif is_ista and pack_path is None:
             src_key = basalt_engine.ista_source_key(mid)
             prof = qwen4_engine.GGUF_PROFILES[src_key]
             base_pack_path = basalt_engine.find_base_pack_for_graft(own_models)
@@ -257,24 +294,92 @@ def resolve_model_assets(
                 base_pack_path is not None
                 and "vision/mmproj" in basalt_ista.pack_sections(base_pack_path)
             )
-            req_names = [prof["base"], prof["ple"]]
-            if config.vision and not base_has_vis and prof.get("vision"):
-                req_names.append(prof["vision"])
-            for fname in req_names:
-                fsize = int(prof["files"][fname])
-                fp = qwen4_engine.find_profile_file(own_models, src_key, fname, library=library)
-                fsrc = _track_reuse(fp)
-                role = "ple" if fname == prof.get("ple") else ("vision" if fname == prof.get("vision") else "target")
+            if spec_pack.get("build_mode") == "rezraf_ista_rco":
+                rco_fp = basalt_engine.find_rco_base_file(own_models, mid)
+                rco_sz = int(spec_pack["rco_base_size"])
                 files.append({
-                    "key": f"ista_src_{fname}",
-                    "name": fname,
-                    "role": role,
-                    "bytes": fsize,
-                    "gb": round(fsize / 1e9, 2),
-                    "present": fp is not None,
-                    "path": str(fp) if fp else "",
-                    "reused_from": fsrc,
+                    "key": "ista_rco_base",
+                    "name": spec_pack["rco_base_file"],
+                    "role": "target",
+                    "bytes": rco_sz,
+                    "gb": round(rco_sz / 1e9, 2),
+                    "present": rco_fp is not None,
+                    "path": str(rco_fp) if rco_fp else "",
+                    "reused_from": _track_reuse(rco_fp),
                 })
+                ple_name = prof["ple"]
+                ple_fp = qwen4_engine.find_profile_file(own_models, src_key, ple_name, library=library)
+                ple_sz = int(prof["files"][ple_name])
+                files.append({
+                    "key": f"ista_src_{ple_name}",
+                    "name": ple_name,
+                    "role": "ple",
+                    "bytes": ple_sz,
+                    "gb": round(ple_sz / 1e9, 2),
+                    "present": ple_fp is not None,
+                    "path": str(ple_fp) if ple_fp else "",
+                    "reused_from": _track_reuse(ple_fp),
+                })
+                d8_key = str(spec_pack.get("dense_i8_pack_key") or "")
+                d8_fp = basalt_engine.find_model_file(own_models, d8_key, need_loop=False) if d8_key else None
+                if d8_fp is None:
+                    for fname, (_rem, fsize, _sha) in (spec_pack.get("lora_files") or {}).items():
+                        lfp = basalt_engine.find_lora_file(own_models, mid, fname)
+                        files.append({
+                            "key": f"lora_ov_{fname}",
+                            "name": fname,
+                            "role": "adapter",
+                            "bytes": int(fsize),
+                            "gb": round(int(fsize) / 1e9, 3),
+                            "present": lfp is not None,
+                            "path": str(lfp) if lfp else "",
+                            "reused_from": _track_reuse(lfp),
+                        })
+                if config.vision and not base_has_vis and prof.get("vision"):
+                    vname = prof["vision"]
+                    vfp = qwen4_engine.find_profile_file(own_models, src_key, vname, library=library)
+                    vsz = int(prof["files"][vname])
+                    files.append({
+                        "key": f"ista_src_{vname}",
+                        "name": vname,
+                        "role": "vision",
+                        "bytes": vsz,
+                        "gb": round(vsz / 1e9, 2),
+                        "present": vfp is not None,
+                        "path": str(vfp) if vfp else "",
+                        "reused_from": _track_reuse(vfp),
+                    })
+            else:
+                req_names = [prof["base"], prof["ple"]]
+                if config.vision and not base_has_vis and prof.get("vision"):
+                    req_names.append(prof["vision"])
+                for fname in req_names:
+                    fsize = int(prof["files"][fname])
+                    fp = qwen4_engine.find_profile_file(own_models, src_key, fname, library=library)
+                    fsrc = _track_reuse(fp)
+                    role = "ple" if fname == prof.get("ple") else ("vision" if fname == prof.get("vision") else "target")
+                    files.append({
+                        "key": f"ista_src_{fname}",
+                        "name": fname,
+                        "role": role,
+                        "bytes": fsize,
+                        "gb": round(fsize / 1e9, 2),
+                        "present": fp is not None,
+                        "path": str(fp) if fp else "",
+                        "reused_from": fsrc,
+                    })
+                for fname, (_rem, fsize, _sha) in (spec_pack.get("bf16_files") or {}).items():
+                    fp = basalt_engine.find_bf16_override_file(own_models, mid, fname)
+                    files.append({
+                        "key": f"bf16_ov_{fname}",
+                        "name": fname,
+                        "role": "target",
+                        "bytes": int(fsize),
+                        "gb": round(int(fsize) / 1e9, 2),
+                        "present": fp is not None,
+                        "path": str(fp) if fp else "",
+                        "reused_from": _track_reuse(fp),
+                    })
             files.append({
                 "key": "basalt_ista_pack",
                 "name": f"{spec_pack['file']} (local convert ~2 min)",
@@ -960,36 +1065,29 @@ def provision_model(
         need_loop = basalt_engine.needs_loop_build(config, mid)
         spec_pack = basalt_engine.pack_spec(mid)
         is_ista = basalt_engine.is_ista_basalt(mid)
+        is_splice = basalt_engine.is_local_nvfp4_splice(mid)
         existing = basalt_engine.find_model_file(own_models, mid, need_loop=need_loop)
-        if existing is None and is_ista:
-            src_key = basalt_engine.ista_source_key(mid)
-            prof = qwen4_engine.GGUF_PROFILES[src_key]
-            base_pack = basalt_engine.find_base_pack_for_graft(own_models)
-            base_has_vis = bool(
-                base_pack is not None and "vision/mmproj" in basalt_ista.pack_sections(base_pack)
-            )
-            req_names = [prof["base"], prof["ple"]]
-            if config.vision and not base_has_vis and prof.get("vision"):
-                req_names.append(prof["vision"])
 
-            dest_src_dir = own_models / prof["dir"]
-            dest_src_dir.mkdir(parents=True, exist_ok=True)
-            remote_map = prof.get("remote_paths") or {}
-            sha_map = prof.get("sha256s") or {}
-            downloads: list[tuple[str, str, int, str]] = []
-            for fname in req_names:
-                if qwen4_engine.find_profile_file(own_models, src_key, fname, library=library) is not None:
-                    continue
-                remote_path = remote_map.get(fname, fname)
-                url = f"https://huggingface.co/{prof['repo']}/resolve/{prof['rev']}/{remote_path}?download=true"
-                downloads.append((fname, url, int(prof["files"][fname]), str(sha_map.get(fname) or "")))
-            total_b = sum(row[2] for row in downloads)
+        def _basalt_python_env() -> tuple[Path, Path, Path | None]:
+            rt = basalt_engine.find_runtime(own_work, need_loop=False)
+            if rt is None:
+                raise RuntimeError("Basalt 0.7.3 runtime is required for Basalt pack conversion.")
+            py_env = basalt_engine.find_py_env(own_work, rt) or rt
+            if os.name == "nt":
+                py_exe = (rt / "python/python.exe") if (rt / "python/python.exe").is_file() else (py_env / "python/python.exe")
+            else:
+                py_exe = Path(sys.executable)
+            vendor_dir = (rt / "vendor") if (rt / "vendor").is_dir() else ((py_env / "vendor") if (py_env / "vendor").is_dir() else None)
+            return rt, py_exe, vendor_dir
+
+        def _run_downloads(dl_rows: list[tuple[str, Path, str, int, str, str]]) -> None:
+            total_b = sum(r[3] for r in dl_rows)
             done_b = 0
-            for fname, url, fsize, expected_sha in downloads:
+            for fname, dest, url, fsize, expected_sha, repo_lbl in dl_rows:
                 if cancelled():
                     raise DownloadCancelled("Cancelled")
-                dest = dest_src_dir / fname
-                log(f"Downloading {fname} ({fsize / 1e9:.2f} GB) from {prof['repo']}")
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                log(f"Downloading {fname} ({fsize / 1e9:.2f} GB) from {repo_lbl}")
                 base = done_b
                 try:
                     download_file_resumable(
@@ -1008,49 +1106,186 @@ def provision_model(
             if cancelled():
                 raise DownloadCancelled("Cancelled")
 
-            shard1 = qwen4_engine.find_profile_file(own_models, src_key, prof["base"], library=library)
-            shard2 = qwen4_engine.find_profile_file(own_models, src_key, prof["ple"], library=library)
-            mmproj = (
-                qwen4_engine.find_profile_file(own_models, src_key, prof["vision"], library=library)
-                if prof.get("vision")
-                else None
-            )
-            if shard1 is None or shard2 is None:
-                raise RuntimeError("Missing required ISTA GGUF source files for Basalt pack conversion.")
-            rt = basalt_engine.find_runtime(own_work, need_loop=False)
-            if rt is None:
-                raise RuntimeError("Basalt 0.7.3 runtime is required for ISTA pack conversion.")
-            py_env = basalt_engine.find_py_env(own_work, rt) or rt
-            if os.name == "nt":
-                py_exe = (rt / "python/python.exe") if (rt / "python/python.exe").is_file() else (py_env / "python/python.exe")
-            else:
-                py_exe = Path(sys.executable)
-            vendor_dir = (rt / "vendor") if (rt / "vendor").is_dir() else ((py_env / "vendor") if (py_env / "vendor").is_dir() else None)
+        if existing is None and is_splice:
+            bkey = str(spec_pack.get("base_pack_key") or basalt_engine.KEY)
+            bspec = basalt_engine.pack_spec(bkey)
+            dl_rows: list[tuple[str, Path, str, int, str, str]] = []
+            base_pack = basalt_engine.find_model_file(own_models, bkey, need_loop=False)
+            if base_pack is None:
+                bremote = bspec.get("remote") or bspec["file"]
+                burl = f"https://huggingface.co/{bspec['repo']}/resolve/{bspec['rev']}/{bremote}?download=true"
+                dl_rows.append((
+                    bspec["file"], own_models / bspec["dir"] / bspec["file"], burl,
+                    int(bspec["size"]), str(bspec.get("sha256") or ""), bspec["repo"],
+                ))
+            bf16_dir = own_models / spec_pack["dir"] / spec_pack.get("bf16_subdir", "bf16")
+            for fname, (rem, fsize, fsha) in (spec_pack.get("bf16_files") or {}).items():
+                if basalt_engine.find_bf16_override_file(own_models, mid, fname) is None:
+                    url = f"https://huggingface.co/{spec_pack['bf16_repo']}/resolve/{spec_pack['bf16_rev']}/{rem}?download=true"
+                    dl_rows.append((fname, bf16_dir / fname, url, int(fsize), str(fsha or ""), spec_pack["bf16_repo"]))
+            _run_downloads(dl_rows)
+            base_pack = basalt_engine.find_model_file(own_models, bkey, need_loop=False)
+            sample_bf16 = next(iter((spec_pack.get("bf16_files") or {}).keys()), "")
+            found_bf16 = basalt_engine.find_bf16_override_file(own_models, mid, sample_bf16) if sample_bf16 else None
+            resolved_bf16_dir = found_bf16.parent if found_bf16 is not None else bf16_dir
+            if base_pack is None or not resolved_bf16_dir.is_dir():
+                raise RuntimeError("Missing base NVFP4 pack or BF16 diff shards for Basalt splice.")
+            rt, py_exe, vendor_dir = _basalt_python_env()
             out_dir = own_models / spec_pack["dir"]
             out_dir.mkdir(parents=True, exist_ok=True)
             out_pack = out_dir / spec_pack["file"]
-            log(
-                f"Converting {shard1.name} + {shard2.name} -> {out_pack.name}"
-                + (f" (grafting drafters/vision from {base_pack.name})" if base_pack is not None else " (standalone Dec-7 MTP)")
-            )
-            emit("model", 0, 100, f"Converting {out_pack.name}")
-            basalt_ista.convert_via_basalt_python(
+            log(f"Splicing {resolved_bf16_dir.name} BF16 dense weights onto {base_pack.name} -> {out_pack.name}")
+            emit("model", 0, 100, f"Splicing {out_pack.name}")
+            basalt_ista.splice_via_basalt_python(
                 py_exe,
                 vendor_dir,
                 rt,
-                shard1,
-                shard2,
+                base_pack,
+                resolved_bf16_dir,
                 out_pack,
                 name=out_pack.stem,
                 script_path=resource_path("engines/basalt_ista.py"),
-                base_pack=base_pack,
-                mmproj_path=mmproj,
-                progress_cb=lambda d, t, fn=out_pack.name: emit("model", d, t, f"Converting {fn}"),
+                progress_cb=lambda d, t, fn=out_pack.name: emit("model", d, t, f"Splicing {fn}"),
                 cancel_event=cancel_event,
                 log_cb=log,
             )
+        elif existing is None and is_ista:
+            src_key = basalt_engine.ista_source_key(mid)
+            prof = qwen4_engine.GGUF_PROFILES[src_key]
+            base_pack = basalt_engine.find_base_pack_for_graft(own_models)
+            base_has_vis = bool(
+                base_pack is not None and "vision/mmproj" in basalt_ista.pack_sections(base_pack)
+            )
+            dl_rows = []
+            dest_src_dir = own_models / prof["dir"]
+            remote_map = prof.get("remote_paths") or {}
+            file_repos = prof.get("file_repos") or {}
+            sha_map = prof.get("sha256s") or {}
+
+            if spec_pack.get("build_mode") == "rezraf_ista_rco":
+                rco_dir = own_models / spec_pack["dir"] / spec_pack.get("rco_base_subdir", "ista-base")
+                if basalt_engine.find_rco_base_file(own_models, mid) is None:
+                    rfile = spec_pack["rco_base_file"]
+                    rurl = f"https://huggingface.co/{spec_pack['rco_base_repo']}/resolve/{spec_pack['rco_base_rev']}/{rfile}?download=true"
+                    dl_rows.append((
+                        rfile, rco_dir / rfile, rurl,
+                        int(spec_pack["rco_base_size"]), str(spec_pack.get("rco_base_sha256") or ""),
+                        spec_pack["rco_base_repo"],
+                    ))
+                req_names = [prof["ple"]]
+                if config.vision and not base_has_vis and prof.get("vision"):
+                    req_names.append(prof["vision"])
+                for fname in req_names:
+                    if qwen4_engine.find_profile_file(own_models, src_key, fname, library=library) is None:
+                        r_repo, r_rev = file_repos.get(fname, (prof["repo"], prof["rev"]))
+                        r_path = remote_map.get(fname, fname)
+                        url = f"https://huggingface.co/{r_repo}/resolve/{r_rev}/{r_path}?download=true"
+                        dl_rows.append((fname, dest_src_dir / fname, url, int(prof["files"][fname]), str(sha_map.get(fname) or ""), r_repo))
+                d8_key = str(spec_pack.get("dense_i8_pack_key") or "")
+                d8_pack = basalt_engine.find_model_file(own_models, d8_key, need_loop=False) if d8_key else None
+                lora_dir = own_models / spec_pack["dir"] / spec_pack.get("lora_subdir", "lora")
+                if d8_pack is None:
+                    for fname, (rem, fsize, fsha) in (spec_pack.get("lora_files") or {}).items():
+                        if basalt_engine.find_lora_file(own_models, mid, fname) is None:
+                            lurl = f"https://huggingface.co/{spec_pack['lora_repo']}/resolve/{spec_pack['lora_rev']}/{rem}?download=true"
+                            dl_rows.append((fname, lora_dir / fname, lurl, int(fsize), str(fsha or ""), spec_pack["lora_repo"]))
+                _run_downloads(dl_rows)
+
+                rco_fp = basalt_engine.find_rco_base_file(own_models, mid)
+                ple_fp = qwen4_engine.find_profile_file(own_models, src_key, prof["ple"], library=library)
+                mmproj = qwen4_engine.find_profile_file(own_models, src_key, prof["vision"], library=library) if prof.get("vision") else None
+                d8_pack = basalt_engine.find_model_file(own_models, d8_key, need_loop=False) if d8_key else None
+                found_lora = basalt_engine.find_lora_file(own_models, mid, "adapter_model.safetensors")
+                resolved_lora_dir = found_lora.parent if found_lora is not None else None
+                if rco_fp is None or ple_fp is None or (d8_pack is None and resolved_lora_dir is None):
+                    raise RuntimeError("Missing required RCO base GGUF, Q8_0 PLE, or rezraf dense/LoRA weights.")
+                rt, py_exe, vendor_dir = _basalt_python_env()
+                out_dir = own_models / spec_pack["dir"]
+                out_dir.mkdir(parents=True, exist_ok=True)
+                out_pack = out_dir / spec_pack["file"]
+                log(
+                    f"Converting {rco_fp.name} + {ple_fp.name} -> {out_pack.name}"
+                    + (f" (dense_i8 from {d8_pack.name})" if d8_pack else " (PEFT LoRA merge)")
+                )
+                emit("model", 0, 100, f"Converting {out_pack.name}")
+                basalt_ista.convert_via_basalt_python(
+                    py_exe,
+                    vendor_dir,
+                    rt,
+                    rco_fp,
+                    None,
+                    out_pack,
+                    name=out_pack.stem,
+                    script_path=resource_path("engines/basalt_ista.py"),
+                    base_pack=base_pack,
+                    mmproj_path=mmproj,
+                    ple_shard=ple_fp,
+                    dense_i8_source_pack=d8_pack,
+                    lora_dir=None if d8_pack is not None else resolved_lora_dir,
+                    progress_cb=lambda d, t, fn=out_pack.name: emit("model", d, t, f"Converting {fn}"),
+                    cancel_event=cancel_event,
+                    log_cb=log,
+                )
+            else:
+                req_names = [prof["base"], prof["ple"]]
+                if config.vision and not base_has_vis and prof.get("vision"):
+                    req_names.append(prof["vision"])
+                for fname in req_names:
+                    if qwen4_engine.find_profile_file(own_models, src_key, fname, library=library) is not None:
+                        continue
+                    r_repo, r_rev = file_repos.get(fname, (prof["repo"], prof["rev"]))
+                    remote_path = remote_map.get(fname, fname)
+                    url = f"https://huggingface.co/{r_repo}/resolve/{r_rev}/{remote_path}?download=true"
+                    dl_rows.append((fname, dest_src_dir / fname, url, int(prof["files"][fname]), str(sha_map.get(fname) or ""), r_repo))
+                bf16_dir = own_models / spec_pack["dir"] / spec_pack.get("bf16_subdir", "bf16")
+                for fname, (rem, fsize, fsha) in (spec_pack.get("bf16_files") or {}).items():
+                    if basalt_engine.find_bf16_override_file(own_models, mid, fname) is None:
+                        url = f"https://huggingface.co/{spec_pack['bf16_repo']}/resolve/{spec_pack['bf16_rev']}/{rem}?download=true"
+                        dl_rows.append((fname, bf16_dir / fname, url, int(fsize), str(fsha or ""), spec_pack["bf16_repo"]))
+                _run_downloads(dl_rows)
+
+                shard1 = qwen4_engine.find_profile_file(own_models, src_key, prof["base"], library=library)
+                shard2 = qwen4_engine.find_profile_file(own_models, src_key, prof["ple"], library=library)
+                mmproj = (
+                    qwen4_engine.find_profile_file(own_models, src_key, prof["vision"], library=library)
+                    if prof.get("vision")
+                    else None
+                )
+                resolved_bf16_dir: Path | None = None
+                if spec_pack.get("bf16_files"):
+                    sample_bf16 = next(iter(spec_pack["bf16_files"].keys()))
+                    found_bf16 = basalt_engine.find_bf16_override_file(own_models, mid, sample_bf16)
+                    resolved_bf16_dir = found_bf16.parent if found_bf16 is not None else bf16_dir
+                if shard1 is None or shard2 is None:
+                    raise RuntimeError("Missing required ISTA GGUF source files for Basalt pack conversion.")
+                rt, py_exe, vendor_dir = _basalt_python_env()
+                out_dir = own_models / spec_pack["dir"]
+                out_dir.mkdir(parents=True, exist_ok=True)
+                out_pack = out_dir / spec_pack["file"]
+                log(
+                    f"Converting {shard1.name} + {shard2.name} -> {out_pack.name}"
+                    + (f" (+ BF16 dense override {resolved_bf16_dir.name})" if resolved_bf16_dir else "")
+                    + (f" (grafting drafters/vision from {base_pack.name})" if base_pack is not None else " (standalone Dec-7 MTP)")
+                )
+                emit("model", 0, 100, f"Converting {out_pack.name}")
+                basalt_ista.convert_via_basalt_python(
+                    py_exe,
+                    vendor_dir,
+                    rt,
+                    shard1,
+                    shard2,
+                    out_pack,
+                    name=out_pack.stem,
+                    script_path=resource_path("engines/basalt_ista.py"),
+                    base_pack=base_pack,
+                    mmproj_path=mmproj,
+                    bf16_override_dir=resolved_bf16_dir,
+                    progress_cb=lambda d, t, fn=out_pack.name: emit("model", d, t, f"Converting {fn}"),
+                    cancel_event=cancel_event,
+                    log_cb=log,
+                )
         elif existing is None:
-            if need_loop and not basalt_engine.is_mxfp8(mid):
+            if need_loop and mid == basalt_engine.KEY:
                 dest_dir = own_models / basalt_engine.LEGACY_PACK_DIR
                 fname = basalt_engine.PACK
                 fsize = basalt_engine.LEGACY_PACK_SIZE
@@ -1059,9 +1294,10 @@ def provision_model(
             else:
                 dest_dir = own_models / spec_pack["dir"]
                 fname = spec_pack["file"]
+                remote_path = spec_pack.get("remote") or fname
                 fsize = int(spec_pack["size"])
                 fsha = spec_pack.get("sha256") or None
-                url = f"https://huggingface.co/{spec_pack['repo']}/resolve/{spec_pack['rev']}/{fname}?download=true"
+                url = f"https://huggingface.co/{spec_pack['repo']}/resolve/{spec_pack['rev']}/{remote_path}?download=true"
             dest_dir.mkdir(parents=True, exist_ok=True)
             dest = dest_dir / fname
             log(f"Downloading {fname} ({fsize / 1e9:.1f} GB)")
@@ -1139,14 +1375,16 @@ def provision_model(
         dest_dir = own_models / prof["dir"]
         dest_dir.mkdir(parents=True, exist_ok=True)
         remote_map = prof.get("remote_paths") or {}
+        file_repos = prof.get("file_repos") or {}
         sha_map = prof.get("sha256s") or {}
         downloads: list[tuple[str, str, int, str, str, str]] = []
         for fname, fsize in prof["files"].items():
             if qwen4_engine.find_profile_file(own_models, mid, fname, library=library) is not None:
                 continue
+            r_repo, r_rev = file_repos.get(fname, (prof["repo"], prof["rev"]))
             remote_path = remote_map.get(fname, fname)
-            url = f"https://huggingface.co/{prof['repo']}/resolve/{prof['rev']}/{remote_path}?download=true"
-            downloads.append((fname, url, int(fsize), str(sha_map.get(fname) or ""), prof["repo"], "model"))
+            url = f"https://huggingface.co/{r_repo}/resolve/{r_rev}/{remote_path}?download=true"
+            downloads.append((fname, url, int(fsize), str(sha_map.get(fname) or ""), r_repo, "model"))
         rt_backend = (plan or {}).get("runtime_backend") or qwen4_engine.effective_runtime_backend(mid, backend, card)
         want_dflash2 = bool(
             qwen4_engine.is_ista_profile(mid)

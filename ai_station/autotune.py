@@ -150,8 +150,8 @@ def compute_autotune(
             reasons.append(f"Host RAM {host_ram_gib:.0f} GiB: auto PLE selects {ple_pick} (or reuses existing on-disk PLE).")
 
     elif engine == "basalt":
-        is_mxfp8 = mid == "qwen4-basalt-mxfp8"
-        is_ista_b = mid in ("qwen4-basalt-ista-iq3xxs", "qwen4-basalt-ista-iq2s")
+        is_mxfp8 = basalt_engine.is_mxfp8(mid)
+        is_ista_b = basalt_engine.is_ista_basalt(mid)
         is_glm5_b = basalt_engine.is_glm5(mid)
         patch["context_size"] = 0
         patch["spec_enabled"] = True
@@ -211,7 +211,7 @@ def compute_autotune(
                     f"and auto conversation cache ({host_ram_gib:.0f} GiB RAM)."
                 )
         elif is_ista_b:
-            q_lbl = "IQ3_XXS (3.25-bit)" if mid == "qwen4-basalt-ista-iq3xxs" else "IQ2_S (2.75-bit)"
+            q_lbl = "IQ2_S (2.75-bit)" if mid == basalt_engine.KEY_ISTA_IQ2 else "IQ3_XXS (3.25-bit)"
             if eff_mode == "max_speed":
                 patch["basalt_kv"] = "nvfp4"
                 reasons.append(
@@ -462,12 +462,12 @@ def _profile_engine_short(engine: str, plan: dict, card: dict | None = None) -> 
         if basalt_engine.is_glm5(mid):
             return "Basalt 0.7.3 GLM5-Next"
         loop_sfx = " Loop" if str(plan.get("basalt_loop") or "off") != "off" else ""
-        if mid == "qwen4-basalt-mxfp8":
+        if basalt_engine.is_mxfp8(mid):
             return f"Basalt 0.7.3 MXFP8{loop_sfx}"
-        if mid == "qwen4-basalt-ista-iq3xxs":
-            return f"Basalt 0.7.3 ISTA IQ3{loop_sfx}"
-        if mid == "qwen4-basalt-ista-iq2s":
+        if mid == basalt_engine.KEY_ISTA_IQ2:
             return f"Basalt 0.7.3 ISTA IQ2{loop_sfx}"
+        if basalt_engine.is_ista_basalt(mid):
+            return f"Basalt 0.7.3 ISTA IQ3{loop_sfx}"
         return f"Basalt 0.7.3 NVFP4{loop_sfx}"
     if engine == "strata":
         be = str(plan.get("strata_backend") or "hip").upper()
@@ -512,9 +512,9 @@ def _profile_plan_line(engine: str, plan: dict) -> str:
                 bits.append(f"{plan['slots']} slots")
             elif basalt_engine.is_glm5(plan.get("model_id")):
                 bits.append("320B NVFP4")
-            elif plan.get("model_id") == "qwen4-basalt-mxfp8":
+            elif basalt_engine.is_mxfp8(plan.get("model_id")):
                 bits.append("8-Bit")
-            elif plan.get("model_id") in ("qwen4-basalt-ista-iq3xxs", "qwen4-basalt-ista-iq2s"):
+            elif basalt_engine.is_ista_basalt(plan.get("model_id")):
                 bits.append("ISTA GSQ-RCO")
             else:
                 bits.append("Solo Peak")

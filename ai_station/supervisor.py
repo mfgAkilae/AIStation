@@ -137,7 +137,13 @@ def probe_api(config: Config, timeout: float = 1.5, *, require_ready: bool = Fal
 
 def _wait_for_basalt_experts(plan: dict, mode: str, card: dict | None, cancel: threading.Event, log) -> None:
     """Give a departing GPU workload time to release VRAM before Basalt sizes its cache."""
-    if (mode != "max_speed" or plan.get("model_id") != basalt_engine.KEY
+    nvfp4_keys = (
+        basalt_engine.KEY,
+        basalt_engine.KEY_CYBER_REZRAF,
+        basalt_engine.KEY_CYBER_SERGIOGMN,
+        basalt_engine.KEY_CYBER_RUMIII,
+    )
+    if (mode != "max_speed" or plan.get("model_id") not in nvfp4_keys
             or plan.get("split") or not card or card.get("index") is None):
         return
     target = vram.BASALT_NVFP4_EXPERTS_MIB + vram.basalt_headroom_mib(plan.get("basalt_loop", "off"))

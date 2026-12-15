@@ -37,6 +37,12 @@ ISTA_IQ2_BASE = "Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf"
 ISTA_PLE_Q8 = "Qwen4-35B-A3B-ngram-Q8_0.gguf"
 ISTA_VISION = "mmproj-Qwen4-35B-A3B-BF16.gguf"
 
+# sergiogmn/Qwen4-35B-A3B-Cyber official ISTA GSQ-RCO IQ3_XXS build (shares byte-identical Q8_0 PLE!)
+ISTA_CYBER_SERGIOGMN_REPO = "sergiogmn/Qwen4-35B-A3B-Cyber-GGUF"
+ISTA_CYBER_SERGIOGMN_REV = "eeb1d06e86b4bbbbd9bef6eae76f38b1829cadd2"
+ISTA_CYBER_SERGIOGMN_DIR = "sergiogmn-Cyber-ISTA"
+ISTA_CYBER_SERGIOGMN_IQ3_BASE = "Qwen4-35B-A3B-Cyber-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf"
+
 # Pinned DFlash-2 parallel block-diffusion drafter (RadixArk/Qwen4-35B-A3B-Dflash2, Apache-2.0, 229 MiB Q4_K_M).
 # On Vulkan (AMD RX 6800 XT / Intel Arc) it replaces built-in MTP: lossless bit-exact verification, constant VRAM
 # cost independent of context length, +20-34% decode on 100%-GPU and hybrid CPU-MoE setups.
@@ -67,6 +73,11 @@ ISTA_FILE_META: dict[str, tuple[str, int, str]] = {
         ISTA_VISION,
         902_822_048,
         "93d26db1c905ea7fe0635cd85ff7622c477b94dc5d6fbe3f9926a14ad123d69a",
+    ),
+    ISTA_CYBER_SERGIOGMN_IQ3_BASE: (
+        ISTA_CYBER_SERGIOGMN_IQ3_BASE,
+        15_537_914_144,
+        "14b2beb9d235c645d9fdc98b791c075d1fedadd06a919f104b84dd7f1bbf111a",
     ),
 }
 
@@ -139,6 +150,7 @@ SIZES = {
     ISTA_IQ3_BASE: ISTA_FILE_META[ISTA_IQ3_BASE][1],
     ISTA_IQ2_BASE: ISTA_FILE_META[ISTA_IQ2_BASE][1],
     ISTA_PLE_Q8: ISTA_FILE_META[ISTA_PLE_Q8][1],
+    ISTA_CYBER_SERGIOGMN_IQ3_BASE: ISTA_FILE_META[ISTA_CYBER_SERGIOGMN_IQ3_BASE][1],
 }
 
 
@@ -219,11 +231,24 @@ def _ista_profile(
     vk_weights_mib: int,
     cuda_weights_mib: int,
     expert_layers_mib: tuple[int, ...],
+    repo: str = ISTA_REPO,
+    rev: str = ISTA_REV,
+    folder: str = ISTA_DIR,
+    label_override: str | None = None,
+    short_override: str | None = None,
+    ple_remote: str | None = None,
+    vision_repo: str | None = None,
+    vision_rev: str | None = None,
 ) -> dict:
     file_names = (base_name, ISTA_PLE_Q8, ISTA_VISION)
     files = {name: ISTA_FILE_META[name][1] for name in file_names}
     remote_paths = {name: ISTA_FILE_META[name][0] for name in file_names}
+    if ple_remote:
+        remote_paths[ISTA_PLE_Q8] = ple_remote
     sha256s = {name: ISTA_FILE_META[name][2] for name in file_names}
+    file_repos: dict[str, tuple[str, str]] = {}
+    if vision_repo and vision_rev:
+        file_repos[ISTA_VISION] = (vision_repo, vision_rev)
     coding = Tuning(
         pool_tokens=NATIVE_CONTEXT, max_slots=1, cpu_layers=0,
         min_free_mib=int(round(gpu_gib * 1024)), threads=12, draft_tokens=3,
@@ -235,13 +260,13 @@ def _ista_profile(
         cpu_vision=True, cache_k="q8_0", cache_v="q8_0", ubatch=2048, shared_pool=True,
     )
     return {
-        "label": f"{TITLE} (ISTA GSQ-RCO {quant})",
-        "short": f"Qwen4 ISTA {quant}",
+        "label": label_override or f"{TITLE} (ISTA GSQ-RCO {quant})",
+        "short": short_override or f"Qwen4 ISTA {quant}",
         "quant": f"GSQ-RCO {quant}",
         "model_id": MODEL_ID_BASE + suffix,
-        "repo": ISTA_REPO,
-        "rev": ISTA_REV,
-        "dir": ISTA_DIR,
+        "repo": repo,
+        "rev": rev,
+        "dir": folder,
         "bytes": sum(files.values()),
         "vram_gib": round(gpu_gib, 1),
         "gpu_gib": gpu_gib,
@@ -250,6 +275,7 @@ def _ista_profile(
         "recovery_pct": recovery_pct,
         "files": files,
         "remote_paths": remote_paths,
+        "file_repos": file_repos,
         "sha256s": sha256s,
         "base": base_name,
         "mtp": None,
@@ -281,6 +307,19 @@ GGUF_PROFILES: dict[str, dict] = {
         "IQ2_S", "-ista-iq2s", ISTA_IQ2_BASE,
         gpu_gib=12.0, trunk_gib=2.82, expert_layer_mib=235, bpw=2.75, recovery_pct=95.3,
         vk_weights_mib=11_354, cuda_weights_mib=11_354, expert_layers_mib=ISTA_IQ2_EXPERT_LAYERS_MIB,
+    ),
+    "qwen4-ista-cyber-sergiogmn": _ista_profile(
+        "IQ3_XXS", "-cyber-sergiogmn-ista-iq3xxs", ISTA_CYBER_SERGIOGMN_IQ3_BASE,
+        gpu_gib=14.0, trunk_gib=2.68, expert_layer_mib=290, bpw=3.25, recovery_pct=100.2,
+        vk_weights_mib=13_256, cuda_weights_mib=13_404, expert_layers_mib=ISTA_IQ3_EXPERT_LAYERS_MIB,
+        repo=ISTA_CYBER_SERGIOGMN_REPO,
+        rev=ISTA_CYBER_SERGIOGMN_REV,
+        folder=ISTA_CYBER_SERGIOGMN_DIR,
+        label_override=f"{TITLE} Cyber (sergiogmn, ISTA GSQ-RCO IQ3_XXS)",
+        short_override="Qwen4 Cyber ISTA IQ3",
+        ple_remote="Qwen4-35B-A3B-Cyber-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf",
+        vision_repo=ISTA_REPO,
+        vision_rev=ISTA_REV,
     ),
     "qwen4-nvfp4": _profile(
         "NVFP4", "-nvfp4", None, source=NVFP4, coding_layers=17, ram_layers=14, expert_layer_mib=432,
@@ -428,11 +467,17 @@ def find_profile_file(own_models_dir: Path, key: str, fname: str, library=None) 
         own_models_dir / prof["dir"] / fname,
         own_models_dir / fname,
     ]
+    if fname in (ISTA_PLE_Q8, ISTA_VISION) and prof["dir"] != ISTA_DIR:
+        candidates.append(own_models_dir / ISTA_DIR / fname)
     for sib in discover_sibling_assets()["qwen_prefixes"]:
         candidates.append(sib / "models" / prof["dir"] / fname)
+        if fname in (ISTA_PLE_Q8, ISTA_VISION) and prof["dir"] != ISTA_DIR:
+            candidates.append(sib / "models" / ISTA_DIR / fname)
     for mdir in discover_sibling_assets()["model_dirs"]:
         candidates.append(mdir / prof["dir"] / fname)
         candidates.append(mdir / fname)
+        if fname in (ISTA_PLE_Q8, ISTA_VISION) and prof["dir"] != ISTA_DIR:
+            candidates.append(mdir / ISTA_DIR / fname)
         if fname == ISTA_PLE_Q8:
             candidates.append(mdir / "ngram" / fname)
             candidates.append(mdir / "ISTA-DASLab" / "Qwen4-35B-A3B-GSQ-RCO-GGUF" / "ngram" / fname)

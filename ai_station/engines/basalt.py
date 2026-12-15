@@ -22,10 +22,38 @@ KEY = "qwen4-basalt"
 KEY_MXFP8 = "qwen4-basalt-mxfp8"
 KEY_ISTA_IQ3 = "qwen4-basalt-ista-iq3xxs"
 KEY_ISTA_IQ2 = "qwen4-basalt-ista-iq2s"
+KEY_CYBER_REZRAF = "qwen4-basalt-cyber-rezraf"
+KEY_CYBER_SERGIOGMN = "qwen4-basalt-cyber-sergiogmn"
+KEY_CYBER_RUMIII = "qwen4-basalt-cyber-rumiii"
+KEY_ISTA_CYBER_REZRAF = "qwen4-basalt-ista-cyber-rezraf"
+KEY_ISTA_CYBER_SERGIOGMN = "qwen4-basalt-ista-cyber-sergiogmn"
+KEY_ISTA_CYBER_RUMIII = "qwen4-basalt-ista-cyber-rumiii"
 KEY_GLM_STEAM_NVFP4 = "glm-steam-320b-nvfp4"
-ISTA_KEYS = (KEY_ISTA_IQ3, KEY_ISTA_IQ2)
+ISTA_KEYS = (
+    KEY_ISTA_IQ3,
+    KEY_ISTA_IQ2,
+    KEY_ISTA_CYBER_REZRAF,
+    KEY_ISTA_CYBER_SERGIOGMN,
+    KEY_ISTA_CYBER_RUMIII,
+)
+LOCAL_SPLICE_NVFP4_KEYS = (KEY_CYBER_RUMIII,)
+CYBER_KEYS = (
+    KEY_CYBER_REZRAF,
+    KEY_CYBER_SERGIOGMN,
+    KEY_CYBER_RUMIII,
+    KEY_ISTA_CYBER_REZRAF,
+    KEY_ISTA_CYBER_SERGIOGMN,
+    KEY_ISTA_CYBER_RUMIII,
+)
 GLM5_KEYS = (KEY_GLM_STEAM_NVFP4,)
-KEYS = (KEY, KEY_MXFP8, KEY_ISTA_IQ3, KEY_ISTA_IQ2, KEY_GLM_STEAM_NVFP4)
+KEYS = (
+    KEY,
+    KEY_MXFP8,
+    KEY_ISTA_IQ3,
+    KEY_ISTA_IQ2,
+    *CYBER_KEYS,
+    KEY_GLM_STEAM_NVFP4,
+)
 
 ENGINE = "Basalt 0.7.3"
 BUILD = "basalt-0.7.3-loop1"
@@ -76,6 +104,85 @@ ISTA_IQ3_PACK = "Qwen4-35B-A3B-ISTA-IQ3_XXS.basalt"
 ISTA_IQ3_EST_SIZE = 38_700_000_000
 ISTA_IQ2_PACK = "Qwen4-35B-A3B-ISTA-IQ2_S.basalt"
 ISTA_IQ2_EST_SIZE = 36_500_000_000
+
+# Qwen4 35B A3B Cybersecurity fine-tunes on Basalt 0.7.3 (NVFP4 + ISTA GSQ-RCO IQ3_XXS):
+# 1. rezraf/Qwen4-35B-A3B-Cyber (v3: AppSec, Blue Team YARA/Sigma/SOC, Fable-5 coding, calibrated NVFP4 + RCO IQ3_XXS)
+CYBER_REZRAF_REPO = "rezraf/Qwen4-35B-A3B-Cyber"
+CYBER_REZRAF_REV = "2f68b9800c462f226437e2ca91512c8e5e80dba5"
+CYBER_REZRAF_DIR = "rezraf-Cyber"
+CYBER_REZRAF_PACK = "Qwen4-35B-A3B-Cyber-NVFP4.basalt"
+CYBER_REZRAF_REMOTE = "basalt/Qwen4-35B-A3B-Cyber-NVFP4.basalt"
+CYBER_REZRAF_SIZE = 34_384_266_732
+CYBER_REZRAF_SHA256 = "ea939dc13216d80dd5ad320974417e7bca7043c6edf315778f8ef740b0115837"
+CYBER_REZRAF_ISTA_PACK = "Qwen4-35B-A3B-Cyber-ISTA-IQ3_XXS.basalt"
+CYBER_REZRAF_RCO_REPO = "aimlapi/Qwen4-35B-A3B-Uncensored-Abliterated-GSQ-RCO-GGUF"
+CYBER_REZRAF_RCO_REV = "cdb999318340e062dc621e0af0575cdd2805a199"
+CYBER_REZRAF_RCO_FILE = "Qwen4-35B-A3B-Uncensored-1.8-IQ3_XXS-RCO-layout-control.gguf"
+CYBER_REZRAF_RCO_SIZE = 27_058_172_448
+CYBER_REZRAF_RCO_SHA256 = "4029e79c3ec9ace541e47a7715026fe19921bfe17d5191fc2a0c1b48422efd49"
+CYBER_REZRAF_LORA_FILES: dict[str, tuple[str, int, str]] = {
+    "adapter_config.json": ("lora/adapter_config.json", 1_226, ""),
+    "adapter_model.safetensors": (
+        "lora/adapter_model.safetensors",
+        66_896_904,
+        "6559a6a4c06d5f3c064980e68ba029f5627b21bc8eb937fb026368f1baeb161e",
+    ),
+}
+
+# 2. sergiogmn/Qwen4-35B-A3B-Cyber (Red-Teaming, Vuln Analysis, CTI):
+#    NVFP4 uses johnlockejrr's calibrated GPTQ build (+ Multilingual Fix v3.2 + Cyber-Frost DFlash-2 + Dec-7 MTP);
+#    ISTA uses sergiogmn's official GSQ-RCO IQ3_XXS GGUF + shared local Q8_0 PLE.
+CYBER_SERGIOGMN_REPO = "johnlockejrr/Qwen4-35B-A3B-Cyber-Basalt"
+CYBER_SERGIOGMN_REV = "82dee931b0558a5afbc6bbc174cb1a92188f5314"
+CYBER_SERGIOGMN_DIR = "sergiogmn-Cyber"
+CYBER_SERGIOGMN_PACK = "Qwen4-35B-A3B-Cyber.basalt"
+CYBER_SERGIOGMN_SIZE = 34_384_266_550
+CYBER_SERGIOGMN_SHA256 = "e78d840e3e3775e1b1b0ba2b68ca42b0e8fb5a298fd383906d6fccce89b86479"
+CYBER_SERGIOGMN_ISTA_PACK = "Qwen4-35B-A3B-Cyber-ISTA-IQ3_XXS.basalt"
+
+# 3. Rumiii/Qwen4-35B-A3B-CyberDefence (Defensive Blue Team, MITRE ATT&CK, NIST, SOC/IR/DFIR):
+#    16-bit attention-only LoRA merged to BF16: 27/33 shards & all 10,240 routed experts + MTP + PLE are
+#    bit-identical to stock Qwen4-35B-A3B; only the 6 modified BF16 shards (19.5 GB) are needed to splice
+#    onto calibrated Basalt NVFP4 AND onto ISTA GSQ-RCO IQ3_XXS!
+CYBER_RUMIII_REPO = "Rumiii/Qwen4-35B-A3B-CyberDefence"
+CYBER_RUMIII_REV = "01a48294820527782a0bc2cea58e46670f84ca83"
+CYBER_RUMIII_DIR = "Rumiii-CyberDefence"
+CYBER_RUMIII_PACK = "Qwen4-35B-A3B-CyberDefence-NVFP4.basalt"
+CYBER_RUMIII_ISTA_PACK = "Qwen4-35B-A3B-CyberDefence-ISTA-IQ3_XXS.basalt"
+CYBER_RUMIII_BF16_FILES: dict[str, tuple[str, int, str]] = {
+    "config.json": ("config.json", 4_077, ""),
+    "model.safetensors.index.json": ("model.safetensors.index.json", 150_088, ""),
+    "model-00019-of-00033.safetensors": (
+        "model-00019-of-00033.safetensors",
+        3_238_003_400,
+        "4de93e1b88e788439211c3505ddd347a84ecdea709e3f70448b07a2cfb00797c",
+    ),
+    "model-00021-of-00033.safetensors": (
+        "model-00021-of-00033.safetensors",
+        3_225_420_512,
+        "4df2cc9606b2adfb5bc0cd17eaa3bfeb22f63d3aba9342d73c534f626764e268",
+    ),
+    "model-00027-of-00033.safetensors": (
+        "model-00027-of-00033.safetensors",
+        3_292_529_656,
+        "880720bdd47827f68cf8f219a83bbeeb89834242870f069d40acfce8eb8d0f18",
+    ),
+    "model-00031-of-00033.safetensors": (
+        "model-00031-of-00033.safetensors",
+        3_990_681_344,
+        "88628dcc4231e533ecf3b3e13a804c905417e30c6ae93cb7078408fca6f5d066",
+    ),
+    "model-00032-of-00033.safetensors": (
+        "model-00032-of-00033.safetensors",
+        3_983_571_640,
+        "ee7a778e6b3fc0a9e4a0a5f789c32be3966454da4de43cb386281099eeefc912",
+    ),
+    "model-00033-of-00033.safetensors": (
+        "model-00033-of-00033.safetensors",
+        1_775_812_056,
+        "221d676c97224a7864c24180c2d879332482432e66672888302f904eba7ee35d",
+    ),
+}
 
 # Locally converted GLM-5.3-Flash / GLM-Steam-320B-A18B-v2 NVFP4 native Basalt 0.7.3 pack:
 # Q5_K/Q6_K dense (~6.0 GiB VRAM) + calibrated NVFP4 routed experts (159.5 GiB in RAM + copies-only VRAM cache) + NVFP4 MTP.
@@ -166,6 +273,149 @@ PACKS: dict[str, dict] = {
         "est_vram_gib": 16.0,
         "ram_thresh_gib": 36.0,
     },
+    KEY_CYBER_REZRAF: {
+        "file": CYBER_REZRAF_PACK,
+        "remote": CYBER_REZRAF_REMOTE,
+        "size": CYBER_REZRAF_SIZE,
+        "sha256": CYBER_REZRAF_SHA256,
+        "repo": CYBER_REZRAF_REPO,
+        "rev": CYBER_REZRAF_REV,
+        "dir": CYBER_REZRAF_DIR,
+        "legacy_sizes": (),
+        "legacy_dirs": (),
+        "ram_min_gib": 40.0,
+        "legacy_ram_min_gib": 48.0,
+        "placement_ram_gib": {"ram": 42.0, "ssd": 6.0},
+        "vram_reserve_mib": 700,
+        "default_kv": "nvfp4",
+        "min_total_mib": 28_000,
+        "min_free_mib": 10_000,
+        "est_vram_gib": 26.5,
+        "ram_thresh_gib": 48.0,
+    },
+    KEY_CYBER_SERGIOGMN: {
+        "file": CYBER_SERGIOGMN_PACK,
+        "size": CYBER_SERGIOGMN_SIZE,
+        "sha256": CYBER_SERGIOGMN_SHA256,
+        "repo": CYBER_SERGIOGMN_REPO,
+        "rev": CYBER_SERGIOGMN_REV,
+        "dir": CYBER_SERGIOGMN_DIR,
+        "legacy_sizes": (),
+        "legacy_dirs": (),
+        "ram_min_gib": 40.0,
+        "legacy_ram_min_gib": 48.0,
+        "placement_ram_gib": {"ram": 42.0, "ssd": 6.0},
+        "vram_reserve_mib": 700,
+        "default_kv": "nvfp4",
+        "min_total_mib": 28_000,
+        "min_free_mib": 10_000,
+        "est_vram_gib": 26.5,
+        "ram_thresh_gib": 48.0,
+    },
+    KEY_CYBER_RUMIII: {
+        "file": CYBER_RUMIII_PACK,
+        "size": PACK_SIZE,
+        "sha256": "",
+        "repo": CYBER_RUMIII_REPO,
+        "rev": CYBER_RUMIII_REV,
+        "dir": CYBER_RUMIII_DIR,
+        "legacy_sizes": (),
+        "legacy_dirs": (),
+        "build_mode": "bf16_splice_nvfp4",
+        "base_pack_key": KEY,
+        "bf16_repo": CYBER_RUMIII_REPO,
+        "bf16_rev": CYBER_RUMIII_REV,
+        "bf16_subdir": "bf16",
+        "bf16_files": CYBER_RUMIII_BF16_FILES,
+        "ram_min_gib": 40.0,
+        "legacy_ram_min_gib": 48.0,
+        "placement_ram_gib": {"ram": 42.0, "ssd": 6.0},
+        "vram_reserve_mib": 700,
+        "default_kv": "nvfp4",
+        "min_total_mib": 28_000,
+        "min_free_mib": 10_000,
+        "est_vram_gib": 26.5,
+        "ram_thresh_gib": 48.0,
+    },
+    KEY_ISTA_CYBER_SERGIOGMN: {
+        "file": CYBER_SERGIOGMN_ISTA_PACK,
+        "size": ISTA_IQ3_EST_SIZE,
+        "sha256": "",
+        "repo": "",
+        "rev": "",
+        "dir": CYBER_SERGIOGMN_DIR,
+        "legacy_sizes": (),
+        "legacy_dirs": (),
+        "source_ista_key": "qwen4-ista-cyber-sergiogmn",
+        "ram_min_gib": 32.0,
+        "legacy_ram_min_gib": 32.0,
+        "placement_ram_gib": {"ram": 26.0, "ssd": 6.0},
+        "vram_reserve_mib": 700,
+        "default_kv": "nvfp4",
+        "default_drafter": "mtp",
+        "min_total_mib": 14_500,
+        "min_free_mib": 10_000,
+        "est_vram_gib": 18.5,
+        "ram_thresh_gib": 36.0,
+    },
+    KEY_ISTA_CYBER_RUMIII: {
+        "file": CYBER_RUMIII_ISTA_PACK,
+        "size": ISTA_IQ3_EST_SIZE,
+        "sha256": "",
+        "repo": "",
+        "rev": "",
+        "dir": CYBER_RUMIII_DIR,
+        "legacy_sizes": (),
+        "legacy_dirs": (),
+        "source_ista_key": "qwen4-ista-iq3xxs",
+        "bf16_repo": CYBER_RUMIII_REPO,
+        "bf16_rev": CYBER_RUMIII_REV,
+        "bf16_subdir": "bf16",
+        "bf16_files": CYBER_RUMIII_BF16_FILES,
+        "ram_min_gib": 32.0,
+        "legacy_ram_min_gib": 32.0,
+        "placement_ram_gib": {"ram": 26.0, "ssd": 6.0},
+        "vram_reserve_mib": 700,
+        "default_kv": "nvfp4",
+        "default_drafter": "mtp",
+        "min_total_mib": 14_500,
+        "min_free_mib": 10_000,
+        "est_vram_gib": 18.5,
+        "ram_thresh_gib": 36.0,
+    },
+    KEY_ISTA_CYBER_REZRAF: {
+        "file": CYBER_REZRAF_ISTA_PACK,
+        "size": ISTA_IQ3_EST_SIZE,
+        "sha256": "",
+        "repo": "",
+        "rev": "",
+        "dir": CYBER_REZRAF_DIR,
+        "legacy_sizes": (),
+        "legacy_dirs": (),
+        "build_mode": "rezraf_ista_rco",
+        "source_ista_key": "qwen4-ista-iq3xxs",
+        "rco_base_repo": CYBER_REZRAF_RCO_REPO,
+        "rco_base_rev": CYBER_REZRAF_RCO_REV,
+        "rco_base_file": CYBER_REZRAF_RCO_FILE,
+        "rco_base_subdir": "ista-base",
+        "rco_base_size": CYBER_REZRAF_RCO_SIZE,
+        "rco_base_sha256": CYBER_REZRAF_RCO_SHA256,
+        "dense_i8_pack_key": KEY_CYBER_REZRAF,
+        "lora_repo": CYBER_REZRAF_REPO,
+        "lora_rev": CYBER_REZRAF_REV,
+        "lora_subdir": "lora",
+        "lora_files": CYBER_REZRAF_LORA_FILES,
+        "ram_min_gib": 32.0,
+        "legacy_ram_min_gib": 32.0,
+        "placement_ram_gib": {"ram": 26.0, "ssd": 6.0},
+        "vram_reserve_mib": 700,
+        "default_kv": "nvfp4",
+        "default_drafter": "mtp",
+        "min_total_mib": 14_500,
+        "min_free_mib": 10_000,
+        "est_vram_gib": 18.5,
+        "ram_thresh_gib": 36.0,
+    },
     KEY_GLM_STEAM_NVFP4: {
         "file": GLM_STEAM_PACK,
         "size": GLM_STEAM_EST_SIZE,
@@ -240,6 +490,10 @@ def is_mxfp8(model_id: str | None) -> bool:
 
 def is_ista_basalt(model_id: str | None) -> bool:
     return str(model_id or "").strip().lower() in ISTA_KEYS
+
+
+def is_local_nvfp4_splice(model_id: str | None) -> bool:
+    return str(model_id or "").strip().lower() in LOCAL_SPLICE_NVFP4_KEYS
 
 
 def is_glm5(model_id: str | None) -> bool:
@@ -564,6 +818,12 @@ def find_model_file(
             if basalt_ista.verify_pack_header(pack):
                 return pack
         return None
+    if is_local_nvfp4_splice(model_id):
+        for folder in dirs:
+            pack = folder / pack_name
+            if basalt_ista.verify_pack_header(pack, required_sections=basalt_ista.REQUIRED_NVFP4_SECTIONS):
+                return pack
+        return None
     if is_glm5(model_id):
         glm5_req = frozenset({"meta", "gguf", "experts", "experts.layout", "tokenizer/vocab.json"})
         for folder in dirs:
@@ -583,9 +843,63 @@ def find_model_file(
     return None
 
 
+def find_bf16_override_file(own_models_dir: Path, model_id: str, fname: str) -> Path | None:
+    """Locate one BF16 diff shard for a locally spliced Basalt model."""
+    spec = pack_spec(model_id)
+    bf16_files = spec.get("bf16_files") or {}
+    if fname not in bf16_files:
+        return None
+    expected_size = int(bf16_files[fname][1])
+    sub = spec.get("bf16_subdir", "bf16")
+    for folder in _pack_search_dirs(own_models_dir, model_id):
+        for cand in (folder / sub / fname, folder / fname):
+            try:
+                if cand.is_file() and cand.stat().st_size == expected_size:
+                    return cand
+            except OSError:
+                continue
+    return None
+
+
+def find_rco_base_file(own_models_dir: Path, model_id: str) -> Path | None:
+    """Locate the ISTA RCO base GGUF for a LoRA/dense_i8-merged ISTA Basalt model (e.g. rezraf)."""
+    spec = pack_spec(model_id)
+    fname = spec.get("rco_base_file")
+    if not fname:
+        return None
+    expected_size = int(spec.get("rco_base_size") or 0)
+    sub = spec.get("rco_base_subdir", "ista-base")
+    for folder in _pack_search_dirs(own_models_dir, model_id):
+        for cand in (folder / sub / fname, folder / fname):
+            try:
+                if cand.is_file() and cand.stat().st_size == expected_size:
+                    return cand
+            except OSError:
+                continue
+    return None
+
+
+def find_lora_file(own_models_dir: Path, model_id: str, fname: str) -> Path | None:
+    """Locate a PEFT LoRA file for a Basalt ISTA LoRA-merge model (e.g. rezraf fallback)."""
+    spec = pack_spec(model_id)
+    lora_files = spec.get("lora_files") or {}
+    if fname not in lora_files:
+        return None
+    expected_size = int(lora_files[fname][1])
+    sub = spec.get("lora_subdir", "lora")
+    for folder in _pack_search_dirs(own_models_dir, model_id):
+        for cand in (folder / sub / fname, folder / fname):
+            try:
+                if cand.is_file() and cand.stat().st_size == expected_size:
+                    return cand
+            except OSError:
+                continue
+    return None
+
+
 def find_base_pack_for_graft(own_models_dir: Path) -> Path | None:
-    """Locate an existing official Basalt Qwen4 pack (MXFP8 or NVFP4) to graft DFlash-2 & vision from."""
-    for cand_key in (KEY_MXFP8, KEY):
+    """Locate an existing official Basalt Qwen4 pack (preferring MXFP8/ISTA with full MTP + DFlash-2 + vision)."""
+    for cand_key in (KEY_MXFP8, KEY_ISTA_IQ3, KEY_ISTA_IQ2, KEY):
         found = find_model_file(own_models_dir, cand_key, need_loop=False)
         if found is not None:
             return found
