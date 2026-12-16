@@ -33,6 +33,7 @@ from . import (
     gguf_meta,
     github_account,
     hardware,
+    icon as icon_mod,
     installer,
     metrics,
     migrate,
@@ -64,7 +65,17 @@ NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 LIFECYCLE_PROTOCOL_VERSION = 1
 LOG = logging.getLogger("ai-station")
 
-_PUBLIC_GET_PATHS = frozenset({"/", "/index.html", "/api/ping"})
+_ICON_ROUTES = {
+    "/favicon.ico": ("image/x-icon", icon_mod.render_ico),
+    "/favicon.svg": ("image/svg+xml; charset=utf-8", icon_mod.render_svg),
+    "/favicon.png": ("image/png", lambda: icon_mod.render(256)),
+    "/favicon-32.png": ("image/png", lambda: icon_mod.render(32)),
+    "/favicon-48.png": ("image/png", lambda: icon_mod.render(48)),
+    "/favicon-64.png": ("image/png", lambda: icon_mod.render(64)),
+    "/favicon-256.png": ("image/png", lambda: icon_mod.render(256)),
+    "/manifest.webmanifest": ("application/manifest+json; charset=utf-8", icon_mod.web_manifest),
+}
+_PUBLIC_GET_PATHS = frozenset({"/", "/index.html", "/api/ping", *_ICON_ROUTES})
 _REMOTE_UNAUTH_GET_PATHS = frozenset({"/api/ping", "/api/state", "/api/catalog", "/api/presets", "/api/lifecycle/status"})
 _REMOTE_UNAUTH_POST_PATHS = frozenset({
     "/api/plan",
@@ -1563,6 +1574,17 @@ def make_http_server(station: Station, on_quit=None) -> ThreadingHTTPServer:
         def _handle_get(self) -> None:
             path = self.path.split("?", 1)[0]
             if not self._authorize("GET", path):
+                return
+            if path in _ICON_ROUTES:
+                content_type, producer = _ICON_ROUTES[path]
+                body = producer()
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Cache-Control", "public, max-age=86400")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
                 return
             if path in ("/", "/index.html") or path in gpu_images:
                 image = gpu_images.get(path)

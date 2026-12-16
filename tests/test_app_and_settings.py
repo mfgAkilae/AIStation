@@ -266,10 +266,28 @@ class AppIntegrationTests(unittest.TestCase):
             t.start()
             base = f"http://127.0.0.1:{port}"
             try:
-                # /api/ping is always public and reports auth_required
+                # /api/ping and favicon/manifest assets are always public
                 code, ping_raw = _req(f"{base}/api/ping")
                 self.assertEqual(code, 200)
                 self.assertTrue(json.loads(ping_raw)["auth_required"])
+                with mock.patch.object(app, "_is_loopback_ip", return_value=False):
+                    for icon_path, magic in (
+                        ("/favicon.ico", b"\x00\x00\x01\x00"),
+                        ("/favicon.png", b"\x89PNG\r\n\x1a\n"),
+                        ("/favicon-32.png", b"\x89PNG\r\n\x1a\n"),
+                        ("/favicon-48.png", b"\x89PNG\r\n\x1a\n"),
+                        ("/favicon-64.png", b"\x89PNG\r\n\x1a\n"),
+                        ("/favicon-256.png", b"\x89PNG\r\n\x1a\n"),
+                        ("/favicon.svg", b"<svg "),
+                        ("/manifest.webmanifest", b"{"),
+                    ):
+                        with urllib.request.urlopen(f"{base}{icon_path}", timeout=5) as resp:
+                            self.assertEqual(resp.status, 200)
+                            self.assertTrue(resp.read().startswith(magic), icon_path)
+                    with urllib.request.urlopen(f"{base}/", timeout=5) as resp:
+                        html = resp.read().decode("utf-8")
+                        self.assertIn('rel="icon"', html)
+                        self.assertIn("/manifest.webmanifest", html)
 
                 # Wrong Bearer header is rejected even on loopback
                 code, _ = _req(f"{base}/api/lifecycle/status", headers={"Authorization": "Bearer wrong-key"})
