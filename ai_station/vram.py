@@ -517,6 +517,12 @@ def fit_inkling_context(
         budget_mib = float(card.get("mem_budget") or 0.0)
         if 0.0 < budget_mib <= total_mib:
             budget_cap = max(0.0, budget_mib - INK_BUDGET_MARGIN_MIB) / 1024.0
+            if str(card.get("vendor") or "").lower() != "nvidia":
+                # On Windows Vulkan, DXGI Budget usually excludes other processes' desktop VRAM
+                # (other_used = total_mib - free_mib); account for WDDM's OS cut too.
+                wddm_cut_mib = min(max(0.0, total_mib - budget_mib), 1280.0)
+                adapter_cap = max(0.0, free_mib - wddm_cut_mib - INK_BUDGET_MARGIN_MIB) / 1024.0
+                budget_cap = min(budget_cap, adapter_cap)
             if budget_cap < usable_gib:
                 usable_gib = budget_cap
                 headroom = max(0.0, free_mib / 1024.0 - usable_gib)

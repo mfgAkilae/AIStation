@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import copy
 import hmac
 import http.client
@@ -669,11 +670,13 @@ class Station:
                 on_done=lambda ready_mid: self._after_setup_done(ready_mid),
             )
         if self.supervisor.state in ("running", "sleeping", "starting"):
+            prev_free = dict(getattr(self.supervisor, "free_before", None) or {})
             stopped_ok, stop_err = self.supervisor.stop()
             if not stopped_ok:
                 return False, stop_err
             if not self.config.mock:
-                self.gpu_monitor.discover_now(timeout=3.0)
+                self._refresh_gpu_after_stop(prev_free, card)
+            host = self.gpu_monitor.host
             card, rows = self.planning_cards()
             backend = self.effective_backend(card, model_id=mid)
         self.tracker.reset()
@@ -686,6 +689,33 @@ class Station:
             library=self.library,
             extra_vram_reserve_mib=extra_reserve,
         )
+
+    def _refresh_gpu_after_stop(self, prev_free: dict[str, float], target_card: dict | None) -> None:
+        """Wait briefly for WDDM / GPU drivers to reclaim VRAM after stopping an engine before re-planning."""
+        key = hardware.gpu_key(target_card) if target_card else ""
+        target_free = prev_free.get(key) if key else None
+        last_free: float | None = None
+        stable = 0
+        deadline = time.monotonic() + 2.5
+        for attempt in range(10):
+            self.gpu_monitor.discover_now(timeout=3.0)
+            cur = self.current_card()
+            cur_free = float(cur["mem_free"]) if (cur and cur.get("mem_free") is not None) else None
+            if cur_free is None:
+                return
+            if target_free is None or cur_free >= target_free - 256.0:
+                return
+            if last_free is not None and abs(cur_free - last_free) <= 128.0:
+                stable += 1
+                if stable >= 2:
+                    return
+            else:
+                stable = 0
+            last_free = cur_free
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or attempt == 9:
+                return
+            time.sleep(min(0.25, remaining))
 
     def _after_setup_done(self, model_id: str) -> None:
         self.rescan_library()
@@ -703,7 +733,10 @@ class Station:
                 self._switch_gen += 1
                 self._switching_to = ""
             self.setup.cancel()
-            self.vram_guard.clear_event()
+            if self.vram_guard.restart_pending:
+                self.vram_guard.stop_preserving_cushion()
+            else:
+                self.vram_guard.clear_event()
             ok, msg = self.supervisor.stop()
             if ok:
                 self._stopped_at = round(time.time(), 3)
@@ -929,6 +962,17 @@ class Station:
                 guard.restart_pending = True
                 guard.describe("The engine restarts in flat VRAM mode once it has been idle for a moment.")
                 LOG.warning("VRAM guard: %s MiB of the engine in shared memory; switching to flat VRAM mode", spill)
+        else:
+            upgraded = guard.note_higher_spill(spill_val)
+            if upgraded is not None:
+                guard.describe(
+                    f"Flat VRAM mode is already on; restarting with +{upgraded / 1024:.1f} GiB VRAM reserve "
+                    "once idle to move a few more MoE layers off VRAM."
+                )
+                LOG.warning(
+                    "VRAM guard: spill grew to %s MiB while waiting for idle; widening pending reserve to +%s MiB",
+                    int((guard.event or {}).get("spill_mib") or 0), upgraded,
+                )
         if guard.restart_due(self.tracker.activity == "idle"):
             guard.restart_pending = False
             if guard.extra_reserve_mib > 0:
@@ -938,8 +982,11 @@ class Station:
             threading.Thread(target=self._vram_guard_restart, name="vram-guard-restart", daemon=True).start()
 
     def _vram_guard_restart(self) -> None:
+        lock = getattr(self, "_lifecycle_lock", None)
+        cm = lock if lock is not None else contextlib.nullcontext()
         try:
-            ok, msg = self.start_model(self.active_model_id)
+            with cm:
+                ok, msg = self.start_model(self.active_model_id)
             extra_mib = int(getattr(self.vram_guard, "extra_reserve_mib", 0) or 0)
             mode_lbl = f"flat VRAM mode (+{extra_mib / 1024:.1f} GiB reserve)" if extra_mib > 0 else "flat VRAM mode"
             if ok:
@@ -1812,7 +1859,17 @@ def make_http_server(station: Station, on_quit=None) -> ThreadingHTTPServer:
                 return
             if path == "/api/restart":
                 with station._lifecycle_lock:
+                    was_guard_pending = bool(station.vram_guard.restart_pending)
+                    if was_guard_pending:
+                        station.vram_guard.restart_pending = False
                     ok, msg = station.start_model(station.active_model_id, auto_download=False)
+                    if was_guard_pending:
+                        extra_mib = int(getattr(station.vram_guard, "extra_reserve_mib", 0) or 0)
+                        mode_lbl = f"flat VRAM mode (+{extra_mib / 1024:.1f} GiB reserve)" if extra_mib > 0 else "flat VRAM mode"
+                        if ok:
+                            station.vram_guard.describe(f"The engine was restarted in {mode_lbl}.")
+                        else:
+                            station.vram_guard.describe(f"Restart in {mode_lbl} failed: {msg}")
                 self._send_json(200 if ok else 400, {"ok": ok, "message": msg})
                 return
             if path == "/api/switch":

@@ -937,6 +937,7 @@ class GpuMonitor:
     def discover_now(self, timeout: float = 8.0) -> dict:
         self.host = host_profile()
         try:
+            wddm.invalidate_adapters()
             rows = query_once(self.match, timeout=timeout, include_all=True)
             sel = select_relevant_gpu(
                 rows, match=self.match, requested_backend=self.requested_backend,

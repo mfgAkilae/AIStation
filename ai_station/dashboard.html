@@ -1412,6 +1412,10 @@
             <div class="stat-mini"><div class="k">CPU &amp; I/O</div><div class="v" id="hostCpuVal">—</div><div class="s" id="hostIoSub">—</div></div>
           </div>
           <div style="margin-top:10px;font-size:11.5px;color:var(--muted)" id="planSummaryLine">—</div>
+          <div id="vramGuardBanner" class="hidden" style="margin-top:8px;padding:8px 10px;border-radius:8px;border:1px solid color-mix(in srgb, var(--warn) 45%, var(--border));background:color-mix(in srgb, var(--warn) 10%, var(--panel));display:flex;align-items:center;justify-content:space-between;gap:10px;font-size:11.5px;color:var(--warn)">
+            <span id="vramGuardText"></span>
+            <button type="button" class="btn sm hidden" id="btnVramGuardRestart" style="flex:none;border-color:color-mix(in srgb, var(--warn) 55%, var(--border));color:var(--warn)">Restart now</button>
+          </div>
         </div>
       </div>
 
@@ -3434,8 +3438,19 @@
       $("hostRamSub").textContent = ramUsed != null && ramTot ? `${Math.round(100 * ramUsed / ramTot)}% used` : "System RAM";
       $("hostCpuVal").textContent = hwHost.cpu_pct != null ? `${hwHost.cpu_pct.toFixed(0)}% CPU` : (d.host && d.host.cpu_cores ? `${d.host.cpu_cores} cores` : "—");
       $("hostIoSub").textContent = hwHost.disk_read_mb != null ? `Disk ${hwHost.disk_read_mb.toFixed(1)} MB/s` : (d.host && d.host.cpu_cores ? `${d.host.cpu_cores} CPU cores` : "—");
-      const guardMsg = (d.vram_guard && d.vram_guard.message) ? ` · ⚠ ${d.vram_guard.message}` : "";
-      $("planSummaryLine").textContent = (srv.plan_text ? `Active plan: ${srv.plan_text}` : "Server stopped — pick a model or click Start.") + guardMsg;
+      const vg = d.vram_guard || {};
+      $("planSummaryLine").textContent = srv.plan_text ? `Active plan: ${srv.plan_text}` : "Server stopped — pick a model or click Start.";
+      const vgBanner = $("vramGuardBanner");
+      const vgBtn = $("btnVramGuardRestart");
+      if (vg.message) {
+        $("vramGuardText").textContent = `⚠ ${vg.message}`;
+        vgBanner.classList.remove("hidden");
+        vgBtn.classList.toggle("hidden", !vg.restart_pending);
+      } else {
+        $("vramGuardText").textContent = "";
+        vgBanner.classList.add("hidden");
+        vgBtn.classList.add("hidden");
+      }
 
       // Charts
       renderCharts(d, pwrLim);
@@ -3985,6 +4000,20 @@
         toast("Inference server stopped");
         pollState();
       } catch (e) { toast("Stop failed: " + e.message, "bad"); }
+    };
+
+    $("btnVramGuardRestart").onclick = async () => {
+      const btn = $("btnVramGuardRestart");
+      btn.disabled = true;
+      try {
+        const res = await api("/api/restart", { method: "POST" });
+        toast(res.message || "Restarting with safer VRAM reserve…", "good");
+        pollState();
+      } catch (e) {
+        toast("Restart failed: " + e.message, "bad");
+      } finally {
+        btn.disabled = false;
+      }
     };
 
     $("btnLoadIdeal").onclick = async () => {

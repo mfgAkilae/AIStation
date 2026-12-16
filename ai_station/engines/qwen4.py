@@ -105,6 +105,7 @@ ISTA_CUDA_KV_BYTES_PER_TOKEN: dict[str, int] = {"q4_0": 9_600, "q8_0": 15_280, "
 ISTA_CUDA_MTP_MIB = 710                   # embedded MTP head weights + draft context + graph on CUDA
 ISTA_CUDA_MTP_KV_SHARE = 0.355            # MTP draft KV scaling with main KV (up to 256K; >=512K adds >5 GiB)
 ISTA_CUDA_BALANCED_CPU_LAYERS = 12        # keep 128K Balanced on tight CUDA when 256K would park >12 layers in RAM
+ISTA_CUDA_BUDGET_MARGIN_MIB = 384         # distance kept to the per-process WDDM budget on CUDA
 
 # --- Vulkan VRAM model, measured on llama.cpp b13083 (peak dedicated VRAM after prefill + decode, ubatch 512) ---
 # The generic estimate above overshoots the Vulkan backend by ~2.5 GiB, which parked 10+ expert layers in
@@ -118,11 +119,13 @@ ISTA_VK_KV_LONG_FACTOR = 1.17             # tokens past 131,072 cost ~16% more (
 ISTA_VK_MTP_MIB = 575                     # MTP head weights + draft context
 ISTA_VK_MTP_KV_SHARE = 0.344              # draft KV grows with the main KV
 ISTA_VK_DFLASH2_MIB = 880                 # DFlash-2 Q4_K_M weights + 5-layer device feature buffer (constant vs ctx)
-ISTA_VK_RESERVE_GIB = {"windows": 0.60, "linux": 0.40}
+ISTA_VK_RESERVE_GIB = {"windows": 1.15, "linux": 0.40}
 # Balanced keeps 256K while at most this many expert layers have to leave the GPU. Measured decode cost of
 # RAM layers (12 GB card, IQ2_S): 4 -> -5%, 7 -> -15%, 9 -> -23%, 13 -> -35%, 18 -> -50%.
 ISTA_VK_BALANCED_CPU_LAYERS = 12
-ISTA_VK_BUDGET_MARGIN_MIB = 384           # distance kept to the per-process WDDM budget (absorbs runtime/desktop growth)
+ISTA_VK_BUDGET_MARGIN_MIB = 512           # distance kept below the WDDM budget ceiling (absorbs desktop/runtime growth)
+ISTA_VK_WDDM_OS_CUT_CAP_MIB = 1280        # upper bound on inferred WDDM OS overhead (total - budget) to avoid double-counting other apps
+ISTA_VK_WIN_HYBRID_HEADROOM_MIB = 512     # extra Windows Vulkan headroom when cpu_layers > 0 (hybrid op-offload + long-prefill DFlash-2 growth)
 # Expert tensor bytes per transformer block (MiB), read from the pinned GGUF headers. GSQ-RCO mixes bit
 # widths per block, so the first blocks `--n-cpu-moe` moves to RAM are smaller than the average.
 ISTA_IQ3_EXPERT_LAYERS_MIB = (
@@ -672,15 +675,15 @@ def plan_ista(
     layers_mib: tuple[int, ...] = tuple(prof.get("expert_layers_mib") or ())
 
     # Desktop VRAM headroom (keeps Windows WDDM well away from silent PCIe Sysmem Fallback)
-    if at_mode == "max_context" and free_gib < 13.0:
-        os_reserve_gib = 0.55 if is_win else 0.35
-    elif vk_calibrated:
+    if vk_calibrated:
         # One step for the whole 8-16 GB class: a reserve that grows with free VRAM would move layers to RAM
         # exactly when the desktop frees memory. Past 20 GiB the larger 24 GB-class reserve phases in without
-        # ever lowering usable VRAM (19.4 GiB usable at both 20.0 and 20.9 GiB free).
+        # ever lowering usable VRAM.
         small = ISTA_VK_RESERVE_GIB["windows" if is_win else "linux"]
         large = 1.50 if is_win else 0.80
         os_reserve_gib = free_gib - max(free_gib - large, min(free_gib, 20.0) - small)
+    elif at_mode == "max_context" and free_gib < 13.0:
+        os_reserve_gib = 0.55 if is_win else 0.35
     elif cuda_calibrated and free_gib < 14.5:
         os_reserve_gib = 0.75 if is_win else 0.45
     elif free_gib < 14.5:
@@ -692,18 +695,28 @@ def plan_ista(
     usable_gib = max(0.0, free_gib - os_reserve_gib) if card else 28.0
     budget_mib = float(card.get("mem_budget") or 0.0) if card else 0.0
     if (vk_calibrated or cuda_calibrated) and is_win and 0.0 < budget_mib <= total_mib:
-        # Windows grants one process less dedicated VRAM than the card has (768 MiB less on the cards
-        # measured), even when the card is idle. Past that budget it moves the engine's buffers into
-        # shared system memory and decode speed collapses (measured 72 -> 10-47 tok/s).
-        budget_gib = max(0.0, budget_mib - ISTA_VK_BUDGET_MARGIN_MIB) / 1024.0
+        # Windows grants one process less dedicated VRAM than the card has (~768-1,200 MiB less on the cards
+        # measured), even when the card is idle. Past that budget WDDM moves the engine's buffers into
+        # shared system memory and decode/prefill speed collapses.
+        margin_mib = ISTA_VK_BUDGET_MARGIN_MIB if vk_calibrated else ISTA_CUDA_BUDGET_MARGIN_MIB
+        budget_gib = max(0.0, budget_mib - margin_mib) / 1024.0
+        if vk_calibrated:
+            # DXGI QueryVideoMemoryInfo().Budget typically reflects total_mib minus WDDM's OS cut without
+            # deducting VRAM already held by browsers/DWM/dashboard (other_used = total_mib - free_mib).
+            # Capping the inferred OS cut avoids double-counting if a driver/RDP already lowered budget_mib
+            # while keeping other_used + engine safely below the WDDM eviction wall.
+            wddm_os_cut_mib = min(max(0.0, total_mib - budget_mib), float(ISTA_VK_WDDM_OS_CUT_CAP_MIB))
+            adapter_cap_gib = max(0.0, free_mib - wddm_os_cut_mib - margin_mib) / 1024.0
+            budget_gib = min(budget_gib, adapter_cap_gib)
         if budget_gib < usable_gib:
             usable_gib = budget_gib
             os_reserve_gib = max(0.0, free_gib - usable_gib)
-    extra_mib = max(0, min(2048, int(extra_vram_reserve_mib or 0))) if (vk_calibrated or cuda_calibrated) else 0
+    extra_mib = max(0, min(3072, int(extra_vram_reserve_mib or 0))) if (vk_calibrated or cuda_calibrated) else 0
     if extra_mib > 0 and card is not None:
         extra_gib = extra_mib / 1024.0
         usable_gib = max(0.0, usable_gib - extra_gib)
         os_reserve_gib += extra_gib
+    win_vk_hybrid_headroom_mib = float(ISTA_VK_WIN_HYBRID_HEADROOM_MIB) if (vk_calibrated and is_win and card is not None) else 0.0
 
     # Slots
     max_slots = 4 if (q4_mode == "coding-agents" or total_gib >= 22.0) else tuning.max_slots
@@ -746,7 +759,7 @@ def plan_ista(
         deficit_mib = (full + kv - usable_gib) * 1024.0
         if deficit_mib <= 0:
             return 0
-        split_deficit = deficit_mib - (ISTA_VK_RESIDENT_OVERHEAD_MIB if vk_calibrated else 0.0)
+        split_deficit = deficit_mib - (ISTA_VK_RESIDENT_OVERHEAD_MIB if vk_calibrated else 0.0) + win_vk_hybrid_headroom_mib
         return max(1, cpu_layers_to_free(layers_mib, split_deficit))
 
     def resident(c: int, *, dflash2: bool = False) -> bool:
@@ -781,7 +794,7 @@ def plan_ista(
             else:
                 l128 = ram_layers(131_072, dflash2=dflash2)
                 l256 = ram_layers(262_144, dflash2=dflash2)
-                if l256 <= ISTA_VK_BALANCED_CPU_LAYERS and not (l128 <= 6 and l256 >= l128 + 4):
+                if l256 <= ISTA_VK_BALANCED_CPU_LAYERS and not (l128 <= 7 and l256 >= l128 + 4):
                     ctx = 262_144
                 else:
                     ctx = 131_072
@@ -821,7 +834,11 @@ def plan_ista(
         if full_need_gib <= usable_gib:
             cpu_layers = 0
         elif vk_calibrated or cuda_calibrated:
-            split_deficit = (full_need_gib - usable_gib) * 1024.0 - (ISTA_VK_RESIDENT_OVERHEAD_MIB if vk_calibrated else 0.0)
+            split_deficit = (
+                (full_need_gib - usable_gib) * 1024.0
+                - (ISTA_VK_RESIDENT_OVERHEAD_MIB if vk_calibrated else 0.0)
+                + win_vk_hybrid_headroom_mib
+            )
             cpu_layers = max(1, cpu_layers_to_free(layers_mib, split_deficit))
         else:
             deficit_mib = (full_need_gib - usable_gib) * 1024.0
@@ -923,12 +940,12 @@ def plan_ista(
     gpu_layers = EXPERT_LAYERS - cpu_layers
     est_ram_experts_gib = round(sol["offload_mib"] / 1024.0, 1)
     if vk_calibrated:
-        used_vram_gib = min(
-            usable_gib,
-            ista_vulkan_peak_mib(
-                key, ctx, kv_k, kv_v, cpu_layers=cpu_layers, mtp=mtp_on, dflash2=dflash2_on, slots=slots,
-            ) / 1024.0,
+        peak_mib = ista_vulkan_peak_mib(
+            key, ctx, kv_k, kv_v, cpu_layers=cpu_layers, mtp=mtp_on, dflash2=dflash2_on, slots=slots,
         )
+        if cpu_layers > 0:
+            peak_mib += win_vk_hybrid_headroom_mib
+        used_vram_gib = min(usable_gib, peak_mib / 1024.0)
     elif cuda_calibrated:
         used_vram_gib = min(
             usable_gib,
