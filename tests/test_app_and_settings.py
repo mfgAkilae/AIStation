@@ -396,6 +396,9 @@ class AppIntegrationTests(unittest.TestCase):
                 code, _ = _req(f"{base}/api/settings", {"basalt_drafter": "mtp", "restart": False})
                 self.assertEqual(code, 200)
                 self.assertEqual(station.config.basalt_drafter, "mtp")
+                code, _ = _req(f"{base}/api/settings", {"basalt_drafter": "dmtp", "restart": False})
+                self.assertEqual(code, 200)
+                self.assertEqual(station.config.basalt_drafter, "dmtp")
                 code, _ = _req(f"{base}/api/settings", {"basalt_drafter": "invalid_drafter", "restart": False})
                 self.assertEqual(code, 400)
 

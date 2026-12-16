@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 import types
 import unittest
 from pathlib import Path
@@ -522,6 +523,61 @@ class PollerResilienceTests(unittest.TestCase):
         with self.assertLogs("ai-station", level="ERROR"):
             app.Station._poll_metrics_loop(station)
         self.assertEqual(len(calls), 3)
+
+    def test_loop_adapts_poll_interval_for_headless_idle_vs_active_ui(self) -> None:
+        waits: list[float] = []
+        stop = mock.Mock()
+        stop.is_set.side_effect = [False, True]
+        stop.wait.side_effect = lambda sec: waits.append(sec)
+
+        # Headless idle -> 4.0s
+        st_idle = types.SimpleNamespace(
+            _stop=stop, config=types.SimpleNamespace(mock=True), _poll_metrics_once=lambda: None,
+            updates=types.SimpleNamespace(maybe_check_periodic=lambda: None),
+            last_poll=0.0, tracker=types.SimpleNamespace(activity="idle"),
+        )
+        app.Station._poll_metrics_loop(st_idle)
+        self.assertEqual(waits, [4.0])
+
+        # Active local dashboard -> 1.0s
+        waits.clear()
+        stop.is_set.side_effect = [False, True]
+        st_ui = types.SimpleNamespace(
+            _stop=stop, config=types.SimpleNamespace(mock=True), _poll_metrics_once=lambda: None,
+            updates=types.SimpleNamespace(maybe_check_periodic=lambda: None),
+            last_poll=time.time(), tracker=types.SimpleNamespace(activity="idle"),
+        )
+        app.Station._poll_metrics_loop(st_ui)
+        self.assertEqual(waits, [1.0])
+
+    def test_basalt_headless_idle_skips_redundant_slots_poll(self) -> None:
+        seen_urls: list[str] = []
+
+        def fake_get_text(url: str, api_key: str = "", timeout: float = 1.5, accept: str = "*/*"):
+            seen_urls.append(url)
+            if "format=prometheus" in url:
+                return "basalt_requests_running 0\n"
+            if url.endswith("/metrics"):
+                return '{"live":{"state":"idle","slots":{"active":0},"queued":0}}'
+            return "[]"
+
+        tracker = mock.Mock()
+        st = types.SimpleNamespace(
+            config=types.SimpleNamespace(local_host="127.0.0.1", api_port=8003, api_key="", idle_unload_minutes=0),
+            last_poll=0.0,
+            tracker=tracker,
+        )
+        with mock.patch.object(app, "_http_get_text", side_effect=fake_get_text):
+            app.Station._poll_engine(st, {"engine": "basalt"}, None, None)
+        self.assertFalse(any(u.endswith("/slots") for u in seen_urls), seen_urls)
+        tracker.ingest_basalt.assert_called_once()
+
+        # When dashboard is active, /slots is still polled
+        seen_urls.clear()
+        st.last_poll = time.time()
+        with mock.patch.object(app, "_http_get_text", side_effect=fake_get_text):
+            app.Station._poll_engine(st, {"engine": "basalt"}, None, None)
+        self.assertTrue(any(u.endswith("/slots") for u in seen_urls), seen_urls)
 
 
 class VramGuardTests(unittest.TestCase):

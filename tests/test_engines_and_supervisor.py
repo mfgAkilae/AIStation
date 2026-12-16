@@ -266,7 +266,100 @@ class EngineCommandTests(unittest.TestCase):
             )
         self.assertTrue(launch["ok"], launch.get("error"))
         cmd = launch["cmd"]
-        self.assertEqual(cmd[cmd.index("--conversation-cache-mib") + 1], "32768")
+        self.assertEqual(cmd[cmd.index("--conversation-cache-mib") + 1], str(47 * 1024))
+        self.assertEqual(cmd[cmd.index("--conversation-cache-slots") + 1], "23")
+
+    def test_basalt_loop2_performance_flags_and_overrides(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            loop2_rt = root / "basalt-0.7.3-loop2"
+            (loop2_rt / "data").mkdir(parents=True)
+            (loop2_rt / "data" / "flags.toml").write_text(
+                "\n".join(
+                    f"[engine.{k}]"
+                    for k in (
+                        "kv-pool",
+                        "conversation-cache-eviction",
+                        "conversation-cache-min-tokens",
+                        "prompt-cache",
+                        "checkpoint-pool-mib",
+                        "adapt-every",
+                        "dmtp-weights",
+                    )
+                ),
+                encoding="utf-8",
+            )
+            loop1_rt = root / "basalt-0.7.3-loop1"
+            (loop1_rt / "bin").mkdir(parents=True)
+            py_rt = root / "basalt-0.6.2-21e0661f-station3"
+            (py_rt / "vendor").mkdir(parents=True)
+
+            # ISTA on RTX 5090 + 248 GiB RAM gets 8 slots, value eviction, 8192 min-tokens,
+            # 1M KV floor, 16 checkpoints / 16 GiB checkpoint pool, and --adapt-every 0.
+            cfg = Config(model="qwen4-basalt-ista-cyber-sergiogmn", slots=8, basalt_drafter="dmtp")
+            cmd, _ = basalt_engine.build_command(
+                cfg, loop2_rt, root / "m", root / "boot.py",
+                model_id="qwen4-35b-a3b-cyber-sergiogmn-basalt-ista",
+                model_key="qwen4-basalt-ista-cyber-sergiogmn",
+                py_env_root=py_rt, free_mib=30500.0, gpu_index=0,
+                conversation_cache_gib=80, host_ram_gib=247.7,
+            )
+            self.assertEqual(cmd[cmd.index("--max-running") + 1], "8")
+            self.assertEqual(cmd[cmd.index("--drafter") + 1], "dmtp")
+            self.assertEqual(cmd[cmd.index("--conversation-cache-mib") + 1], "81920")
+            self.assertEqual(cmd[cmd.index("--conversation-cache-slots") + 1], "40")
+            self.assertEqual(cmd[cmd.index("--conversation-cache-eviction") + 1], "value")
+            self.assertEqual(cmd[cmd.index("--conversation-cache-min-tokens") + 1], "8192")
+            self.assertEqual(cmd[cmd.index("--kv-pool") + 1], "1M")
+            self.assertEqual(cmd[cmd.index("--prompt-cache") + 1], "16")
+            self.assertEqual(cmd[cmd.index("--checkpoint-pool-mib") + 1], "16384")
+            self.assertEqual(cmd[cmd.index("--adapt-every") + 1], "0")
+
+            # Tight 16 GB card skips --kv-pool floor and --adapt-every 0
+            cmd_16g, _ = basalt_engine.build_command(
+                Config(model="qwen4-basalt-ista-iq3xxs", slots=2),
+                loop2_rt, root / "m", root / "boot.py",
+                model_id="qwen4-35b-a3b-basalt-ista-iq3xxs",
+                model_key="qwen4-basalt-ista-iq3xxs",
+                py_env_root=py_rt, free_mib=14800.0, gpu_index=0,
+                conversation_cache_gib=8, host_ram_gib=64.0,
+            )
+            self.assertNotIn("--kv-pool", cmd_16g)
+            self.assertNotIn("--adapt-every", cmd_16g)
+            self.assertNotIn("--prompt-cache", cmd_16g)
+
+            # Explicit extra_args override prevents duplicate auto flags
+            cfg_ov = Config(
+                model="qwen4-basalt-ista-iq3xxs", slots=4,
+                extra_args="--kv-pool 2M --prompt-cache 24 --adapt-every 4",
+            )
+            cmd_ov, _ = basalt_engine.build_command(
+                cfg_ov, loop2_rt, root / "m", root / "boot.py",
+                model_id="qwen4-35b-a3b-basalt-ista-iq3xxs",
+                model_key="qwen4-basalt-ista-iq3xxs",
+                py_env_root=py_rt, free_mib=30500.0, gpu_index=0,
+                conversation_cache_gib=48, host_ram_gib=247.7,
+            )
+            self.assertEqual(cmd_ov.count("--kv-pool"), 1)
+            self.assertEqual(cmd_ov[cmd_ov.index("--kv-pool") + 1], "2M")
+            self.assertEqual(cmd_ov.count("--prompt-cache"), 1)
+            self.assertEqual(cmd_ov[cmd_ov.index("--prompt-cache") + 1], "24")
+            self.assertEqual(cmd_ov.count("--adapt-every"), 1)
+            self.assertEqual(cmd_ov[cmd_ov.index("--adapt-every") + 1], "4")
+
+            # Legacy loop1 runtime does not emit loop2-only flags and falls back cleanly from dmtp
+            cmd_l1, _ = basalt_engine.build_command(
+                cfg, loop1_rt, root / "m", root / "boot.py",
+                model_id="qwen4-35b-a3b-cyber-sergiogmn-basalt-ista",
+                model_key="qwen4-basalt-ista-cyber-sergiogmn",
+                py_env_root=py_rt, free_mib=30500.0, gpu_index=0,
+                conversation_cache_gib=80, host_ram_gib=247.7,
+            )
+            self.assertEqual(cmd_l1[cmd_l1.index("--drafter") + 1], "mtp")
+            self.assertNotIn("--kv-pool", cmd_l1)
+            self.assertNotIn("--conversation-cache-eviction", cmd_l1)
+            self.assertNotIn("--prompt-cache", cmd_l1)
+            self.assertNotIn("--adapt-every", cmd_l1)
 
     def test_qwen4_llamacpp_command_includes_cpu_moe_and_ple(self) -> None:
         cfg = Config(model="qwen4-nvfp4", qwen4_profile="coding")
