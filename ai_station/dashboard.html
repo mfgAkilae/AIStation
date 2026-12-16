@@ -2256,12 +2256,17 @@
       renderPreset(state.data);
     }
 
+    function presetSummary(model, plan) {
+      const memory = plan.split ? "GiB VRAM across 2 GPUs" : "GiB VRAM";
+      return `${model}  ·  ${fmtCtx(plan.context)} context  ·  ~${plan.needed_gib} ${memory}`;
+    }
+
     function renderOtherPresets(d, blocked) {
       const list = $("otherPresets");
-      const rows = (d.all_gpus || []).filter(g => !g.selected).map(g => {
+      const rows = (d.all_gpus || []).filter(g => g.mem_total && !g.selected).map(g => {
         const p = otherPresets.find(item => item.gpu === `${g.index}|${g.name}`);
         const summary = p?.model_short
-          ? `${p.model_short}  ·  ${fmtCtx(p.context)} context  ·  ~${p.needed_gib} GiB VRAM`
+          ? presetSummary(p.model_short, p)
           : p?.error || preset?.error || "Checking available memory…";
         return `<div class="gpu-choice">
           <strong>${esc(g.short_name || g.name)}</strong>
@@ -2312,7 +2317,7 @@
       renderOtherPresets(d, blocked || state.pollFailures >= 2);
       const plan = preset?.plan || {};
       $("autoPlan").textContent = preset?.ok
-        ? `${preset.model_short}  ·  ${fmtCtx(plan.context)} context  ·  ~${plan.needed_gib} GiB VRAM`
+        ? presetSummary(preset.model_short, plan)
         : (preset?.error || "Checking available memory…");
       $("presetInfo").textContent = preset?.ok
         ? [preset.mode, preset.summary, ...(plan.warnings || []), preset.fallback ? preset.reason : d.recommendation?.reason].filter(Boolean).join(" · ")

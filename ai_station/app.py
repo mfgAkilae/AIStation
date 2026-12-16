@@ -542,14 +542,14 @@ class Station:
         selected = self.gpu_preset(cards=(card, rows))
         others = []
         for row in rows:
-            if card and hardware.gpu_key(row) == hardware.gpu_key(card):
+            if not row.get("mem_total") or (card and hardware.gpu_key(row) == hardware.gpu_key(card)):
                 continue
             preview = self.gpu_preset(cards=(self._planning_card(row), rows))
             plan = preview.get("plan", {})
             others.append({
                 "gpu": hardware.gpu_key(row), "model_short": preview.get("model_short"),
                 "context": plan.get("context"), "needed_gib": plan.get("needed_gib"),
-                "error": preview.get("error"),
+                "split": plan.get("split"), "error": preview.get("error"),
             })
         return {"gpu_preset": selected, "other_gpu_presets": others}
 
