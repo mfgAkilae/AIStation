@@ -51,7 +51,8 @@ PMLOG_BUS_LANES = 41
 ADL_PMLOG_MAX_SENSORS = 256
 ADL_VENDOR_AMD = 1002  # ADL reports the PCI vendor id in decimal digits
 
-ADAPTER_REFRESH_SECONDS = 30.0
+ADAPTER_REFRESH_SECONDS = 5.0
+REGISTRY_REFRESH_SECONDS = 30.0
 ADL_MAX_FAILURES = 5
 
 
@@ -624,16 +625,23 @@ class WddmSampler:
         self._adapters: list[dict] = []
         self._registry: dict[str, dict] = {}
         self._adapters_at = 0.0
+        self._registry_at = 0.0
+
+    def invalidate_adapters(self) -> None:
+        """Force the next `sample()` to re-query DXGI adapters and live per-process VRAM budgets."""
+        with self._lock:
+            self._adapters_at = 0.0
 
     def _refresh_adapters(self, now: float) -> None:
-        if self._adapters and now - self._adapters_at < ADAPTER_REFRESH_SECONDS:
-            return
-        self._adapters = enumerate_adapters()
-        try:
-            self._registry = registry_adapter_info()
-        except Exception:
-            self._registry = {}
-        self._adapters_at = now
+        if not self._adapters or now - self._adapters_at >= ADAPTER_REFRESH_SECONDS:
+            self._adapters = enumerate_adapters()
+            self._adapters_at = now
+        if self._registry_at <= 0.0 or now - self._registry_at >= REGISTRY_REFRESH_SECONDS:
+            try:
+                self._registry = registry_adapter_info()
+            except Exception:
+                self._registry = {}
+            self._registry_at = now
 
     def _kmt_read(self, luid: tuple[int, int]) -> dict:
         if self._kmt_off:
@@ -732,6 +740,13 @@ def sample() -> list[dict]:
             _SAMPLER = WddmSampler()
         sampler = _SAMPLER
     return sampler.sample()
+
+
+def invalidate_adapters() -> None:
+    """Force the next `sample()` to refresh DXGI adapter budgets (no-op on non-Windows or before first sample)."""
+    if not IS_WINDOWS or _SAMPLER is None:
+        return
+    _SAMPLER.invalidate_adapters()
 
 
 def process_memory(pid: int | None) -> dict[str, float] | None:

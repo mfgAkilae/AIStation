@@ -85,27 +85,88 @@ class RadeonPlanTests(unittest.TestCase):
     def test_balanced_keeps_most_experts_on_a_16gb_radeon(self) -> None:
         plan = _plan(IQ3, _radeon(14.2))
         self.assertTrue(plan["ok"])
-        self.assertEqual(plan["context"], 262_144)
-        self.assertEqual(plan["cpu_layers"], 12)  # 256K + DFlash-2 Q4_K_M within the 12-layer Balanced cap
+        # On Windows WDDM with 1.8 GiB desktop used (14.2 GiB free), Balanced stays at 128K with 70% GPU experts
+        # instead of stretching to 256K and pinning the 16 GB card at 96% VRAM (WDDM overflow trap).
+        self.assertEqual(plan["context"], 131_072)
+        self.assertEqual(plan["cpu_layers"], 12)
         self.assertGreaterEqual(plan["gpu_expert_pct"], 70)
         self.assertEqual(plan["spec_type"], "ngram-mod,draft-dflash2")
         self.assertEqual(plan["draft_max"], 2)
         self.assertLessEqual(plan["needed_gib"], 14.2)
-        predicted = qwen4.ista_vulkan_peak_mib(IQ3, 262_144, cpu_layers=12, dflash2=True)
-        self.assertLessEqual(predicted, 14.2 * 1024 - qwen4.ISTA_VK_RESERVE_GIB["windows"] * 1024)
+        predicted = qwen4.ista_vulkan_peak_mib(IQ3, plan["context"], cpu_layers=plan["cpu_layers"], dflash2=True)
+        self.assertLessEqual(
+            predicted + qwen4.ISTA_VK_WIN_HYBRID_HEADROOM_MIB,
+            14.2 * 1024 - qwen4.ISTA_VK_RESERVE_GIB["windows"] * 1024,
+        )
 
     def test_balanced_drops_to_128k_when_256k_would_park_too_many_layers(self) -> None:
         plan = _plan(IQ3, _radeon(13.2))
         self.assertEqual(plan["context"], 131_072)
-        self.assertLessEqual(plan["cpu_layers"], qwen4.ISTA_VK_BALANCED_CPU_LAYERS)
+        self.assertGreaterEqual(plan["gpu_expert_pct"], 60)
         wide = _plan(IQ3, _radeon(13.2), context_size=262_144)
+        self.assertGreater(wide["cpu_layers"], plan["cpu_layers"])
         self.assertGreater(wide["cpu_layers"], qwen4.ISTA_VK_BALANCED_CPU_LAYERS)
 
     def test_context_ladder_on_a_16gb_radeon(self) -> None:
         layers = [_plan(IQ3, _radeon(14.2), context_size=ctx)["cpu_layers"] for ctx in (65_536, 131_072, 262_144, 524_288)]
-        self.assertEqual(layers, [6, 8, 12, 21])  # with DFlash-2 Q4_K_M active across the ladder
+        self.assertEqual(layers, [10, 12, 16, 24])  # with DFlash-2 Q4_K_M + Windows WDDM safety headroom
         no_spec = [_plan(IQ3, _radeon(14.2), context_size=ctx, spec_enabled=False)["cpu_layers"] for ctx in (65_536, 131_072, 262_144, 524_288)]
-        self.assertEqual(no_spec, [2, 4, 9, 18])
+        self.assertEqual(no_spec, [7, 8, 13, 21])
+
+    def test_rx6800xt_desktop_vram_plus_dxgi_budget_never_exceeds_wddm_ceiling(self) -> None:
+        # Reproduce the exact RX 6800 XT feedback scenario (NO RDP: normal Windows desktop using 0.7-3.0 GiB,
+        # DXGI Budget still reported at ~15,200 MiB = total - 1,168 MiB WDDM OS cut).
+        # Total adapter dedicated VRAM (desktop + engine peak) must stay well below mem_budget at every point!
+        for free_gib in (15.3, 15.0, 14.2, 13.6, 13.0):
+            card = {
+                "index": 0, "name": "AMD Radeon RX 6800 XT", "vendor": "amd",
+                "mem_total": 16368.0, "mem_free": free_gib * 1024.0, "mem_budget": 15200.0,
+            }
+            with self.subTest(free_gib=free_gib):
+                plan = _plan(IQ3, card)
+                self.assertTrue(plan["ok"])
+                self.assertEqual(plan["context"], 131_072)
+                self.assertEqual(plan["spec_type"], "ngram-mod,draft-dflash2")
+                peak = qwen4.ista_vulkan_peak_mib(IQ3, plan["context"], cpu_layers=plan["cpu_layers"], dflash2=True)
+                other_used = 16368.0 - free_gib * 1024.0
+                # Leaves >= 1.0 GiB below WDDM's 15,200 MiB ceiling for long-prefill + live desktop growth
+                self.assertLessEqual(
+                    other_used + peak,
+                    15200.0 - qwen4.ISTA_VK_BUDGET_MARGIN_MIB - qwen4.ISTA_VK_WIN_HYBRID_HEADROOM_MIB + 32.0,
+                )
+
+        # When DXGI *does* lower mem_budget for RDP / active 3D apps (budget < free), never double-subtract other_used
+        rdp_card = {
+            "index": 0, "name": "AMD Radeon RX 6800 XT", "vendor": "amd",
+            "mem_total": 16368.0, "mem_free": 14.0 * 1024.0, "mem_budget": 13200.0,
+        }
+        rdp_plan = _plan(IQ3, rdp_card)
+        self.assertTrue(rdp_plan["ok"])
+        rdp_peak = qwen4.ista_vulkan_peak_mib(IQ3, rdp_plan["context"], cpu_layers=rdp_plan["cpu_layers"], dflash2=True)
+        self.assertLessEqual(rdp_peak, 13200.0 - qwen4.ISTA_VK_BUDGET_MARGIN_MIB - qwen4.ISTA_VK_WIN_HYBRID_HEADROOM_MIB + 32.0)
+        self.assertLessEqual(rdp_plan["cpu_layers"], 17)  # proves other_used was NOT double-subtracted
+
+        # Linux Vulkan has no WDDM overhead and keeps the tighter 0.40 GiB reserve (more GPU layers than Windows)
+        win_plan = _plan(IQ3, _radeon(14.2))
+        linux_plan = qwen4.plan_ista(Config(), IQ3, _radeon(14.2), host_ram_gib=31.9, avail_ram_gib=20.0, plat="linux")
+        self.assertLess(linux_plan["cpu_layers"], win_plan["cpu_layers"])
+        self.assertEqual(linux_plan["cpu_layers"], 7)
+        linux_256 = qwen4.plan_ista(Config(context_size=262_144), IQ3, _radeon(14.2), host_ram_gib=31.9, avail_ram_gib=20.0, plat="linux")
+        self.assertEqual(linux_256["cpu_layers"], 12)
+
+    def test_inkling_windows_vulkan_respects_wddm_adapter_ceiling(self) -> None:
+        from ai_station import vram as vram_mod
+
+        card = {
+            "index": 0, "name": "AMD Radeon RX 6800 XT", "vendor": "amd",
+            "mem_total": 16368.0, "mem_free": 13.6 * 1024.0, "mem_budget": 15200.0,
+        }
+        with mock.patch.object(vram_mod.os, "name", "nt"):
+            plan = vram_mod.plan_fit(Config(model="iq3-dflash2"), "iq3-dflash2", card, host_ram_gib=31.9)
+        self.assertTrue(plan["ok"])
+        other_used_gib = (16368.0 - 13.6 * 1024.0) / 1024.0
+        engine_gib = float(plan["fixed_gib"]) + float(plan["kv_gib"])
+        self.assertLessEqual(other_used_gib + engine_gib, (15200.0 - vram_mod.INK_BUDGET_MARGIN_MIB) / 1024.0 + 0.05)
 
     def test_windows_process_budget_caps_the_plan(self) -> None:
         # Idle 12 GB card: 12.0 GiB look free, but Windows grants one process 11,316 MiB.
@@ -172,20 +233,19 @@ class RadeonPlanTests(unittest.TestCase):
         self.assertEqual(wide["context"], qwen4.NATIVE_CONTEXT)
 
     def test_iq2s_runs_fully_resident_on_16gb(self) -> None:
-        plan = _plan(IQ2, _radeon(14.2))
+        # Clean Windows desktop (14.8+ GiB free): IQ2_S + DFlash-2 (n=3) stays 100% GPU resident without hitting WDDM ceiling
+        plan = _plan(IQ2, _radeon(14.8))
         self.assertEqual(plan["cpu_layers"], 0)
         self.assertEqual(plan["gpu_expert_pct"], 100)
-        self.assertEqual(plan["context"], 131_072)  # 128K + DFlash-2 (n=3) 100% on GPU at 14.2 GiB free
+        self.assertEqual(plan["context"], 131_072)
         self.assertEqual(plan["spec_type"], "ngram-mod,draft-dflash2")
         self.assertEqual(plan["draft_max"], 3)
-        self.assertEqual(_plan(IQ2, _radeon(14.5))["context"], 163_840)
-        self.assertEqual(_plan(IQ2, _radeon(14.5))["cpu_layers"], 0)
-        self.assertEqual(_plan(IQ2, _radeon(14.8))["context"], 196_608)
-        self.assertEqual(_plan(IQ2, _radeon(14.8))["cpu_layers"], 0)
-        self.assertEqual(_plan(IQ2, _radeon(15.4))["context"], 262_144)  # full 256K + DFlash-2 100% on GPU
+        self.assertEqual(_plan(IQ2, _radeon(15.2))["context"], 163_840)
+        self.assertEqual(_plan(IQ2, _radeon(15.2))["cpu_layers"], 0)
+        self.assertEqual(_plan(IQ2, _radeon(15.4))["context"], 196_608)
         self.assertEqual(_plan(IQ2, _radeon(15.4))["cpu_layers"], 0)
         # Tight 1M max_context drops DFlash-2 to zero-VRAM ngram-mod rather than shrinking context to 512K
-        tight_1m = _plan(IQ2, _radeon(13.0), autotune_mode="max_context")
+        tight_1m = _plan(IQ2, _radeon(13.5), autotune_mode="max_context")
         self.assertEqual(tight_1m["context"], qwen4.NATIVE_CONTEXT)
         self.assertEqual(tight_1m["spec_type"], "ngram-mod")
 
@@ -222,7 +282,7 @@ class RadeonPlanTests(unittest.TestCase):
         with mock.patch.object(qwen4.llamacpp_engine, "resolve_ggml_device", return_value="Vulkan0"):
             args, _env = qwen4.build_command(cfg, IQ3, Path("llama-server.exe"), Path("M"), plan=plan, card=card, backend="vulkan")
         self.assertEqual(args[args.index("--n-cpu-moe") + 1], "12")
-        self.assertEqual(args[args.index("--ctx-size") + 1], "262144")
+        self.assertEqual(args[args.index("--ctx-size") + 1], "131072")
         self.assertEqual(args[args.index("--spec-type") + 1], "ngram-mod,draft-dflash2")
         self.assertEqual(args[args.index("--spec-draft-n-max") + 1], "2")
         self.assertEqual(args[args.index("--spec-draft-p-min") + 1], "0")
@@ -233,9 +293,10 @@ class RadeonPlanTests(unittest.TestCase):
         self.assertNotIn("draft-mtp", args)
 
         # 100% GPU resident IQ2_S uses n_max=3 and keeps F16 draft KV (no --spec-draft-type-k q4_0)
-        plan_iq2 = qwen4.plan_ista(cfg, IQ2, card, host_ram_gib=31.9, avail_ram_gib=20.0, plat="windows")
+        clean_card = _radeon(14.8)
+        plan_iq2 = qwen4.plan_ista(cfg, IQ2, clean_card, host_ram_gib=31.9, avail_ram_gib=20.0, plat="windows")
         with mock.patch.object(qwen4.llamacpp_engine, "resolve_ggml_device", return_value="Vulkan0"):
-            args_iq2, _ = qwen4.build_command(cfg, IQ2, Path("llama-server.exe"), Path("M"), plan=plan_iq2, card=card, backend="vulkan")
+            args_iq2, _ = qwen4.build_command(cfg, IQ2, Path("llama-server.exe"), Path("M"), plan=plan_iq2, card=clean_card, backend="vulkan")
         self.assertEqual(args_iq2[args_iq2.index("--spec-draft-n-max") + 1], "3")
         self.assertNotIn("--spec-draft-type-k", args_iq2)
 
@@ -708,13 +769,13 @@ class VramGuardTests(unittest.TestCase):
         # MAX_CUSHION_RESTARTS bounded, session-scoped reserve bumps (never persisted to disk) before warning only.
         station = self._station(flat=True, activity="generating")
         with mock.patch.object(app, "save_settings") as save, self.assertLogs("ai-station", level="WARNING"):
-            # 1st overflow in flat mode (~920 MiB spill -> +1280 MiB reserve) schedules idle restart without saving
+            # 1st overflow in flat mode (~920 MiB spill -> +1536 MiB reserve) schedules idle restart without saving
             self._tick(station, 920.0, vram_guard.SPILL_SAMPLES)
             save.assert_not_called()
-            self.assertEqual(station.vram_guard.extra_reserve_mib, 1280)
+            self.assertEqual(station.vram_guard.extra_reserve_mib, 1536)
             self.assertEqual(station.vram_guard.cushion_restarts, 1)
             self.assertTrue(station.vram_guard.restart_pending)
-            self.assertIn("+1.2 GiB", station.vram_guard.snapshot()["message"])
+            self.assertIn("+1.5 GiB", station.vram_guard.snapshot()["message"])
 
             station.tracker.activity = "idle"
             with mock.patch.object(app.threading, "Thread") as thread, mock.patch.object(vram_guard.time, "monotonic") as clock:
@@ -729,10 +790,10 @@ class VramGuardTests(unittest.TestCase):
             # Simulate new engine run (end_run preserves session cushion, clears tripped flag)
             station.vram_guard.end_run()
             station.tracker.activity = "generating"
-            self.assertEqual(station.vram_guard.extra_reserve_mib, 1280)
+            self.assertEqual(station.vram_guard.extra_reserve_mib, 1536)
 
-            # 2nd overflow hits hard cap (2048 MiB) -> 2nd and final cushion restart
-            self._tick(station, 1000.0, vram_guard.SPILL_SAMPLES)
+            # 2nd overflow hits hard cap (3072 MiB) -> 2nd and final cushion restart
+            self._tick(station, 1200.0, vram_guard.SPILL_SAMPLES)
             save.assert_not_called()
             self.assertEqual(station.vram_guard.extra_reserve_mib, vram_guard.MAX_EXTRA_RESERVE_MIB)
             self.assertEqual(station.vram_guard.cushion_restarts, vram_guard.MAX_CUSHION_RESTARTS)
@@ -749,6 +810,116 @@ class VramGuardTests(unittest.TestCase):
         station.vram_guard.clear_event()
         self.assertEqual(station.vram_guard.extra_reserve_mib, 0)
         self.assertEqual(station.vram_guard.cushion_restarts, 0)
+
+    def test_vram_guard_never_under_corrects_1_3_gib_spill_and_tracks_growing_peak(self) -> None:
+        # Screenshot regression: a 1.3 GiB (1330 MiB) spill must never be clamped down to +1.2 GiB (< spill!)
+        guard = vram_guard.VramGuard()
+        self.assertEqual(guard.bump_cushion(1330.0), 1792)  # +1.75 GiB clears 1.3 GiB spill + headroom in one restart
+
+        # Growing spill while waiting for idle widens the pending reserve without burning a 2nd restart slot
+        station = self._station(flat=True, activity="prefill")
+        with mock.patch.object(app, "save_settings") as save, self.assertLogs("ai-station", level="WARNING"):
+            self._tick(station, 950.0, vram_guard.SPILL_SAMPLES)
+            self.assertEqual(station.vram_guard.extra_reserve_mib, 1536)
+            self.assertEqual(station.vram_guard.cushion_restarts, 1)
+            self._tick(station, 1650.0, 1)
+            self.assertEqual(station.vram_guard.extra_reserve_mib, 2048)
+            self.assertEqual(station.vram_guard.cushion_restarts, 1)
+            self.assertEqual(station.vram_guard.snapshot()["spill_mib"], 1650)
+            self.assertIn("+2.0 GiB", station.vram_guard.snapshot()["message"])
+            save.assert_not_called()
+
+    def test_real_spill_detects_adapter_budget_breach_with_desktop_vram(self) -> None:
+        # Adapter at 15,250 / 16,368 MiB (budget 15,200) while desktop holds 2,400 MiB -> proc_dedicated is 12,850
+        # (< budget - 512) and free is 1,118 (> 1024), yet adapter_used >= budget - 512 so spill MUST be detected.
+        spill = vram_guard.real_spill_mib(
+            4300.0,
+            offload_mib=2480.0,
+            dedicated_used_mib=15250.0,
+            dedicated_total_mib=16368.0,
+            proc_dedicated_mib=12850.0,
+            budget_mib=15200.0,
+        )
+        self.assertAlmostEqual(spill, 4300.0 - (2480.0 + vram_guard.HYBRID_STAGING_MIB), places=1)
+
+    def test_stop_during_pending_overflow_preserves_cushion_and_restart_api_applies_it(self) -> None:
+        import json
+        import tempfile
+        import threading
+        import urllib.request
+
+        with tempfile.TemporaryDirectory() as td:
+            cfg = Config(mock=True, gpu_match="6800 XT", station_port=0, open_window=False, scan_dirs=[], config_path=str(Path(td) / "ai-station.json"))
+            station = app.Station(cfg)
+            station.active_model_id = IQ3
+            station.vram_guard.observe(1330.0)
+            for _ in range(vram_guard.SPILL_SAMPLES - 1):
+                station.vram_guard.observe(1330.0)
+            station.vram_guard.bump_cushion(1330.0)
+            station.vram_guard.restart_pending = True
+
+            # Stopping an overflowing run keeps the cushion armed for the next Start instead of wiping it to 0
+            station.stop_model()
+            self.assertEqual(station.vram_guard.extra_reserve_mib, 1792)
+            self.assertFalse(station.vram_guard.restart_pending)
+            self.assertIn("+1.8 GiB", station.vram_guard.snapshot()["message"])
+
+            # A second (non-pending) manual stop resets the cushion back to 0
+            station.stop_model()
+            self.assertEqual(station.vram_guard.extra_reserve_mib, 0)
+
+            # POST /api/restart while restart_pending is True clears restart_pending and restarts with the cushion
+            station.vram_guard.event = {"at": 1.0, "spill_mib": 1330, "action": ""}
+            station.vram_guard.bump_cushion(1330.0)
+            station.vram_guard.restart_pending = True
+            station.start_model = mock.Mock(return_value=(True, "Starting"))
+            httpd = app.make_http_server(station)
+            port = httpd.server_address[1]
+            threading.Thread(target=httpd.serve_forever, daemon=True).start()
+            try:
+                req = urllib.request.Request(f"http://127.0.0.1:{port}/api/restart", data=b"{}", method="POST")
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    body = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(body["ok"])
+                station.start_model.assert_called_once_with(IQ3, auto_download=False)
+                self.assertFalse(station.vram_guard.restart_pending)
+                self.assertEqual(station.vram_guard.extra_reserve_mib, 1792)
+                self.assertIn("restarted", station.vram_guard.snapshot()["message"])
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+
+    def test_wddm_invalidate_adapters_and_post_stop_reclaim_wait(self) -> None:
+        sampler = wddm.WddmSampler()
+        with mock.patch.object(wddm, "enumerate_adapters", return_value=[{"name": "RX 6800 XT", "mem_budget": 15200.0}]) as enum_fn, \
+                mock.patch.object(wddm, "registry_adapter_info", return_value={}) as reg_fn:
+            sampler._refresh_adapters(100.0)
+            self.assertEqual(enum_fn.call_count, 1)
+            self.assertEqual(reg_fn.call_count, 1)
+            sampler._refresh_adapters(102.0)  # within 5s cache -> no re-query
+            self.assertEqual(enum_fn.call_count, 1)
+            sampler.invalidate_adapters()
+            sampler._refresh_adapters(102.5)  # invalidated -> re-queries DXGI budget immediately, keeps 30s registry cache
+            self.assertEqual(enum_fn.call_count, 2)
+            self.assertEqual(reg_fn.call_count, 1)
+
+        # Post-stop VRAM reclaim waits for mem_free to recover before re-planning
+        readings = [6000.0, 11200.0, 13900.0]
+        idx = {"i": 0}
+        card_state = {"index": 0, "name": "AMD Radeon RX 6800 XT", "mem_free": 6000.0}
+
+        def fake_discover(timeout: float = 3.0) -> None:
+            card_state["mem_free"] = readings[min(idx["i"], len(readings) - 1)]
+            idx["i"] += 1
+
+        st = types.SimpleNamespace(
+            gpu_monitor=types.SimpleNamespace(discover_now=fake_discover),
+            current_card=lambda: dict(card_state),
+        )
+        with mock.patch.object(app.time, "sleep"):
+            app.Station._refresh_gpu_after_stop(st, {hardware.gpu_key(card_state): 14000.0}, card_state)
+        self.assertEqual(idx["i"], 3)
+        self.assertEqual(card_state["mem_free"], 13900.0)
 
     def test_extra_vram_reserve_moves_extra_iq3_layers_off_rx6800xt(self) -> None:
         # Reproduce RX 6800 XT 16 GB running IQ3_XXS with 15.3 GiB free and 15.2 GiB DXGI process budget:
@@ -811,7 +982,7 @@ class DashboardLayoutAndSpecTests(unittest.TestCase):
         plan = _plan(IQ2, _radeon(14.0))
         self.assertTrue(plan["ok"])
         self.assertEqual(plan["context"], 131_072)
-        self.assertLessEqual(plan["cpu_layers"], 2)
+        self.assertLessEqual(plan["cpu_layers"], 8)
 
     def test_build_command_pins_spec_draft_device_on_vulkan(self) -> None:
         plan = _plan(IQ2, _radeon(14.2))
@@ -910,8 +1081,14 @@ class DashboardLayoutAndSpecTests(unittest.TestCase):
             plan = _plan(IQ2, _radeon(free))
             self.assertEqual(plan["context"], 131_072, f"unexpected context jump at {free} GiB")
             self.assertGreaterEqual(plan["cpu_layers"], prev_cpu)
-            self.assertLessEqual(plan["cpu_layers"], 6)
+            self.assertLessEqual(plan["cpu_layers"], 10)
             prev_cpu = plan["cpu_layers"]
+
+    def test_dashboard_includes_vram_guard_restart_escape_hatch(self) -> None:
+        html = (Path(__file__).resolve().parent.parent / "ai_station" / "dashboard.html").read_text(encoding="utf-8")
+        self.assertIn('id="vramGuardBanner"', html)
+        self.assertIn('id="btnVramGuardRestart"', html)
+        self.assertIn('api("/api/restart"', html)
 
     def test_vram_guard_banner_clears_when_switching_to_strata(self) -> None:
         import tempfile
