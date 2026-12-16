@@ -341,7 +341,9 @@ class Station:
         return lib
 
     def current_card(self) -> dict | None:
-        card = self.gpu_monitor.latest
+        return self._planning_card(self.gpu_monitor.latest)
+
+    def _planning_card(self, card: dict | None) -> dict | None:
         if card is None:
             return None
         # Attach engine NVFP4 KV capability hint for accurate Gemma/Inkling planning
@@ -357,8 +359,9 @@ class Station:
         cfg = self.config.for_model(mid) if mid else self.config
         return resolve_backend(cfg.backend, c)
 
-    def recommendation(self) -> dict:
-        card = self.current_card()
+    def recommendation(self, card: dict | None = None) -> dict:
+        if card is None:
+            card = self.current_card()
         host = self.gpu_monitor.host
         return hardware.recommend_for_hardware(
             card,
@@ -408,7 +411,7 @@ class Station:
         with self._lock:
             self._catalog_cache = None
 
-    def preview_plan(self, overrides: dict | None = None) -> dict:
+    def preview_plan(self, overrides: dict | None = None, *, cards: tuple[dict | None, list[dict]] | None = None) -> dict:
         mid = self.active_model_id
         if overrides and overrides.get("model"):
             mid = catalog.resolve_model_id(str(overrides["model"]))
@@ -422,7 +425,7 @@ class Station:
                 setattr(cand, k, v)
             cand.model = mid
             cand.validate()
-        card, rows = self.planning_cards()
+        card, rows = cards or self.planning_cards()
         sec_min = vram.MIN_BASALT_PEER_FREE_MIB if (basalt_engine.is_glm5(mid) or basalt_engine.is_mxfp8(mid)) else vram.MIN_SECOND_GPU_FREE_MIB
         sec = hardware.second_card(rows, card, min_free_mib=sec_min) if cand.second_gpu else None
         host = self.gpu_monitor.host
@@ -454,9 +457,12 @@ class Station:
             },
         }
 
-    def preview_autotune(self, model_id: str | None = None, mode: str | None = None) -> dict:
+    def preview_autotune(
+        self, model_id: str | None = None, mode: str | None = None,
+        *, cards: tuple[dict | None, list[dict]] | None = None,
+    ) -> dict:
         mid = catalog.resolve_model_id(model_id or self.active_model_id)
-        card, rows = self.planning_cards()
+        card, rows = cards or self.planning_cards()
         return autotune_mod.compute_autotune(
             self.config, mid, card,
             host=self.gpu_monitor.host,
@@ -489,25 +495,25 @@ class Station:
             library=self.library,
         )
 
-    def gpu_preset(self) -> dict:
+    def gpu_preset(self, *, cards: tuple[dict | None, list[dict]] | None = None) -> dict:
         """Resolve a single launchable preset without changing the model or settings."""
-        card, _ = self.planning_cards()
+        card, rows = cards or self.planning_cards()
         if not card or not card.get("mem_total"):
             return {"ok": False, "error": "No GPU memory detected. Check the driver or choose a model manually."}
         if card.get("t") and card["t"] < self._stopped_at:
             return {"ok": False, "pending": True, "error": "Refreshing available GPU memory…"}
-        rec = self.recommendation()
+        rec = self.recommendation(card)
         picks = rec["family_picks"]
         candidates = [rec["model_id"], picks.get("qwen4"), picks.get("gemma4"), "gemma4-e4b-q8-12g"]
         first_error = ""
         for mid in dict.fromkeys(filter(None, candidates)):
             fast = mid == rec["model_id"] and rec["recommended_preset"] == "qwen4_fast"
             mode = "max_speed" if fast else "balanced"
-            tuned = self.preview_autotune(mid, mode)
+            tuned = self.preview_autotune(mid, mode, cards=(card, rows))
             if not tuned.get("ok"):
                 first_error = first_error or tuned.get("error")
                 continue
-            preview = self.preview_plan({**tuned["patch"], "model": mid})
+            preview = self.preview_plan({**tuned["patch"], "model": mid}, cards=(card, rows))
             plan = preview["plan"]
             if not preview["ok"]:
                 first_error = first_error or plan.get("error")
@@ -529,6 +535,23 @@ class Station:
                 ),
             }
         return {"ok": False, "error": first_error or "No preset fits. Free GPU memory and try again."}
+
+    def overview_presets(self) -> dict:
+        """Preview each GPU against the same readings without changing selection."""
+        card, rows = self.planning_cards()
+        selected = self.gpu_preset(cards=(card, rows))
+        others = []
+        for row in rows:
+            if not row.get("mem_total") or (card and hardware.gpu_key(row) == hardware.gpu_key(card)):
+                continue
+            preview = self.gpu_preset(cards=(self._planning_card(row), rows))
+            plan = preview.get("plan", {})
+            others.append({
+                "gpu": hardware.gpu_key(row), "model_short": preview.get("model_short"),
+                "context": plan.get("context"), "needed_gib": plan.get("needed_gib"),
+                "split": plan.get("split"), "error": preview.get("error"),
+            })
+        return {"gpu_preset": selected, "other_gpu_presets": others}
 
     def apply_preset(
         self,
@@ -1691,7 +1714,7 @@ def make_http_server(station: Station, on_quit=None) -> ThreadingHTTPServer:
                     "ok": True,
                     "qwen4_profiles": station.qwen4_profiles(include_catalog=True),
                     "inkling_profiles": station.inkling_profiles(include_catalog=True),
-                    "gpu_preset": station.gpu_preset(),
+                    **station.overview_presets(),
                     "recommendation": station.recommendation(),
                 })
                 return
