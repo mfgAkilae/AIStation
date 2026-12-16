@@ -161,8 +161,9 @@ class RadeonPlanTests(unittest.TestCase):
             "index": 0, "name": "AMD Radeon RX 6800 XT", "vendor": "amd",
             "mem_total": 16368.0, "mem_free": 13.6 * 1024.0, "mem_budget": 15200.0,
         }
+        cfg = Config(model="iq3-dflash2", scan_dirs=[])
         with mock.patch.object(vram_mod.os, "name", "nt"):
-            plan = vram_mod.plan_fit(Config(model="iq3-dflash2"), "iq3-dflash2", card, host_ram_gib=31.9)
+            plan = vram_mod.plan_fit(cfg, "iq3-dflash2", card, host_ram_gib=31.9)
         self.assertTrue(plan["ok"])
         other_used_gib = (16368.0 - 13.6 * 1024.0) / 1024.0
         engine_gib = float(plan["fixed_gib"]) + float(plan["kv_gib"])
