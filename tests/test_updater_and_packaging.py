@@ -124,10 +124,25 @@ class UpdaterAndPackagingTests(unittest.TestCase):
         self.assertIsNone(updater.pick_release(bad, current_version="1.0.0", platform_name="windows"))
 
     def test_icon_rendering(self) -> None:
+        from ai_station import icon as icon_mod
+
         png = make_icon.render(64)
         self.assertTrue(png.startswith(b"\x89PNG\r\n\x1a\n"))
+        self.assertEqual(png, icon_mod.render(64))
         ico = make_icon.render_ico()
         self.assertTrue(ico.startswith(b"\x00\x00\x01\x00"))
+        self.assertEqual(ico, icon_mod.render_ico())
+        svg = icon_mod.render_svg().decode("utf-8")
+        self.assertIn("#ab9bff", svg)
+        self.assertIn("#18142e", svg)
+        # Verify the rendered RGBA buffer uses the new lavender/indigo brand palette
+        rgba = icon_mod.render_icon(64)
+        pixels = [tuple(rgba[i : i + 4]) for i in range(0, len(rgba), 4)]
+        self.assertIn((*icon_mod.BRAND_BG, 255), pixels)
+        self.assertIn((*icon_mod.BRAND_FG, 255), pixels)
+        manifest = json.loads(icon_mod.web_manifest().decode("utf-8"))
+        self.assertEqual(manifest["name"], "AI Station")
+        self.assertTrue(any(i["sizes"] == "256x256" for i in manifest["icons"]))
 
     def test_windows_handoff_script_and_clean_env(self) -> None:
         script = updater._WIN_HANDOFF_PS
