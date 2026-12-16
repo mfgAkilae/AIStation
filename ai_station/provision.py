@@ -289,7 +289,7 @@ def resolve_model_assets(
         elif is_ista and pack_path is None:
             src_key = basalt_engine.ista_source_key(mid)
             prof = qwen4_engine.GGUF_PROFILES[src_key]
-            base_pack_path = basalt_engine.find_base_pack_for_graft(own_models)
+            base_pack_path = basalt_engine.find_base_pack_for_graft(own_models, model_id=mid)
             base_has_vis = bool(
                 base_pack_path is not None
                 and "vision/mmproj" in basalt_ista.pack_sections(base_pack_path)
@@ -1152,7 +1152,7 @@ def provision_model(
         elif existing is None and is_ista:
             src_key = basalt_engine.ista_source_key(mid)
             prof = qwen4_engine.GGUF_PROFILES[src_key]
-            base_pack = basalt_engine.find_base_pack_for_graft(own_models)
+            base_pack = basalt_engine.find_base_pack_for_graft(own_models, model_id=mid)
             base_has_vis = bool(
                 base_pack is not None and "vision/mmproj" in basalt_ista.pack_sections(base_pack)
             )

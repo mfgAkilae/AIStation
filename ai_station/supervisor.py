@@ -238,6 +238,7 @@ def build_launch_spec(
             second_gpu_index=sec_idx,
             cuda_lib_dir=cuda_dir,
             conversation_cache_gib=int(plan.get("basalt_conversation_cache_gib") or 0),
+            host_ram_gib=host_ram_gib,
         )
     elif engine == "strata":
         bootstrap = resource_path("engines/strata_runner.py")

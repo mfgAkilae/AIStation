@@ -150,13 +150,14 @@ class CatalogAndVramTests(unittest.TestCase):
         def plan(ram: float, **cfg) -> dict:
             return vram.plan_fit(Config(model="qwen4-basalt", slots=4, **cfg), "qwen4-basalt", rtx5090, host_ram_gib=ram)
 
-        # Auto: a quarter of what the model and a 16 GiB headroom leave, capped at 32 GiB
-        self.assertEqual(plan(247.7)["basalt_conversation_cache_gib"], 32)
+        # Auto: a quarter of what the model and a 16 GiB headroom leave, capped at 96 GiB
+        self.assertEqual(plan(247.7)["basalt_conversation_cache_gib"], 47)
+        self.assertEqual(plan(512.0)["basalt_conversation_cache_gib"], 96)
         self.assertEqual(plan(96.0)["basalt_conversation_cache_gib"], 9)
         self.assertEqual(plan(32.0)["basalt_conversation_cache_gib"], 2)  # SSD placement holds less RAM
         self.assertEqual(plan(64.0)["basalt_conversation_cache_gib"], 0)  # RAM placement leaves too little
         self.assertEqual(plan(0.0)["basalt_conversation_cache_gib"], 0)   # unknown RAM: off
-        self.assertIn("Conversation cache: 32 GiB RAM, up to 16 parked conversations", plan(247.7)["notes"])
+        self.assertIn("Conversation cache: 47 GiB RAM, up to 23 parked conversations", plan(247.7)["notes"])
         self.assertIn("Conversation cache: off (not enough RAM beside the model)", plan(64.0)["notes"])
         self.assertIn("Conversation cache: off (host RAM unknown)", plan(0.0)["notes"])
 
@@ -167,10 +168,14 @@ class CatalogAndVramTests(unittest.TestCase):
         self.assertFalse(any(n.startswith("Conversation cache") for n in off["notes"]))
 
         # The one-line summary behind the Settings preview and --check shows the budget
-        self.assertIn("conv cache 32 GiB", vram.describe_plan(plan(247.7)))
+        self.assertIn("conv cache 47 GiB", vram.describe_plan(plan(247.7)))
         self.assertIn("conv cache off", vram.describe_plan(off))
         self.assertNotIn("conv cache", vram.describe_plan(
             vram.plan_fit(Config(model="qwen4-q4"), "qwen4-q4", rtx5090, host_ram_gib=247.7)))
+
+        # Basalt 0.7.3 Qwen4 allows up to 8 slots in the shared KV pool
+        p8 = vram.plan_fit(Config(model="qwen4-basalt", slots=8), "qwen4-basalt", rtx5090, host_ram_gib=247.7)
+        self.assertEqual(p8["slots"], 8)
 
         # An explicit budget beyond the RAM beside the model warns; one that fits does not
         tight = plan(96.0, basalt_conversation_cache_gib=64)

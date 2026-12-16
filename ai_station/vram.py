@@ -832,7 +832,7 @@ def plan_fit(
         min_total_req = float(spec_pack.get("min_total_mib", 28_000))
         min_free_req = float(spec_pack.get("min_free_mib", 12_000 if (is_mxfp8 or is_glm5) else 10_000))
         ok = (not card) or (blackwell and free_mib >= min_free_req and total_mib >= min_total_req)
-        slots = 1 if is_glm5 else max(1, min(4, int(config.slots)))
+        slots = 1 if is_glm5 else max(1, min(basalt_engine.MAX_SLOTS, int(config.slots)))
         kv_mode = basalt_engine.effective_kv(config, slots, model_id=mid, is_v073=is_v073)
         batched = (not is_glm5) and slots > 1
         kv_note = ("FP16 KDA/MLA" if is_glm5 else f"{kv_mode.upper()} elastic" + (" batched" if batched else ""))

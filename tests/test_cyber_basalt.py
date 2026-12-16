@@ -214,6 +214,33 @@ class CyberBasaltCatalogTests(unittest.TestCase):
             self.assertIn("--drafter", cmd_ista)
             self.assertEqual(cmd_ista[cmd_ista.index("--drafter") + 1], "mtp")
 
+    def test_cyber_graft_prefers_matching_sibling_nvfp4_pack(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            models = Path(tmp)
+            sergio_pack = models / basalt_engine.CYBER_SERGIOGMN_DIR / basalt_engine.CYBER_SERGIOGMN_PACK
+            mxfp8_pack = models / basalt_engine.PACK_DIR / basalt_engine.MXFP8_PACK
+            sergio_pack.parent.mkdir(parents=True, exist_ok=True)
+            mxfp8_pack.parent.mkdir(parents=True, exist_ok=True)
+            sergio_pack.write_bytes(b"s")
+            mxfp8_pack.write_bytes(b"m")
+
+            def fake_find(own_models, model_id=basalt_engine.KEY, *, need_loop=False):
+                if model_id == basalt_engine.KEY_CYBER_SERGIOGMN:
+                    return sergio_pack
+                if model_id == basalt_engine.KEY_MXFP8:
+                    return mxfp8_pack
+                return None
+
+            with mock.patch.object(basalt_engine, "find_model_file", side_effect=fake_find):
+                picked_cyber = basalt_engine.find_base_pack_for_graft(
+                    models, model_id=basalt_engine.KEY_ISTA_CYBER_SERGIOGMN
+                )
+                picked_stock = basalt_engine.find_base_pack_for_graft(
+                    models, model_id=basalt_engine.KEY_ISTA_IQ3
+                )
+            self.assertEqual(picked_cyber, sergio_pack)
+            self.assertEqual(picked_stock, mxfp8_pack)
+
     def test_provision_resolve_assets_all_six_cyber_basalt_models(self) -> None:
         empty_sibs = {
             "qwen_prefixes": [], "model_dirs": [], "basalt_dirs": [],

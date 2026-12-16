@@ -442,7 +442,8 @@ PACKS: dict[str, dict] = {
 MEMORY_MODES = ("auto", "ram", "ssd")
 LOOP_MODES = ("off", "t2", "t3", "t3_cd")
 KV_MODES = ("auto", "int8", "nvfp4")
-DRAFTER_MODES = ("auto", "dflash2", "mtp")
+DRAFTER_MODES = ("auto", "dmtp", "dflash2", "mtp")
+MAX_SLOTS = 8
 LOOP_REPO = "sliderforthewin/Looped-Qwen4-35B-A3B"
 LOOP_REV = "1574631bdf25566d969a65292cc41234da4228c8"
 LOOP_DIR = "Looped-Qwen4-35B-A3B"
@@ -542,6 +543,32 @@ def is_loop2_v073_runtime(root: Path | None) -> bool:
     return not name.startswith("basalt-0.6") and match is not None and int(match[1]) >= 2
 
 
+_FLAGS_TOML_SECTION_RE = re.compile(r"^\[(?:engine|server)\.([a-z0-9-]+)\]\s*$", re.MULTILINE)
+
+
+def runtime_flags(root: Path | None) -> frozenset[str]:
+    """Return engine/server CLI flag names declared in `data/flags.toml` (empty set when absent)."""
+    if root is None:
+        return frozenset()
+    ftoml = root / "data" / "flags.toml"
+    try:
+        if not ftoml.is_file():
+            return frozenset()
+        text = ftoml.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return frozenset()
+    return frozenset(m.group(1) for m in _FLAGS_TOML_SECTION_RE.finditer(text))
+
+
+def runtime_supports_flag(root: Path | None, flag: str) -> bool:
+    """True when `root` supports `--<flag>` (checked via `data/flags.toml`, else loop2+ heuristic)."""
+    key = flag.lstrip("-")
+    declared = runtime_flags(root)
+    if declared:
+        return key in declared
+    return is_loop2_v073_runtime(root)
+
+
 def find_expert_profile(pack_path: Path, runtime_root: Path | None = None) -> Path | None:
     """Locate a calibrated `.prof` expert placement profile beside the pack or in Basalt's profiles dir."""
     candidates = [
@@ -585,7 +612,7 @@ def effective_drafter(
     if not v073:
         return "mtp"
     raw = str(getattr(config, "basalt_drafter", "auto") or "auto").strip().lower()
-    if raw in ("dflash2", "mtp"):
+    if raw in ("dmtp", "dflash2", "mtp"):
         return raw
     loop_on = getattr(config, "basalt_loop", "off") != "off"
     return "mtp" if (loop_on or is_mxfp8(mid) or is_ista_basalt(mid)) else "dflash2"
@@ -639,15 +666,17 @@ def effective_kv(
     v073 = True if is_v073 is None else bool(is_v073)
     if v073:
         return "nvfp4"
-    n_slots = max(1, min(4, int(config.slots if slots is None else slots)))
+    n_slots = max(1, min(MAX_SLOTS, int(config.slots if slots is None else slots)))
     return "int8" if n_slots > 1 else "nvfp4"
 
 
 # Host RAM Basalt holds besides parked conversations (default NVFP4 profile; MXFP8 uses PACKS[KEY_MXFP8]).
 PLACEMENT_RAM_GIB = {"ram": 42.0, "ssd": 6.0}
 OS_HEADROOM_GIB = 16.0
-CONVERSATION_CACHE_AUTO_MAX_GIB = 32
+CONVERSATION_CACHE_AUTO_MAX_GIB = 96
 CONVERSATION_CACHE_MIN_GIB = 2
+CONVERSATION_CACHE_MAX_SLOTS = 64
+CONVERSATION_CACHE_MIN_TOKENS = 8192
 
 
 def ram_beside_model_gib(host_ram_gib: float, placement: str, *, model_id: str | None = None) -> float:
@@ -671,8 +700,8 @@ def conversation_cache_gib(config, host_ram_gib: float, placement: str, *, model
 
 
 def conversation_cache_slots(gib: int) -> int:
-    """Parked conversations the budget holds; a 38K-token conversation took about 0.6 GiB."""
-    return max(4, min(16, gib // 2))
+    """Parked conversations the budget holds; scales with budget up to 64 slots."""
+    return max(4, min(CONVERSATION_CACHE_MAX_SLOTS, gib // 2))
 
 
 def needs_loop_build(config, model_id: str | None = None) -> bool:
@@ -897,9 +926,26 @@ def find_lora_file(own_models_dir: Path, model_id: str, fname: str) -> Path | No
     return None
 
 
-def find_base_pack_for_graft(own_models_dir: Path) -> Path | None:
-    """Locate an existing official Basalt Qwen4 pack (preferring MXFP8/ISTA with full MTP + DFlash-2 + vision)."""
-    for cand_key in (KEY_MXFP8, KEY_ISTA_IQ3, KEY_ISTA_IQ2, KEY):
+CYBER_GRAFT_SIBLING: dict[str, str] = {
+    KEY_ISTA_CYBER_SERGIOGMN: KEY_CYBER_SERGIOGMN,
+    KEY_ISTA_CYBER_REZRAF: KEY_CYBER_REZRAF,
+    KEY_ISTA_CYBER_RUMIII: KEY_CYBER_RUMIII,
+}
+
+
+def find_base_pack_for_graft(own_models_dir: Path, model_id: str | None = None) -> Path | None:
+    """Locate an existing Basalt Qwen4 pack for DFlash-2 & vision grafting.
+
+    For Cyber ISTA conversions, prefers the matching sibling Cyber NVFP4 pack first so
+    domain-tuned drafters (e.g. Cyber-Frost DFlash-2 on sergiogmn) are preserved instead
+    of falling back to stock Qwen4 DFlash-2.
+    """
+    candidates: list[str] = []
+    sibling = CYBER_GRAFT_SIBLING.get(str(model_id or "").strip().lower())
+    if sibling:
+        candidates.append(sibling)
+    candidates.extend((KEY_MXFP8, KEY_ISTA_IQ3, KEY_ISTA_IQ2, KEY))
+    for cand_key in candidates:
         found = find_model_file(own_models_dir, cand_key, need_loop=False)
         if found is not None:
             return found
@@ -1073,6 +1119,7 @@ def build_command(
     cuda_lib_dir: Path | None = None,
     conversation_cache_gib: int = 0,
     vram_reserve_mib: int | None = None,
+    host_ram_gib: float = 0.0,
 ) -> tuple[list[str], dict[str, str]]:
     root = runtime_root.resolve()
     py_root = py_env_root.resolve() if py_env_root is not None else root
@@ -1100,7 +1147,8 @@ def build_command(
         and second_gpu_index != gpu_index
     )
 
-    slots = 1 if glm5_pack else max(1, min(4, int(config.slots)))
+    max_slots = MAX_SLOTS if v073 else 4
+    slots = 1 if glm5_pack else max(1, min(max_slots, int(config.slots)))
     kv_mode = effective_kv(config, slots, model_id=model_key, is_v073=v073)
     max_ctx = effective_context(config, model_id=model_key)
     reserve_arg = (
@@ -1109,6 +1157,10 @@ def build_command(
         else (spec["vram_reserve_mib"] if v073 else 1024)
     )
     pack_secs = basalt_ista.pack_sections(resolved_pack) if (ista_pack and resolved_pack.is_file()) else set()
+
+    extra_raw = str(getattr(config, "extra_args", "") or "").strip()
+    extra_tokens = shlex.split(extra_raw, posix=os.name != "nt") if extra_raw else []
+    extra_flags = {tok.split("=", 1)[0] for tok in extra_tokens if tok.startswith("--")}
 
     args = [
         str(python), "-I", "-B", "-u", str(bootstrap), str(root), config.basalt_memory,
@@ -1142,11 +1194,13 @@ def build_command(
         else:
             raw_drafter = str(getattr(config, "basalt_drafter", "auto") or "auto").strip().lower()
             eff_drafter = effective_drafter(config, model_id=model_key, is_v073=v073)
-            if ista_pack and eff_drafter == "dflash2" and pack_secs and "dflash2" not in pack_secs:
+            if eff_drafter == "dmtp" and not runtime_supports_flag(root, "dmtp-weights"):
+                eff_drafter = "mtp" if (adapter is not None or is_mxfp8(model_key) or ista_pack) else "dflash2"
+            if ista_pack and eff_drafter in ("dflash2", "dmtp") and pack_secs and "dflash2" not in pack_secs:
                 eff_drafter = "mtp"
             # Pass explicit --drafter when overridden OR on MXFP8 / ISTA / Looped-Qwen4 auto (Dec-7 MTP beats DFlash-2);
-            # leave omitted for NVFP4 T=1 auto so Basalt 0.7.3 picks DFlash-2 on calibrated packs and MTP on legacy packs.
-            if raw_drafter in ("dflash2", "mtp") or (
+            # leave omitted for NVFP4 T=1 auto so Basalt 0.7.3 picks DFlash-2/dmtp on calibrated packs and MTP on legacy packs.
+            if raw_drafter in ("dmtp", "dflash2", "mtp") or (
                 (adapter is not None or is_mxfp8(model_key) or ista_pack) and eff_drafter == "mtp"
             ):
                 args.extend(["--drafter", eff_drafter])
@@ -1170,6 +1224,51 @@ def build_command(
             "--conversation-cache-mib", str(conversation_cache_gib * 1024),
             "--conversation-cache-slots", str(conversation_cache_slots(conversation_cache_gib)),
         ])
+        if v073_loop2:
+            if "--conversation-cache-eviction" not in extra_flags and runtime_supports_flag(root, "conversation-cache-eviction"):
+                args.extend(["--conversation-cache-eviction", "value"])
+            if "--conversation-cache-min-tokens" not in extra_flags and runtime_supports_flag(root, "conversation-cache-min-tokens"):
+                args.extend(["--conversation-cache-min-tokens", str(CONVERSATION_CACHE_MIN_TOKENS)])
+
+    # Basalt 0.7.3-loop2+ Qwen4 optimizations:
+    # 1. Pre-allocate a safe KV pool floor on roomy VRAM cards to eliminate per-request CUDA VMM resize churn.
+    # 2. Keep deeper GDN checkpoints on high-RAM hosts so mid-context edits/prunes do not fall back to the root prompt.
+    # 3. Skip per-window adaptive expert-swap checks when 100% of ISTA experts sit comfortably in VRAM.
+    if v073_loop2 and not glm5_pack:
+        if (
+            "--kv-pool" not in extra_flags
+            and kv_mode == "nvfp4"
+            and not is_mxfp8(model_key)
+            and free_mib is not None
+            and runtime_supports_flag(root, "kv-pool")
+        ):
+            kv_floor = ""
+            if ista_pack:
+                if free_mib >= 28_000:
+                    kv_floor = "1M"
+                elif free_mib >= 22_000:
+                    kv_floor = "512k"
+            elif free_mib >= 29_500:
+                kv_floor = "512k"
+            if kv_floor:
+                args.extend(["--kv-pool", kv_floor])
+
+        high_ram = host_ram_gib >= 96.0 or conversation_cache_gib >= 32
+        if high_ram:
+            if "--prompt-cache" not in extra_flags and runtime_supports_flag(root, "prompt-cache"):
+                args.extend(["--prompt-cache", "16"])
+            if "--checkpoint-pool-mib" not in extra_flags and runtime_supports_flag(root, "checkpoint-pool-mib"):
+                ckpt_mib = 16384 if (host_ram_gib >= 160.0 or conversation_cache_gib >= 48) else 8192
+                args.extend(["--checkpoint-pool-mib", str(ckpt_mib)])
+
+        if (
+            ista_pack
+            and free_mib is not None
+            and free_mib >= 24_000
+            and "--adapt-every" not in extra_flags
+            and runtime_supports_flag(root, "adapt-every")
+        ):
+            args.extend(["--adapt-every", "0"])
 
     # Legacy 0.6.2 required an explicit --expert-cache + --diag-fixed-experts cap to avoid WDDM
     # spillover. Basalt 0.7.3 queries NVML free VRAM natively on WDDM and relies on adaptive expert
@@ -1180,9 +1279,8 @@ def build_command(
         if cache_slots < 10240:
             args.extend(["--expert-cache", str(cache_slots), "--diag-fixed-experts"])
 
-    extra_raw = str(getattr(config, "extra_args", "") or "").strip()
-    if extra_raw:
-        args.extend(shlex.split(extra_raw, posix=os.name != "nt"))
+    if extra_tokens:
+        args.extend(extra_tokens)
 
     env = dict(os.environ)
     env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"

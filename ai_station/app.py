@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import copy
 import hmac
+import http.client
 import ipaddress
 import json
 import logging
@@ -17,6 +18,7 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import webbrowser
 from http import HTTPStatus
@@ -108,11 +110,66 @@ def _opt_bool(body: dict, key: str, default: bool) -> bool:
     return val
 
 
+class _LocalHttpPool:
+    """Thread-safe keep-alive HTTPConnection pool for localhost engine telemetry polling."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._conns: dict[tuple[str, int], http.client.HTTPConnection] = {}
+
+    def get_text(self, url: str, headers: dict[str, str], timeout: float) -> str | None:
+        parsed = urllib.parse.urlsplit(url)
+        if parsed.scheme != "http" or not parsed.hostname:
+            return None
+        host = parsed.hostname
+        port = parsed.port or 80
+        target = parsed.path or "/"
+        if parsed.query:
+            target = f"{target}?{parsed.query}"
+        key = (host, port)
+        req_headers = {"Connection": "keep-alive", **headers}
+
+        with self._lock:
+            for attempt in range(2):
+                conn = self._conns.get(key)
+                if conn is None:
+                    conn = http.client.HTTPConnection(host, port, timeout=timeout)
+                    self._conns[key] = conn
+                else:
+                    conn.timeout = timeout
+                try:
+                    conn.request("GET", target, headers=req_headers)
+                    resp = conn.getresponse()
+                    body = resp.read()
+                    status = resp.status
+                    if resp.will_close:
+                        conn.close()
+                        self._conns.pop(key, None)
+                    if status == 200:
+                        return body.decode("utf-8", errors="replace")
+                    return None
+                except (http.client.HTTPException, OSError):
+                    try:
+                        conn.close()
+                    except OSError:
+                        pass
+                    self._conns.pop(key, None)
+                    if attempt == 1:
+                        return None
+        return None
+
+
+_LOCAL_HTTP_POOL = _LocalHttpPool()
+
+
 def _http_get_text(url: str, api_key: str = "", timeout: float = 1.5, accept: str = "*/*") -> str | None:
     headers = {"Accept": accept}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
     try:
+        parsed = urllib.parse.urlsplit(url)
+        if parsed.scheme == "http" and _is_loopback_ip(parsed.hostname or ""):
+            return _LOCAL_HTTP_POOL.get_text(url, headers=headers, timeout=timeout)
         req = urllib.request.Request(url, headers=headers)
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             if resp.status == 200:
@@ -771,20 +828,29 @@ class Station:
                 self.start_model(self.active_model_id, auto_download=False)
 
     def _poll_metrics_loop(self) -> None:
-        """Poll engine + GPU telemetry once per second. One bad sample must never end the thread."""
+        """Poll engine + GPU telemetry (1s when dashboard is active, 4s when headless/idle)."""
         failures = 0
         while not self._stop.is_set():
             try:
                 if not self.config.mock:
                     self._poll_metrics_once()
                 self.updates.maybe_check_periodic()
-                self.engine_updates.periodic()
+                eng_upd = getattr(self, "engine_updates", None)
+                if eng_upd is not None:
+                    eng_upd.periodic()
                 failures = 0
             except Exception:
                 failures += 1
                 if failures <= 3 or failures % 60 == 0:
                     LOG.exception("metrics poll failed (%d in a row)", failures)
-            self._stop.wait(1.0)
+            interval = 1.0
+            last = float(getattr(self, "last_poll", 0.0) or 0.0)
+            if not (last > 0.0 and (time.time() - last) <= 15.0):
+                tracker = getattr(self, "tracker", None)
+                act = getattr(tracker, "activity", "idle") if tracker is not None else "idle"
+                if act in ("idle", "stopped", ""):
+                    interval = 4.0
+            self._stop.wait(interval)
 
     def _poll_metrics_once(self) -> None:
         gpu = self.gpu_monitor.latest
@@ -880,7 +946,18 @@ class Station:
         if eng == "basalt":
             jmetrics = _http_get_json(f"{base}/metrics", api_key=key)
             prom = _http_get_text(f"{base}/metrics?format=prometheus", api_key=key, accept="text/plain") or ""
-            slots = _http_get_json(f"{base}/slots", api_key=key)
+            live_dict = jmetrics.get("live") if isinstance(jmetrics, dict) and isinstance(jmetrics.get("live"), dict) else {}
+            live_slots = live_dict.get("slots") if isinstance(live_dict.get("slots"), dict) else {}
+            basalt_active = (
+                live_dict.get("state") in ("reading", "generating", "loading")
+                or metrics.to_int(live_slots.get("active")) > 0
+                or metrics.to_int(live_dict.get("queued")) > 0
+            )
+            slots = None
+            last_poll = float(getattr(self, "last_poll", 0.0) or 0.0)
+            ui_active = last_poll > 0.0 and (time.time() - last_poll) <= 15.0
+            if ui_active or basalt_active or not isinstance(jmetrics, dict):
+                slots = _http_get_json(f"{base}/slots", api_key=key)
             if prom or isinstance(jmetrics, dict) or isinstance(slots, list):
                 self.tracker.ingest_basalt(
                     prom, slots, json_metrics=jmetrics if isinstance(jmetrics, dict) else None,
