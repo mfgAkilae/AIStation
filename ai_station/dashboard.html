@@ -824,6 +824,12 @@
     .preset-body .btn { min-height: 42px; padding-inline: 18px; font-size: 14px; white-space: normal; }
     #presetNotice:not(:empty) { margin-top: 12px; color: var(--muted); font-size: 13px; }
     #presetInfo { margin: 0 4% 24px; padding-top: 16px; border-top: 1px solid var(--border2); color: var(--muted); line-height: 1.65; }
+    #otherPresets { margin: 0 clamp(20px, 3.2vw, 44px) 20px; }
+    .gpu-choice {
+      display: flex; align-items: center; flex-wrap: wrap; gap: 8px 18px;
+      padding: 16px 0; border-top: 1px solid var(--border2); font-size: 14px;
+    }
+    .gpu-choice span { flex: 1 1 280px; color: var(--muted); overflow-wrap: anywhere; }
     .gpu-art { position: absolute; width: 46%; top: 17px; right: 2%; z-index: -1;
       filter: drop-shadow(0 22px 18px #09071f55); }
     .gpu-art > * { display: block; width: 100%; aspect-ratio: 540 / 310; max-height: 272px; object-fit: contain; }
@@ -1156,6 +1162,7 @@
             </g>
           </svg>
         </div>
+        <section id="otherPresets" class="hidden" aria-label="Recommended presets for other GPUs"></section>
         <div id="presetInfo" class="hidden"></div>
       </div>
       <section class="session">
@@ -2227,11 +2234,12 @@
 
     // Refresh on hardware, setup or settings changes. A delayed preview for the old GPU must never win.
     let presetKey = "", previewSeq = 0, previewTime = 0, preset = null, applying = false;
+    let otherPresets = [];
     async function refreshPreset(d) {
-      const key = JSON.stringify([d.gpu?.index, d.gpu?.name, d.active_model_id, d.recommendation?.model_id,
+      const key = JSON.stringify([d.gpu?.index, d.gpu?.name, d.all_gpus?.map(g => [g.index, g.name]), d.active_model_id, d.recommendation?.model_id,
         d.setup?.state, d.server.state, d.settings?.model_settings?.[d.recommendation?.model_id]]);
       if (key === presetKey && Date.now() - previewTime < (preset?.pending ? 1000 : 10000)) return;
-      if (key !== presetKey) preset = null;
+      if (key !== presetKey) { preset = null; otherPresets = []; }
       presetKey = key;
       previewTime = Date.now();
       const seq = ++previewSeq;
@@ -2239,12 +2247,41 @@
         const data = await api("/api/presets");
         if (seq !== previewSeq) return;
         preset = data.gpu_preset;
+        otherPresets = data.other_gpu_presets || [];
       } catch (e) {
         if (seq !== previewSeq) return;
+        otherPresets = [];
         preset = {ok: false, error: "Could not check the preset. " + e.message};
       }
       renderPreset(state.data);
     }
+
+    function renderOtherPresets(d, blocked) {
+      const list = $("otherPresets");
+      const rows = (d.all_gpus || []).filter(g => !g.selected).map(g => {
+        const p = otherPresets.find(item => item.gpu === `${g.index}|${g.name}`);
+        const summary = p?.model_short
+          ? `${p.model_short}  ·  ${fmtCtx(p.context)} context  ·  ~${p.needed_gib} GiB VRAM`
+          : p?.error || preset?.error || "Checking available memory…";
+        return `<div class="gpu-choice">
+          <strong>${esc(g.short_name || g.name)}</strong>
+          <span>${esc(summary)}</span>
+          <button type="button" class="btn sm" data-gpu="${esc(g.name)}"
+            aria-label="Select ${esc(g.name)}">Select GPU</button>
+        </div>`;
+      });
+      const html = rows.join("");
+      if (list.dataset.content !== html) {
+        list.innerHTML = html;
+        list.dataset.content = html;
+        list.classList.toggle("hidden", !rows.length);
+      }
+      for (const button of list.querySelectorAll("button")) button.disabled = blocked;
+    }
+    $("otherPresets").onclick = e => {
+      const button = e.target.closest("button[data-gpu]");
+      if (button) switchGpu(button.dataset.gpu);
+    };
 
     function renderPreset(d) {
       const card = d.gpu, srv = d.server;
@@ -2272,6 +2309,7 @@
       const inUse = running && preset?.configured && srv.model_id === preset.model_id &&
         srv.plan?.context === preset.plan.context;
       const blocked = applying || d.setup?.state === "running" || ["starting","stopping"].includes(srv.state);
+      renderOtherPresets(d, blocked || state.pollFailures >= 2);
       const plan = preset?.plan || {};
       $("autoPlan").textContent = preset?.ok
         ? `${preset.model_short}  ·  ${fmtCtx(plan.context)} context  ·  ~${plan.needed_gib} GiB VRAM`

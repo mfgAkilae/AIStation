@@ -71,8 +71,8 @@ class AppIntegrationTests(unittest.TestCase):
                 preview = station.preview_plan
                 with mock.patch.object(station, "preview_plan", return_value=rejected):
                     self.assertFalse(station.gpu_preset()["ok"])
-                with mock.patch.object(station, "preview_plan", side_effect=lambda patch:
-                        rejected if patch["model"] == initial else preview(patch)):
+                with mock.patch.object(station, "preview_plan", side_effect=lambda patch, **kw:
+                        rejected if patch["model"] == initial else preview(patch, **kw)):
                     fallback = station.gpu_preset()
                 self.assertTrue(fallback["ok"], fallback)
                 self.assertTrue(fallback["fallback"])
@@ -105,6 +105,15 @@ class AppIntegrationTests(unittest.TestCase):
                 self.assertEqual(st["recommendation"]["model_id"], "qwen4-basalt")
                 self.assertEqual(st["active_model_id"], "qwen4-basalt")
 
+                _, previews_raw = _req(f"{base}/api/presets")
+                previews = json.loads(previews_raw)
+                self.assertEqual(previews["gpu_preset"]["model_id"], "qwen4-basalt")
+                others = previews["other_gpu_presets"]
+                self.assertEqual(len(others), len(st["all_gpus"]) - 1)
+                amd = next(p for p in others if "6800 XT" in p["gpu"])
+                self.assertEqual(station.active_model_id, "qwen4-basalt")
+                self.assertEqual(station.current_card()["name"], st["gpu"]["name"])
+
                 # Catalog contains all 48 curated models
                 _, cat_raw = _req(f"{base}/api/catalog")
                 cat = json.loads(cat_raw)
@@ -121,6 +130,11 @@ class AppIntegrationTests(unittest.TestCase):
                 gpu_res = json.loads(gpu_raw)
                 self.assertEqual(gpu_res["selection"]["recommended_model"], "qwen4-strata-compact")
                 self.assertEqual(gpu_res["active_model_id"], "qwen4-strata-compact")
+
+                selected = station.gpu_preset()
+                self.assertEqual(amd["model_short"], selected["model_short"])
+                for key in ("context", "needed_gib"):
+                    self.assertEqual(amd[key], selected["plan"][key])
 
                 # Switch model to Gemma 4 12B in mock mode -> starts immediately
                 _, sw_raw = _req(f"{base}/api/switch", {"model": "gemma4-12b-q8-16g"})
