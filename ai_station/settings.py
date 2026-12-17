@@ -198,6 +198,8 @@ def network_url(config: Config) -> str:
     if not config.shared:
         return ""
     host = primary_address() if config.bind_host == ANY_HOST else config.bind_host
+    if not host:
+        host = next(iter(local_ipv4_addresses()), "")
     return f"http://{host}:{config.api_port}/v1" if host else ""
 
 

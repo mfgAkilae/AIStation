@@ -275,6 +275,16 @@ def _r(val, digits: int = 2) -> float | None:
     return round(num, digits)
 
 
+def strata_live_state(live: dict) -> str:
+    state = str(live.get("state") or "").lower()
+    phase = str(live.get("phase") or "").lower()
+    if state in ("prefill", "prefilling") or (
+        state in ("", "busy", "running") and phase in ("reading", "prefill", "prefilling")
+    ):
+        return "reading"
+    return state
+
+
 def merge_strata_slots(slots_data, live_slots) -> list[dict]:
     """Join Strata `/slots` (capacity: id, n_ctx, n_prompt_tokens) with `live.slots` (state, generated, tok_s) by slot id."""
     base = [x for x in slots_data if isinstance(x, dict)] if isinstance(slots_data, list) else []
@@ -1368,13 +1378,13 @@ class Tracker:
             to_int(jtotals.get("requests") or 0),
         )
 
-        jlive_state = str(jlive.get("state") or "").lower()
+        jlive_state = strata_live_state(jlive)
         jlive_phase = str(jlive.get("phase") or "")
         running = to_int(_num(samples, "vllm:num_requests_running"))
         waiting = to_int(_num(samples, "vllm:num_requests_waiting"))
         if jlive.get("running") is not None:
             running = max(running, to_int(jlive.get("running") or 0))
-        elif jlive_state in ("reading", "generating"):
+        if jlive_state in ("reading", "generating"):
             running = max(running, 1)
         waiting = max(waiting, to_int(jlive.get("queued") or 0) + to_int(jlive.get("waiting") or 0))
 
@@ -1445,12 +1455,14 @@ class Tracker:
                         slot_decode_tps += s_tps
                 else:
                     slot_prefilling = True
+                    rate = to_float(s.get("prefill_tok_s") or s.get("prefill_tok_s_mean") or s_tps)
+                    slot_prefill_tps += max(0.0, rate)
                     has_pf_done = (pf_done > 0) or (s.get("prompt_read") is not None) or (s.get("prefill_done") is not None)
                     if pt > 0 and has_pf_done:
                         slot_prefill_done_sum += pf_done
                         slot_prefill_total_sum += pt
                         slot_prefill_prog = min(1.0, slot_prefill_done_sum / slot_prefill_total_sum)
-                        prefill_slot_indices.append((len(seqs), pf_done, pt, None))
+                        prefill_slot_indices.append((len(seqs), pf_done, pt, rate))
                 if s_dlen and s_dlen > 0:
                     live_draft_lens.append(s_dlen)
                 if s_doff > 0:
@@ -1493,7 +1505,7 @@ class Tracker:
         running = max(running, slot_running)
 
         if slot_prefill_prog is None and jlive_state == "reading":
-            lpt = to_int(jlive.get("prompt_tokens") or 0)
+            lpt = to_int(jlive.get("prompt_tokens") or _num(samples, "strata:live_prompt_tokens"))
             lpr = to_int(jlive.get("prompt_read") or _num(samples, "strata:live_prompt_read"))
             if lpt > 0 and lpr >= 0:
                 slot_prefilling = True
@@ -1526,11 +1538,11 @@ class Tracker:
 
         # Live zero-spike decode / prefill speed
         jlive_tps = to_float(jlive.get("tok_s") or 0.0) or _num(samples, "strata:live_tok_s")
-        jlive_pf = to_float(jlive.get("prefill_tok_s_mean") or 0.0) or _num(samples, "strata:live_prefill_tok_s_mean")
+        jlive_pf = to_float(jlive.get("prefill_tok_s") or jlive.get("prefill_tok_s_mean") or 0.0) or _num(samples, "strata:live_prefill_tok_s_mean")
 
         if running > 0:
             live_gen = slot_decode_tps or jlive_tps
-            if jlive_state == "generating" or slot_decoding or (jlive_state != "reading" and live_gen > 0):
+            if jlive_state == "generating" or slot_decoding or (not slot_prefilling and jlive_state != "reading" and live_gen > 0):
                 activity = "decode"
                 live_prompt = 0.0
             else:
@@ -1542,9 +1554,18 @@ class Tracker:
             live_gen = 0.0
             live_prompt = 0.0
 
+        if activity == "prefill" and not live_prompt and slot_prefill_total_sum:
+            # Compact can report progress before publishing a mean rate.
+            with self._lock:
+                prev = self._live
+                elapsed = now - (prev.get("t") or 0)
+                if (prev.get("activity") == "prefill" and prev.get("prefill_total") == slot_prefill_total_sum
+                        and 0.1 <= elapsed <= 10 and prev.get("prefill_done") is not None):
+                    live_prompt = max(0, slot_prefill_done_sum - prev["prefill_done"]) / elapsed
+
         if prefill_slot_indices:
-            strata_pf_rate = live_prompt or jlive_pf
-            for seq_idx, s_done, s_pt, _ in prefill_slot_indices:
+            for seq_idx, s_done, s_pt, rate in prefill_slot_indices:
+                strata_pf_rate = rate or live_prompt or jlive_pf
                 seqs[seq_idx]["prefill_progress"] = _r(min(1.0, s_done / s_pt), 3)
                 seqs[seq_idx]["prefill_done"] = int(s_done)
                 seqs[seq_idx]["prefill_total"] = int(s_pt)

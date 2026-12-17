@@ -54,6 +54,7 @@ ADL_VENDOR_AMD = 1002  # ADL reports the PCI vendor id in decimal digits
 ADAPTER_REFRESH_SECONDS = 5.0
 REGISTRY_REFRESH_SECONDS = 30.0
 ADL_MAX_FAILURES = 5
+SENSOR_RETRY_SECONDS = 30.0
 
 
 class _GUID(ctypes.Structure):
@@ -527,8 +528,17 @@ class _Adl:
         self._ctx = ctypes.c_void_p()
         if d.ADL2_Main_Control_Create(self._malloc, 1, ctypes.byref(self._ctx)) != 0:
             raise OSError("ADL2_Main_Control_Create failed")
-        self._adapters = self._list_adapters()
+        try:
+            self._adapters = self._list_adapters()
+        except Exception:
+            self.close()
+            raise
         self.failures = 0
+
+    def close(self) -> None:
+        if self._ctx:
+            self._dll.ADL2_Main_Control_Destroy(self._ctx)
+            self._ctx = None
 
     def _alloc(self, size: int) -> int:
         buf = ctypes.create_string_buffer(max(1, int(size)))
@@ -583,6 +593,7 @@ class _Adl:
         """Sensors of the AMD card DXGI calls `name`; empty when ADL cannot be mapped to it with certainty."""
         index = pick_adl_adapter(self._adapters, name=name, device_id=device_id, twins=twins)
         if index is None:
+            self.failures += 1
             return {}
         card = next((a for a in self._adapters if a["index"] == index), None)
         candidates = list(card.get("indices") or [index]) if card else [index]
@@ -613,15 +624,15 @@ class _Adl:
 
 
 class WddmSampler:
-    """Samples every hardware adapter; optional sources that fail are switched off, never raised."""
+    """Samples every hardware adapter; retry failed sensor sources after a cooldown."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._pdh: _PdhQuery | None = None
         self._kmt: _Kmt | None = None
-        self._kmt_off = False
+        self._kmt_retry_at = 0.0
         self._adl: _Adl | None = None
-        self._adl_off = False
+        self._adl_retry_at = 0.0
         self._adapters: list[dict] = []
         self._registry: dict[str, dict] = {}
         self._adapters_at = 0.0
@@ -644,29 +655,36 @@ class WddmSampler:
             self._registry_at = now
 
     def _kmt_read(self, luid: tuple[int, int]) -> dict:
-        if self._kmt_off:
+        if time.monotonic() < self._kmt_retry_at:
             return {}
         try:
             if self._kmt is None:
                 self._kmt = _Kmt()
             return self._kmt.read(luid)
         except Exception:
-            self._kmt_off = True
+            self._kmt = None
+            self._kmt_retry_at = time.monotonic() + SENSOR_RETRY_SECONDS
             return {}
 
     def _adl_read(self, name: str, device_id: int, twins: int) -> dict:
-        if self._adl_off:
+        if time.monotonic() < self._adl_retry_at:
             return {}
         try:
             if self._adl is None:
                 self._adl = _Adl()
             out = self._adl.read(name, device_id, twins)
-            if self._adl.failures >= ADL_MAX_FAILURES:
-                self._adl_off = True
-            return out
+            if self._adl.failures < ADL_MAX_FAILURES:
+                return out
         except Exception:
-            self._adl_off = True
-            return {}
+            pass
+        self._adl_retry_at = time.monotonic() + SENSOR_RETRY_SECONDS
+        old, self._adl = self._adl, None
+        if old is not None:
+            try:
+                old.close()
+            except Exception:
+                pass
+        return {}
 
     def sample(self) -> list[dict]:
         """One row per hardware adapter. Raises when DXGI or the GPU counters are unavailable."""

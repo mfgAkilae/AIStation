@@ -304,6 +304,7 @@ class Station:
         self.last_poll: float = 0.0
         self.bye_at: float = 0.0
         self._wake_grace_until: float = 0.0
+        self._awaiting_resume = False
         self.browser: subprocess.Popen | None = None
         self.browser_tracked: bool | None = None
         self.active_model_id: str = ""
@@ -864,12 +865,14 @@ class Station:
 
     def note_poll(self) -> None:
         self.last_poll = time.time()
+        self._awaiting_resume = False
 
     def note_bye(self) -> None:
         self.bye_at = time.time()
 
     def note_wake(self, grace_seconds: float = 45.0) -> None:
         """Grant a grace window after OS sleep/hibernate so an open dashboard can resume polling."""
+        self._awaiting_resume = True
         self._wake_grace_until = max(self._wake_grace_until, time.time() + grace_seconds)
 
     def window_gone(self) -> bool:
@@ -890,7 +893,9 @@ class Station:
             return not browser_alive
         if self.browser_tracked is None:
             return False
-        return idle > 150.0
+        # A delegated browser can remain frozen until unlock or RDP reconnect.
+        # Wait for a fresh heartbeat or an explicit close before trusting idle time.
+        return not self._awaiting_resume and idle > 150.0
 
     def switch_model(
         self,
@@ -1124,7 +1129,7 @@ class Station:
             prom = _http_get_text(f"{base}/metrics?format=prometheus", api_key=key, accept="text/plain") or ""
             live_dict = jmetrics.get("live") if isinstance(jmetrics, dict) and isinstance(jmetrics.get("live"), dict) else {}
             strata_active = (
-                live_dict.get("state") in ("reading", "generating")
+                metrics.strata_live_state(live_dict) in ("reading", "generating")
                 or metrics.to_int(live_dict.get("running")) > 0
             )
             slots = None
@@ -1812,6 +1817,12 @@ def make_http_server(station: Station, on_quit=None) -> ThreadingHTTPServer:
         def _handle_post(self) -> None:
             path = self.path.split("?", 1)[0]
             if path == "/api/bye":
+                # Consume the beacon before closing the socket to avoid a reset on Windows.
+                try:
+                    self._read_json_body()
+                except ValueError as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                    return
                 client_ip = self.client_address[0] if self.client_address else ""
                 if _is_loopback_ip(client_ip):
                     station.note_bye()
