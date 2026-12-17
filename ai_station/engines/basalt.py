@@ -543,11 +543,16 @@ def is_loop2_v073_runtime(root: Path | None) -> bool:
     return not name.startswith("basalt-0.6") and match is not None and int(match[1]) >= 2
 
 
-_FLAGS_TOML_SECTION_RE = re.compile(r"^\[(?:engine|server)\.([a-z0-9-]+)\]\s*$", re.MULTILINE)
+_FLAGS_TOML_SECTION_RE = re.compile(r"^\[([a-z0-9_.-]+)\]\s*$")
+_FLAGS_TOML_ENTRY_RE = re.compile(r"^([a-z0-9][a-z0-9-]*)\.(?:flag|help)\b")
 
 
 def runtime_flags(root: Path | None) -> frozenset[str]:
-    """Return engine/server CLI flag names declared in `data/flags.toml` (empty set when absent)."""
+    """Return engine/server CLI flag names declared in `data/flags.toml` (empty set when absent).
+
+    Supports both legacy `[engine.<flag>]` / `[server.<flag>]` tables and Basalt 0.8.0+'s
+    flat `[engine]` / `[server]` tables with `<flag>.flag = ...` / `<flag>.help = ...` entries.
+    """
     if root is None:
         return frozenset()
     ftoml = root / "data" / "flags.toml"
@@ -557,7 +562,28 @@ def runtime_flags(root: Path | None) -> frozenset[str]:
         text = ftoml.read_text(encoding="utf-8", errors="ignore")
     except OSError:
         return frozenset()
-    return frozenset(m.group(1) for m in _FLAGS_TOML_SECTION_RE.finditer(text))
+    flags: set[str] = set()
+    in_program_section = False
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        sec = _FLAGS_TOML_SECTION_RE.match(line)
+        if sec:
+            name = sec.group(1)
+            if name.startswith(("engine.", "server.")):
+                flag = name.split(".", 1)[1]
+                if re.fullmatch(r"[a-z0-9][a-z0-9-]*", flag):
+                    flags.add(flag)
+                in_program_section = False
+            else:
+                in_program_section = name in ("engine", "server")
+            continue
+        if in_program_section:
+            ent = _FLAGS_TOML_ENTRY_RE.match(line)
+            if ent:
+                flags.add(ent.group(1))
+    return frozenset(flags)
 
 
 def runtime_supports_flag(root: Path | None, flag: str) -> bool:
