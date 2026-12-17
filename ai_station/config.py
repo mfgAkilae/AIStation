@@ -499,6 +499,7 @@ class Config:
     custom_models: list[str] = field(default_factory=list)
     extra_args: str = ""
     extra_env: str = ""
+    preset_tuning: dict[str, dict] = field(default_factory=dict)
     model_settings: dict[str, dict] = field(default_factory=dict)
     mock: bool = False
     config_path: str = ""
@@ -986,6 +987,9 @@ def load_config(explicit_path: str | None = None, overrides: dict | None = None)
                 )
             except OSError:
                 pass
+    tuning = file_values.get("preset_tuning", {})
+    if isinstance(tuning, dict):
+        config.preset_tuning = {key: value for key, value in tuning.items() if isinstance(value, dict)}
     if "model_settings" in file_values:
         raw_ms = file_values["model_settings"]
         if not isinstance(raw_ms, dict):

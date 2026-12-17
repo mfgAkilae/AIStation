@@ -60,6 +60,39 @@ class AppIntegrationTests(unittest.TestCase):
             finally:
                 station.shutdown()
 
+    def test_preset_tuning_is_local_to_gpu_and_workload(self) -> None:
+        with isolated_env():
+            station = app.Station(Config(mock=True, open_window=False, scan_dirs=[]))
+            try:
+                before = station.gpu_preset("gpu_multi")
+                gpu = before["gpu"]
+                tuning = {"model": "gemma4-12b-q8-16g", "slots": 4, "context_size": 65536}
+                saved = station.save_preset_tuning("gpu_multi", gpu, tuning)
+                self.assertEqual(saved["model_id"], tuning["model"])
+                self.assertEqual(saved["plan"]["slots"], 4)
+                self.assertEqual(saved["plan"]["context"], 65536)
+                self.assertEqual(station.active_model_id, before["model_id"])
+                self.assertEqual(station.supervisor.state, "stopped")
+                self.assertEqual(station.gpu_preset("gpu_fast")["tuning"], {})
+                reloaded = config_mod.load_config(str(station.config.save_path()))
+                self.assertEqual(reloaded.preset_tuning, station.config.preset_tuning)
+                for bad in ({"slots": 1}, {"slots": 9}, {"slots": True}, {"context_size": 32},
+                            {"model": "not-a-model"}, {"backend": "cuda"}):
+                    with self.assertRaises(ValueError):
+                        station.save_preset_tuning("gpu_multi", gpu, bad)
+                self.assertEqual(station.gpu_preset("gpu_multi")["tuning"], tuning)
+                station.switch_gpu("6800 XT")
+                self.assertEqual(station.gpu_preset("gpu_multi")["tuning"], {})
+                with self.assertRaises(ValueError):
+                    station.save_preset_tuning("gpu_multi", gpu, {})
+                station.switch_gpu("5090")
+                self.assertEqual(station.gpu_preset("gpu_multi")["tuning"], tuning)
+                reset = station.save_preset_tuning("gpu_multi", gpu, {})
+                self.assertEqual(reset["plan"]["slots"], 2)
+                self.assertEqual(config_mod.load_config(str(station.config.save_path())).preset_tuning, {})
+            finally:
+                station.shutdown()
+
     def test_auto_preset_handles_missing_gpu_and_rejected_plans(self) -> None:
         with isolated_env():
             station = app.Station(Config(mock=True, open_window=False, scan_dirs=[]))
@@ -120,6 +153,17 @@ class AppIntegrationTests(unittest.TestCase):
                     self.assertEqual(profile["plan"]["slots"], slots)
                 self.assertEqual(station.active_model_id, "qwen4-basalt")
                 self.assertEqual(station.current_card()["name"], st["gpu"]["name"])
+
+                endpoint = f"{base}/api/preset/tuning"
+                payload = {"gpu": profile["gpu"], "preset": "gpu_multi", "tuning": {"slots": 4}}
+                code, saved = _req(endpoint, payload)
+                self.assertEqual(code, 200, saved)
+                custom = json.loads(saved)["gpu_preset"]
+                self.assertEqual(custom["plan"]["slots"], 4)
+                self.assertEqual(_req(endpoint, dict(payload, tuning={}))[0], 200)
+                code, _ = _req(f"{base}/api/preset", {"preset": "gpu_multi", "expected": custom})
+                self.assertGreaterEqual(code, 400)
+                self.assertEqual(station.supervisor.state, "stopped")
 
                 # Catalog contains all 48 curated models
                 _, cat_raw = _req(f"{base}/api/catalog")

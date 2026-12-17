@@ -53,6 +53,9 @@ from .config import (
     ANY_HOST,
     APP_TITLE,
     LOCAL_HOST,
+    MAX_SLOTS,
+    MIN_FIT_CONTEXT,
+    NATIVE_MAX_CONTEXT,
     Config,
     data_dir,
     load_config,
@@ -502,13 +505,49 @@ class Station:
             library=self.library,
         )
 
-    def gpu_preset(self, preset_id: str = "gpu_auto") -> dict:
-        """Resolve a single launchable preset without changing the model or settings."""
+    def save_preset_tuning(self, preset_id: str, gpu: str, tuning: dict) -> dict:
+        if preset_id not in OVERVIEW_PRESETS or not isinstance(tuning, dict):
+            raise ValueError("Invalid preset or tuning")
+        preview = self.gpu_preset(preset_id, tuning=tuning)
+        if not gpu or preview.get("gpu") != gpu:
+            raise ValueError("GPU changed. Reopen the preset editor.")
+        if tuning and not preview.get("ok"):
+            raise ValueError(preview["error"])
+        key = f"{gpu}|{preset_id}"
+        with self._lock:
+            updated = dict(self.config.preset_tuning)
+            if tuning:
+                updated[key] = dict(tuning)
+            else:
+                updated.pop(key, None)
+            save_settings({"preset_tuning": updated}, path=self.config.save_path())
+            self.config.preset_tuning = updated
+        return preview
+
+    def gpu_preset(self, preset_id: str = "gpu_auto", *, tuning: dict | None = None) -> dict:
         card, rows = self.planning_cards()
+        gpu = hardware.gpu_key(card) if card else ""
+        if tuning is None:
+            tuning = self.config.preset_tuning.get(f"{gpu}|{preset_id}", {})
+        result = self._plan_preset(preset_id, card, rows, tuning)
+        return {**result, "gpu": gpu, "tuning": tuning}
+
+    def _plan_preset(self, preset_id: str, card: dict | None, rows: list[dict], tuning: dict) -> dict:
         if not card or not card.get("mem_total"):
             return {"ok": False, "error": "No GPU memory detected. Check the driver or choose a model manually."}
         if card.get("t") and card["t"] < self._stopped_at:
             return {"ok": False, "pending": True, "error": "Refreshing available GPU memory…"}
+        if set(tuning) - {"model", "slots", "context_size"}:
+            return {"ok": False, "error": "Unsupported preset setting"}
+        if "model" in tuning and (not isinstance(tuning["model"], str) or not catalog.get_model(tuning["model"], self.library)):
+            return {"ok": False, "error": "Model unavailable. Choose another model or reset this preset."}
+        minimum = 2 if preset_id == "gpu_multi" else 1
+        slots = tuning.get("slots", minimum)
+        if type(slots) is not int or not minimum <= slots <= MAX_SLOTS:
+            return {"ok": False, "error": f"Choose between {minimum} and {MAX_SLOTS} slots."}
+        ctx = tuning.get("context_size", 0)
+        if type(ctx) is not int or (ctx and not MIN_FIT_CONTEXT <= ctx <= NATIVE_MAX_CONTEXT):
+            return {"ok": False, "error": f"Context must be between {MIN_FIT_CONTEXT} and {NATIVE_MAX_CONTEXT} tokens."}
         rec = self.recommendation(card)
         picks = rec["family_picks"]
         candidates = [rec["model_id"], picks.get("qwen4"), picks.get("gemma4"), "gemma4-e4b-q8-12g"]
@@ -539,6 +578,8 @@ class Station:
             candidates.extend([picks.get("gemma4"), "gemma4-e4b-q8-12g"])
         elif preset_id != "gpu_auto":
             return {"ok": False, "error": "Unknown GPU preset"}
+        if "model" in tuning:
+            candidates = [tuning["model"]]
         first_error = ""
         for mid in dict.fromkeys(filter(None, candidates)):
             if profile and mid == profile["model_id"]:
@@ -551,22 +592,27 @@ class Station:
                 if not tuned.get("ok"):
                     first_error = first_error or tuned.get("error")
                     continue
-            if preset_id == "gpu_multi":
-                tuned["patch"]["slots"] = 2
+            if preset_id == "gpu_multi" or "slots" in tuning:
+                tuned["patch"]["slots"] = slots
+            if "context_size" in tuning:
+                tuned["patch"]["context_size"] = ctx
             preview = self.preview_plan({**tuned["patch"], "model": mid}, cards=(card, rows))
             plan = preview["plan"]
             if not preview["ok"]:
                 first_error = first_error or plan.get("error")
                 continue
-            if preset_id == "gpu_multi" and (plan.get("slots") or 1) < 2:
-                first_error = first_error or "This engine only supports one slot."
+            if (preset_id == "gpu_multi" or "slots" in tuning) and (plan.get("slots") or 1) != slots:
+                first_error = first_error or f"This plan cannot provide {slots} slots."
+                continue
+            if ctx and plan.get("context") != ctx:
+                first_error = first_error or f"This plan provides {plan.get('context')} tokens. Try a different context."
                 continue
             spec = catalog.get_model(mid, self.library)
             install = preview["install"]
             cfg = self.config.for_model(mid)
             return {
                 "id": preset_id, "ok": True, "name": OVERVIEW_PRESETS[preset_id],
-                "gpu": hardware.gpu_key(card), "model_id": mid, "model_short": spec["short"],
+                "model_id": mid, "model_short": spec["short"],
                 "model_title": spec["title"], "mode": tuned["mode_label"],
                 "fallback": mid != candidates[0], "reason": first_error,
                 "patch": tuned["patch"], "plan": plan, "summary": preview["summary"],
@@ -602,10 +648,13 @@ class Station:
         if not prof.get("ok"):
             return {"ok": False, "error": prof.get("error") or prof.get("summary") or "Preset does not fit this GPU", "profile": prof}
         if preset_id in OVERVIEW_PRESETS:
-            if not isinstance(expected, dict) or expected.get("id", "gpu_auto") != preset_id or any(
-                expected.get(k) != prof[k] for k in ("gpu", "model_id", "missing_gb", "ready")
+            if (
+                not isinstance(expected, dict)
+                or expected.get("id", "gpu_auto") != preset_id
+                or expected.get("tuning", {}) != prof["tuning"]
+                or any(expected.get(k) != prof[k] for k in ("gpu", "model_id", "missing_gb", "ready"))
             ):
-                return {"ok": False, "error": "GPU or download changed. Review the refreshed preset and try again."}
+                return {"ok": False, "error": "GPU, tuning or download changed. Review the refreshed preset and try again."}
             if load and self.setup.snapshot()["state"] == "running":
                 return {"ok": False, "error": "Download already in progress"}
         patch = {**prof["patch"], "model": prof["model_id"]}
@@ -1830,6 +1879,19 @@ def make_http_server(station: Station, on_quit=None) -> ThreadingHTTPServer:
                     self._send_json(200, station.preview_plan(body))
                 except ValueError as exc:
                     self._send_json(400, {"ok": False, "error": str(exc)})
+                return
+            if path == "/api/preset/tuning":
+                if unauth_remote:
+                    self._send_json(403, {"ok": False, "error": "Remote tuning requires an API key"})
+                    return
+                try:
+                    preview = station.save_preset_tuning(
+                        str(body.get("preset") or ""), str(body.get("gpu") or ""), body.get("tuning"),
+                    )
+                except (ValueError, OSError) as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                    return
+                self._send_json(200, {"ok": True, "gpu_preset": preview})
                 return
             if path == "/api/preset":
                 preset_id = str(body.get("preset") or "").strip()
