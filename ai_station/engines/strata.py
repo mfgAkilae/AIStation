@@ -20,7 +20,7 @@ from typing import Callable
 
 from . import runtime_store
 
-from ..config import data_dir, discover_sibling_assets, linux_ld_library_path
+from ..config import data_dir, discover_sibling_assets, is_rx9070_16gb, linux_ld_library_path
 from .runtime_download import (
     DownloadCancelled,
     download_verified,
@@ -29,7 +29,7 @@ from .runtime_download import (
     replace_dir_with_retry,
 )
 
-ENGINE_LABEL = "Strata 0.2.29 (q4_lite)"
+ENGINE_LABEL = "Strata 0.2.33 (q4_lite)"
 SHAPE = "q4_lite"
 ARCH = "qwen4exp_q4_lite"
 NATIVE_CONTEXT = 1_048_576
@@ -40,156 +40,159 @@ STRATA_KV_MODES: tuple[str, ...] = ("auto", "int8", "k8v4", "q4_0", "fp16", "fp8
 STRATA_PLE_MODES: tuple[str, ...] = ("auto", "q4", "q8")
 STRATA_LOOP_MODES: tuple[str, ...] = ("off", "t2")
 
-# ---- Pinned Strata Control packages (Niko1221/Strata v0.2.29, MIT license) ----
-CONTROL_VERSION = "0.1.77"
-CONTROL_RELEASE = "https://github.com/Niko1221/Strata/releases/download/v0.2.29"
+# ---- Pinned Strata Control packages (Niko1221/Strata v0.2.33, MIT license) ----
+CONTROL_VERSION = "0.1.83"
+CONTROL_RELEASE = "https://github.com/Niko1221/Strata/releases/download/v0.2.33"
 CONTROL_ASSETS: dict[str, tuple[str, int, str]] = {
     "windows": (
-        "strata-control-0.1.77-windows-x86_64.zip",
-        63_651_130,
-        "3326137c8e8a575a9fba5e82ba214d36337b2c662e208d807297f619120aab12",
+        "strata-control-0.1.83-windows-x86_64.zip",
+        63_808_642,
+        "1fc43802429150967a2bcbe511162e4c9ae7ba058a46c331e453eddb69ba6382",
     ),
     "linux": (
-        "strata-control-0.1.77-linux-x86_64.tar.gz",
-        96_666_553,
-        "211d41214fe31399e2e84acf320ce56c974bf5eb5c000853a5e55165f6c9bc82",
+        "strata-control-0.1.83-linux-x86_64.tar.gz",
+        96_812_207,
+        "128fef84f3cf8ea335133f93b7aaf44882514ae5e1cd0e4db8dc14459ba8c2dd",
     ),
 }
 
-# ---- Pinned strata-q4-lite shape engine packages (from Niko1221/Strata v0.2.29 strata-feed.json) ----
+# ---- Pinned strata-q4-lite shape engine packages (from Niko1221/Strata v0.2.33 strata-feed.json) ----
 # Key: (platform, backend, variant) -> package metadata with exact URL, byte size & SHA-256.
+# AMD HIP bundles both `strata` and `strata-q4-lite` through 0.1.83. Starting in 0.1.81 (v0.2.32),
+# CUDA q4_lite archives dropped the standalone `strata-q4-lite` binary (main-route only), so CUDA
+# stays on the latest feed-listed package that still carries `strata-q4-lite` (0.1.79 from v0.2.30).
 ENGINE_PACKAGES: dict[tuple[str, str, str], dict] = {
     ("windows", "hip", "rdna2"): {
-        "version": "0.1.76",
+        "version": "0.1.83",
         "platform_tag": "windows-x86_64",
         "backend": "hip",
         "variant": "rdna2",
         "archs": ("gfx1030", "gfx1031", "gfx1032"),
-        "label": "Strata q4_lite 0.1.76 (HIP RDNA2)",
-        "asset": "strata-q4-lite-0.1.76-windows-x86_64-hip-rdna2.tar.gz",
-        "url": "https://github.com/Niko1221/Strata/releases/download/v0.2.28/strata-q4-lite-0.1.76-windows-x86_64-hip-rdna2.tar.gz",
-        "size": 181_377_425,
-        "sha256": "d9cc8a357dc4edc3b6dc9d64b4cf82947990cad6e2b888da1bb60c8f7e4bb205",
+        "label": "Strata q4_lite 0.1.83 (HIP RDNA2)",
+        "asset": "strata-q4-lite-0.1.83-windows-x86_64-hip-rdna2.tar.gz",
+        "url": "https://github.com/Niko1221/Strata/releases/download/v0.2.33/strata-q4-lite-0.1.83-windows-x86_64-hip-rdna2.tar.gz",
+        "size": 202_209_885,
+        "sha256": "da1692077c50b7b15550bd30501e95316091f29de830c3cfbc773eaa8231fbb3",
     },
     ("windows", "hip", "rdna3"): {
-        "version": "0.1.76",
+        "version": "0.1.83",
         "platform_tag": "windows-x86_64",
         "backend": "hip",
         "variant": "rdna3",
         "archs": ("gfx1100", "gfx1101", "gfx1102", "gfx1151"),
-        "label": "Strata q4_lite 0.1.76 (HIP RDNA3)",
-        "asset": "strata-q4-lite-0.1.76-windows-x86_64-hip-rdna3.tar.gz",
-        "url": "https://github.com/Niko1221/Strata/releases/download/v0.2.28/strata-q4-lite-0.1.76-windows-x86_64-hip-rdna3.tar.gz",
-        "size": 246_494_233,
-        "sha256": "404c3519b62cfdbc825f2e385821ae15d0f2375828128fcd136689c6bac1eef8",
+        "label": "Strata q4_lite 0.1.83 (HIP RDNA3)",
+        "asset": "strata-q4-lite-0.1.83-windows-x86_64-hip-rdna3.tar.gz",
+        "url": "https://github.com/Niko1221/Strata/releases/download/v0.2.33/strata-q4-lite-0.1.83-windows-x86_64-hip-rdna3.tar.gz",
+        "size": 277_446_072,
+        "sha256": "234447c11aa8bace266602812cce9e5a74333c3dad81c35b6394ba81e930a71c",
     },
     ("windows", "hip", "rx9070"): {
-        "version": "0.1.76",
+        "version": "0.1.83",
         "platform_tag": "windows-x86_64",
         "backend": "hip",
         "variant": "rx9070",
         "archs": ("gfx1200", "gfx1201"),
-        "label": "Strata q4_lite 0.1.76 (HIP RDNA4)",
-        "asset": "strata-q4-lite-0.1.76-windows-x86_64-hip-rx9070.tar.gz",
-        "url": "https://github.com/Niko1221/Strata/releases/download/v0.2.28/strata-q4-lite-0.1.76-windows-x86_64-hip-rx9070.tar.gz",
-        "size": 549_324_822,
-        "sha256": "5adab7e4dbaf178cff8f01e267ba5bc23df090d2719b02a80941081e711dd214",
+        "label": "Strata q4_lite 0.1.83 (HIP RDNA4)",
+        "asset": "strata-q4-lite-0.1.83-windows-x86_64-hip-rx9070.tar.gz",
+        "url": "https://github.com/Niko1221/Strata/releases/download/v0.2.33/strata-q4-lite-0.1.83-windows-x86_64-hip-rx9070.tar.gz",
+        "size": 570_424_652,
+        "sha256": "25ae68848d7094797143963ef72a229cb675daf1acb54344fb260cf3ece37743",
     },
     ("windows", "cuda", "cuda13"): {
-        "version": "0.1.77",
+        "version": "0.1.79",
         "platform_tag": "windows-x86_64",
         "backend": "cuda",
         "variant": "cuda13",
         "archs": ("sm_75", "sm_86", "sm_89", "sm_120", "compute_120"),
-        "label": "Strata q4_lite 0.1.77 (CUDA 13)",
-        "asset": "strata-q4-lite-0.1.77-windows-x86_64-cuda-cuda13.tar.gz",
-        "url": "https://github.com/Niko1221/Strata/releases/download/v0.2.29/strata-q4-lite-0.1.77-windows-x86_64-cuda-cuda13.tar.gz",
-        "size": 694_765_674,
-        "sha256": "01fadbf3d2e33d00c9a1be936c80a99563525a59e82b1d6fd6141341fc52b808",
+        "label": "Strata q4_lite 0.1.79 (CUDA 13)",
+        "asset": "strata-q4-lite-0.1.79-windows-x86_64-cuda-cuda13.tar.gz",
+        "url": "https://github.com/Niko1221/Strata/releases/download/v0.2.30/strata-q4-lite-0.1.79-windows-x86_64-cuda-cuda13.tar.gz",
+        "size": 756_392_366,
+        "sha256": "b0c3e95ac45bc3dd25aa7139e426fb53cc9fbbe9b3ca7d05f73c95d927d90425",
     },
     ("windows", "cuda", "cuda12"): {
-        "version": "0.1.77",
+        "version": "0.1.79",
         "platform_tag": "windows-x86_64",
         "backend": "cuda",
         "variant": "cuda12",
         "archs": ("sm_60", "sm_61", "sm_70", "sm_75", "sm_80", "sm_86", "sm_89", "sm_120"),
-        "label": "Strata q4_lite 0.1.77 (CUDA 12)",
-        "asset": "strata-q4-lite-0.1.77-windows-x86_64-cuda-cuda12.tar.gz",
-        "url": "https://github.com/Niko1221/Strata/releases/download/v0.2.29/strata-q4-lite-0.1.77-windows-x86_64-cuda-cuda12.tar.gz",
-        "size": 1_165_028_368,
-        "sha256": "7960a610a567d6cc3c3c14e5ca88edac75b2de9f51f4d9be1f95165d7638db8a",
+        "label": "Strata q4_lite 0.1.79 (CUDA 12)",
+        "asset": "strata-q4-lite-0.1.79-windows-x86_64-cuda-cuda12.tar.gz",
+        "url": "https://github.com/Niko1221/Strata/releases/download/v0.2.30/strata-q4-lite-0.1.79-windows-x86_64-cuda-cuda12.tar.gz",
+        "size": 1_292_520_881,
+        "sha256": "54c7c99d548f90021e8a748838bc98f1cebdd483348ece4e32679f1a0b9915d5",
     },
     ("linux", "hip", "rx6000"): {
-        "version": "0.1.76",
+        "version": "0.1.83",
         "platform_tag": "linux-x86_64",
         "backend": "hip",
         "variant": "rx6000",
         "archs": ("gfx1030", "gfx1031", "gfx1032"),
-        "label": "Strata q4_lite 0.1.76 (HIP RDNA2)",
-        "asset": "strata-q4-lite-0.1.76-linux-x86_64-hip-rx6000.tar.gz",
-        "url": "https://github.com/Niko1221/Strata/releases/download/v0.2.28/strata-q4-lite-0.1.76-linux-x86_64-hip-rx6000.tar.gz",
-        "size": 206_849_227,
-        "sha256": "e0eb06707afa3e53d820d7a266285c9e3a2a396f201eb09db9539defb587cea6",
+        "label": "Strata q4_lite 0.1.83 (HIP RDNA2)",
+        "asset": "strata-q4-lite-0.1.83-linux-x86_64-hip-rx6000.tar.gz",
+        "url": "https://github.com/Niko1221/Strata/releases/download/v0.2.33/strata-q4-lite-0.1.83-linux-x86_64-hip-rx6000.tar.gz",
+        "size": 227_637_313,
+        "sha256": "4107575af83679e7dce47bdbb289f8821a4ff37d5423f4813728e95d78986b9d",
     },
     ("linux", "hip", "rx7900"): {
-        "version": "0.1.76",
+        "version": "0.1.83",
         "platform_tag": "linux-x86_64",
         "backend": "hip",
         "variant": "rx7900",
         "archs": ("gfx1100", "gfx1101", "gfx1102"),
-        "label": "Strata q4_lite 0.1.76 (HIP RDNA3)",
-        "asset": "strata-q4-lite-0.1.76-linux-x86_64-hip-rx7900.tar.gz",
-        "url": "https://github.com/Niko1221/Strata/releases/download/v0.2.28/strata-q4-lite-0.1.76-linux-x86_64-hip-rx7900.tar.gz",
-        "size": 222_300_287,
-        "sha256": "ea4cbcc9255c7a905fc7287236ae31ed2946bfc5081fe0283944bc31c72f9c8d",
+        "label": "Strata q4_lite 0.1.83 (HIP RDNA3)",
+        "asset": "strata-q4-lite-0.1.83-linux-x86_64-hip-rx7900.tar.gz",
+        "url": "https://github.com/Niko1221/Strata/releases/download/v0.2.33/strata-q4-lite-0.1.83-linux-x86_64-hip-rx7900.tar.gz",
+        "size": 245_501_146,
+        "sha256": "c0c493981d724d48d5f3ff12bbb7f0030cb76ce91354fdffadf3536e63008d01",
     },
     ("linux", "hip", "halo"): {
-        "version": "0.1.76",
+        "version": "0.1.83",
         "platform_tag": "linux-x86_64",
         "backend": "hip",
         "variant": "halo",
         "archs": ("gfx1151",),
-        "label": "Strata q4_lite 0.1.76 (HIP Strix Halo)",
-        "asset": "strata-q4-lite-0.1.76-linux-x86_64-hip-halo.tar.gz",
-        "url": "https://github.com/Niko1221/Strata/releases/download/v0.2.28/strata-q4-lite-0.1.76-linux-x86_64-hip-halo.tar.gz",
-        "size": 202_812_936,
-        "sha256": "15a72613dab8e0f1fc2f5d87419933feb55c82fe94e4f101ad9dd0f98f7d4255",
+        "label": "Strata q4_lite 0.1.83 (HIP Strix Halo)",
+        "asset": "strata-q4-lite-0.1.83-linux-x86_64-hip-halo.tar.gz",
+        "url": "https://github.com/Niko1221/Strata/releases/download/v0.2.33/strata-q4-lite-0.1.83-linux-x86_64-hip-halo.tar.gz",
+        "size": 211_122_380,
+        "sha256": "8367ab0f85f520cb2cdf7a5fe25c6350623b392a77425903fd470ca055b8507b",
     },
     ("linux", "hip", "rx9070"): {
-        "version": "0.1.76",
+        "version": "0.1.83",
         "platform_tag": "linux-x86_64",
         "backend": "hip",
         "variant": "rx9070",
         "archs": ("gfx1200", "gfx1201"),
-        "label": "Strata q4_lite 0.1.76 (HIP RDNA4)",
-        "asset": "strata-q4-lite-0.1.76-linux-x86_64-hip-rx9070.tar.gz",
-        "url": "https://github.com/Niko1221/Strata/releases/download/v0.2.28/strata-q4-lite-0.1.76-linux-x86_64-hip-rx9070.tar.gz",
-        "size": 388_208_424,
-        "sha256": "463d8be00ac14ee0d17555056a0d8e3f8f990d99d084aafc7458fbaf4b2d8cda",
+        "label": "Strata q4_lite 0.1.83 (HIP RDNA4)",
+        "asset": "strata-q4-lite-0.1.83-linux-x86_64-hip-rx9070.tar.gz",
+        "url": "https://github.com/Niko1221/Strata/releases/download/v0.2.33/strata-q4-lite-0.1.83-linux-x86_64-hip-rx9070.tar.gz",
+        "size": 409_102_277,
+        "sha256": "73a21b0370a492dc0c0014efb7b0f2f45fd0a512030629056b5c1eee3bee113d",
     },
     ("linux", "cuda", "cuda13"): {
-        "version": "0.1.77",
+        "version": "0.1.79",
         "platform_tag": "linux-x86_64",
         "backend": "cuda",
         "variant": "cuda13",
         "archs": ("sm_75", "sm_86", "sm_89", "sm_120", "compute_120"),
-        "label": "Strata q4_lite 0.1.77 (CUDA 13)",
-        "asset": "strata-q4-lite-0.1.77-linux-x86_64-cuda-cuda13.tar.gz",
-        "url": "https://github.com/Niko1221/Strata/releases/download/v0.2.29/strata-q4-lite-0.1.77-linux-x86_64-cuda-cuda13.tar.gz",
-        "size": 717_974_995,
-        "sha256": "d158125045a892f4e403f633b00c272c32ff5de99dbc5c36f4581b9a098c7c41",
+        "label": "Strata q4_lite 0.1.79 (CUDA 13)",
+        "asset": "strata-q4-lite-0.1.79-linux-x86_64-cuda-cuda13.tar.gz",
+        "url": "https://github.com/Niko1221/Strata/releases/download/v0.2.30/strata-q4-lite-0.1.79-linux-x86_64-cuda-cuda13.tar.gz",
+        "size": 779_599_156,
+        "sha256": "86058b4f6d539ec4996482e623a42451b4be27dc43c04ed0eeecd0d0033b90a6",
     },
     ("linux", "cuda", "cuda12"): {
-        "version": "0.1.77",
+        "version": "0.1.79",
         "platform_tag": "linux-x86_64",
         "backend": "cuda",
         "variant": "cuda12",
         "archs": ("sm_60", "sm_61", "sm_70", "sm_75", "sm_80", "sm_86", "sm_89", "sm_120"),
-        "label": "Strata q4_lite 0.1.77 (CUDA 12)",
-        "asset": "strata-q4-lite-0.1.77-linux-x86_64-cuda-cuda12.tar.gz",
-        "url": "https://github.com/Niko1221/Strata/releases/download/v0.2.29/strata-q4-lite-0.1.77-linux-x86_64-cuda-cuda12.tar.gz",
-        "size": 1_192_429_244,
-        "sha256": "e6e77574c29c99a69d4c3997058c7fbc15a4db94b6bdb4de3403d03264f9104c",
+        "label": "Strata q4_lite 0.1.79 (CUDA 12)",
+        "asset": "strata-q4-lite-0.1.79-linux-x86_64-cuda-cuda12.tar.gz",
+        "url": "https://github.com/Niko1221/Strata/releases/download/v0.2.30/strata-q4-lite-0.1.79-linux-x86_64-cuda-cuda12.tar.gz",
+        "size": 1_319_751_105,
+        "sha256": "20ccd6096ab17da3182ec3f11cdf57eeecf38ecaada5b8a672a61bd06f6da1ed",
     },
 }
 
@@ -298,6 +301,21 @@ VISION_GPU_GIB = 1.2
 OS_RAM_RESERVE_GIB = 6.0
 PLE_Q8_MIN_RAM_GIB = 28.0  # Prefer Q8_0 PLE (~6% less drift, 0 GiB VRAM, SSD-mmap) on >= 28 GiB RAM (32 GB+ PCs)
 
+# Upstream Strata measured 1280 MiB as the stable Windows WDDM reserve floor on RX 9070 XT 16 GB (#8387;
+# below it WDDM pages to RAM, while 1536 MiB was too tight with CPU prompt share). Independently,
+# strata-q4-lite raises --vram-reserve below 1000 MiB up to 1000 MiB whenever MTP is loaded.
+RX9070_WIN_VRAM_RESERVE_MIB = 1280
+RX9070_LINUX_MTP_VRAM_RESERVE_MIB = 1024
+RX9070_LINUX_VRAM_RESERVE_MIB = 512
+
+# RDNA 4 (gfx120x) q4_lite WMMA prompt defaults: ON by default in 0.1.83 (upstream b5d5ea9) and still
+# passed unless overridden via extra_env/env when reusing an older sibling 0.1.76 install.
+# STRATA_HIP_PROMPT_F16 stays off (slower on gfx1201).
+RDNA4_Q4_DEFAULT_ENV: tuple[tuple[str, str], ...] = (
+    ("STRATA_Q4_PF_I8", "1"),
+    ("STRATA_Q4_PF_GDN_TC", "1"),
+)
+
 BUILDS: dict[str, dict] = {
     "qwen4-strata-compact": {
         "build": "Compact",
@@ -322,7 +340,7 @@ BUILDS: dict[str, dict] = {
             "Fits virtually 100% resident in ~12–13 GiB free VRAM on 16 GB AMD/NVIDIA cards (with PLE table in host RAM), "
             "delivering fast decode and built-in MTP speculative drafting without needing ROCm or WSL."
         ),
-        "best_for": "12–16 GB AMD Radeon (RX 6800 XT / 6900 XT / 6700 XT / 7800 XT) and non-Blackwell NVIDIA GPUs.",
+        "best_for": "12–16 GB AMD Radeon (RX 9070 XT / 6800 XT / 6900 XT / 6700 XT / 7800 XT) and non-Blackwell NVIDIA GPUs.",
         "tradeoff": "89.3% next-token match vs BF16 (KL 0.21); choose Balanced if you have >= 32–48 GB RAM and prefer higher fidelity over peak speed.",
     },
     "qwen4-strata-balanced": {
@@ -348,7 +366,7 @@ BUILDS: dict[str, dict] = {
             "Keeps hot MoE experts, attention, and KV cache on GPU while streaming cold experts from pinned host RAM — "
             "combining 96.8% BF16 fidelity with Strata's MTP drafting on both AMD HIP and NVIDIA CUDA."
         ),
-        "best_for": "24 GB GPUs (RX 7900 XTX / RTX 4090 / 3090) or 16 GB GPUs (RX 6800 XT) with >= 32–48 GB host RAM prioritizing quality.",
+        "best_for": "24 GB GPUs (RX 7900 XTX / RTX 4090 / 3090) or 16 GB GPUs (RX 9070 XT / 6800 XT) with >= 32–48 GB host RAM prioritizing quality.",
         "tradeoff": "22.6 GB pack; on 16 GB cards (~13 GiB free) roughly half of routed experts stream from host RAM.",
     },
     "qwen4-strata-ultra": {
@@ -378,7 +396,7 @@ BUILDS: dict[str, dict] = {
     },
 }
 
-_RDNA4_RE = re.compile(r"\b(?:rx\s*90[67]0|r9700|ai\s*pro\s*r9|gfx120[01])\b", re.I)
+_RDNA4_RE = re.compile(r"\b(?:rx\s*90[67]0(?:\s*(?:xt|gre))?|r9700|ai\s*pro\s*r9|gfx120[01])\b", re.I)
 _STRIX_HALO_RE = re.compile(r"\b(?:8060s|strix\s*halo|ryzen\s*ai\s*max|gfx1151)\b", re.I)
 _RDNA3_RE = re.compile(r"\b(?:rx\s*7[6789]\d0|pro\s*w7[6789]\d0|w7[6789]\d0|gfx110[012])\b", re.I)
 _RDNA2_RE = re.compile(r"\b(?:rx\s*6[6789]\d0|pro\s*w6[68]\d0|w6[68]\d0|gfx103[012])\b", re.I)
@@ -754,18 +772,39 @@ def effective_ple(
     return "q4", None
 
 
+def rx9070_vram_reserve_mib(*, is_windows: bool, mtp_on: bool = True) -> int:
+    """Return the calibrated Strata `--vram-reserve` (MiB) for 16 GB RX 9070 / RX 9070 XT."""
+    if is_windows:
+        return RX9070_WIN_VRAM_RESERVE_MIB
+    return RX9070_LINUX_MTP_VRAM_RESERVE_MIB if mtp_on else RX9070_LINUX_VRAM_RESERVE_MIB
+
+
+def _extra_env_keys(extra_env: str | None) -> set[str]:
+    keys: set[str] = set()
+    for pair in str(extra_env or "").strip().split():
+        if "=" in pair:
+            k = pair.split("=", 1)[0].strip()
+            if k:
+                keys.add(k)
+    return keys
+
+
 def effective_vram_reserve_mib(
     config,
     free_mib: float | None,
     *,
     is_windows: bool | None = None,
     desktop_used_mib: float | None = None,
+    card: dict | None = None,
+    mtp_on: bool = True,
 ) -> int:
     """Compute `--vram-reserve <MiB>` for `strata-q4-lite` (headroom left free on top of current desktop usage)."""
     explicit = int(getattr(config, "strata_vram_reserve_mib", -1))
     if explicit >= 0:
         return explicit
     win = (os.name == "nt") if is_windows is None else bool(is_windows)
+    if is_rx9070_16gb(card):
+        return rx9070_vram_reserve_mib(is_windows=win, mtp_on=mtp_on)
     at_mode = str(getattr(config, "autotune_mode", "balanced") or "balanced").strip().lower()
     if at_mode == "max_speed":
         return 512 if win else 384
@@ -797,6 +836,7 @@ def auto_target_context(
     slots: int,
     *,
     autotune_mode: str = "balanced",
+    card: dict | None = None,
 ) -> int:
     """Choose hardware-ideal Strata context ceiling when `context_size == 0` (Auto)."""
     mode = str(autotune_mode or "balanced").strip().lower()
@@ -816,6 +856,10 @@ def auto_target_context(
         if usable_vram_gib >= 13.2:
             return 131_072
         return 65_536
+    # On 16 GB RX 9070 / 9070 XT, cap multi-slot auto context so total KV stays around 256K instead of
+    # allocating 256K per slot and pushing routed experts out of VRAM.
+    if is_rx9070_16gb(card) and slots >= 2 and usable_vram_gib < 18.0:
+        return 65_536 if slots >= 3 else 131_072
     # balanced / custom default: 256K sweet spot on 16-24 GB cards (like RX 6800 XT), 512K on 32 GB Compact
     if usable_vram_gib >= 24.0 and model_id == "qwen4-strata-compact" and slots <= 2:
         return 524_288
@@ -896,6 +940,8 @@ def plan_strata(
     vram_reserve_mib = effective_vram_reserve_mib(
         config, free_mib, is_windows=is_win,
         desktop_used_mib=float(card.get("mem_used")) if (card and card.get("mem_used") is not None) else None,
+        card=card,
+        mtp_on=mtp_on,
     )
     vram_reserve_gib = vram_reserve_mib / 1024.0
     usable_vram_gib = max(0.0, free_gib - vram_reserve_gib)
@@ -933,7 +979,7 @@ def plan_strata(
         wanted_ctx = max(MIN_CONTEXT, min(NATIVE_CONTEXT, int(config.context_size)))
     else:
         wanted_ctx = auto_target_context(
-            model_id, usable_vram_gib, host_ram_gib, slots, autotune_mode=at_mode,
+            model_id, usable_vram_gib, host_ram_gib, slots, autotune_mode=at_mode, card=card,
         )
 
     trunk_overhead = (
@@ -1072,6 +1118,8 @@ def plan_strata(
 
     if backend == "hip" and variant in ("rdna2", "rx6000"):
         notes.append("AMD RDNA 2 (gfx103x) HIP path · STRATA_HIP_PROMPT_F16=1 for fast FP16 prompt prefill")
+    elif backend == "hip" and variant == "rx9070":
+        notes.append("AMD RDNA 4 (gfx120x) HIP path · WMMA INT8/GDN prompt kernels (STRATA_Q4_PF_I8=1, STRATA_Q4_PF_GDN_TC=1)")
     notes.append(f"{pkg['label']} · {placement_label} · PLE-{ple_kind.upper()} (0 GiB VRAM)")
     notes.append(f"Desktop VRAM reserve: {vram_reserve_mib} MiB (usable ~{usable_vram_gib:.1f} GiB of {free_gib:.1f} GiB free)")
     if kv_downgraded:
@@ -1268,8 +1316,13 @@ def build_run_config(
         aliases.append(subagent_model_id)
 
     child_env: dict[str, str] = {}
+    user_env_keys = _extra_env_keys(getattr(config, "extra_env", ""))
     if backend == "hip" and variant in ("rdna2", "rx6000"):
         child_env["STRATA_HIP_PROMPT_F16"] = "1"
+    elif backend == "hip" and variant == "rx9070":
+        for env_key, env_val in RDNA4_Q4_DEFAULT_ENV:
+            if env_key not in user_env_keys and env_key not in os.environ:
+                child_env[env_key] = env_val
 
     cfg: dict = {
         "exe": str((engine_dir / engine_exe_name()).resolve()),
@@ -1382,6 +1435,9 @@ def build_command(
         # automatically (Windows WDDM adapter indices don't always match HIP ordinals when an iGPU exists).
         if variant in ("rdna2", "rx6000"):
             env.setdefault("STRATA_HIP_PROMPT_F16", "1")
+        elif variant == "rx9070":
+            for env_key, env_val in RDNA4_Q4_DEFAULT_ENV:
+                env.setdefault(env_key, env_val)
 
     if os.name == "nt":
         env["PATH"] = os.pathsep.join(filter(None, (str(engine_dir.resolve()), env.get("PATH"))))

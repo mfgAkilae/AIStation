@@ -207,7 +207,7 @@ class MockSupervisor:
             self.api_model_id = catalog.model_api_id(mid, library)
             self.engine = spec["engine"]
             if spec["engine"] == "strata":
-                pkg_lbl = (plan.get("strata_pkg") or {}).get("label") or "Strata 0.2.29 (q4_lite)"
+                pkg_lbl = (plan.get("strata_pkg") or {}).get("label") or "Strata 0.2.33 (q4_lite)"
                 self.engine_label = f"Mock · {pkg_lbl}"
             else:
                 self.engine_label = f"Mock · {catalog.FAMILIES.get(spec['family'], {}).get('engine_label', spec['engine'])}"
@@ -378,7 +378,7 @@ class MockSupervisor:
                     )
                     jmetrics = {
                         "engine": {
-                            "version": "0.2.29",
+                            "version": "0.2.33",
                             "backend": str(plan.get("strata_backend") or "hip"),
                             "kv": kv_dtype,
                             "mtp_max": 2 if plan.get("spec_type") == "mtp" else 0,

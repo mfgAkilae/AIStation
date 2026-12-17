@@ -12,7 +12,7 @@ import time
 from pathlib import Path
 
 from . import catalog, cooling, vram, wddm
-from .config import is_blackwell, resolve_backend
+from .config import is_blackwell, is_rx9070_16gb, resolve_backend
 from .engines import strata as strata_engine
 from .gguf_meta import LocalLibrary
 
@@ -306,7 +306,16 @@ def recommend_for_hardware(
         }
     elif mem_total >= 14_500:
         headline = f"Ideal for {gpu_name} ({vram_text}, {ram_text})"
-        if not nvidia and strata_ok:
+        if not nvidia and strata_ok and is_rx9070_16gb(card):
+            model_id = "qwen4-strata-compact"
+            recommended_preset = "qwen4_fast"
+            reason = (
+                f"16 GB RDNA 4 GPU ({gpu_name}): Qwen4 35B A3B via native AMD HIP Strata Compact with WMMA INT8/GDN "
+                "prompt kernels and RX 9070-calibrated VRAM headroom (1280 MiB Windows WDDM / 1024 MiB Linux MTP floor). "
+                "Switch to ISTA GSQ-RCO IQ2_S/IQ3_XXS (Vulkan + DFlash-2) for higher Qwen4 accuracy, "
+                "Inkling 2 Mini (100% VRAM coding), or Gemma 4 12B Q8_0 for chat & prose."
+            )
+        elif not nvidia and strata_ok:
             model_id = "qwen4-strata-compact"
             recommended_preset = "qwen4_fast"
             reason = (

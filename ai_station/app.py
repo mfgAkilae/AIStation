@@ -58,6 +58,7 @@ from .config import (
     NATIVE_MAX_CONTEXT,
     Config,
     data_dir,
+    is_rx9070_16gb,
     load_config,
     resolve_backend,
     resource_path,
@@ -553,7 +554,16 @@ class Station:
         picks = rec["family_picks"]
         candidates = [rec["model_id"], picks.get("qwen4"), picks.get("gemma4"), "gemma4-e4b-q8-12g"]
         profile = None
-        if preset_id in ("gpu_fast", "gpu_multi"):
+        rx9070 = is_rx9070_16gb(card)
+        if preset_id == "gpu_multi" and rx9070:
+            profile = {
+                "id": "gpu_multi",
+                "name": OVERVIEW_PRESETS["gpu_multi"],
+                "model_id": "qwen4-strata-compact",
+                "patch": autotune_mod.rx9070_multi_agent_patch(),
+            }
+            candidates = ["qwen4-strata-compact", "q2xl-dflash2-12g", "gemma4-12b-q4xl-12g", "gemma4-e4b-q8-12g"]
+        elif preset_id in ("gpu_fast", "gpu_multi"):
             target = "qwen4_fast" if preset_id == "gpu_fast" else "qwen4_balanced"
             profiles = autotune_mod.build_qwen4_profiles(
                 self.config, card, active_model_id=self.active_model_id,
@@ -576,7 +586,10 @@ class Station:
                 candidates.append("artemis-v1.2-q5ks-32g")
             if card["mem_total"] >= 22000:
                 candidates.append("artemis-v1.2-q4km-24g")
-            candidates.extend([picks.get("gemma4"), "gemma4-e4b-q8-12g"])
+            candidates.append(picks.get("gemma4"))
+            if rx9070:
+                candidates.extend(["gemma4-26b-a4b-iq3-16g", "gemma4-12b-q4xl-12g"])
+            candidates.append("gemma4-e4b-q8-12g")
         elif preset_id != "gpu_auto":
             return {"ok": False, "error": "Unknown GPU preset"}
         if "model" in tuning:

@@ -11,7 +11,7 @@ import copy
 import os
 
 from . import catalog, hardware, vram
-from .config import AUTOTUNE_MODES, Config, is_blackwell, resolve_backend
+from .config import AUTOTUNE_MODES, Config, is_blackwell, is_rx9070_16gb, resolve_backend
 from .engines import basalt as basalt_engine, llamacpp as llamacpp_engine, qwen4 as qwen4_engine, strata as strata_engine
 from .gguf_meta import LocalLibrary
 
@@ -116,6 +116,11 @@ def compute_autotune(
             reasons.append("AMD HIP: 1 slot + Vision off keeps maximum VRAM free for routed MoE experts and fast solo decode.")
             if s_variant in ("rdna2", "rx6000"):
                 reasons.append("AMD RDNA 2 detected: enables STRATA_HIP_PROMPT_F16=1 for ~6× faster FP16 prompt prefill.")
+            elif s_variant == "rx9070":
+                reasons.append(
+                    "AMD RDNA 4 (gfx120x) detected: enables STRATA_Q4_PF_I8=1 and STRATA_Q4_PF_GDN_TC=1 WMMA prompt kernels "
+                    "(keeps STRATA_HIP_PROMPT_F16 off, which is slower on RDNA 4)."
+                )
         else:
             patch["vision"] = False
             patch["slots"] = 1
@@ -123,13 +128,21 @@ def compute_autotune(
             reasons.append("CUDA Strata: 1 slot + Vision off maximizes GPU expert residency and single-stream decode tok/s.")
 
         # Desktop-VRAM-aware WDDM/OS reserve
+        rx9070 = is_rx9070_16gb(card)
+        rx9070_reserve = strata_engine.rx9070_vram_reserve_mib(is_windows=is_win, mtp_on=True)
         if eff_mode == "max_speed":
-            reserve = 512 if is_win else 384
+            reserve = rx9070_reserve if rx9070 else (512 if is_win else 384)
             patch["strata_vram_reserve_mib"] = reserve
             patch["strata_kv"] = "auto"
-            reasons.append(f"Max Speed: tight {reserve} MiB reserve + compact auto context to keep ~95–100% of experts in VRAM.")
+            if rx9070:
+                reasons.append(
+                    f"Max Speed on {hardware.short_name(card)}: {reserve} MiB {'Windows WDDM' if is_win else 'MTP'} floor + "
+                    "compact auto context (128K idle, 64K under desktop load) to keep experts resident without paging."
+                )
+            else:
+                reasons.append(f"Max Speed: tight {reserve} MiB reserve + compact auto context to keep ~95–100% of experts in VRAM.")
         elif eff_mode == "max_context":
-            reserve = 768 if (is_win and free_gib < 13.5) else (1024 if is_win else 512)
+            reserve = rx9070_reserve if rx9070 else (768 if (is_win and free_gib < 13.5) else (1024 if is_win else 512))
             patch["strata_vram_reserve_mib"] = reserve
             patch["strata_kv"] = "q4_0" if free_gib < 20.0 else "auto"
             ctx_goal = "1M" if (free_gib >= 20.0 or (free_gib >= 12.0 and host_ram_gib >= 48.0)) else "512K"
@@ -140,9 +153,14 @@ def compute_autotune(
         else:
             patch["strata_vram_reserve_mib"] = -1
             patch["strata_kv"] = "auto"
+            reserve_note = (
+                f"{rx9070_reserve} MiB auto {'WDDM' if is_win else 'MTP'} floor"
+                if rx9070
+                else "automatic desktop VRAM reserve"
+            )
             reasons.append(
                 f"Balanced: targets 256K context on 16–24 GB cards (auto KV INT8→K8V4→Q4_0 to preserve >=70% GPU experts) "
-                f"with automatic desktop VRAM reserve ({desktop_gib:.1f} GiB desktop currently used)."
+                f"with {reserve_note} ({desktop_gib:.1f} GiB desktop currently used)."
             )
 
         if host_ram_gib > 0:
@@ -471,8 +489,16 @@ def _profile_engine_short(engine: str, plan: dict, card: dict | None = None) -> 
         return f"Basalt 0.7.3 NVFP4{loop_sfx}"
     if engine == "strata":
         be = str(plan.get("strata_backend") or "hip").upper()
-        var = str(plan.get("strata_variant") or "").upper()
-        return f"Strata {be}" + (f" {var}" if var in ("RDNA2", "RDNA3") else "")
+        var = str(plan.get("strata_variant") or "").lower()
+        tag = {
+            "rdna2": "RDNA2",
+            "rx6000": "RDNA2",
+            "rdna3": "RDNA3",
+            "rx7900": "RDNA3",
+            "rx9070": "RDNA4",
+            "halo": "Strix Halo",
+        }.get(var, "")
+        return f"Strata {be}" + (f" {tag}" if tag else "")
     if engine == "llama_qwen4":
         rt = str(plan.get("runtime_backend") or "cuda")
         return f"Vulkan {qwen4_engine.ISTA_BUILD}" if rt == "vulkan" else f"CUDA {qwen4_engine.ISTA_BUILD}"
@@ -580,12 +606,16 @@ def build_qwen4_profiles(
     vendor = str((card or {}).get("vendor") or "").lower()
     nvidia = vendor == "nvidia" or bool(card and any(t in str(card.get("name") or "").lower() for t in ("nvidia", "geforce", "rtx", "gtx", "quadro")))
     blackwell = is_blackwell(card)
+    rx9070 = is_rx9070_16gb(card)
+    gpu_lbl = hardware.short_name(card) if card else "GPU"
     strata_ok = strata_engine.select_engine_package(card, p) is not None
     rec = hardware.recommend_for_hardware(card, host_ram_gib=host_ram_gib, avail_ram_gib=avail_ram_gib, library=library)
     rec_preset = str(rec.get("recommended_preset") or "qwen4_balanced")
     rows = all_gpus or ([card] if card else [])
     sec = hardware.second_card(rows, card)
     tight_reserve = 512 if is_win else 384
+    rx9070_mtp_reserve = strata_engine.rx9070_vram_reserve_mib(is_windows=is_win, mtp_on=True)
+    rx9070_loop_reserve = strata_engine.rx9070_vram_reserve_mib(is_windows=is_win, mtp_on=False)
     ram_ge_64 = host_ram_gib <= 0 or host_ram_gib >= 64.0
     ram_ge_48 = host_ram_gib <= 0 or host_ram_gib >= 48.0
     ram_ge_32 = host_ram_gib <= 0 or host_ram_gib >= 32.0
@@ -610,6 +640,31 @@ def build_qwen4_profiles(
                 "basalt_loop": "off",
                 "basalt_memory": "auto",
                 "basalt_conversation_cache_gib": -1,
+            },
+        }
+    elif rx9070 and strata_ok:
+        fast_def = {
+            "id": "qwen4_fast",
+            "name": "Speed",
+            "badge": "100% VRAM",
+            "model_id": "qwen4-strata-compact",
+            "detail": (
+                f"Tuned for {gpu_lbl}: native RDNA 4 HIP + WMMA INT8/GDN prefill + MTP with "
+                f"{rx9070_mtp_reserve} MiB {'WDDM' if is_win else 'MTP'} reserve "
+                "(128K when idle, steps to 64K under desktop load)."
+            ),
+            "patch": {
+                "autotune_mode": "max_speed",
+                "backend": "auto",
+                "context_size": 0,
+                "slots": 1,
+                "main_first": False,
+                "vision": False,
+                "spec_enabled": True,
+                "strata_kv": "auto",
+                "strata_ple": "auto",
+                "strata_loop": "off",
+                "strata_vram_reserve_mib": rx9070_mtp_reserve,
             },
         }
     elif strata_ok and (not nvidia or total_gib >= 11.5):
@@ -726,7 +781,12 @@ def build_qwen4_profiles(
         bal_detail = (
             "GSQ-RCO 2.75-bit on CUDA 13.5 + Q8_0 PLE (0 GiB VRAM) + zero-VRAM n-gram: calibrated 128K sweet spot on 12 GB."
             if nvidia
-            else "GSQ-RCO 2.75-bit + Q8_0 PLE + DFlash-2 parallel drafter: 100% GPU on 16 GB cards."
+            else (
+                f"Tuned for {gpu_lbl}: GSQ-RCO 2.75-bit on Vulkan + Q8_0 PLE (0 GiB VRAM) + DFlash-2 "
+                "(100% VRAM resident when idle, dynamic CPU MoE under desktop load)."
+                if rx9070
+                else "GSQ-RCO 2.75-bit + Q8_0 PLE + DFlash-2 parallel drafter: 100% GPU on 16 GB cards."
+            )
         )
         bal_def = {
             "id": "qwen4_balanced",
@@ -795,6 +855,11 @@ def build_qwen4_profiles(
             prec_detail = "GSQ-RCO 3.25-bit (near-BF16) on CUDA 13.5 + Q8_0 PLE + zero-VRAM n-gram: 128K max accuracy on 12 GB."
         elif nvidia:
             prec_detail = "GSQ-RCO 3.25-bit + Q8_0 PLE + MTP: beats standard Q4 quants without SSD spill."
+        elif rx9070:
+            prec_detail = (
+                f"Tuned for {gpu_lbl}: GSQ-RCO 3.25-bit on Vulkan + Q8_0 PLE (0 GiB VRAM) + DFlash-2 — "
+                "highest Qwen4 accuracy without SSD spill."
+            )
         else:
             prec_detail = "GSQ-RCO 3.25-bit + Q8_0 PLE + DFlash-2 parallel drafter: beats standard Q4 quants without SSD spill."
         prec_def = {
@@ -843,6 +908,30 @@ def build_qwen4_profiles(
                 "basalt_loop": "t2",
                 "basalt_memory": "auto",
                 "basalt_conversation_cache_gib": -1,
+            },
+        }
+    elif rx9070 and strata_ok:
+        deep_def = {
+            "id": "qwen4_deep",
+            "name": "Deep Loop",
+            "badge": "Loop T=2",
+            "model_id": "qwen4-strata-compact",
+            "detail": (
+                f"Tuned for {gpu_lbl}: 2-pass Looped-Qwen4 on RDNA 4 HIP + WMMA prefill "
+                f"(MTP off, {rx9070_loop_reserve} MiB reserve, auto-bypasses when Effort=Off)."
+            ),
+            "patch": {
+                "autotune_mode": "max_speed",
+                "backend": "auto",
+                "context_size": 0,
+                "slots": 1,
+                "main_first": False,
+                "vision": False,
+                "spec_enabled": False,
+                "strata_kv": "auto",
+                "strata_ple": "auto",
+                "strata_loop": "t2",
+                "strata_vram_reserve_mib": rx9070_loop_reserve,
             },
         }
     elif strata_ok:
@@ -939,6 +1028,24 @@ def build_qwen4_profiles(
     return profiles
 
 
+def rx9070_multi_agent_patch(*, plat: str | None = None) -> dict:
+    """Return the 2-slot Multi Agent Strata Compact patch tuned for 16 GB RX 9070 / RX 9070 XT."""
+    is_win = (plat or ("windows" if os.name == "nt" else "linux")) == "windows"
+    return {
+        "autotune_mode": "balanced",
+        "backend": "auto",
+        "context_size": 0,  # auto_target_context caps to 128K (2 slots) or 64K (3-4 slots) on 16 GB RX 9070
+        "slots": 2,
+        "main_first": True,
+        "vision": False,
+        "spec_enabled": True,
+        "strata_kv": "q4_0",
+        "strata_ple": "auto",
+        "strata_loop": "off",
+        "strata_vram_reserve_mib": strata_engine.rx9070_vram_reserve_mib(is_windows=is_win, mtp_on=True),
+    }
+
+
 def build_inkling_profiles(
     config: Config,
     card: dict | None,
@@ -959,6 +1066,8 @@ def build_inkling_profiles(
     mem_total_mib = float(card.get("mem_total") or 0.0) if card else 0.0
     total_gib = mem_total_mib / 1024.0
     blackwell = is_blackwell(card)
+    rx9070 = is_rx9070_16gb(card)
+    gpu_lbl = hardware.short_name(card) if card else "GPU"
     fp4_kv = blackwell and resolve_backend("auto", card) == "cuda" and is_win
     compact_kv = "nvfp4/nvfp4" if fp4_kv else "q4_0/q4_0"
     ram_cache = 8 if host_ram_gib >= 64.0 else (4 if host_ram_gib >= 28.0 else 0)
@@ -1088,6 +1197,54 @@ def build_inkling_profiles(
                 "patch": _base_patch("max_context", kv=compact_kv),
             },
         ]
+    elif rx9070:
+        rec_id = "inkling_balanced"
+        defs = [
+            {
+                "id": "inkling_fast",
+                "name": "Speed",
+                "badge": "100% VRAM",
+                "model_id": "q2xl-dflash2-12g",
+                "detail": (
+                    f"Tuned for {gpu_lbl}: UD-Q2_K_XL + DFlash-2 Q4 + 128K Q4_0 KV on Vulkan — "
+                    "stays 100% in VRAM even with ~2.5 GiB desktop load."
+                ),
+                "patch": _base_patch("max_speed", ctx=131_072, kv="q4_0/q4_0"),
+            },
+            {
+                "id": "inkling_balanced",
+                "name": "Allrounder",
+                "badge": "100% VRAM",
+                "model_id": "iq3-dflash2",
+                "detail": (
+                    f"Tuned for {gpu_lbl}: 3-bit UD-IQ3_XXS + DFlash-2 Q4 + ngram-mod on Vulkan — "
+                    "64K coding sweet spot (100% VRAM down to ~14.5 GiB free, Loop Core always GPU)."
+                ),
+                "patch": _base_patch("balanced", kv="auto"),
+            },
+            {
+                "id": "inkling_precision",
+                "name": "Max Precision",
+                "badge": "3-Bit XL",
+                "model_id": "q3xl-ngram",
+                "detail": (
+                    f"Tuned for {gpu_lbl}: highest 3-bit XL precision (13.6 GB) + zero-VRAM ngram-mod on Vulkan "
+                    "(32K, 100% VRAM when idle, Loop Core always GPU)."
+                ),
+                "patch": _base_patch("balanced", kv="auto"),
+            },
+            {
+                "id": "inkling_long",
+                "name": "Long Context",
+                "badge": "256K VRAM",
+                "model_id": "q2xl-dflash2-12g",
+                "detail": (
+                    f"Tuned for {gpu_lbl}: UD-Q2_K_XL + DFlash-2 Q4 capped at 256K Q4_0 KV on Vulkan — "
+                    "fits 100% in VRAM when idle instead of offloading half the blocks."
+                ),
+                "patch": _base_patch("max_context", ctx=262_144, kv="q4_0/q4_0"),
+            },
+        ]
     elif total_gib >= 14.5:
         rec_id = "inkling_balanced"
         defs = [
@@ -1188,6 +1345,14 @@ def build_inkling_profiles(
             cpu_l = int(plan.get("cpu_layers") or 0)
             pct = int(plan.get("gpu_expert_pct") or 100)
             badge = "100% VRAM" if cpu_l <= 0 else f"{pct}% GPU"
+        elif rx9070 and plan.get("ok"):
+            cpu_l = int(plan.get("cpu_layers") or 0)
+            pct = int(plan.get("gpu_expert_pct") or 100)
+            ctx_lbl = _fmt_ctx_short(int(plan.get("context") or 0))
+            if raw["id"] == "inkling_long":
+                badge = f"{ctx_lbl} VRAM" if cpu_l <= 0 else f"{ctx_lbl} · {pct}% GPU"
+            elif raw["id"] in ("inkling_fast", "inkling_balanced"):
+                badge = "100% VRAM" if cpu_l <= 0 else f"{pct}% GPU"
         profiles.append({
             "id": raw["id"],
             "name": raw["name"],

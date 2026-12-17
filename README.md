@@ -4,7 +4,7 @@
 
 One unified desktop app and CLI for **Qwen4 35B A3B**, **GLM-5.3 / Steam 320B**, **Qwen3.8 27B**, **Gemma 4**, **Inkling 2 Mini**, and arbitrary **Local GGUFs** across **Basalt**, **Strata** (AMD HIP / NVIDIA CUDA), **q27**, and **llama.cpp** (CUDA / Vulkan / ROCm) — **no Docker, no WSL, no ROCm toolkit, no Python install, and no admin rights required**.
 
-**[Download AI Station v1.1.29](https://github.com/mfgAkilae/AIStation/releases/latest)** — per-user Windows installer (`.exe`), Linux x86_64 `.AppImage` (Ubuntu & FHS Linux), and native NixOS `flake.nix` (`nix run github:mfgAkilae/AIStation`).
+**[Download AI Station v1.1.30](https://github.com/mfgAkilae/AIStation/releases/latest)** — per-user Windows installer (`.exe`), Linux x86_64 `.AppImage` (Ubuntu & FHS Linux), and native NixOS `flake.nix` (`nix run github:mfgAkilae/AIStation`).
 
 ---
 
@@ -43,7 +43,7 @@ Choose **Start preset** to save tuning for that model and start it. The button s
 
 | Family | Curated Models | Engine(s) | Highlights |
 | :--- | :---: | :--- | :--- |
-| **Qwen4 35B A3B** | 20 | **Basalt 0.7.3-loop1** (NVFP4, **8-bit MXFP8**, **ISTA GSQ-RCO IQ3_XXS / IQ2_S** & **Cybersecurity NVFP4/ISTA** + unified **Looped-Qwen4 v2.2**) / **Strata 0.2.29** (AMD HIP & CUDA) / llama.cpp `b13171` (CUDA/Vulkan) & `b12977` | Native **1M context**, Blackwell NVFP4, **8-bit MXFP8 Max Precision**, **ISTA GSQ-RCO** & **Cybersecurity** (`rezraf`, `sergiogmn`, `Rumiii` in NVFP4 & ISTA) on Basalt 0.7.3 with unified **Looped-Qwen4 v2.2** (`T=2` / `T=3` / `LoopCD`), AMD Radeon HIP Strata, and `llama.cpp b13171` ISTA CUDA/Vulkan |
+| **Qwen4 35B A3B** | 20 | **Basalt 0.7.3-loop1** (NVFP4, **8-bit MXFP8**, **ISTA GSQ-RCO IQ3_XXS / IQ2_S** & **Cybersecurity NVFP4/ISTA** + unified **Looped-Qwen4 v2.2**) / **Strata 0.2.33** (AMD HIP & CUDA) / llama.cpp `b13171` (CUDA/Vulkan) & `b12977` | Native **1M context**, Blackwell NVFP4, **8-bit MXFP8 Max Precision**, **ISTA GSQ-RCO** & **Cybersecurity** (`rezraf`, `sergiogmn`, `Rumiii` in NVFP4 & ISTA) on Basalt 0.7.3 with unified **Looped-Qwen4 v2.2** (`T=2` / `T=3` / `LoopCD`), AMD Radeon HIP Strata, and `llama.cpp b13171` ISTA CUDA/Vulkan |
 | **GLM-5.3 / Steam 320B** | 1 | **Basalt 0.7.3** (`glm5next` NVFP4 + RAM Expert Tier) | **GLM-Steam-320B-A18B-v2** (320B MoE / 18B active, KDA + Sparse MLA + mHC) on RTX 5090 + 192–256 GB RAM with Q5_K/Q6_K dense (~6.0 GiB VRAM) + calibrated NVFP4 routed experts + CUDA-pinned `blk.45` MTP (`--spec 3`, ~19.2–20.8 tok/s exact Top-8) + `tools/convert_glm5next_nvfp4.py` |
 | **Qwen3.8 27B** | 6 | `q27` 0.8.1 (native Blackwell) | **500+ tok/s** decode, DSpine Block 16 / DFlash2, 262K NVFP4 KV in 100% VRAM, 0-VRAM host-streamed vision, up to 8 slots, Cyber & Uncensored variants |
 | **Gemma 4** | 16 | llama.cpp `b12910` (CUDA / Vulkan / ROCm) | 31B, 26B-A4B MoE, 12B & E4B — Official, Google QAT, **Artemis v1.2**, **Sprinkle Vanilla**, **Heretic**, MTP drafters, 2026-07-09 canonical tool fix, optional 2nd-GPU split |
@@ -91,7 +91,7 @@ No model weights or sibling installations are replaced.
 | **32 GB Blackwell** (RTX 5090, RAM < 32 GiB) | **`qwen38-gittensor`** — Qwen3.8 27B q27 NVFP4 + DSpine (500+ tok/s, 262K, 100% VRAM) | `qwen4-ista-iq3xxs` (100% VRAM 1M Qwen4), `gemma4-31b-q4xl-32g`, `nvfp4-dflash2-32g`, `qwen4-basalt` (SSD mode) |
 | **32 GB Non-Blackwell** (RTX 6000 Ada, R9700, etc.) | **`qwen4-ista-iq3xxs`** (NVIDIA/Vulkan, 100% VRAM 1M) / **`qwen4-strata-ultra`** (AMD HIP, 97.6% match) | `q4xl-dflash2-32g` (Inkling), `gemma4-31b-q4xl-32g` (chat & prose) |
 | **24 GB GPU** (RTX 4090 / 3090 / RX 7900 XTX) | **`qwen4-ista-iq3xxs`** (near-BF16, ~95–100% GPU) / **`qwen4-strata-balanced`** (AMD >= 48 GB RAM) | `iq4xs-dflash2-24g` (Inkling 262K), `gemma4-26b-a4b-q4xl-24g` (chat & prose) |
-| **16 GB GPU** (RX 6800 XT / RTX 4080 / 5070 Ti / 5080) | **`qwen4-strata-compact`** (AMD HIP, 100% VRAM Speed profile) / **`qwen4-ista-iq3xxs`** (NVIDIA CUDA) | **`qwen4-basalt-ista-iq3xxs`** (16 GB+ Blackwell native Basalt 0.7.3), `qwen4-ista-iq2s`, `iq3-dflash2` (Inkling 100% VRAM), `gemma4-12b-q8-16g` (chat & prose) |
+| **16 GB GPU** (RX 9070 XT / RX 6800 XT / RTX 4080 / 5070 Ti / 5080) | **`qwen4-strata-compact`** (AMD HIP; RX 9070 / XT uses RDNA 4 WMMA INT8/GDN prefill, 1280 MiB Windows WDDM reserve & 2×128K Multi Agent) / **`qwen4-ista-iq3xxs`** (NVIDIA CUDA) | **`qwen4-basalt-ista-iq3xxs`** (16 GB+ Blackwell native Basalt 0.7.3), `qwen4-ista-iq2s`, `iq3-dflash2` (Inkling 100% VRAM) / `q2xl-dflash2-12g` (256K Long Context), `gemma4-12b-q8-16g` (chat & prose) |
 | **12 GB GPU** (RTX 4070 Ti / RTX 3080 Ti / RTX 4070 / RTX 5070 / RX 6700 XT) | **`qwen4-ista-iq2s`** (calibrated CUDA/Vulkan) / **`qwen4-strata-compact`** (AMD HIP) | **`qwen4-basalt-ista-iq2s`** (12 GB+ Blackwell), `qwen4-strata-compact` (Speed / Loop T=2), `qwen4-ista-iq3xxs` (Max Precision), 1-click **Inkling 2** 12 GB profiles (`iq2-128k-dflash2` / `q2xl-dflash2-12g` / `iq3-dflash2`, 100% Loop Core on GPU), `gemma4-12b-q4xl-12g` |
 | **8–10 GB GPU** | **`qwen4-ista-iq2s`** (>= 24 GB RAM, 256K via dynamic CPU MoE) / `gemma4-e4b-q8-12g` (< 24 GB RAM) | Local GGUFs, `gemma4-e4b-q8-12g` (chat & prose) |
 
@@ -99,23 +99,23 @@ No model weights or sibling installations are replaced.
 
 ## Install on Windows
 
-Download **`AI-Station-Setup-1.1.29.exe`** (plus its `.sha256` checksum) from the [latest GitHub Release](https://github.com/mfgAkilae/AIStation/releases/latest) and run it. No Python install or admin rights required — the Inno Setup installer installs cleanly into `%LOCALAPPDATA%\Programs\AI Station` with Start Menu and Desktop shortcuts and supports verified 1-click silent self-updates.
+Download **`AI-Station-Setup-1.1.30.exe`** (plus its `.sha256` checksum) from the [latest GitHub Release](https://github.com/mfgAkilae/AIStation/releases/latest) and run it. No Python install or admin rights required — the Inno Setup installer installs cleanly into `%LOCALAPPDATA%\Programs\AI Station` with Start Menu and Desktop shortcuts and supports verified 1-click silent self-updates.
 
 ## Install on Linux (Ubuntu & NixOS)
 
 ### Ubuntu / Debian / Fedora / Arch (AppImage)
 
-Download **`AI-Station-1.1.29-x86_64.AppImage`** (plus `.sha256`) from the [latest GitHub Release](https://github.com/mfgAkilae/AIStation/releases/latest):
+Download **`AI-Station-1.1.30-x86_64.AppImage`** (plus `.sha256`) from the [latest GitHub Release](https://github.com/mfgAkilae/AIStation/releases/latest):
 
 ```bash
-chmod +x AI-Station-1.1.29-x86_64.AppImage
-./AI-Station-1.1.29-x86_64.AppImage
+chmod +x AI-Station-1.1.30-x86_64.AppImage
+./AI-Station-1.1.30-x86_64.AppImage
 ```
 
 On **Ubuntu 24.04+** (where `libfuse2` is not installed by default), either install `libfuse2t64` or launch once with `--appimage-extract-and-run` (in-app self-updates also extract automatically without FUSE2):
 
 ```bash
-./AI-Station-1.1.29-x86_64.AppImage --appimage-extract-and-run
+./AI-Station-1.1.30-x86_64.AppImage --appimage-extract-and-run
 ```
 
 On first run it self-installs into `~/.local/share/ai-station/app` with a `~/.local/bin/ai-station` launcher and desktop menu entry (so subsequent launches need neither the AppImage nor FUSE2).
@@ -184,7 +184,7 @@ uses `"compaction": {"auto": true, "buffer": 123048}` to start compaction at 135
 - **Gemma 4 Auto-KV never picks FP8 (`f8_e4m3`)**, preserving full MTP drafter acceptance on Blackwell cards, and never passes `--reasoning-effort` to Gemma 4.
 - **Inkling 2 Mini DFlash2 & Looped-Aware 12 GB Offload** always pins draft KV to `f16/f16`, steps `ubatch 1024 -> 512` above 524K context, and on tight 12 GB cards (e.g. RTX 4070 Ti) offloads only non-looped Prelude/Coda MoE blocks (`blk.0..5`, `blk.18..23`) via `-ot` so all 12 Loop Core blocks (`blk.6..17`, 3× compute) stay 100% on GPU.
 - **Basalt 0.7.3 WDDM VRAM & multi-slot safety** uses native NVML free-VRAM probing with adaptive expert swapping (preserving ~86% GPU expert residency on 8-bit MXFP8), tensor-core batched NVFP4/INT8 KV across up to 64 slots, and unified native **Looped-Qwen4 v2.2** (`T=2` / `T=3` / `LoopCD`) across NVFP4, 8-bit MXFP8, and ISTA GSQ-RCO packs without falling back to Basalt 0.6.2.
-- **Strata AMD HIP & Desktop-VRAM safety** automatically picks the exact `strata-q4-lite` runtime for your GPU (RDNA 2 RX 6800 XT / 6900 XT, RDNA 3 RX 7900, Strix Halo 8060S, RDNA 4 RX 9070, or NVIDIA CUDA 12/13), enables `STRATA_HIP_PROMPT_F16=1` on RDNA 2, reserves WDDM desktop headroom via `--vram-reserve`, steps KV `int8 -> k8v4 -> q4_0` when free VRAM is tight, and reuses existing Strata installations zero-copy.
+- **Strata AMD HIP & Desktop-VRAM safety** automatically picks the exact `strata-q4-lite` runtime for your GPU (RDNA 2 RX 6800 XT / 6900 XT, RDNA 3 RX 7900, Strix Halo 8060S, RDNA 4 RX 9070, or NVIDIA CUDA 12/13), enables `STRATA_HIP_PROMPT_F16=1` on RDNA 2, enables `STRATA_Q4_PF_I8=1` and `STRATA_Q4_PF_GDN_TC=1` (overridable via `extra_env`) with `STRATA_HIP_PROMPT_F16` kept off on RDNA 4, reserves WDDM desktop headroom via `--vram-reserve` (1280 MiB on Windows / 1024 MiB with MTP on Linux for 16 GB RX 9070 / 9070 XT), steps KV `int8 -> k8v4 -> q4_0` when free VRAM is tight, and reuses existing Strata installations zero-copy.
 - **Basalt conversation cache** parks idle conversations in host RAM, so agents running more conversations than slots resume from cache instead of reading their whole prompt again (Qwen4 on an RTX 5090: 1.0 s instead of 4.7 s for a 38K-token follow-up with Looped-Qwen4 T=3 + LoopCD). Auto sizes it to a quarter of the RAM left beside the model and a 16 GiB OS headroom, at most 32 GiB; Basalt parks only while 2.5 GiB of physical RAM stay free. Set it in Settings or with `--basalt-conversation-cache GIB` (`0` turns it off).
 - **Coding agents are strictly opt-in** (`agents: []` by default) with per-family reasoning levels and compatibility flags.
 - **Zero-GPU dashboard window** runs Chromium/Edge with `--disable-gpu --disable-gpu-compositing` so the UI consumes 0 MiB of VRAM.
