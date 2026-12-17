@@ -824,12 +824,12 @@
     .preset-body .btn { min-height: 42px; padding-inline: 18px; font-size: 14px; white-space: normal; }
     #presetNotice:not(:empty) { margin-top: 12px; color: var(--muted); font-size: 13px; }
     #presetInfo { margin: 0 4% 24px; padding-top: 16px; border-top: 1px solid var(--border2); color: var(--muted); line-height: 1.65; }
-    #otherPresets { margin: 0 clamp(20px, 3.2vw, 44px) 20px; }
-    .gpu-choice {
-      display: flex; align-items: center; flex-wrap: wrap; gap: 8px 18px;
-      padding: 16px 0; border-top: 1px solid var(--border2); font-size: 14px;
+    #workloads { gap: 8px; margin: 20px 0 14px; }
+    #workloads .preset-pill {
+      height: auto; min-height: 36px; padding: 8px 13px; font-weight: 600;
+      font-family: inherit; font-size: 13px; border-radius: 9px; cursor: pointer;
     }
-    .gpu-choice span { flex: 1 1 280px; color: var(--muted); overflow-wrap: anywhere; }
+    #workloads + .preset-plan { margin-top: 0; }
     .gpu-art { position: absolute; width: 46%; top: 17px; right: 2%; z-index: -1;
       filter: drop-shadow(0 22px 18px #09071f55); }
     .gpu-art > * { display: block; width: 100%; aspect-ratio: 540 / 310; max-height: 272px; object-fit: contain; }
@@ -1057,7 +1057,7 @@
       </div>
       <div class="preset-card">
         <div class="preset-body">
-          <div class="eyebrow"><svg class="icon" aria-hidden="true"><use href="#spark"/></svg> Automatic GPU preset</div>
+          <div class="eyebrow"><svg class="icon" aria-hidden="true"><use href="#spark"/></svg> GPU presets</div>
           <h2 id="gpuName">Detecting GPU…</h2>
           <div id="homeHardware"></div>
           <div id="gpuCooling" class="hidden">
@@ -1067,7 +1067,14 @@
             </svg>
             <span id="gpuCoolingText"></span>
           </div>
-          <div class="preset-plan" id="autoPlan">Checking available memory…</div>
+          <div id="workloads" class="preset-pills" role="group" aria-label="GPU presets">
+            <button type="button" class="preset-pill" data-preset="gpu_auto" aria-pressed="true">Auto</button>
+            <button type="button" class="preset-pill" data-preset="gpu_fast" aria-pressed="false">Fastest</button>
+            <button type="button" class="preset-pill" data-preset="gpu_multi" aria-pressed="false">Multi Agent</button>
+            <button type="button" class="preset-pill" data-preset="gpu_cyber" aria-pressed="false">Cybersecurity</button>
+            <button type="button" class="preset-pill" data-preset="gpu_writing" aria-pressed="false">Creative Writing</button>
+          </div>
+          <div class="preset-plan" id="autoPlan" aria-live="polite">Checking available memory…</div>
           <div class="actions">
             <button type="button" class="btn primary" id="runPreset" disabled>Checking preset…</button>
             <button type="button" class="btn" aria-expanded="false" aria-controls="presetInfo" id="explainPreset">Preset details</button>
@@ -1162,7 +1169,6 @@
             </g>
           </svg>
         </div>
-        <section id="otherPresets" class="hidden" aria-label="Recommended presets for other GPUs"></section>
         <div id="presetInfo" class="hidden"></div>
       </div>
       <section class="session">
@@ -2234,23 +2240,21 @@
 
     // Refresh on hardware, setup or settings changes. A delayed preview for the old GPU must never win.
     let presetKey = "", previewSeq = 0, previewTime = 0, preset = null, applying = false;
-    let otherPresets = [];
+    let workload = "gpu_auto";
     async function refreshPreset(d) {
-      const key = JSON.stringify([d.gpu?.index, d.gpu?.name, d.all_gpus?.map(g => [g.index, g.name]), d.active_model_id, d.recommendation?.model_id,
+      const key = JSON.stringify([d.gpu?.index, d.gpu?.name, workload, d.active_model_id, d.recommendation?.model_id,
         d.setup?.state, d.server.state, d.settings?.model_settings?.[d.recommendation?.model_id]]);
       if (key === presetKey && Date.now() - previewTime < (preset?.pending ? 1000 : 10000)) return;
-      if (key !== presetKey) { preset = null; otherPresets = []; }
+      if (key !== presetKey) preset = null;
       presetKey = key;
       previewTime = Date.now();
       const seq = ++previewSeq;
       try {
-        const data = await api("/api/presets");
+        const data = await api("/api/presets?preset=" + encodeURIComponent(workload));
         if (seq !== previewSeq) return;
         preset = data.gpu_preset;
-        otherPresets = data.other_gpu_presets || [];
       } catch (e) {
         if (seq !== previewSeq) return;
-        otherPresets = [];
         preset = {ok: false, error: "Could not check the preset. " + e.message};
       }
       renderPreset(state.data);
@@ -2258,34 +2262,16 @@
 
     function presetSummary(model, plan) {
       const memory = plan.split ? "GiB VRAM across 2 GPUs" : "GiB VRAM";
-      return `${model}  ·  ${fmtCtx(plan.context)} context  ·  ~${plan.needed_gib} ${memory}`;
+      return `${model}  ·  ${fmtCtx(plan.context)} context  ·  ${plan.slots || 1} slot${plan.slots > 1 ? "s" : ""}  ·  ~${plan.needed_gib} ${memory}`;
     }
 
-    function renderOtherPresets(d, blocked) {
-      const list = $("otherPresets");
-      const rows = (d.all_gpus || []).filter(g => g.mem_total && !g.selected).map(g => {
-        const p = otherPresets.find(item => item.gpu === `${g.index}|${g.name}`);
-        const summary = p?.model_short
-          ? presetSummary(p.model_short, p)
-          : p?.error || preset?.error || "Checking available memory…";
-        return `<div class="gpu-choice">
-          <strong>${esc(g.short_name || g.name)}</strong>
-          <span>${esc(summary)}</span>
-          <button type="button" class="btn sm" data-gpu="${esc(g.name)}"
-            aria-label="Select ${esc(g.name)}">Select GPU</button>
-        </div>`;
-      });
-      const html = rows.join("");
-      if (list.dataset.content !== html) {
-        list.innerHTML = html;
-        list.dataset.content = html;
-        list.classList.toggle("hidden", !rows.length);
-      }
-      for (const button of list.querySelectorAll("button")) button.disabled = blocked;
-    }
-    $("otherPresets").onclick = e => {
-      const button = e.target.closest("button[data-gpu]");
-      if (button) switchGpu(button.dataset.gpu);
+    $("workloads").onclick = e => {
+      const button = e.target.closest("button[data-preset]");
+      if (!button || applying) return;
+      workload = button.dataset.preset;
+      if (!state.data) return;
+      refreshPreset(state.data);
+      renderPreset(state.data);
     };
 
     function renderPreset(d) {
@@ -2312,18 +2298,21 @@
       ].filter(Boolean).join("   ·   ");
       const running = srv.state === "running";
       const inUse = running && preset?.configured && srv.model_id === preset.model_id &&
-        srv.plan?.context === preset.plan.context;
+        srv.plan?.context === preset.plan.context && (srv.plan.slots || 1) === (preset.plan.slots || 1);
       const blocked = applying || d.setup?.state === "running" || ["starting","stopping"].includes(srv.state);
-      renderOtherPresets(d, blocked || state.pollFailures >= 2);
+      for (const button of $("workloads").children) {
+        button.setAttribute("aria-pressed", String(button.dataset.preset === workload));
+        button.disabled = applying;
+      }
       const plan = preset?.plan || {};
       $("autoPlan").textContent = preset?.ok
         ? presetSummary(preset.model_short, plan)
         : (preset?.error || "Checking available memory…");
       $("presetInfo").textContent = preset?.ok
-        ? [preset.mode, preset.summary, ...(plan.warnings || []), preset.fallback ? preset.reason : d.recommendation?.reason].filter(Boolean).join(" · ")
+        ? [preset.mode, preset.summary, ...(plan.warnings || []), preset.fallback ? preset.reason : workload === "gpu_auto" && d.recommendation?.reason].filter(Boolean).join(" · ")
         : "You can also browse models and adjust settings in Models.";
       $("presetNotice").textContent = preset?.ok && !inUse
-        ? [preset.fallback ? "Selected a smaller model to fit your GPU." : "",
+        ? [preset.fallback ? "Selected an alternative that fits your GPU." : "",
            running ? "Starting this preset replaces the current session." : "",
            d.settings?.model_settings?.[preset.model_id] && !preset.configured ? "This updates saved tuning for this model." : ""].filter(Boolean).join(" ") : "";
       btn.disabled = blocked || !preset || preset.pending || state.pollFailures >= 2;
@@ -2346,8 +2335,8 @@
       try {
         const result = await api("/api/preset", {
           method: "POST", headers: {"Content-Type": "application/json"},
-          body: JSON.stringify({preset: "gpu_auto", load: true, auto_download: !ready,
-            expected: {gpu, model_id, missing_gb, ready}}),
+          body: JSON.stringify({preset: workload, load: true, auto_download: !ready,
+            expected: {id: workload, gpu, model_id, missing_gb, ready}}),
         });
         if (!result.loaded) throw new Error(result.message || "Could not start preset");
         state.selectedModel = result.model_id;

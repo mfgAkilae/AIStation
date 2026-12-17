@@ -251,6 +251,15 @@ def launch_dashboard_window(url: str) -> subprocess.Popen | None:
         return None
 
 
+OVERVIEW_PRESETS = {
+    "gpu_auto": "Auto",
+    "gpu_fast": "Fastest",
+    "gpu_multi": "Multi Agent",
+    "gpu_cyber": "Cybersecurity",
+    "gpu_writing": "Creative Writing",
+}
+
+
 class Station:
     """Coordinates hardware discovery, local library, setup, inference supervisor, and telemetry."""
 
@@ -341,9 +350,7 @@ class Station:
         return lib
 
     def current_card(self) -> dict | None:
-        return self._planning_card(self.gpu_monitor.latest)
-
-    def _planning_card(self, card: dict | None) -> dict | None:
+        card = self.gpu_monitor.latest
         if card is None:
             return None
         # Attach engine NVFP4 KV capability hint for accurate Gemma/Inkling planning
@@ -495,9 +502,9 @@ class Station:
             library=self.library,
         )
 
-    def gpu_preset(self, *, cards: tuple[dict | None, list[dict]] | None = None) -> dict:
+    def gpu_preset(self, preset_id: str = "gpu_auto") -> dict:
         """Resolve a single launchable preset without changing the model or settings."""
-        card, rows = cards or self.planning_cards()
+        card, rows = self.planning_cards()
         if not card or not card.get("mem_total"):
             return {"ok": False, "error": "No GPU memory detected. Check the driver or choose a model manually."}
         if card.get("t") and card["t"] < self._stopped_at:
@@ -505,27 +512,63 @@ class Station:
         rec = self.recommendation(card)
         picks = rec["family_picks"]
         candidates = [rec["model_id"], picks.get("qwen4"), picks.get("gemma4"), "gemma4-e4b-q8-12g"]
+        profile = None
+        if preset_id in ("gpu_fast", "gpu_multi"):
+            target = "qwen4_fast" if preset_id == "gpu_fast" else "qwen4_balanced"
+            profiles = autotune_mod.build_qwen4_profiles(
+                self.config, card, active_model_id=self.active_model_id,
+                host=self.gpu_monitor.host, all_gpus=rows, library=self.library,
+            )
+            profile = next(p for p in profiles if p["id"] == target)
+            candidates.insert(0, profile["model_id"])
+        elif preset_id == "gpu_cyber":
+            candidates = []
+            if hardware.is_blackwell(card) and card["mem_total"] >= 28000:
+                candidates.append("qwen4-basalt-cyber-rezraf")
+            if card["mem_total"] >= 22000:
+                candidates.append("qwen4-ista-cyber-sergiogmn")
+            if card["mem_total"] >= 14500:
+                candidates.append("cyber-iq3-16g")
+            candidates.append("cyber-q2xl-12g")
+        elif preset_id == "gpu_writing":
+            candidates = []
+            if card["mem_total"] >= 28000:
+                candidates.append("artemis-v1.2-q5ks-32g")
+            if card["mem_total"] >= 22000:
+                candidates.append("artemis-v1.2-q4km-24g")
+            candidates.extend([picks.get("gemma4"), "gemma4-e4b-q8-12g"])
+        elif preset_id != "gpu_auto":
+            return {"ok": False, "error": "Unknown GPU preset"}
         first_error = ""
         for mid in dict.fromkeys(filter(None, candidates)):
-            fast = mid == rec["model_id"] and rec["recommended_preset"] == "qwen4_fast"
-            mode = "max_speed" if fast else "balanced"
-            tuned = self.preview_autotune(mid, mode, cards=(card, rows))
-            if not tuned.get("ok"):
-                first_error = first_error or tuned.get("error")
-                continue
+            if profile and mid == profile["model_id"]:
+                tuned = {"patch": dict(profile["patch"]), "mode_label": profile["name"]}
+            else:
+                fast = preset_id == "gpu_fast" or (
+                    preset_id == "gpu_auto" and mid == rec["model_id"] and rec["recommended_preset"] == "qwen4_fast"
+                )
+                tuned = self.preview_autotune(mid, "max_speed" if fast else "balanced", cards=(card, rows))
+                if not tuned.get("ok"):
+                    first_error = first_error or tuned.get("error")
+                    continue
+            if preset_id == "gpu_multi":
+                tuned["patch"]["slots"] = 2
             preview = self.preview_plan({**tuned["patch"], "model": mid}, cards=(card, rows))
             plan = preview["plan"]
             if not preview["ok"]:
                 first_error = first_error or plan.get("error")
                 continue
+            if preset_id == "gpu_multi" and (plan.get("slots") or 1) < 2:
+                first_error = first_error or "This engine only supports one slot."
+                continue
             spec = catalog.get_model(mid, self.library)
             install = preview["install"]
             cfg = self.config.for_model(mid)
             return {
-                "id": "gpu_auto", "ok": True, "name": "GPU preset",
+                "id": preset_id, "ok": True, "name": OVERVIEW_PRESETS[preset_id],
                 "gpu": hardware.gpu_key(card), "model_id": mid, "model_short": spec["short"],
                 "model_title": spec["title"], "mode": tuned["mode_label"],
-                "fallback": mid != rec["model_id"], "reason": first_error,
+                "fallback": mid != candidates[0], "reason": first_error,
                 "patch": tuned["patch"], "plan": plan, "summary": preview["summary"],
                 "ready": self.config.mock or install["ready"],
                 "missing_gb": 0.0 if self.config.mock else install["missing_gb"],
@@ -535,23 +578,6 @@ class Station:
                 ),
             }
         return {"ok": False, "error": first_error or "No preset fits. Free GPU memory and try again."}
-
-    def overview_presets(self) -> dict:
-        """Preview each GPU against the same readings without changing selection."""
-        card, rows = self.planning_cards()
-        selected = self.gpu_preset(cards=(card, rows))
-        others = []
-        for row in rows:
-            if not row.get("mem_total") or (card and hardware.gpu_key(row) == hardware.gpu_key(card)):
-                continue
-            preview = self.gpu_preset(cards=(self._planning_card(row), rows))
-            plan = preview.get("plan", {})
-            others.append({
-                "gpu": hardware.gpu_key(row), "model_short": preview.get("model_short"),
-                "context": plan.get("context"), "needed_gib": plan.get("needed_gib"),
-                "split": plan.get("split"), "error": preview.get("error"),
-            })
-        return {"gpu_preset": selected, "other_gpu_presets": others}
 
     def apply_preset(
         self,
@@ -563,7 +589,7 @@ class Station:
         expected: dict | None = None,
     ) -> dict:
         card, rows = self.planning_cards()
-        prof = self.gpu_preset() if preset_id == "gpu_auto" else autotune_mod.get_profile(
+        prof = self.gpu_preset(preset_id) if preset_id in OVERVIEW_PRESETS else autotune_mod.get_profile(
             preset_id, self.config, card,
             active_model_id=self.active_model_id,
             host=self.gpu_monitor.host,
@@ -575,8 +601,8 @@ class Station:
             return {"ok": False, "error": f"Unknown preset: {preset_id}"}
         if not prof.get("ok"):
             return {"ok": False, "error": prof.get("error") or prof.get("summary") or "Preset does not fit this GPU", "profile": prof}
-        if preset_id == "gpu_auto":
-            if not isinstance(expected, dict) or any(
+        if preset_id in OVERVIEW_PRESETS:
+            if not isinstance(expected, dict) or expected.get("id", "gpu_auto") != preset_id or any(
                 expected.get(k) != prof[k] for k in ("gpu", "model_id", "missing_gb", "ready")
             ):
                 return {"ok": False, "error": "GPU or download changed. Review the refreshed preset and try again."}
@@ -1710,11 +1736,15 @@ def make_http_server(station: Station, on_quit=None) -> ThreadingHTTPServer:
                 self._send_json(200, station.preview_autotune())
                 return
             if path == "/api/presets":
+                query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                if "preset" in query:
+                    self._send_json(200, {"ok": True, "gpu_preset": station.gpu_preset(query["preset"][0])})
+                    return
                 self._send_json(200, {
                     "ok": True,
                     "qwen4_profiles": station.qwen4_profiles(include_catalog=True),
                     "inkling_profiles": station.inkling_profiles(include_catalog=True),
-                    **station.overview_presets(),
+                    "gpu_preset": station.gpu_preset(),
                     "recommendation": station.recommendation(),
                 })
                 return
