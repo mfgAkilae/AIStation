@@ -522,6 +522,12 @@ class Config:
 
     @property
     def api_base_url(self) -> str:
+        if self.shared and not self.mock:
+            from .settings import network_url
+
+            url = network_url(self)
+            if url:
+                return url
         return f"http://{self.local_host}:{self.api_port}/v1"
 
     @property
