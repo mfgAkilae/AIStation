@@ -424,6 +424,73 @@ class EngineCommandTests(unittest.TestCase):
             self.assertNotIn("--prompt-cache", cmd_l1)
             self.assertNotIn("--adapt-every", cmd_l1)
 
+            # Basalt 0.8.0+ (including -loop1 and managed 0.8.0-* directories) keeps loop2+ optimizations
+            v080_rt = root / "basalt-0.8.0-loop1"
+            (v080_rt / "data").mkdir(parents=True)
+            (v080_rt / "data" / "flags.toml").write_text(
+                "[engine]\nkv-pool.flag = {value = 'N'}\nadapt-every.flag = {value = 'N'}\n"
+                "dmtp-weights.flag = {value = 'FORMAT'}\nloop-adapter.flag = {value = 'PATH'}\n",
+                encoding="utf-8",
+            )
+            self.assertTrue(basalt_engine.is_loop2_v073_runtime(v080_rt))
+            self.assertTrue(basalt_engine.is_loop2_v073_runtime(root / "0.8.0-2a44e5a362d2"))
+            self.assertFalse(basalt_engine.is_loop2_v073_runtime(loop1_rt))
+            cmd_080, env_080 = basalt_engine.build_command(
+                cfg, v080_rt, root / "m", root / "boot.py",
+                model_id="qwen4-35b-a3b-cyber-sergiogmn-basalt-ista",
+                model_key="qwen4-basalt-ista-cyber-sergiogmn",
+                py_env_root=py_rt, free_mib=30500.0, gpu_index=0,
+                conversation_cache_gib=80, host_ram_gib=247.7,
+            )
+            self.assertEqual(cmd_080[cmd_080.index("--kv-pool") + 1], "1M")
+            self.assertEqual(cmd_080[cmd_080.index("--adapt-every") + 1], "0")
+            self.assertEqual(cmd_080[cmd_080.index("--drafter") + 1], "dmtp")
+            self.assertEqual(env_080.get("AI_STATION_BASALT_COMMIT_AWARE"), "1")
+
+    def test_q27_runner_compat_for_v012_signatures(self) -> None:
+        from types import SimpleNamespace
+        from ai_station.engines import q27_runner
+
+        seen: list[tuple] = []
+
+        class FakeHandler:
+            def do_GET(self):
+                return None
+
+        class FakeServer:
+            pass
+
+        class FakeEngine:
+            def submit(self, req, model_gen=None):
+                seen.append((req, model_gen))
+                return "ok"
+
+        def orig_sampling(body, top_k_key="top_k", defaults=None):
+            return {"temperature": (defaults or {}).get("temperature", 0.6), "top_k": body.get(top_k_key, 20), "defaults": defaults}
+
+        srv = SimpleNamespace(
+            Handler=FakeHandler, Server=FakeServer, EngineClient=FakeEngine,
+            MODEL_NAME="qwen38-gittensor-dflash", sampling_of=orig_sampling,
+        )
+        q27_runner._install_reasoning_compat(srv)
+        q27_runner._install_subagent(srv, "qwen38-gittensor-dflash-subagent", main_first=True)
+
+        body = {}
+        prof = {"chat_template_kwargs": {"custom": 1}, "reasoning_effort": "medium"}
+        self.assertEqual(srv.template_kwargs(body, True, {"medium": "medium"}, prof), {"custom": 1, "reasoning_effort": "medium", "enable_thinking": True})
+        self.assertEqual(srv.responses_template_kwargs({"reasoning": {"effort": "high"}}, True, {}, None)["reasoning_effort"], "xhigh")
+        self.assertEqual(srv.anthropic_template_kwargs({"thinking": {"type": "disabled"}}, True, {}, None)["enable_thinking"], False)
+        # Legacy 2-arg call (q27 0.8.1) still works
+        self.assertEqual(srv.template_kwargs({"reasoning_effort": "none"}, True), {"enable_thinking": False})
+        # sampling_of forwards defaults kwarg (q27 0.12.0)
+        srv.template_kwargs(body, True, {}, None)
+        samp = srv.sampling_of(body, defaults={"temperature": 0.4})
+        self.assertEqual(samp["temperature"], 0.4)
+        self.assertEqual(samp["defaults"], {"temperature": 0.4})
+        # EngineClient.submit forwards model_gen (q27 0.12.0)
+        FakeEngine().submit({"ids": [1]}, model_gen=7)
+        self.assertEqual(seen, [({"ids": [1], "priority": 0}, 7)])
+
     def test_qwen4_llamacpp_command_includes_cpu_moe_and_ple(self) -> None:
         cfg = Config(model="qwen4-nvfp4", qwen4_profile="coding")
         cmd, _ = qwen4_engine.build_command(

@@ -1,4 +1,4 @@
-"""Station-managed Basalt 0.7.3 runtime (NVFP4, MXFP8, ISTA GSQ-RCO, GLM5-Next, and unified Looped-Qwen4 v2.2)."""
+"""Station-managed Basalt 0.8.0 runtime (NVFP4, MXFP8, ISTA GSQ-RCO, GLM5-Next, and unified Looped-Qwen4 v2.2)."""
 
 from __future__ import annotations
 
@@ -55,21 +55,21 @@ KEYS = (
     KEY_GLM_STEAM_NVFP4,
 )
 
-ENGINE = "Basalt 0.7.3"
-BUILD = "basalt-0.7.3-loop1"
-RELEASE = "https://github.com/mfgAkilae/AIStation/releases/download/runtime-basalt-0.7.3-loop1"
+ENGINE = "Basalt 0.8.0"
+BUILD = "basalt-0.8.0-loop1"
+RELEASE = "https://github.com/mfgAkilae/AIStation/releases/download/runtime-basalt-0.8.0-loop1"
 ARCHIVE_NAMES = {
-    "windows": "basalt-0.7.3-loop1-windows-x64.zip",
-    "linux": "basalt-0.7.3-loop1-linux-x64.tar.gz",
+    "windows": "basalt-0.8.0-loop1-windows-x64.zip",
+    "linux": "basalt-0.8.0-loop1-linux-x64.tar.gz",
 }
 ARCHIVE_HASHES = {
-    "windows": "53a55019f419b0eb1e8a944e072ff8ccc631df3fffdc01ee39fcc0d923059eb2",
-    "linux": "12483fa1817e798b696c179f2ba2e8313b1f1f5a7d20146fb83ef61fddc00baa",
+    "windows": "e4a1523579d00bac456a80ead9355c69e5df0923fbd36357bcced7d4951b673e",
+    "linux": "eb2a74bbaed5267229d269a0691a1981402d645e62364f3e717ae367dc127315",
 }
 
 # Pinned Basalt 0.6.2 sidecar: supplies the self-contained Windows Python 3.14 + pinned vendor/ dependencies
-# shared zero-copy by Basalt 0.7.3-loop1.
-LOOP_ENGINE = "Basalt 0.7.3 (Looped-Qwen4)"
+# shared zero-copy by Basalt 0.8.0-loop1 (identical pinned versions to Basalt 0.8.0 pyproject.toml).
+LOOP_ENGINE = "Basalt 0.8.0 (Looped-Qwen4)"
 LOOP_BUILD = BUILD
 PY_ENV_BUILD = "basalt-0.6.2-21e0661f-station3"
 PY_ENV_RELEASE = "https://github.com/mfgAkilae/QwenStation/releases/download/runtime-basalt-0.6.2-station3"
@@ -535,10 +535,13 @@ def is_loop_v073_runtime(root: Path | None) -> bool:
 
 
 def is_loop2_v073_runtime(root: Path | None) -> bool:
-    """True for Basalt 0.7.3-loop2+ (Ampere peer, Windows commit-aware sizing, glm5next tail-skip & telemetry)."""
+    """True for Basalt 0.7.3-loop2+ and 0.8.0+ (Ampere peer, Windows commit-aware sizing, glm5next tail-skip & telemetry)."""
     if root is None:
         return False
     name = root.name.lower()
+    ver = re.match(r"^(?:basalt-)?(\d+)\.(\d+)(?:\.(\d+))?", name)
+    if ver is not None and (int(ver[1]), int(ver[2]), int(ver[3] or 0)) >= (0, 8, 0):
+        return True
     match = re.search(r"-loop(\d+)", name)
     return not name.startswith("basalt-0.6") and match is not None and int(match[1]) >= 2
 
@@ -731,7 +734,7 @@ def conversation_cache_slots(gib: int) -> int:
 
 
 def needs_loop_build(config, model_id: str | None = None) -> bool:
-    """Return True when the loop-capable Basalt 0.7.3-loop1 runtime is required."""
+    """Return True when the loop-capable Basalt 0.8.0-loop1 runtime is required."""
     mid = model_id or getattr(config, "model", "")
     if is_glm5(mid):
         return False
@@ -786,18 +789,18 @@ def find_py_env(own_prefix: Path, runtime_root: Path | None = None) -> Path | No
 
 
 def find_runtime(own_prefix: Path, *, need_loop: bool = False) -> Path | None:
-    """Locate the Basalt 0.7.3 runtime in AI Station's own prefix or sibling QwenStation prefixes.
+    """Locate the Basalt 0.8.0+ (or compatible 0.7.3) runtime in AI Station's own prefix or sibling QwenStation prefixes.
 
-    Prefers `basalt-0.7.3-loop2` when installed locally (adds Ampere peer GPU, commit-aware Windows
-    sizing, and GLM5-Next telemetry/tail-skip), then `BUILD` (`basalt-0.7.3-loop1`). When `need_loop`
-    is False, also reuses stock `basalt-0.7.3` zero-copy; when `need_loop` is True, requires a loop build.
+    Prefers `BUILD` (`basalt-0.8.0-loop1`) when installed locally, then `basalt-0.7.3-loop2`. When
+    `need_loop` is False, also reuses stock `basalt-0.8.0`/`0.7.3` zero-copy; when `need_loop` is
+    True, requires a loop build.
     """
     roots = [own_prefix, *discover_sibling_assets()["qwen_prefixes"]]
     for key in (("basalt-loop",) if need_loop else ("basalt", "basalt-loop")):
         managed = runtime_store.selected(own_prefix, key)
         if managed and _has_core(managed) and find_py_env(own_prefix, managed):
             return managed
-    for build_name in ("basalt-0.7.3-loop2", BUILD):
+    for build_name in (BUILD, "basalt-0.7.3-loop2"):
         for root in roots:
             cand = root / "engine" / build_name
             if _has_core(cand) and find_py_env(own_prefix, cand) is not None:

@@ -1,7 +1,7 @@
-"""llama.cpp b12910 binary discovery, SHA-256 verified install, KV probe, and command builders
+"""llama.cpp b13435 binary discovery, SHA-256 verified install, KV probe, and command builders
 for Gemma 4, Inkling 2 Mini, and arbitrary local GGUF models.
 
-Reuses sibling GemmaStation / InklingStation b12910 binaries automatically when pinned commit matches.
+Reuses sibling GemmaStation / InklingStation b13435 binaries automatically when pinned commit matches.
 """
 
 from __future__ import annotations
@@ -38,27 +38,27 @@ NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 _ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 _DEVICE_LINE = re.compile(r"^\s*([A-Za-z0-9_.-]+):\s*(.+?)\s*(?:\([^)]*\))?\s*$")
 
-LLAMA_CPP_TAG = "b12910"
+LLAMA_CPP_TAG = "b13435"
 LLAMA_CPP_WIN_VULKAN_ASSET = f"llama-{LLAMA_CPP_TAG}-bin-win-vulkan-x64.zip"
 LLAMA_CPP_LINUX_VULKAN_ASSET = f"llama-{LLAMA_CPP_TAG}-bin-ubuntu-vulkan-x64.tar.gz"
 LLAMA_CPP_WIN_CUDA_ASSET = f"llama-{LLAMA_CPP_TAG}-bin-win-cuda-13.5-x64.zip"
 LLAMA_CPP_WIN_CUDART_ASSET = "cudart-llama-bin-win-cuda-13.5-x64.zip"
-LLAMA_CPP_WIN_CUDA_NVFP4_ASSET = f"llama-{LLAMA_CPP_TAG}-nvfp4kv-bin-win-cuda-13.5-x64.zip"
+LLAMA_CPP_WIN_CUDA_NVFP4_ASSET = f"llama-{LLAMA_CPP_TAG}-nvfp4kv-win-x64.zip"
 LLAMA_CPP_WIN_CUDA_NVFP4_URL = (
-    f"https://github.com/mfgAkilae/InklingStation/releases/download/v0.11.0/{LLAMA_CPP_WIN_CUDA_NVFP4_ASSET}"
+    f"https://github.com/mfgAkilae/AIStation/releases/download/runtime-llama-{LLAMA_CPP_TAG}-nvfp4kv/{LLAMA_CPP_WIN_CUDA_NVFP4_ASSET}"
 )
-LLAMA_CPP_WIN_CUDA_NVFP4_COMMIT = "6d0716c"
+LLAMA_CPP_WIN_CUDA_NVFP4_COMMIT = "a0b95df"
 LLAMA_CPP_LINUX_CUDA_ASSET = f"llama-{LLAMA_CPP_TAG}-bin-ubuntu-cuda-13.5-x64.tar.gz"
 LLAMA_CPP_LINUX_CUDART_ASSET = f"cudart-llama-{LLAMA_CPP_TAG}-bin-ubuntu-cuda-13.5-x64.tar.gz"
 
 ENGINE_SHA256: dict[str, str] = {
-    LLAMA_CPP_WIN_CUDA_NVFP4_ASSET: "18448c9a5834bc64510d4ea73bbfb8888866af9fc8ec22d4bac234d7f79336af",
-    LLAMA_CPP_WIN_CUDA_ASSET: "73667a1ad09379a3fa082b2c235503749dba5e110ce388ff93ab5a91f73f1287",
+    LLAMA_CPP_WIN_CUDA_NVFP4_ASSET: "c09605aaf43e6d352b474752d64c8a333b719149c5537b7c1da75a3352ad361e",
+    LLAMA_CPP_WIN_CUDA_ASSET: "87fbc108d57e6aad439463efa6d1753702eae45fecbca133616247e5b6737dde",
     LLAMA_CPP_WIN_CUDART_ASSET: "c2bf4cc202bfbaaa7a0b75f5082457c3811326947bb216059b72839d844e9cba",
-    LLAMA_CPP_WIN_VULKAN_ASSET: "7d4a55a05605d63001516353adf475eebadf104f92ce6d23114098571c4f1b5d",
-    LLAMA_CPP_LINUX_CUDA_ASSET: "f67aa169424e7ee5854b924913143719e3ae426c5a8d6539c3ca147c389581b1",
-    LLAMA_CPP_LINUX_CUDART_ASSET: "ed9c8a2c4c5ac0c0e663ed66cf1bbd833d5b9a85dac5bfa0c48b77fa55a3995b",
-    LLAMA_CPP_LINUX_VULKAN_ASSET: "52752e015a556d14692e4c941b133c41b038468030c2eafcc03be55fcf665e5d",
+    LLAMA_CPP_WIN_VULKAN_ASSET: "3944d9c22ea564b768eff65086dd701686912b9d4c4f88306dff6fe9c35fffc4",
+    LLAMA_CPP_LINUX_CUDA_ASSET: "8755bb668d6e8f8fe3141f01e180444a687abb9b1d3802d75af5d007a723febc",
+    LLAMA_CPP_LINUX_CUDART_ASSET: "77988467ba0ba1c60b68324573c7b355f0cf35bcc47bd3b22989c5a29b612e56",
+    LLAMA_CPP_LINUX_VULKAN_ASSET: "ee501b9984abf969c13f98bf05b71046f8d15020fcf7049af11bc17769afc2e4",
 }
 
 STOCK_KV = {"nvfp4": "q4_0", "f8_e4m3": "q8_0"}
@@ -73,7 +73,10 @@ def release_assets(backend: str, tag: str = LLAMA_CPP_TAG, *, prefer_nvfp4_kv: b
     base = f"https://github.com/ggml-org/llama.cpp/releases/download/{tag}"
     if backend == "cuda":
         if os.name == "nt" and prefer_nvfp4_kv and tag == LLAMA_CPP_TAG:
-            return [(LLAMA_CPP_WIN_CUDA_NVFP4_URL, LLAMA_CPP_WIN_CUDA_NVFP4_ASSET)]
+            return [
+                (LLAMA_CPP_WIN_CUDA_NVFP4_URL, LLAMA_CPP_WIN_CUDA_NVFP4_ASSET),
+                (f"{base}/{LLAMA_CPP_WIN_CUDART_ASSET}", LLAMA_CPP_WIN_CUDART_ASSET),
+            ]
         assets = (
             [LLAMA_CPP_WIN_CUDA_ASSET, LLAMA_CPP_WIN_CUDART_ASSET]
             if os.name == "nt"
@@ -130,7 +133,7 @@ def is_pinned_engine(server: Path, backend: str) -> bool:
 
 
 def find_llama_server(config: Config, backend: str = "vulkan") -> Path | None:
-    """Locate llama-server b12910: explicit -> AIStation/bin -> sibling Gemma/Inkling bin -> PATH."""
+    """Locate llama-server b13435: explicit -> AIStation/bin -> sibling Gemma/Inkling bin -> PATH."""
     exe = "llama-server.exe" if os.name == "nt" else "llama-server"
     if config.llama_server_bin:
         p = Path(config.llama_server_bin)
