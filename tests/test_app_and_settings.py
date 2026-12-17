@@ -105,12 +105,19 @@ class AppIntegrationTests(unittest.TestCase):
                 self.assertEqual(st["recommendation"]["model_id"], "qwen4-basalt")
                 self.assertEqual(st["active_model_id"], "qwen4-basalt")
 
-                _, previews_raw = _req(f"{base}/api/presets")
-                previews = json.loads(previews_raw)
-                self.assertEqual(previews["gpu_preset"]["model_id"], "qwen4-basalt")
-                others = previews["other_gpu_presets"]
-                self.assertEqual(len(others), len(st["all_gpus"]) - 1)
-                amd = next(p for p in others if "6800 XT" in p["gpu"])
+                for preset_id, model, slots in (
+                    ("gpu_fast", "qwen4-basalt", 1),
+                    ("gpu_multi", "qwen4-basalt", 2),
+                    ("gpu_cyber", "qwen4-basalt-cyber-rezraf", 1),
+                    ("gpu_writing", "artemis-v1.2-q5ks-32g", 1),
+                ):
+                    self.assertIn(f'data-preset="{preset_id}"', html)
+                    _, raw = _req(f"{base}/api/presets?preset={preset_id}")
+                    profile = json.loads(raw)["gpu_preset"]
+                    self.assertTrue(profile["ok"], profile)
+                    self.assertEqual(profile["id"], preset_id)
+                    self.assertEqual(profile["model_id"], model)
+                    self.assertEqual(profile["plan"]["slots"], slots)
                 self.assertEqual(station.active_model_id, "qwen4-basalt")
                 self.assertEqual(station.current_card()["name"], st["gpu"]["name"])
 
@@ -131,10 +138,12 @@ class AppIntegrationTests(unittest.TestCase):
                 self.assertEqual(gpu_res["selection"]["recommended_model"], "qwen4-strata-compact")
                 self.assertEqual(gpu_res["active_model_id"], "qwen4-strata-compact")
 
-                selected = station.gpu_preset()
-                self.assertEqual(amd["model_short"], selected["model_short"])
-                for key in ("context", "needed_gib"):
-                    self.assertEqual(amd[key], selected["plan"][key])
+                self.assertFalse(station.apply_preset("gpu_writing", expected=profile, persist=False)["ok"])
+                self.assertEqual(station.gpu_preset("gpu_cyber")["model_id"], "cyber-iq3-16g")
+                multi = station.gpu_preset("gpu_multi")
+                result = station.apply_preset("gpu_multi", expected=multi, persist=False, load=False)
+                self.assertTrue(result["ok"], result)
+                self.assertEqual(station.config.for_model(result["model_id"]).slots, 2)
 
                 # Switch model to Gemma 4 12B in mock mode -> starts immediately
                 _, sw_raw = _req(f"{base}/api/switch", {"model": "gemma4-12b-q8-16g"})
