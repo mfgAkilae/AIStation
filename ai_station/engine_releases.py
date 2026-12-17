@@ -142,9 +142,14 @@ def strata_release(pkg: dict, account=None) -> Release:
     platform = pkg["platform_tag"]
     ctrl = data["control"]
     control = next((p for p in ctrl["packages"] if p["platform"] == platform), None)
-    shape = next((p for p in data["shape_engines"]["packages"]
+    # Strata 0.1.81+ CUDA q4_lite archives (tagged with strata_q4s_tier) omit the standalone
+    # strata-q4-lite binary; keep selecting the newest archive that still bundles it.
+    candidates = [p for p in data["shape_engines"]["packages"]
                   if p["platform"] == platform and p["shape"] == "q4_lite"
-                  and p["backend"] == pkg["backend"] and p["variant"] == pkg["variant"]), None)
+                  and p["backend"] == pkg["backend"] and p["variant"] == pkg["variant"]
+                  and (pkg["backend"] != "cuda" or "strata_q4s_tier" not in (p.get("features") or ()))
+                  and re.fullmatch(SEMVER, str(p.get("version") or ""))]
+    shape = max(candidates, key=lambda p: numbers(p["version"]), default=None)
     if not control or not shape:
         raise ValueError("No Strata package for this GPU")
     version, engine = ctrl["version"], shape["version"]

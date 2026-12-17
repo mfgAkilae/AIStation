@@ -29,7 +29,7 @@ from .runtime_download import (
     replace_dir_with_retry,
 )
 
-ENGINE_LABEL = "Strata 0.2.29 (q4_lite)"
+ENGINE_LABEL = "Strata 0.2.33 (q4_lite)"
 SHAPE = "q4_lite"
 ARCH = "qwen4exp_q4_lite"
 NATIVE_CONTEXT = 1_048_576
@@ -40,156 +40,159 @@ STRATA_KV_MODES: tuple[str, ...] = ("auto", "int8", "k8v4", "q4_0", "fp16", "fp8
 STRATA_PLE_MODES: tuple[str, ...] = ("auto", "q4", "q8")
 STRATA_LOOP_MODES: tuple[str, ...] = ("off", "t2")
 
-# ---- Pinned Strata Control packages (Niko1221/Strata v0.2.29, MIT license) ----
-CONTROL_VERSION = "0.1.77"
-CONTROL_RELEASE = "https://github.com/Niko1221/Strata/releases/download/v0.2.29"
+# ---- Pinned Strata Control packages (Niko1221/Strata v0.2.33, MIT license) ----
+CONTROL_VERSION = "0.1.83"
+CONTROL_RELEASE = "https://github.com/Niko1221/Strata/releases/download/v0.2.33"
 CONTROL_ASSETS: dict[str, tuple[str, int, str]] = {
     "windows": (
-        "strata-control-0.1.77-windows-x86_64.zip",
-        63_651_130,
-        "3326137c8e8a575a9fba5e82ba214d36337b2c662e208d807297f619120aab12",
+        "strata-control-0.1.83-windows-x86_64.zip",
+        63_808_642,
+        "1fc43802429150967a2bcbe511162e4c9ae7ba058a46c331e453eddb69ba6382",
     ),
     "linux": (
-        "strata-control-0.1.77-linux-x86_64.tar.gz",
-        96_666_553,
-        "211d41214fe31399e2e84acf320ce56c974bf5eb5c000853a5e55165f6c9bc82",
+        "strata-control-0.1.83-linux-x86_64.tar.gz",
+        96_812_207,
+        "128fef84f3cf8ea335133f93b7aaf44882514ae5e1cd0e4db8dc14459ba8c2dd",
     ),
 }
 
-# ---- Pinned strata-q4-lite shape engine packages (from Niko1221/Strata v0.2.29 strata-feed.json) ----
+# ---- Pinned strata-q4-lite shape engine packages (from Niko1221/Strata v0.2.33 strata-feed.json) ----
 # Key: (platform, backend, variant) -> package metadata with exact URL, byte size & SHA-256.
+# AMD HIP bundles both `strata` and `strata-q4-lite` through 0.1.83. Starting in 0.1.81 (v0.2.32),
+# CUDA q4_lite archives dropped the standalone `strata-q4-lite` binary (main-route only), so CUDA
+# stays on the latest feed-listed package that still carries `strata-q4-lite` (0.1.79 from v0.2.30).
 ENGINE_PACKAGES: dict[tuple[str, str, str], dict] = {
     ("windows", "hip", "rdna2"): {
-        "version": "0.1.76",
+        "version": "0.1.83",
         "platform_tag": "windows-x86_64",
         "backend": "hip",
         "variant": "rdna2",
         "archs": ("gfx1030", "gfx1031", "gfx1032"),
-        "label": "Strata q4_lite 0.1.76 (HIP RDNA2)",
-        "asset": "strata-q4-lite-0.1.76-windows-x86_64-hip-rdna2.tar.gz",
-        "url": "https://github.com/Niko1221/Strata/releases/download/v0.2.28/strata-q4-lite-0.1.76-windows-x86_64-hip-rdna2.tar.gz",
-        "size": 181_377_425,
-        "sha256": "d9cc8a357dc4edc3b6dc9d64b4cf82947990cad6e2b888da1bb60c8f7e4bb205",
+        "label": "Strata q4_lite 0.1.83 (HIP RDNA2)",
+        "asset": "strata-q4-lite-0.1.83-windows-x86_64-hip-rdna2.tar.gz",
+        "url": "https://github.com/Niko1221/Strata/releases/download/v0.2.33/strata-q4-lite-0.1.83-windows-x86_64-hip-rdna2.tar.gz",
+        "size": 202_209_885,
+        "sha256": "da1692077c50b7b15550bd30501e95316091f29de830c3cfbc773eaa8231fbb3",
     },
     ("windows", "hip", "rdna3"): {
-        "version": "0.1.76",
+        "version": "0.1.83",
         "platform_tag": "windows-x86_64",
         "backend": "hip",
         "variant": "rdna3",
         "archs": ("gfx1100", "gfx1101", "gfx1102", "gfx1151"),
-        "label": "Strata q4_lite 0.1.76 (HIP RDNA3)",
-        "asset": "strata-q4-lite-0.1.76-windows-x86_64-hip-rdna3.tar.gz",
-        "url": "https://github.com/Niko1221/Strata/releases/download/v0.2.28/strata-q4-lite-0.1.76-windows-x86_64-hip-rdna3.tar.gz",
-        "size": 246_494_233,
-        "sha256": "404c3519b62cfdbc825f2e385821ae15d0f2375828128fcd136689c6bac1eef8",
+        "label": "Strata q4_lite 0.1.83 (HIP RDNA3)",
+        "asset": "strata-q4-lite-0.1.83-windows-x86_64-hip-rdna3.tar.gz",
+        "url": "https://github.com/Niko1221/Strata/releases/download/v0.2.33/strata-q4-lite-0.1.83-windows-x86_64-hip-rdna3.tar.gz",
+        "size": 277_446_072,
+        "sha256": "234447c11aa8bace266602812cce9e5a74333c3dad81c35b6394ba81e930a71c",
     },
     ("windows", "hip", "rx9070"): {
-        "version": "0.1.76",
+        "version": "0.1.83",
         "platform_tag": "windows-x86_64",
         "backend": "hip",
         "variant": "rx9070",
         "archs": ("gfx1200", "gfx1201"),
-        "label": "Strata q4_lite 0.1.76 (HIP RDNA4)",
-        "asset": "strata-q4-lite-0.1.76-windows-x86_64-hip-rx9070.tar.gz",
-        "url": "https://github.com/Niko1221/Strata/releases/download/v0.2.28/strata-q4-lite-0.1.76-windows-x86_64-hip-rx9070.tar.gz",
-        "size": 549_324_822,
-        "sha256": "5adab7e4dbaf178cff8f01e267ba5bc23df090d2719b02a80941081e711dd214",
+        "label": "Strata q4_lite 0.1.83 (HIP RDNA4)",
+        "asset": "strata-q4-lite-0.1.83-windows-x86_64-hip-rx9070.tar.gz",
+        "url": "https://github.com/Niko1221/Strata/releases/download/v0.2.33/strata-q4-lite-0.1.83-windows-x86_64-hip-rx9070.tar.gz",
+        "size": 570_424_652,
+        "sha256": "25ae68848d7094797143963ef72a229cb675daf1acb54344fb260cf3ece37743",
     },
     ("windows", "cuda", "cuda13"): {
-        "version": "0.1.77",
+        "version": "0.1.79",
         "platform_tag": "windows-x86_64",
         "backend": "cuda",
         "variant": "cuda13",
         "archs": ("sm_75", "sm_86", "sm_89", "sm_120", "compute_120"),
-        "label": "Strata q4_lite 0.1.77 (CUDA 13)",
-        "asset": "strata-q4-lite-0.1.77-windows-x86_64-cuda-cuda13.tar.gz",
-        "url": "https://github.com/Niko1221/Strata/releases/download/v0.2.29/strata-q4-lite-0.1.77-windows-x86_64-cuda-cuda13.tar.gz",
-        "size": 694_765_674,
-        "sha256": "01fadbf3d2e33d00c9a1be936c80a99563525a59e82b1d6fd6141341fc52b808",
+        "label": "Strata q4_lite 0.1.79 (CUDA 13)",
+        "asset": "strata-q4-lite-0.1.79-windows-x86_64-cuda-cuda13.tar.gz",
+        "url": "https://github.com/Niko1221/Strata/releases/download/v0.2.30/strata-q4-lite-0.1.79-windows-x86_64-cuda-cuda13.tar.gz",
+        "size": 756_392_366,
+        "sha256": "b0c3e95ac45bc3dd25aa7139e426fb53cc9fbbe9b3ca7d05f73c95d927d90425",
     },
     ("windows", "cuda", "cuda12"): {
-        "version": "0.1.77",
+        "version": "0.1.79",
         "platform_tag": "windows-x86_64",
         "backend": "cuda",
         "variant": "cuda12",
         "archs": ("sm_60", "sm_61", "sm_70", "sm_75", "sm_80", "sm_86", "sm_89", "sm_120"),
-        "label": "Strata q4_lite 0.1.77 (CUDA 12)",
-        "asset": "strata-q4-lite-0.1.77-windows-x86_64-cuda-cuda12.tar.gz",
-        "url": "https://github.com/Niko1221/Strata/releases/download/v0.2.29/strata-q4-lite-0.1.77-windows-x86_64-cuda-cuda12.tar.gz",
-        "size": 1_165_028_368,
-        "sha256": "7960a610a567d6cc3c3c14e5ca88edac75b2de9f51f4d9be1f95165d7638db8a",
+        "label": "Strata q4_lite 0.1.79 (CUDA 12)",
+        "asset": "strata-q4-lite-0.1.79-windows-x86_64-cuda-cuda12.tar.gz",
+        "url": "https://github.com/Niko1221/Strata/releases/download/v0.2.30/strata-q4-lite-0.1.79-windows-x86_64-cuda-cuda12.tar.gz",
+        "size": 1_292_520_881,
+        "sha256": "54c7c99d548f90021e8a748838bc98f1cebdd483348ece4e32679f1a0b9915d5",
     },
     ("linux", "hip", "rx6000"): {
-        "version": "0.1.76",
+        "version": "0.1.83",
         "platform_tag": "linux-x86_64",
         "backend": "hip",
         "variant": "rx6000",
         "archs": ("gfx1030", "gfx1031", "gfx1032"),
-        "label": "Strata q4_lite 0.1.76 (HIP RDNA2)",
-        "asset": "strata-q4-lite-0.1.76-linux-x86_64-hip-rx6000.tar.gz",
-        "url": "https://github.com/Niko1221/Strata/releases/download/v0.2.28/strata-q4-lite-0.1.76-linux-x86_64-hip-rx6000.tar.gz",
-        "size": 206_849_227,
-        "sha256": "e0eb06707afa3e53d820d7a266285c9e3a2a396f201eb09db9539defb587cea6",
+        "label": "Strata q4_lite 0.1.83 (HIP RDNA2)",
+        "asset": "strata-q4-lite-0.1.83-linux-x86_64-hip-rx6000.tar.gz",
+        "url": "https://github.com/Niko1221/Strata/releases/download/v0.2.33/strata-q4-lite-0.1.83-linux-x86_64-hip-rx6000.tar.gz",
+        "size": 227_637_313,
+        "sha256": "4107575af83679e7dce47bdbb289f8821a4ff37d5423f4813728e95d78986b9d",
     },
     ("linux", "hip", "rx7900"): {
-        "version": "0.1.76",
+        "version": "0.1.83",
         "platform_tag": "linux-x86_64",
         "backend": "hip",
         "variant": "rx7900",
         "archs": ("gfx1100", "gfx1101", "gfx1102"),
-        "label": "Strata q4_lite 0.1.76 (HIP RDNA3)",
-        "asset": "strata-q4-lite-0.1.76-linux-x86_64-hip-rx7900.tar.gz",
-        "url": "https://github.com/Niko1221/Strata/releases/download/v0.2.28/strata-q4-lite-0.1.76-linux-x86_64-hip-rx7900.tar.gz",
-        "size": 222_300_287,
-        "sha256": "ea4cbcc9255c7a905fc7287236ae31ed2946bfc5081fe0283944bc31c72f9c8d",
+        "label": "Strata q4_lite 0.1.83 (HIP RDNA3)",
+        "asset": "strata-q4-lite-0.1.83-linux-x86_64-hip-rx7900.tar.gz",
+        "url": "https://github.com/Niko1221/Strata/releases/download/v0.2.33/strata-q4-lite-0.1.83-linux-x86_64-hip-rx7900.tar.gz",
+        "size": 245_501_146,
+        "sha256": "c0c493981d724d48d5f3ff12bbb7f0030cb76ce91354fdffadf3536e63008d01",
     },
     ("linux", "hip", "halo"): {
-        "version": "0.1.76",
+        "version": "0.1.83",
         "platform_tag": "linux-x86_64",
         "backend": "hip",
         "variant": "halo",
         "archs": ("gfx1151",),
-        "label": "Strata q4_lite 0.1.76 (HIP Strix Halo)",
-        "asset": "strata-q4-lite-0.1.76-linux-x86_64-hip-halo.tar.gz",
-        "url": "https://github.com/Niko1221/Strata/releases/download/v0.2.28/strata-q4-lite-0.1.76-linux-x86_64-hip-halo.tar.gz",
-        "size": 202_812_936,
-        "sha256": "15a72613dab8e0f1fc2f5d87419933feb55c82fe94e4f101ad9dd0f98f7d4255",
+        "label": "Strata q4_lite 0.1.83 (HIP Strix Halo)",
+        "asset": "strata-q4-lite-0.1.83-linux-x86_64-hip-halo.tar.gz",
+        "url": "https://github.com/Niko1221/Strata/releases/download/v0.2.33/strata-q4-lite-0.1.83-linux-x86_64-hip-halo.tar.gz",
+        "size": 211_122_380,
+        "sha256": "8367ab0f85f520cb2cdf7a5fe25c6350623b392a77425903fd470ca055b8507b",
     },
     ("linux", "hip", "rx9070"): {
-        "version": "0.1.76",
+        "version": "0.1.83",
         "platform_tag": "linux-x86_64",
         "backend": "hip",
         "variant": "rx9070",
         "archs": ("gfx1200", "gfx1201"),
-        "label": "Strata q4_lite 0.1.76 (HIP RDNA4)",
-        "asset": "strata-q4-lite-0.1.76-linux-x86_64-hip-rx9070.tar.gz",
-        "url": "https://github.com/Niko1221/Strata/releases/download/v0.2.28/strata-q4-lite-0.1.76-linux-x86_64-hip-rx9070.tar.gz",
-        "size": 388_208_424,
-        "sha256": "463d8be00ac14ee0d17555056a0d8e3f8f990d99d084aafc7458fbaf4b2d8cda",
+        "label": "Strata q4_lite 0.1.83 (HIP RDNA4)",
+        "asset": "strata-q4-lite-0.1.83-linux-x86_64-hip-rx9070.tar.gz",
+        "url": "https://github.com/Niko1221/Strata/releases/download/v0.2.33/strata-q4-lite-0.1.83-linux-x86_64-hip-rx9070.tar.gz",
+        "size": 409_102_277,
+        "sha256": "73a21b0370a492dc0c0014efb7b0f2f45fd0a512030629056b5c1eee3bee113d",
     },
     ("linux", "cuda", "cuda13"): {
-        "version": "0.1.77",
+        "version": "0.1.79",
         "platform_tag": "linux-x86_64",
         "backend": "cuda",
         "variant": "cuda13",
         "archs": ("sm_75", "sm_86", "sm_89", "sm_120", "compute_120"),
-        "label": "Strata q4_lite 0.1.77 (CUDA 13)",
-        "asset": "strata-q4-lite-0.1.77-linux-x86_64-cuda-cuda13.tar.gz",
-        "url": "https://github.com/Niko1221/Strata/releases/download/v0.2.29/strata-q4-lite-0.1.77-linux-x86_64-cuda-cuda13.tar.gz",
-        "size": 717_974_995,
-        "sha256": "d158125045a892f4e403f633b00c272c32ff5de99dbc5c36f4581b9a098c7c41",
+        "label": "Strata q4_lite 0.1.79 (CUDA 13)",
+        "asset": "strata-q4-lite-0.1.79-linux-x86_64-cuda-cuda13.tar.gz",
+        "url": "https://github.com/Niko1221/Strata/releases/download/v0.2.30/strata-q4-lite-0.1.79-linux-x86_64-cuda-cuda13.tar.gz",
+        "size": 779_599_156,
+        "sha256": "86058b4f6d539ec4996482e623a42451b4be27dc43c04ed0eeecd0d0033b90a6",
     },
     ("linux", "cuda", "cuda12"): {
-        "version": "0.1.77",
+        "version": "0.1.79",
         "platform_tag": "linux-x86_64",
         "backend": "cuda",
         "variant": "cuda12",
         "archs": ("sm_60", "sm_61", "sm_70", "sm_75", "sm_80", "sm_86", "sm_89", "sm_120"),
-        "label": "Strata q4_lite 0.1.77 (CUDA 12)",
-        "asset": "strata-q4-lite-0.1.77-linux-x86_64-cuda-cuda12.tar.gz",
-        "url": "https://github.com/Niko1221/Strata/releases/download/v0.2.29/strata-q4-lite-0.1.77-linux-x86_64-cuda-cuda12.tar.gz",
-        "size": 1_192_429_244,
-        "sha256": "e6e77574c29c99a69d4c3997058c7fbc15a4db94b6bdb4de3403d03264f9104c",
+        "label": "Strata q4_lite 0.1.79 (CUDA 12)",
+        "asset": "strata-q4-lite-0.1.79-linux-x86_64-cuda-cuda12.tar.gz",
+        "url": "https://github.com/Niko1221/Strata/releases/download/v0.2.30/strata-q4-lite-0.1.79-linux-x86_64-cuda-cuda12.tar.gz",
+        "size": 1_319_751_105,
+        "sha256": "20ccd6096ab17da3182ec3f11cdf57eeecf38ecaada5b8a672a61bd06f6da1ed",
     },
 }
 
@@ -305,8 +308,9 @@ RX9070_WIN_VRAM_RESERVE_MIB = 1280
 RX9070_LINUX_MTP_VRAM_RESERVE_MIB = 1024
 RX9070_LINUX_VRAM_RESERVE_MIB = 512
 
-# RDNA 4 (gfx120x) q4_lite WMMA prompt defaults: compiled into pinned 0.1.76 and flipped ON by default
-# in upstream Strata right after v0.2.28 (b5d5ea9). STRATA_HIP_PROMPT_F16 stays off (slower on gfx1201).
+# RDNA 4 (gfx120x) q4_lite WMMA prompt defaults: ON by default in 0.1.83 (upstream b5d5ea9) and still
+# passed unless overridden via extra_env/env when reusing an older sibling 0.1.76 install.
+# STRATA_HIP_PROMPT_F16 stays off (slower on gfx1201).
 RDNA4_Q4_DEFAULT_ENV: tuple[tuple[str, str], ...] = (
     ("STRATA_Q4_PF_I8", "1"),
     ("STRATA_Q4_PF_GDN_TC", "1"),
