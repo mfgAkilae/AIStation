@@ -12,6 +12,8 @@ One unified desktop app and CLI for **Qwen4 35B A3B**, **GLM-5.3 / Steam 320B**,
 
 Open **Overview** and keep **GPU: Auto (Best)** or select a specific GPU. AI Station picks a model and engine, tunes the launch settings, and checks the plan against available VRAM. If the first choice does not fit, it checks smaller alternatives. **Preset details** explains the choice. Use **Auto**, **Fastest**, **Multi Agent**, **Cybersecurity** or **Creative Writing** to preview a preset for the selected GPU. Fastest prioritizes single-session speed. Multi Agent requires two slots. The preview shows the model, context, slots and estimated VRAM. Only the start button applies settings or downloads a model.
 
+**Tune preset** saves a local model choice, parallel slots and context in tokens for the selected GPU and preset. Leave fields at their recommended values to keep automatic tuning. Multi Agent requires at least two slots. Saving checks the plan without interrupting the current session. **Reset to defaults** clears only this preset on this GPU.
+
 The [GPU illustration](docs/gpu-images.md) follows the selected GPU and works offline. Known RTX 5090 subsystem IDs identify ZOTAC SOLID OC, ASUS TUF Gaming and ROG Astral boards. Water-cooled cards show animated channels. **Likely water-cooled** marks an estimate from a shared loop sensor or sustained load without fan speed. A missing fan signal can also mean a driver or fan fault.
 
 Coolant temperatures and measured flow appear in **Telemetry** and CSV exports when available. Windows reads HWiNFO's Gadget exports and Linux reads labeled hwmon sensors. Without a flow reading the animation is illustrative. A measured 0 L/h stops it.

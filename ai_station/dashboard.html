@@ -830,6 +830,18 @@
       font-family: inherit; font-size: 13px; border-radius: 9px; cursor: pointer;
     }
     #workloads + .preset-plan { margin-top: 0; }
+    #presetEditor {
+      padding: 16px; border: 1px solid var(--border2); border-radius: 12px;
+      background: var(--panel); margin-bottom: 16px;
+    }
+    #presetEditor .tune-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+    #presetEditor .field { min-width: 0; }
+    #presetEditor .field:first-child { grid-column: 1 / -1; }
+    #presetEditor :is(select, input) { width: 100%; min-width: 0; }
+    #presetEditor .actions { margin-top: 14px; }
+    #presetEditor .btn { min-height: 34px; padding: 0 12px; font-size: 13px; }
+    #tuneError:not(:empty) { margin-top: 10px; color: var(--warn); }
+    @media (max-width: 480px) { #presetEditor .tune-fields { grid-template-columns: minmax(0, 1fr); } }
     .gpu-art { position: absolute; width: 46%; top: 17px; right: 2%; z-index: -1;
       filter: drop-shadow(0 22px 18px #09071f55); }
     .gpu-art > * { display: block; width: 100%; aspect-ratio: 540 / 310; max-height: 272px; object-fit: contain; }
@@ -1075,8 +1087,25 @@
             <button type="button" class="preset-pill" data-preset="gpu_writing" aria-pressed="false">Creative Writing</button>
           </div>
           <div class="preset-plan" id="autoPlan" aria-live="polite">Checking available memory…</div>
-          <div class="actions">
+          <form id="presetEditor" class="hidden" aria-label="Tune selected preset">
+            <div class="tune-fields">
+              <div class="field"><label for="tuneModel">Model</label><select id="tuneModel"></select></div>
+              <div class="field"><label for="tuneSlots">Parallel slots</label><select id="tuneSlots"></select></div>
+              <div class="field"><label for="tuneContext">Context (tokens)</label>
+                <input type="number" id="tuneContext" min="8192" max="1048576" placeholder="Recommended" list="contextSizes">
+                <datalist id="contextSizes"><option value="8192"><option value="16384"><option value="32768"><option value="65536"><option value="131072"><option value="262144"><option value="524288"><option value="1048576"></datalist>
+              </div>
+            </div>
+            <div id="tuneError" role="alert"></div>
+            <div class="actions">
+              <button type="submit" class="btn primary">Save preset</button>
+              <button type="button" class="btn" id="resetTuning">Reset to defaults</button>
+              <button type="button" class="btn" id="cancelTuning">Cancel</button>
+            </div>
+          </form>
+          <div class="actions" id="presetActions">
             <button type="button" class="btn primary" id="runPreset" disabled>Checking preset…</button>
+            <button type="button" class="btn" id="editTuning" aria-controls="presetEditor" disabled>Tune preset</button>
             <button type="button" class="btn" aria-expanded="false" aria-controls="presetInfo" id="explainPreset">Preset details</button>
           </div>
           <div id="presetNotice" role="status"></div>
@@ -2265,9 +2294,77 @@
       return `${model}  ·  ${fmtCtx(plan.context)} context  ·  ${plan.slots || 1} slot${plan.slots > 1 ? "s" : ""}  ·  ~${plan.needed_gib} ${memory}`;
     }
 
+    const editor = $("presetEditor");
+    let editing = null, savingTuning = false;
+    function closeTuning() {
+      editing = null;
+      editor.classList.add("hidden");
+      $("presetActions").classList.remove("hidden");
+    }
+    $("cancelTuning").onclick = closeTuning;
+    $("editTuning").onclick = async () => {
+      const current = preset;
+      const selected = workload;
+      if (!current?.gpu) return;
+      if (!state.catalog.length) await refreshCatalog();
+      if (workload !== selected || preset?.gpu !== current.gpu || applying) return;
+      if (!state.catalog.length) return toast("Model catalog unavailable. Try again.", "bad");
+      editing = {preset: selected, gpu: current.gpu};
+      const tuning = current.tuning || {};
+      const model = $("tuneModel");
+      model.replaceChildren(new Option("Recommended for this GPU", ""));
+      for (const item of state.catalog) model.add(new Option(item.title || item.short || item.id, item.id));
+      if (tuning.model && !state.catalog.some(item => item.id === tuning.model)) {
+        model.add(new Option("Unavailable: " + tuning.model, tuning.model));
+      }
+      model.value = tuning.model || "";
+      const slots = $("tuneSlots");
+      slots.replaceChildren(new Option("Recommended", ""));
+      for (let n = selected === "gpu_multi" ? 2 : 1; n <= 8; n++) slots.add(new Option(String(n), String(n)));
+      slots.value = tuning.slots || "";
+      $("tuneContext").value = tuning.context_size || "";
+      $("tuneError").textContent = "";
+      $("presetActions").classList.add("hidden");
+      editor.classList.remove("hidden");
+      model.focus({preventScroll: true});
+    };
+    async function saveTuning(tuning) {
+      if (!editing || savingTuning) return;
+      const target = editing;
+      savingTuning = true;
+      for (const field of editor.elements) field.disabled = true;
+      try {
+        await api("/api/preset/tuning", {
+          method: "POST", headers: {"Content-Type": "application/json"},
+          body: JSON.stringify({...target, tuning}),
+        });
+        if (editing !== target) return;
+        closeTuning();
+        presetKey = "";
+        refreshPreset(state.data);
+        toast(Object.keys(tuning).length ? "Preset saved for this GPU" : "Preset reset", "good");
+      } catch (e) {
+        if (editing === target) $("tuneError").textContent = e.message;
+      } finally {
+        savingTuning = false;
+        for (const field of editor.elements) field.disabled = false;
+        renderPreset(state.data);
+      }
+    }
+    editor.onsubmit = e => {
+      e.preventDefault();
+      const tuning = {};
+      if ($("tuneModel").value) tuning.model = $("tuneModel").value;
+      if ($("tuneSlots").value) tuning.slots = Number($("tuneSlots").value);
+      if ($("tuneContext").value) tuning.context_size = Number($("tuneContext").value);
+      saveTuning(tuning);
+    };
+    $("resetTuning").onclick = () => saveTuning({});
+
     $("workloads").onclick = e => {
       const button = e.target.closest("button[data-preset]");
       if (!button || applying) return;
+      if (workload !== button.dataset.preset) closeTuning();
       workload = button.dataset.preset;
       if (!state.data) return;
       refreshPreset(state.data);
@@ -2277,6 +2374,9 @@
     function renderPreset(d) {
       const card = d.gpu, srv = d.server;
       const btn = $("runPreset");
+      if (editing && editing.gpu !== `${card?.index}|${card?.name}`) closeTuning();
+      $("editTuning").disabled = applying || savingTuning || !preset?.gpu || !!preset.pending;
+      $("editTuning").textContent = Object.keys(preset?.tuning || {}).length ? "Edit custom preset" : "Tune preset";
       renderGpuArt(card);
       $("gpuName").textContent = card?.short_name || card?.name || "GPU unavailable";
       const cooling = card?.cooling;
@@ -2302,14 +2402,14 @@
       const blocked = applying || d.setup?.state === "running" || ["starting","stopping"].includes(srv.state);
       for (const button of $("workloads").children) {
         button.setAttribute("aria-pressed", String(button.dataset.preset === workload));
-        button.disabled = applying;
+        button.disabled = applying || savingTuning;
       }
       const plan = preset?.plan || {};
       $("autoPlan").textContent = preset?.ok
         ? presetSummary(preset.model_short, plan)
         : (preset?.error || "Checking available memory…");
       $("presetInfo").textContent = preset?.ok
-        ? [preset.mode, preset.summary, ...(plan.warnings || []), preset.fallback ? preset.reason : workload === "gpu_auto" && d.recommendation?.reason].filter(Boolean).join(" · ")
+        ? [preset.mode, preset.summary, ...(plan.warnings || []), preset.fallback ? preset.reason : workload === "gpu_auto" && !preset.tuning?.model && d.recommendation?.reason].filter(Boolean).join(" · ")
         : "You can also browse models and adjust settings in Models.";
       $("presetNotice").textContent = preset?.ok && !inUse
         ? [preset.fallback ? "Selected an alternative that fits your GPU." : "",
@@ -2336,7 +2436,7 @@
         const result = await api("/api/preset", {
           method: "POST", headers: {"Content-Type": "application/json"},
           body: JSON.stringify({preset: workload, load: true, auto_download: !ready,
-            expected: {id: workload, gpu, model_id, missing_gb, ready}}),
+            expected: {id: workload, gpu, model_id, missing_gb, ready, tuning: preset.tuning}}),
         });
         if (!result.loaded) throw new Error(result.message || "Could not start preset");
         state.selectedModel = result.model_id;
