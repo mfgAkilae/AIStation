@@ -436,6 +436,12 @@ def _opencode_model(entry: dict, m: dict, compat: dict) -> None:
             variant["reasoningEffort"] = wire
             variant.pop("disabled", None)
             ordered[label] = variant
+        if m.get("engine") == "strata":
+            # OpenCode passes extra variant fields through to the OpenAI-compatible body.
+            ordered["low"].setdefault("reasoning_budget_tokens", 2048)
+            budget = existing_variants.get("budget")
+            ordered["budget"] = dict(budget) if isinstance(budget, dict) else {}
+            ordered["budget"].setdefault("reasoning_budget_tokens", 4096)
         # Preserve genuinely custom user variants while dropping stale built-in levels unsupported by this family.
         for key, value in existing_variants.items():
             if key in ordered or key in _ALL_BUILTIN_LEVELS:
@@ -450,6 +456,15 @@ def _opencode_model(entry: dict, m: dict, compat: dict) -> None:
         entry.pop("variants", None)
 
     limit = _child(entry, "limit")
+    if m.get("engine") == "strata":
+        # Match Strata's OpenCode harness for each slot, including re-syncs after resizing.
+        previous = limit.get("context")
+        managed = {4096, OUTPUT_LIMIT}
+        if isinstance(previous, int):
+            managed.add(previous // 8)
+        limit["input"] = max(1024, m["context"] - 4096)
+        if not isinstance(limit.get("output"), int) or limit["output"] in managed:
+            limit["output"] = max(4096, m["context"] // 8)
     limit["context"] = m["context"]
     if not isinstance(limit.get("output"), int):
         limit["output"] = m["output"]
@@ -969,6 +984,9 @@ def sync_agents(
         library=library,
         subagent_ctx=subagent_ctx,
     )
+
+    for entry in entries:
+        entry["engine"] = spec.get("engine")
 
     use_opencode = bool(chosen & {"opencode", "t3code"})
     use_pi = bool(chosen & {"pi", "t3code"})

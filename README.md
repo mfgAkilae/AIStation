@@ -4,7 +4,7 @@
 
 One unified desktop app and CLI for **Qwen4 35B A3B**, **GLM-5.3 / Steam 320B**, **Qwen3.8 27B**, **Gemma 4**, **Inkling 2 Mini**, and arbitrary **Local GGUFs** across **Basalt**, **Strata** (AMD HIP / NVIDIA CUDA), **q27**, and **llama.cpp** (CUDA / Vulkan / ROCm) — **no Docker, no WSL, no ROCm toolkit, no Python install, and no admin rights required**.
 
-**[Download AI Station v1.1.28](https://github.com/mfgAkilae/AIStation/releases/latest)** — per-user Windows installer (`.exe`), Linux x86_64 `.AppImage` (Ubuntu & FHS Linux), and native NixOS `flake.nix` (`nix run github:mfgAkilae/AIStation`).
+**[Download AI Station v1.1.29](https://github.com/mfgAkilae/AIStation/releases/latest)** — per-user Windows installer (`.exe`), Linux x86_64 `.AppImage` (Ubuntu & FHS Linux), and native NixOS `flake.nix` (`nix run github:mfgAkilae/AIStation`).
 
 ---
 
@@ -99,23 +99,23 @@ No model weights or sibling installations are replaced.
 
 ## Install on Windows
 
-Download **`AI-Station-Setup-1.1.28.exe`** (plus its `.sha256` checksum) from the [latest GitHub Release](https://github.com/mfgAkilae/AIStation/releases/latest) and run it. No Python install or admin rights required — the Inno Setup installer installs cleanly into `%LOCALAPPDATA%\Programs\AI Station` with Start Menu and Desktop shortcuts and supports verified 1-click silent self-updates.
+Download **`AI-Station-Setup-1.1.29.exe`** (plus its `.sha256` checksum) from the [latest GitHub Release](https://github.com/mfgAkilae/AIStation/releases/latest) and run it. No Python install or admin rights required — the Inno Setup installer installs cleanly into `%LOCALAPPDATA%\Programs\AI Station` with Start Menu and Desktop shortcuts and supports verified 1-click silent self-updates.
 
 ## Install on Linux (Ubuntu & NixOS)
 
 ### Ubuntu / Debian / Fedora / Arch (AppImage)
 
-Download **`AI-Station-1.1.28-x86_64.AppImage`** (plus `.sha256`) from the [latest GitHub Release](https://github.com/mfgAkilae/AIStation/releases/latest):
+Download **`AI-Station-1.1.29-x86_64.AppImage`** (plus `.sha256`) from the [latest GitHub Release](https://github.com/mfgAkilae/AIStation/releases/latest):
 
 ```bash
-chmod +x AI-Station-1.1.28-x86_64.AppImage
-./AI-Station-1.1.28-x86_64.AppImage
+chmod +x AI-Station-1.1.29-x86_64.AppImage
+./AI-Station-1.1.29-x86_64.AppImage
 ```
 
 On **Ubuntu 24.04+** (where `libfuse2` is not installed by default), either install `libfuse2t64` or launch once with `--appimage-extract-and-run` (in-app self-updates also extract automatically without FUSE2):
 
 ```bash
-./AI-Station-1.1.28-x86_64.AppImage --appimage-extract-and-run
+./AI-Station-1.1.29-x86_64.AppImage --appimage-extract-and-run
 ```
 
 On first run it self-installs into `~/.local/share/ai-station/app` with a `~/.local/bin/ai-station` launcher and desktop menu entry (so subsequent launches need neither the AppImage nor FUSE2).
@@ -157,6 +157,18 @@ python run-station.py --gpu "3080 Ti" --check
 # Try the full multi-GPU UI instantly without downloading models
 python run-station.py --mock
 ```
+
+## Strata with OpenCode
+
+With OpenCode registration enabled, start the Strata model to sync its limits and variants. Select
+`ai-station/qwen4-35b-a3b-compact#low` for a 2,048-token thinking budget or `#budget` for 4,096.
+The default remains `high` with no explicit thinking budget. Existing custom variants are preserved.
+
+Each main and subagent slot reserves 4,096 tokens from its context for the input limit. The output
+cap is one eighth of the context, with a minimum of 4,096. A 262,144-token slot therefore uses
+258,048 input and 32,768 output. AI Station leaves global compaction settings alone. For a dedicated
+256K Strata profile, the [Strata harness](https://github.com/Niko1221/Strata/blob/v0.2.29/terminal/strata_cli/launch/harness.py)
+uses `"compaction": {"auto": true, "buffer": 123048}` to start compaction at 135,000 tokens.
 
 ## Ports & Coexistence
 
