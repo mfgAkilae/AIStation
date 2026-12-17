@@ -18,7 +18,7 @@ from pathlib import Path
 from unittest import mock
 
 from ai_station import app, autotune, catalog, clients, hardware, metrics, provision, supervisor as sup_mod, vram
-from ai_station.config import Config
+from ai_station.config import Config, is_rx9070_16gb
 from ai_station.engines import qwen4 as qwen4_engine, strata as strata_engine
 from tests.isolation import isolated_env
 
@@ -178,6 +178,7 @@ class StrataEngineTests(unittest.TestCase):
             ({"name": "AMD Radeon 8060S Graphics", "vendor": "amd"}, "windows", ("hip", "rdna3")),
             ({"name": "AMD Radeon 8060S Graphics", "vendor": "amd"}, "linux", ("hip", "halo")),
             ({"name": "AMD Radeon RX 9070 XT", "vendor": "amd"}, "windows", ("hip", "rx9070")),
+            ({"name": "AMD Radeon RX 9070XT", "vendor": "amd"}, "linux", ("hip", "rx9070")),
             ({"name": "AMD Radeon AI PRO R9700", "vendor": "amd"}, "linux", ("hip", "rx9070")),
             ({"name": "NVIDIA GeForce RTX 4090", "vendor": "nvidia"}, "windows", ("cuda", "cuda13")),
             ({"name": "NVIDIA GeForce RTX 5090", "vendor": "nvidia"}, "linux", ("cuda", "cuda13")),
@@ -1356,6 +1357,205 @@ strata:last_hit_rate{model_name="qwen4-35b-a3b-compact"} 0.945
                     self.assertTrue(ap["ok"], pid)
                     self.assertEqual(ap["model_id"], expected_mid, pid)
                     self.assertEqual(station.active_model_id, expected_mid, pid)
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+                station.shutdown()
+
+    def test_rx9070xt_presets_strata_wmma_and_http_api(self) -> None:
+        """RX 9070 XT (16 GB RDNA 4) gets calibrated Strata reserves, WMMA env flags, and tuned Qwen4/Inkling/Overview presets."""
+        # 1. GPU detection: RX 9070 / RX 9070 XT (with or without space) only; excludes 12 GB GRE, R9700, 9060 XT, 6800 XT
+        for name, total in (
+            ("AMD Radeon RX 9070 XT", 16304.0),
+            ("AMD Radeon RX 9070XT", 16384.0),
+            ("AMD Radeon RX 9070", 16304.0),
+            ("RX 9070 XT", 0.0),
+        ):
+            self.assertTrue(is_rx9070_16gb({"name": name, "mem_total": total}), (name, total))
+        for name, total in (
+            ("AMD Radeon RX 9070 GRE", 0.0),
+            ("AMD Radeon RX 9070 GRE", 12288.0),
+            ("AMD Radeon RX 9070 XT", 12288.0),
+            ("AMD Radeon RX 9070 XT", 32768.0),
+            ("AMD Radeon AI PRO R9700", 32768.0),
+            ("AMD Radeon RX 9060 XT", 16384.0),
+            ("AMD Radeon RX 6800 XT", 16368.0),
+        ):
+            self.assertFalse(is_rx9070_16gb({"name": name, "mem_total": total}), (name, total))
+
+        def _card(free_mib: float) -> dict:
+            return {
+                "index": 0,
+                "name": "AMD Radeon RX 9070 XT",
+                "vendor": "amd",
+                "mem_total": 16304.0,
+                "mem_free": free_mib,
+                "mem_used": 16304.0 - free_mib,
+                "mem_budget": 15536.0,
+            }
+
+        card_idle = _card(15564.0)  # ~15.2 GiB free
+        host_32 = {"ram_total_gib": 32.0, "ram_avail_gib": 22.0, "cpu_cores": 16}
+
+        # 2. Strata reserve floors, multi-slot auto context cap, and RDNA 4 WMMA prompt env flags
+        for plat, loop, exp_res in (
+            ("windows", "off", 1280),
+            ("windows", "t2", 1280),
+            ("linux", "off", 1024),
+            ("linux", "t2", 512),
+        ):
+            plan = strata_engine.plan_strata(
+                Config(model="qwen4-strata-compact", strata_loop=loop),
+                "qwen4-strata-compact", card_idle, host_ram_gib=32.0, plat=plat,
+            )
+            self.assertTrue(plan["ok"], (plat, loop))
+            self.assertEqual(plan["strata_variant"], "rx9070")
+            self.assertEqual(plan["strata_vram_reserve_mib"], exp_res, (plat, loop))
+            self.assertTrue(any("STRATA_Q4_PF_I8=1" in n for n in plan["notes"]))
+            self.assertFalse(any("STRATA_HIP_PROMPT_F16" in n for n in plan["notes"]))
+
+        # Explicit user reserve overrides the RX 9070 auto floor; multi-slot auto context caps to 128K (2) / 64K (4)
+        p_explicit = strata_engine.plan_strata(
+            Config(model="qwen4-strata-compact", strata_vram_reserve_mib=2048),
+            "qwen4-strata-compact", card_idle, host_ram_gib=32.0, plat="windows",
+        )
+        self.assertEqual(p_explicit["strata_vram_reserve_mib"], 2048)
+        for slots, exp_ctx in ((2, 131_072), (3, 65_536), (4, 65_536)):
+            p_multi = strata_engine.plan_strata(
+                Config(model="qwen4-strata-compact", slots=slots, strata_kv="q4_0"),
+                "qwen4-strata-compact", card_idle, host_ram_gib=32.0, plat="windows",
+            )
+            self.assertTrue(p_multi["ok"], slots)
+            self.assertEqual(p_multi["context"], exp_ctx, slots)
+
+        with isolated_env() as root, _FakeExactFiles() as ff:
+            work, models = root / "work", root / "models"
+            plat = strata_engine.current_platform()
+            pkg = strata_engine.select_engine_package(card_idle, plat)
+            assert pkg is not None
+            _create_fake_strata_install(work, models, pkg, fake_files=ff, include_mtp=True, include_loop=True)
+            clean_env = {k: v for k, v in os.environ.items() if k not in ("STRATA_Q4_PF_I8", "STRATA_Q4_PF_GDN_TC", "STRATA_HIP_PROMPT_F16")}
+            with mock.patch.dict(os.environ, clean_env, clear=True):
+                cfg = Config(model="qwen4-strata-compact", storage_dir=str(work), models_dir=str(models))
+                launch = sup_mod.build_launch_spec(cfg, "qwen4-strata-compact", "vulkan", card_idle, host_ram_gib=32.0)
+                self.assertTrue(launch["ok"], launch.get("error"))
+                self.assertEqual(launch["env"].get("STRATA_Q4_PF_I8"), "1")
+                self.assertEqual(launch["env"].get("STRATA_Q4_PF_GDN_TC"), "1")
+                self.assertEqual(launch["run_config"]["env"].get("STRATA_Q4_PF_I8"), "1")
+                self.assertEqual(launch["run_config"]["env"].get("STRATA_Q4_PF_GDN_TC"), "1")
+                self.assertNotIn("STRATA_HIP_PROMPT_F16", launch["env"])
+                self.assertNotIn("STRATA_HIP_PROMPT_F16", launch["run_config"]["env"])
+
+                # User kill switch in extra_env must not be clobbered by run_config["env"]
+                cfg_off = Config(
+                    model="qwen4-strata-compact", storage_dir=str(work), models_dir=str(models),
+                    extra_env="STRATA_Q4_PF_I8=0",
+                )
+                launch_off = sup_mod.build_launch_spec(cfg_off, "qwen4-strata-compact", "vulkan", card_idle, host_ram_gib=32.0)
+                self.assertEqual(launch_off["env"].get("STRATA_Q4_PF_I8"), "0")
+                self.assertNotIn("STRATA_Q4_PF_I8", launch_off["run_config"]["env"])
+                self.assertEqual(launch_off["run_config"]["env"].get("STRATA_Q4_PF_GDN_TC"), "1")
+
+        # 3. Qwen4 & Inkling 2 default profiles across Windows desktop VRAM levels and Linux
+        for plat, free_mib, exp_fast_res, exp_deep_res, exp_fast_ctx in (
+            ("windows", 15564.0, 1280, 1280, 131_072),
+            ("windows", 14848.0, 1280, 1280, 131_072),
+            ("windows", 13824.0, 1280, 1280, 65_536),
+            ("linux", 15770.0, 1024, 512, 131_072),
+        ):
+            card = _card(free_mib)
+            q4 = {p["id"]: p for p in autotune.build_qwen4_profiles(Config(), card, host=host_32, plat=plat)}
+            self.assertEqual(tuple(q4.keys()), autotune.QWEN4_DEFAULT_PROFILE_IDS)
+            self.assertTrue(all(p["ok"] for p in q4.values()))
+            self.assertTrue(q4["qwen4_fast"]["recommended"])
+            self.assertEqual(q4["qwen4_fast"]["model_id"], "qwen4-strata-compact")
+            self.assertEqual(q4["qwen4_fast"]["engine_short"], "Strata HIP RDNA4")
+            self.assertEqual(q4["qwen4_fast"]["patch"]["strata_vram_reserve_mib"], exp_fast_res)
+            self.assertEqual(q4["qwen4_fast"]["plan"]["context"], exp_fast_ctx)
+            at_fast = autotune.compute_autotune(Config(), "qwen4-strata-compact", card, host=host_32, mode="max_speed", plat=plat)
+            self.assertEqual(q4["qwen4_fast"]["patch"], at_fast["patch"])
+            if free_mib >= 14848.0:
+                self.assertEqual(q4["qwen4_fast"]["plan"]["strata_expert_gpu_pct"], 100)
+                self.assertEqual(q4["qwen4_deep"]["plan"]["strata_expert_gpu_pct"], 100)
+            self.assertEqual(q4["qwen4_balanced"]["model_id"], "qwen4-ista-iq2s")
+            self.assertEqual(q4["qwen4_balanced"]["plan"]["runtime_backend"], "vulkan")
+            self.assertEqual(q4["qwen4_precision"]["model_id"], "qwen4-ista-iq3xxs")
+            self.assertEqual(q4["qwen4_deep"]["model_id"], "qwen4-strata-compact")
+            self.assertEqual(q4["qwen4_deep"]["patch"]["strata_loop"], "t2")
+            self.assertFalse(q4["qwen4_deep"]["patch"]["spec_enabled"])
+            self.assertEqual(q4["qwen4_deep"]["patch"]["strata_vram_reserve_mib"], exp_deep_res)
+
+        loop_core = set(range(6, 18))
+        for free_mib in (15564.0, 14848.0, 13824.0):
+            ink = {p["id"]: p for p in autotune.build_inkling_profiles(Config(), _card(free_mib), host=host_32)}
+            self.assertEqual(tuple(ink.keys()), autotune.INKLING_DEFAULT_PROFILE_IDS)
+            for pid, p in ink.items():
+                self.assertTrue(p["ok"], f"{pid} failed at {free_mib}: {p['summary']}")
+                self.assertTrue(set(p["plan"].get("cpu_moe_blocks") or ()).isdisjoint(loop_core), pid)
+            self.assertEqual(ink["inkling_fast"]["model_id"], "q2xl-dflash2-12g")
+            self.assertEqual(ink["inkling_fast"]["plan"]["context"], 131_072)
+            self.assertEqual(ink["inkling_fast"]["plan"]["cpu_layers"], 0)
+            self.assertTrue(ink["inkling_balanced"]["recommended"])
+            self.assertEqual(ink["inkling_balanced"]["model_id"], "iq3-dflash2")
+            self.assertEqual(ink["inkling_precision"]["model_id"], "q3xl-ngram")
+            self.assertEqual(ink["inkling_long"]["model_id"], "q2xl-dflash2-12g")
+            self.assertEqual(ink["inkling_long"]["plan"]["context"], 262_144)
+        ink_idle = {p["id"]: p for p in autotune.build_inkling_profiles(Config(), card_idle, host=host_32)}
+        self.assertEqual(ink_idle["inkling_long"]["plan"]["cpu_layers"], 0)
+        self.assertEqual(ink_idle["inkling_long"]["badge"], "256K VRAM")
+        ink_tight = {p["id"]: p for p in autotune.build_inkling_profiles(Config(), _card(13312.0), host=host_32)}
+        self.assertGreater(ink_tight["inkling_balanced"]["plan"]["cpu_layers"], 0)
+        self.assertIn("% GPU", ink_tight["inkling_balanced"]["badge"])
+
+        # 4. Live mock Station + HTTP Overview & profile preset API on RX 9070 XT
+        with isolated_env() as tmp, mock.patch("ai_station.mock.MOCK_GPUS", [dict(card_idle)]):
+            cfg = Config(mock=True, station_port=0, open_window=False, storage_dir=str(tmp / "s"), models_dir=str(tmp / "m"), scan_dirs=[])
+            station = app.Station(cfg)
+            station.gpu_monitor.host = dict(host_32)
+            expected_res = strata_engine.rx9070_vram_reserve_mib(is_windows=(os.name == "nt"), mtp_on=True)
+            self.assertEqual(station.active_model_id, "qwen4-strata-compact")
+            self.assertEqual(station.config.strata_vram_reserve_mib, expected_res)
+
+            httpd = app.make_http_server(station)
+            port = httpd.server_address[1]
+            threading.Thread(target=httpd.serve_forever, daemon=True).start()
+            base = f"http://127.0.0.1:{port}"
+            try:
+                for pid, exp_mid, exp_slots in (
+                    ("gpu_auto", "qwen4-strata-compact", 1),
+                    ("gpu_fast", "qwen4-strata-compact", 1),
+                    ("gpu_multi", "qwen4-strata-compact", 2),
+                    ("gpu_cyber", "cyber-iq3-16g", 1),
+                    ("gpu_writing", "gemma4-12b-q8-16g", 1),
+                ):
+                    code, raw = _http_req(f"{base}/api/presets?preset={pid}")
+                    self.assertEqual(code, 200, (pid, raw))
+                    gp = json.loads(raw)["gpu_preset"]
+                    self.assertTrue(gp["ok"], (pid, gp))
+                    self.assertFalse(gp["fallback"], (pid, gp))
+                    self.assertEqual(gp["model_id"], exp_mid, pid)
+                    self.assertEqual(gp["plan"]["slots"], exp_slots, pid)
+
+                multi = station.gpu_preset("gpu_multi")
+                self.assertEqual(multi["plan"]["context"], 131_072)
+                self.assertEqual(multi["plan"]["kv_k"], "q4_0")
+                self.assertTrue(multi["patch"]["main_first"])
+                self.assertEqual(multi["reason"], "")
+                applied = station.apply_preset("gpu_multi", expected=multi, persist=False, load=True)
+                self.assertTrue(applied["loaded"], applied)
+                self.assertTrue(station.gpu_preset("gpu_multi")["configured"])
+
+                saved_4 = station.save_preset_tuning("gpu_multi", multi["gpu"], {"slots": 4})
+                self.assertEqual(saved_4["plan"]["slots"], 4)
+                self.assertEqual(saved_4["plan"]["context"], 65_536)
+
+                code, raw_deep = _http_req(f"{base}/api/preset", {"preset": "qwen4_deep", "load": False})
+                self.assertEqual(code, 200, raw_deep)
+                self.assertEqual(station.config.strata_loop, "t2")
+                code, raw_long = _http_req(f"{base}/api/preset", {"preset": "inkling_long", "load": False})
+                self.assertEqual(code, 200, raw_long)
+                self.assertEqual(station.active_model_id, "q2xl-dflash2-12g")
+                self.assertEqual(station.config.context_size, 262_144)
             finally:
                 httpd.shutdown()
                 httpd.server_close()

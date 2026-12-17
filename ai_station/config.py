@@ -153,12 +153,23 @@ PER_MODEL_KEYS: frozenset[str] = frozenset({
 })
 
 _BLACKWELL_RE = re.compile(r"rtx\s*50\d\d|rtx\s*pro\s*[456]000\s*blackwell|blackwell|\bb[12]00\b|\bgb200\b", re.I)
+_RX9070_16G_RE = re.compile(r"\brx\s*9070(?:\s*xt)?(?!\s*gre\b)\b", re.I)
 
 
 def is_blackwell(card: dict | None) -> bool:
     if not card or not card.get("name"):
         return False
     return bool(_BLACKWELL_RE.search(card["name"]))
+
+
+def is_rx9070_16gb(card: dict | None) -> bool:
+    """True for 16 GB AMD Radeon RX 9070 / RX 9070 XT (gfx1201, RDNA 4); excludes 12 GB GRE and 32 GB R9700."""
+    if not card or not card.get("name"):
+        return False
+    if not _RX9070_16G_RE.search(str(card["name"])):
+        return False
+    total_mib = float(card.get("mem_total") or 0.0)
+    return total_mib <= 0.0 or (14_500.0 <= total_mib < 20_000.0)
 
 
 def is_local_drive(root: str) -> bool:

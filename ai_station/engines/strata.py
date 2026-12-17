@@ -20,7 +20,7 @@ from typing import Callable
 
 from . import runtime_store
 
-from ..config import data_dir, discover_sibling_assets, linux_ld_library_path
+from ..config import data_dir, discover_sibling_assets, is_rx9070_16gb, linux_ld_library_path
 from .runtime_download import (
     DownloadCancelled,
     download_verified,
@@ -298,6 +298,20 @@ VISION_GPU_GIB = 1.2
 OS_RAM_RESERVE_GIB = 6.0
 PLE_Q8_MIN_RAM_GIB = 28.0  # Prefer Q8_0 PLE (~6% less drift, 0 GiB VRAM, SSD-mmap) on >= 28 GiB RAM (32 GB+ PCs)
 
+# Upstream Strata measured 1280 MiB as the stable Windows WDDM reserve floor on RX 9070 XT 16 GB (#8387;
+# below it WDDM pages to RAM, while 1536 MiB was too tight with CPU prompt share). Independently,
+# strata-q4-lite raises --vram-reserve below 1000 MiB up to 1000 MiB whenever MTP is loaded.
+RX9070_WIN_VRAM_RESERVE_MIB = 1280
+RX9070_LINUX_MTP_VRAM_RESERVE_MIB = 1024
+RX9070_LINUX_VRAM_RESERVE_MIB = 512
+
+# RDNA 4 (gfx120x) q4_lite WMMA prompt defaults: compiled into pinned 0.1.76 and flipped ON by default
+# in upstream Strata right after v0.2.28 (b5d5ea9). STRATA_HIP_PROMPT_F16 stays off (slower on gfx1201).
+RDNA4_Q4_DEFAULT_ENV: tuple[tuple[str, str], ...] = (
+    ("STRATA_Q4_PF_I8", "1"),
+    ("STRATA_Q4_PF_GDN_TC", "1"),
+)
+
 BUILDS: dict[str, dict] = {
     "qwen4-strata-compact": {
         "build": "Compact",
@@ -322,7 +336,7 @@ BUILDS: dict[str, dict] = {
             "Fits virtually 100% resident in ~12–13 GiB free VRAM on 16 GB AMD/NVIDIA cards (with PLE table in host RAM), "
             "delivering fast decode and built-in MTP speculative drafting without needing ROCm or WSL."
         ),
-        "best_for": "12–16 GB AMD Radeon (RX 6800 XT / 6900 XT / 6700 XT / 7800 XT) and non-Blackwell NVIDIA GPUs.",
+        "best_for": "12–16 GB AMD Radeon (RX 9070 XT / 6800 XT / 6900 XT / 6700 XT / 7800 XT) and non-Blackwell NVIDIA GPUs.",
         "tradeoff": "89.3% next-token match vs BF16 (KL 0.21); choose Balanced if you have >= 32–48 GB RAM and prefer higher fidelity over peak speed.",
     },
     "qwen4-strata-balanced": {
@@ -348,7 +362,7 @@ BUILDS: dict[str, dict] = {
             "Keeps hot MoE experts, attention, and KV cache on GPU while streaming cold experts from pinned host RAM — "
             "combining 96.8% BF16 fidelity with Strata's MTP drafting on both AMD HIP and NVIDIA CUDA."
         ),
-        "best_for": "24 GB GPUs (RX 7900 XTX / RTX 4090 / 3090) or 16 GB GPUs (RX 6800 XT) with >= 32–48 GB host RAM prioritizing quality.",
+        "best_for": "24 GB GPUs (RX 7900 XTX / RTX 4090 / 3090) or 16 GB GPUs (RX 9070 XT / 6800 XT) with >= 32–48 GB host RAM prioritizing quality.",
         "tradeoff": "22.6 GB pack; on 16 GB cards (~13 GiB free) roughly half of routed experts stream from host RAM.",
     },
     "qwen4-strata-ultra": {
@@ -378,7 +392,7 @@ BUILDS: dict[str, dict] = {
     },
 }
 
-_RDNA4_RE = re.compile(r"\b(?:rx\s*90[67]0|r9700|ai\s*pro\s*r9|gfx120[01])\b", re.I)
+_RDNA4_RE = re.compile(r"\b(?:rx\s*90[67]0(?:\s*(?:xt|gre))?|r9700|ai\s*pro\s*r9|gfx120[01])\b", re.I)
 _STRIX_HALO_RE = re.compile(r"\b(?:8060s|strix\s*halo|ryzen\s*ai\s*max|gfx1151)\b", re.I)
 _RDNA3_RE = re.compile(r"\b(?:rx\s*7[6789]\d0|pro\s*w7[6789]\d0|w7[6789]\d0|gfx110[012])\b", re.I)
 _RDNA2_RE = re.compile(r"\b(?:rx\s*6[6789]\d0|pro\s*w6[68]\d0|w6[68]\d0|gfx103[012])\b", re.I)
@@ -754,18 +768,39 @@ def effective_ple(
     return "q4", None
 
 
+def rx9070_vram_reserve_mib(*, is_windows: bool, mtp_on: bool = True) -> int:
+    """Return the calibrated Strata `--vram-reserve` (MiB) for 16 GB RX 9070 / RX 9070 XT."""
+    if is_windows:
+        return RX9070_WIN_VRAM_RESERVE_MIB
+    return RX9070_LINUX_MTP_VRAM_RESERVE_MIB if mtp_on else RX9070_LINUX_VRAM_RESERVE_MIB
+
+
+def _extra_env_keys(extra_env: str | None) -> set[str]:
+    keys: set[str] = set()
+    for pair in str(extra_env or "").strip().split():
+        if "=" in pair:
+            k = pair.split("=", 1)[0].strip()
+            if k:
+                keys.add(k)
+    return keys
+
+
 def effective_vram_reserve_mib(
     config,
     free_mib: float | None,
     *,
     is_windows: bool | None = None,
     desktop_used_mib: float | None = None,
+    card: dict | None = None,
+    mtp_on: bool = True,
 ) -> int:
     """Compute `--vram-reserve <MiB>` for `strata-q4-lite` (headroom left free on top of current desktop usage)."""
     explicit = int(getattr(config, "strata_vram_reserve_mib", -1))
     if explicit >= 0:
         return explicit
     win = (os.name == "nt") if is_windows is None else bool(is_windows)
+    if is_rx9070_16gb(card):
+        return rx9070_vram_reserve_mib(is_windows=win, mtp_on=mtp_on)
     at_mode = str(getattr(config, "autotune_mode", "balanced") or "balanced").strip().lower()
     if at_mode == "max_speed":
         return 512 if win else 384
@@ -797,6 +832,7 @@ def auto_target_context(
     slots: int,
     *,
     autotune_mode: str = "balanced",
+    card: dict | None = None,
 ) -> int:
     """Choose hardware-ideal Strata context ceiling when `context_size == 0` (Auto)."""
     mode = str(autotune_mode or "balanced").strip().lower()
@@ -816,6 +852,10 @@ def auto_target_context(
         if usable_vram_gib >= 13.2:
             return 131_072
         return 65_536
+    # On 16 GB RX 9070 / 9070 XT, cap multi-slot auto context so total KV stays around 256K instead of
+    # allocating 256K per slot and pushing routed experts out of VRAM.
+    if is_rx9070_16gb(card) and slots >= 2 and usable_vram_gib < 18.0:
+        return 65_536 if slots >= 3 else 131_072
     # balanced / custom default: 256K sweet spot on 16-24 GB cards (like RX 6800 XT), 512K on 32 GB Compact
     if usable_vram_gib >= 24.0 and model_id == "qwen4-strata-compact" and slots <= 2:
         return 524_288
@@ -896,6 +936,8 @@ def plan_strata(
     vram_reserve_mib = effective_vram_reserve_mib(
         config, free_mib, is_windows=is_win,
         desktop_used_mib=float(card.get("mem_used")) if (card and card.get("mem_used") is not None) else None,
+        card=card,
+        mtp_on=mtp_on,
     )
     vram_reserve_gib = vram_reserve_mib / 1024.0
     usable_vram_gib = max(0.0, free_gib - vram_reserve_gib)
@@ -933,7 +975,7 @@ def plan_strata(
         wanted_ctx = max(MIN_CONTEXT, min(NATIVE_CONTEXT, int(config.context_size)))
     else:
         wanted_ctx = auto_target_context(
-            model_id, usable_vram_gib, host_ram_gib, slots, autotune_mode=at_mode,
+            model_id, usable_vram_gib, host_ram_gib, slots, autotune_mode=at_mode, card=card,
         )
 
     trunk_overhead = (
@@ -1072,6 +1114,8 @@ def plan_strata(
 
     if backend == "hip" and variant in ("rdna2", "rx6000"):
         notes.append("AMD RDNA 2 (gfx103x) HIP path · STRATA_HIP_PROMPT_F16=1 for fast FP16 prompt prefill")
+    elif backend == "hip" and variant == "rx9070":
+        notes.append("AMD RDNA 4 (gfx120x) HIP path · WMMA INT8/GDN prompt kernels (STRATA_Q4_PF_I8=1, STRATA_Q4_PF_GDN_TC=1)")
     notes.append(f"{pkg['label']} · {placement_label} · PLE-{ple_kind.upper()} (0 GiB VRAM)")
     notes.append(f"Desktop VRAM reserve: {vram_reserve_mib} MiB (usable ~{usable_vram_gib:.1f} GiB of {free_gib:.1f} GiB free)")
     if kv_downgraded:
@@ -1268,8 +1312,13 @@ def build_run_config(
         aliases.append(subagent_model_id)
 
     child_env: dict[str, str] = {}
+    user_env_keys = _extra_env_keys(getattr(config, "extra_env", ""))
     if backend == "hip" and variant in ("rdna2", "rx6000"):
         child_env["STRATA_HIP_PROMPT_F16"] = "1"
+    elif backend == "hip" and variant == "rx9070":
+        for env_key, env_val in RDNA4_Q4_DEFAULT_ENV:
+            if env_key not in user_env_keys and env_key not in os.environ:
+                child_env[env_key] = env_val
 
     cfg: dict = {
         "exe": str((engine_dir / engine_exe_name()).resolve()),
@@ -1382,6 +1431,9 @@ def build_command(
         # automatically (Windows WDDM adapter indices don't always match HIP ordinals when an iGPU exists).
         if variant in ("rdna2", "rx6000"):
             env.setdefault("STRATA_HIP_PROMPT_F16", "1")
+        elif variant == "rx9070":
+            for env_key, env_val in RDNA4_Q4_DEFAULT_ENV:
+                env.setdefault(env_key, env_val)
 
     if os.name == "nt":
         env["PATH"] = os.pathsep.join(filter(None, (str(engine_dir.resolve()), env.get("PATH"))))
