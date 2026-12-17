@@ -705,6 +705,39 @@ strata:last_hit_rate{model_name="qwen4-35b-a3b-compact"} 0.945
                 httpd.server_close()
                 station.shutdown()
 
+    def test_strata_opencode_budgets_and_context_changes(self) -> None:
+        with isolated_env() as root:
+            path = root / "opencode.json"
+            cfg = Config(agents=["opencode"])
+            key = "qwen4-35b-a3b-compact"
+            old = {"limit": {"context": 32768, "output": 4096}, "variants": {"custom": {"temperature": 0.6}}}
+            path.write_text(json.dumps({"provider": {"ai-station": {"models": {key: old}}},
+                                        "compaction": {"buffer": "20%"}}), encoding="utf-8")
+
+            def sync(context, model="qwen4-strata-compact"):
+                result = clients.sync_agents(cfg, model, context, subagent_ctx=32768, opencode_file=path)
+                self.assertTrue(result[0]["ok"], result)
+                data = json.loads(path.read_text(encoding="utf-8"))
+                self.assertEqual(data["compaction"], {"buffer": "20%"})
+                return data["provider"]["ai-station"]["models"]
+
+            models = sync(262144)
+            main = models[key]
+            self.assertEqual(main["limit"], {"context": 262144, "input": 258048, "output": 32768})
+            self.assertEqual(models[key + "-subagent"]["limit"],
+                             {"context": 32768, "input": 28672, "output": 4096})
+            self.assertEqual(main["variants"]["low"]["reasoning_budget_tokens"], 2048)
+            self.assertEqual(main["variants"]["budget"]["reasoning_budget_tokens"], 4096)
+            self.assertEqual(main["variants"]["custom"], old["variants"]["custom"])
+            for name in ("high", "off", "xhigh"):
+                self.assertNotIn("reasoning_budget_tokens", main["variants"][name])
+            self.assertEqual(sync(262144), models)
+            self.assertEqual(sync(131072)[key]["limit"], {"context": 131072, "input": 126976, "output": 16384})
+            basalt = sync(262144, "qwen4-basalt")["qwen4-35b-a3b-basalt"]
+            self.assertNotIn("input", basalt["limit"])
+            self.assertNotIn("budget", basalt["variants"])
+            self.assertNotIn("reasoning_budget_tokens", basalt["variants"]["low"])
+
     def test_strata_agent_sync_and_packaging_script(self) -> None:
         with isolated_env() as root:
             oc_file = root / "opencode.json"
@@ -713,7 +746,7 @@ strata:last_hit_rate{model_name="qwen4-35b-a3b-compact"} 0.945
             self.assertTrue(all(r["ok"] for r in res))
             oc = json.loads(oc_file.read_text(encoding="utf-8"))
             m = oc["provider"]["ai-station"]["models"]["qwen4-35b-a3b-compact"]
-            self.assertEqual(list(m["variants"]), ["off", "low", "high", "xhigh"])
+            self.assertEqual(list(m["variants"]), ["off", "low", "high", "xhigh", "budget"])
 
         build_ps1 = (Path(__file__).resolve().parent.parent / "build-exe.ps1").read_text(encoding="utf-8")
         self.assertIn("strata_runner.py", build_ps1)
