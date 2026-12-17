@@ -724,7 +724,7 @@ def resolve_model_assets(
             "reused_from": reused_sources,
         }
 
-    # ---- Gemma 4 / Inkling 2 Mini / Local GGUFs (llama.cpp b12910) ----
+    # ---- Gemma 4 / Inkling 2 Mini / Local GGUFs (llama.cpp b13435) ----
     # Engine binary resolution depends on backend; check cuda or vulkan
     is_local = bool(spec.get("is_local"))
     target_path: Path | None = None
@@ -1071,7 +1071,7 @@ def provision_model(
         def _basalt_python_env() -> tuple[Path, Path, Path | None]:
             rt = basalt_engine.find_runtime(own_work, need_loop=False)
             if rt is None:
-                raise RuntimeError("Basalt 0.7.3 runtime is required for Basalt pack conversion.")
+                raise RuntimeError("Basalt 0.8.0 runtime is required for Basalt pack conversion.")
             py_env = basalt_engine.find_py_env(own_work, rt) or rt
             if os.name == "nt":
                 py_exe = (rt / "python/python.exe") if (rt / "python/python.exe").is_file() else (py_env / "python/python.exe")

@@ -93,20 +93,22 @@ def q27_release(account=None) -> Release:
 
 def nvfp4_release(account=None) -> Release:
     """Only the custom build has the KV formats required by legacy Qwen4 profiles."""
-    repo = "mfgAkilae/QwenStation"
-    releases = _json(f"https://api.github.com/repos/{repo}/releases?per_page=50", account=account)
     tail = ("win" if WIN else "linux") + "-x64." + SUFFIX
     builds = []
-    for release in releases:
-        if release.get("draft") or not re.fullmatch(r"[a-zA-Z0-9._-]+", release["tag_name"]):
-            continue
-        for item in release["assets"]:
-            match = re.fullmatch(r"llama-(b\d+)-nvfp4kv-" + re.escape(tail), item["name"])
-            if match:
-                builds.append((match[1], release, item["name"]))
+    for repo in ("mfgAkilae/AIStation", "mfgAkilae/QwenStation"):
+        releases = _json(f"https://api.github.com/repos/{repo}/releases?per_page=100", account=account)
+        for release in releases:
+            if release.get("draft") or not re.fullmatch(r"[a-zA-Z0-9._-]+", release["tag_name"]):
+                continue
+            for item in release["assets"]:
+                match = re.fullmatch(r"llama-(b\d+)-nvfp4kv-" + re.escape(tail), item["name"])
+                if match:
+                    builds.append((match[1], repo, release, item["name"]))
+        if builds:
+            break
     if not builds:
         raise ValueError("No compatible NVFP4 KV build")
-    tag, release, name = max(builds, key=lambda b: numbers(b[0]))
+    tag, repo, release, name = max(builds, key=lambda b: numbers(b[0]))
     upstream = "ggml-org/llama.cpp"
     runtime = _json(f"https://api.github.com/repos/{upstream}/releases/tags/{tag}", account=account)
     if runtime["tag_name"] != tag:

@@ -150,7 +150,7 @@ class GgufAndProvisionTests(unittest.TestCase):
                     downloaded_urls.append(url)
                     if dest.name.endswith(".zip"):
                         with zipfile.ZipFile(dest, "w") as zf:
-                            prefix = "basalt-0.7.3-loop1/" if "0.7.3" in url else ""
+                            prefix = "basalt-0.8.0-loop1/" if "0.8.0" in url else ""
                             zf.writestr(prefix + "bin/" + ("basalt.exe" if os.name == "nt" else "basalt"), b"new")
                             zf.writestr(prefix + "serve/server.py", "# new")
                             if "station3" in url:
@@ -161,7 +161,7 @@ class GgufAndProvisionTests(unittest.TestCase):
                         import io
                         import tarfile
                         with tarfile.open(dest, "w:gz") as tf:
-                            for rel, data in (("basalt-0.7.3-loop1/bin/basalt", b"new"), ("basalt-0.7.3-loop1/serve/server.py", b"# new")):
+                            for rel, data in (("basalt-0.8.0-loop1/bin/basalt", b"new"), ("basalt-0.8.0-loop1/serve/server.py", b"# new")):
                                 ti = tarfile.TarInfo(rel)
                                 ti.size = len(data)
                                 tf.addfile(ti, io.BytesIO(data))
@@ -171,7 +171,7 @@ class GgufAndProvisionTests(unittest.TestCase):
                     installed_073 = basalt_engine.install(own, None, lambda: False, lambda _m: None, need_loop=False)
                 self.assertEqual(installed_073, own / "engine" / basalt_engine.BUILD)
                 self.assertEqual(len(downloaded_urls), 1)
-                self.assertIn("0.7.3-loop1", downloaded_urls[0])
+                self.assertIn("0.8.0-loop1", downloaded_urls[0])
                 self.assertEqual(basalt_engine.find_runtime(own, need_loop=False), installed_073)
                 self.assertEqual(basalt_engine.find_runtime(own, need_loop=True), installed_073)
 

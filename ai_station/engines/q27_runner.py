@@ -338,10 +338,10 @@ def _install_subagent(server_module, subagent_model: str, subagent_context: int 
     if main_first and engine_cls is not None and hasattr(engine_cls, "submit"):
         orig_submit = engine_cls.submit
 
-        def priority_submit(self, req):
+        def priority_submit(self, req, *args, **kwargs):
             tagged = dict(req)
             tagged["priority"] = 1 if getattr(_REQ_LOCAL, "is_subagent", False) else 0
-            return orig_submit(self, tagged)
+            return orig_submit(self, tagged, *args, **kwargs)
 
         engine_cls.submit = priority_submit
 
@@ -389,7 +389,17 @@ def _float_env(name: str, default: float, lo: float = -2.0, hi: float = 2.0) -> 
 
 
 def _install_reasoning_compat(server_module) -> None:
-    def compat_template_kwargs(body, thinking_default=True):
+    def _merge_profile(kw: dict, effort: object, enable: object, profile: object) -> tuple[dict, object]:
+        if not isinstance(profile, dict):
+            return kw, effort
+        base = dict(profile.get("chat_template_kwargs") or {})
+        base.update(kw)
+        if effort is None and enable is None and "enable_thinking" not in kw and "reasoning_effort" not in kw:
+            effort = profile.get("reasoning_effort")
+        return base, effort
+
+    def compat_template_kwargs(body, thinking_default=True, efforts=None, profile=None):
+        del efforts
         kw = dict(body.get("chat_template_kwargs") or {})
         effort = body.get("reasoning_effort")
         if effort is None and isinstance(body.get("reasoning"), dict):
@@ -399,20 +409,24 @@ def _install_reasoning_compat(server_module) -> None:
             ttype = body["thinking"].get("type")
             if ttype in ("enabled", "adaptive", "disabled"):
                 enable = ttype != "disabled"
+        kw, effort = _merge_profile(kw, effort, enable, profile)
         resolved = _normalize_template_kwargs(kw, effort=effort, enable_thinking=enable, thinking_default=thinking_default)
         _REQ_LOCAL.thinking_for = (body, resolved.get("enable_thinking", True) is not False)
         return resolved
 
-    def compat_responses_kwargs(body, thinking_default=True):
+    def compat_responses_kwargs(body, thinking_default=True, efforts=None, profile=None):
+        del efforts
         kw = dict(body.get("chat_template_kwargs") or {})
         effort = (body.get("reasoning") or {}).get("effort") if isinstance(body.get("reasoning"), dict) else None
         if effort is None:
             effort = body.get("reasoning_effort")
+        kw, effort = _merge_profile(kw, effort, None, profile)
         resolved = _normalize_template_kwargs(kw, effort=effort, thinking_default=thinking_default)
         _REQ_LOCAL.thinking_for = (body, resolved.get("enable_thinking", True) is not False)
         return resolved
 
-    def compat_anthropic_kwargs(body, thinking_default=True):
+    def compat_anthropic_kwargs(body, thinking_default=True, efforts=None, profile=None):
+        del efforts
         kw = {}
         th = body.get("thinking")
         if isinstance(th, dict) and th.get("type") in ("enabled", "adaptive", "disabled"):
@@ -425,7 +439,8 @@ def _install_reasoning_compat(server_module) -> None:
             elif key in _REASONING_MAP:
                 kw["reasoning_effort"] = _REASONING_MAP[key]
         kw.update(body.get("chat_template_kwargs") or {})
-        resolved = _normalize_template_kwargs(kw, thinking_default=thinking_default)
+        kw, prof_effort = _merge_profile(kw, None, kw.get("enable_thinking"), profile)
+        resolved = _normalize_template_kwargs(kw, effort=prof_effort, thinking_default=thinking_default)
         _REQ_LOCAL.thinking_for = (body, resolved.get("enable_thinking", True) is not False)
         return resolved
 
@@ -435,11 +450,11 @@ def _install_reasoning_compat(server_module) -> None:
 
     orig_sampling_of = getattr(server_module, "sampling_of", None)
     if orig_sampling_of is not None:
-        def compat_sampling_of(body, top_k_key="top_k"):
+        def compat_sampling_of(body, top_k_key="top_k", *args, **kwargs):
             entry = getattr(_REQ_LOCAL, "thinking_for", None)
             _REQ_LOCAL.thinking_for = None
             thinking = entry[1] if (isinstance(entry, tuple) and entry[0] is body) else None
-            result = dict(orig_sampling_of(body, top_k_key))
+            result = dict(orig_sampling_of(body, top_k_key, *args, **kwargs))
             if result.get("temperature", 0.0) <= 0.0:
                 return result
             if thinking is False:
@@ -507,6 +522,7 @@ def main() -> int:
     lib = app_root / "engine" / "build" / "q27.dll" if os.name == "nt" else runtime_dir / "lib" / "libq27.so"
     if lib.is_file():
         os.environ["Q27_LIB"] = str(lib)
+        os.environ["QJET_LIB"] = str(lib)
     vocab = app_root / "bench" / "draft-vocab" / "vocab-128k.txt"
     if vocab.is_file():
         os.environ.setdefault("Q27_DRAFT_VOCAB", str(vocab))

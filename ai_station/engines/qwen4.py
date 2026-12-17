@@ -1,4 +1,4 @@
-"""Pinned llama.cpp b12977-nvfp4kv and b13171 (CUDA / Vulkan) runtimes and GGUF profiles for Qwen4 35B A3B."""
+"""Pinned llama.cpp b13435-nvfp4kv and b13435 (CUDA / Vulkan) runtimes and GGUF profiles for Qwen4 35B A3B."""
 
 from __future__ import annotations
 
@@ -21,12 +21,12 @@ from .runtime_download import download_verified, replace_dir_with_retry
 
 MODEL_ID_BASE = "qwen4-35b-a3b"
 TITLE = "Qwen4 35B A3B"
-BUILD = "b12977"
+BUILD = "b13435"
 RUNTIME = f"{BUILD}-nvfp4kv"
 ENGINE = f"llama.cpp {BUILD} (NVFP4 KV)"
-ENGINE_RELEASE = "https://github.com/mfgAkilae/QwenStation/releases/download/v3.0.0-q27.10"
+ENGINE_RELEASE = f"https://github.com/mfgAkilae/AIStation/releases/download/runtime-llama-{BUILD}-nvfp4kv"
 
-ISTA_BUILD = "b13171"
+ISTA_BUILD = "b13435"
 ISTA_ENGINE = f"llama.cpp {ISTA_BUILD} (CUDA / Vulkan)"
 ISTA_RELEASE = f"https://github.com/ggml-org/llama.cpp/releases/download/{ISTA_BUILD}"
 ISTA_REPO = "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF"
@@ -345,38 +345,38 @@ GGUF_PROFILES: dict[str, dict] = {
 ASSETS = {
     "windows": {
         f"llama-{RUNTIME}-win-x64.zip":
-            "71e98d2e3598958c403c3f6fa590655360086daa9edc7766652a0b51523b09f5",
+            "c09605aaf43e6d352b474752d64c8a333b719149c5537b7c1da75a3352ad361e",
         "cudart-llama-bin-win-cuda-13.5-x64.zip":
             "c2bf4cc202bfbaaa7a0b75f5082457c3811326947bb216059b72839d844e9cba",
     },
     "linux": {
         f"llama-{RUNTIME}-linux-x64.tar.gz":
-            "cc6e61014ff8730093fe91a8e224be54a2434fccfaf6b9f2ea15f53c86f30c88",
+            "b2e486fc1bbafd77f07db25edaf5b8cb14b190b2fc1e96b238e51d28bff7f049",
         f"cudart-llama-{BUILD}-bin-ubuntu-cuda-13.5-x64.tar.gz":
-            "3be25df1d65371c4d7bba014ed12b8c4f2fcc557c3df2202b781503b6b876ba2",
+            "77988467ba0ba1c60b68324573c7b355f0cf35bcc47bd3b22989c5a29b612e56",
     },
 }
 
 ISTA_ASSETS: dict[tuple[str, str], dict[str, str]] = {
     ("windows", "cuda"): {
         f"llama-{ISTA_BUILD}-bin-win-cuda-13.5-x64.zip":
-            "a3dda258640781774c571ad944708a854f8058970c5a64494c8e9af7d13b106a",
+            "87fbc108d57e6aad439463efa6d1753702eae45fecbca133616247e5b6737dde",
         "cudart-llama-bin-win-cuda-13.5-x64.zip":
             "c2bf4cc202bfbaaa7a0b75f5082457c3811326947bb216059b72839d844e9cba",
     },
     ("windows", "vulkan"): {
         f"llama-{ISTA_BUILD}-bin-win-vulkan-x64.zip":
-            "71436f810fce3195ce5f90603184cc14da31f5401c60d1624ef8c723ff74a0cd",
+            "3944d9c22ea564b768eff65086dd701686912b9d4c4f88306dff6fe9c35fffc4",
     },
     ("linux", "cuda"): {
         f"llama-{ISTA_BUILD}-bin-ubuntu-cuda-13.5-x64.tar.gz":
-            "1ebb1a1c3a1bd818a7f8e626ce1722c29cfec232636425f0b5ae750e0d493116",
+            "8755bb668d6e8f8fe3141f01e180444a687abb9b1d3802d75af5d007a723febc",
         f"cudart-llama-{ISTA_BUILD}-bin-ubuntu-cuda-13.5-x64.tar.gz":
-            "857bdea2a7756053af923f8773f994c2c249dd338c67a7708a3ba7c28e5b033f",
+            "77988467ba0ba1c60b68324573c7b355f0cf35bcc47bd3b22989c5a29b612e56",
     },
     ("linux", "vulkan"): {
         f"llama-{ISTA_BUILD}-bin-ubuntu-vulkan-x64.tar.gz":
-            "40233e459624654c2d05cc4e43df51c3072be4ac255e3d83e69380fe1a2708b0",
+            "ee501b9984abf969c13f98bf05b71046f8d15020fcf7049af11bc17769afc2e4",
     },
 }
 
@@ -411,7 +411,7 @@ def engine_label_for(key: str | None, backend: str = "cuda", card: dict | None =
 
 
 def find_executable(own_prefix: Path, *, key: str | None = None, backend: str = "cuda") -> Path | None:
-    """Locate llama-server for Qwen4 (`b13083` CUDA/Vulkan for ISTA, `b12977-nvfp4kv` for legacy profiles)."""
+    """Locate llama-server for Qwen4 (`b13435` CUDA/Vulkan for ISTA, `b13435-nvfp4kv` for legacy profiles)."""
     exe = "llama-server.exe" if os.name == "nt" else "llama-server"
     if is_ista_profile(key):
         rt = "cuda" if backend == "cuda" else "vulkan"

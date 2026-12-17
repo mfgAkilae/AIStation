@@ -104,6 +104,37 @@ class DiscoveryTests(unittest.TestCase):
             self.assertEqual(hip_found.version, "0.1.83-0.1.83")
             self.assertIn("/v0.2.33/strata-q4-lite-0.1.83-", hip_found.assets[1].url)
 
+    def test_nvfp4_release_prefers_aistation_and_falls_back_to_qwenstation(self):
+        tail = ("win" if feeds.WIN else "linux") + "-x64." + feeds.SUFFIX
+        cudart = "cudart-llama-bin-win-cuda-13.5-x64.zip" if feeds.WIN else "cudart-llama-b13435-bin-ubuntu-cuda-13.5-x64.tar.gz"
+        cudart_old = "cudart-llama-bin-win-cuda-13.5-x64.zip" if feeds.WIN else "cudart-llama-b12977-bin-ubuntu-cuda-13.5-x64.tar.gz"
+
+        def fake_json(url, digest="", *, account=None):
+            if "mfgAkilae/AIStation" in url:
+                return [release("runtime-llama-b13435-nvfp4kv", f"llama-b13435-nvfp4kv-{tail}")]
+            if "ggml-org/llama.cpp/releases/tags/b13435" in url:
+                return release("b13435", cudart)
+            raise AssertionError(url)
+
+        with patch.object(feeds, "_json", side_effect=fake_json):
+            found = feeds.nvfp4_release()
+        self.assertEqual(found.version, "b13435")
+        self.assertIn("mfgAkilae/AIStation/releases/download/runtime-llama-b13435-nvfp4kv/", found.assets[0].url)
+
+        def fake_fallback(url, digest="", *, account=None):
+            if "mfgAkilae/AIStation" in url:
+                return []
+            if "mfgAkilae/QwenStation" in url:
+                return [release("v3.0.0-q27.10", f"llama-b12977-nvfp4kv-{tail}")]
+            if "ggml-org/llama.cpp/releases/tags/b12977" in url:
+                return release("b12977", cudart_old)
+            raise AssertionError(url)
+
+        with patch.object(feeds, "_json", side_effect=fake_fallback):
+            fb = feeds.nvfp4_release()
+        self.assertEqual(fb.version, "b12977")
+        self.assertIn("mfgAkilae/QwenStation/", fb.assets[0].url)
+
 
 class UpdateTests(unittest.TestCase):
     def setUp(self):

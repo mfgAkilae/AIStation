@@ -1,5 +1,5 @@
-"""Unified process supervisor across Basalt 0.6.2, Strata 0.2.33 (AMD HIP / CUDA Qwen4),
-llama.cpp b12977 (Qwen4), q27 0.8.1 (Qwen3.8), and llama.cpp b12910 (Gemma 4, Inkling 2 Mini, and local GGUFs).
+"""Unified process supervisor across Basalt 0.8.0, Strata 0.2.33 (AMD HIP / CUDA Qwen4),
+llama.cpp b13435-nvfp4kv (Qwen4), q27 0.12.0 (Qwen3.8), and llama.cpp b13435 (Gemma 4, Inkling 2 Mini, and local GGUFs).
 
 Uses single-owner start cancellation (_start_cancel) so overlapping start/stop/switch actions never race.
 """

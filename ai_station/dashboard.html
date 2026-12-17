@@ -1742,15 +1742,15 @@
                   </div>
                   <div class="field">
                     <label for="s_basalt_loop">Basalt Looped-Qwen4 v2.2 Depth</label>
-                    <select id="s_basalt_loop"><option value="off">Off (T=1 · Base Speed)</option><option value="t2">Deep (T=2 · Basalt 0.7.3 Loop)</option><option value="t3">Max (T=3 · Basalt 0.7.3 Loop)</option><option value="t3_cd">Max + LoopCD (T=3, ω=0.15 · 0.7.3)</option></select>
+                    <select id="s_basalt_loop"><option value="off">Off (T=1 · Base Speed)</option><option value="t2">Deep (T=2 · Basalt 0.8.0 Loop)</option><option value="t3">Max (T=3 · Basalt 0.8.0 Loop)</option><option value="t3_cd">Max + LoopCD (T=3, ω=0.15 · 0.8.0)</option></select>
                   </div>
                   <div class="field">
                     <label for="s_basalt_kv">Basalt KV Cache</label>
                     <select id="s_basalt_kv"><option value="auto">Auto (NVFP4 batched · INT8 on MXFP8)</option><option value="nvfp4">NVFP4 (Tensor-core batched · min VRAM)</option><option value="int8">INT8 (Near-FP16 KLD · batched)</option></select>
                   </div>
                   <div class="field">
-                    <label for="s_basalt_drafter">Basalt 0.7.3 Drafter</label>
-                    <select id="s_basalt_drafter"><option value="auto">Auto (DFlash-2 on NVFP4 T=1 · MTP on MXFP8 / ISTA / Loop)</option><option value="dmtp">DMTP (MTP Token 1 + DFlash-2 Block · 0.7.3-loop2+)</option><option value="dflash2">DFlash-2 (7-tok parallel · fastest NVFP4 T=1)</option><option value="mtp">MTP (Dec-7 · saves VRAM · fastest MXFP8, ISTA &amp; Loop)</option></select>
+                    <label for="s_basalt_drafter">Basalt 0.8.0 Drafter</label>
+                    <select id="s_basalt_drafter"><option value="auto">Auto (DFlash-2 on NVFP4 T=1 · MTP on MXFP8 / ISTA / Loop)</option><option value="dmtp">DMTP (MTP Token 1 + DFlash-2 Block · 0.8.0+ / 0.7.3-loop2+)</option><option value="dflash2">DFlash-2 (7-tok parallel · fastest NVFP4 T=1)</option><option value="mtp">MTP (Dec-7 · saves VRAM · fastest MXFP8, ISTA &amp; Loop)</option></select>
                   </div>
                   <div class="field">
                     <label for="s_basalt_conversation_cache_gib">Basalt Conversation Cache</label>
