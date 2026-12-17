@@ -37,6 +37,7 @@ from typing import Callable
 GGUF_MAGIC = b"GGUF"
 BASALT_MAGIC = b"BASALTMF"
 BASALT_VERSION = 2
+BASALT_READ_VERSIONS = (2, 3)
 TENSOR_ALIGN = 4096
 DENSE_ALIGN = 64
 GGUF_ALIGN = 32
@@ -167,7 +168,7 @@ def verify_pack_header(
     min_bytes: int = MIN_ISTA_PACK_BYTES,
     required_sections: frozenset[str] = REQUIRED_SECTIONS,
 ) -> bool:
-    """Fast (< 1 ms) structural check of a `.basalt` v2 container header and required sections."""
+    """Fast (< 1 ms) structural check of a single-file `.basalt` v2/v3 container header and required sections."""
     try:
         path = Path(path)
         st = path.stat()
@@ -177,8 +178,10 @@ def verify_pack_header(
             hdr = fh.read(65536)
         if len(hdr) < 65536:
             return False
-        magic, ver, n_sec, fbytes = struct.unpack_from("<8sIIQ", hdr, 0)
-        if magic != BASALT_MAGIC or ver != BASALT_VERSION or fbytes != st.st_size:
+        magic, ver, n_sec, fbytes, part, extra = struct.unpack_from("<8sIIQBB", hdr, 0)
+        if magic != BASALT_MAGIC or ver not in BASALT_READ_VERSIONS or fbytes != st.st_size:
+            return False
+        if ver == 3 and (part != 0 or extra != 0):
             return False
         if n_sec < len(required_sections) or n_sec > 511:
             return False
@@ -196,7 +199,7 @@ def verify_pack_header(
 
 
 def pack_sections(path: Path | str) -> set[str]:
-    """Return the set of section names in a `.basalt` v2 file (empty on error)."""
+    """Return the set of section names in a `.basalt` v2/v3 file (empty on error)."""
     try:
         path = Path(path)
         with path.open("rb") as fh:
@@ -204,7 +207,7 @@ def pack_sections(path: Path | str) -> set[str]:
         if len(hdr) < 65536:
             return set()
         magic, ver, n_sec, _ = struct.unpack_from("<8sIIQ", hdr, 0)
-        if magic != BASALT_MAGIC or ver != BASALT_VERSION or n_sec > 511:
+        if magic != BASALT_MAGIC or ver not in BASALT_READ_VERSIONS or n_sec > 511:
             return set()
         out: set[str] = set()
         for i in range(n_sec):

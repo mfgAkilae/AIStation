@@ -236,6 +236,69 @@ class EngineCommandTests(unittest.TestCase):
             self.assertEqual(cmd_st[cmd_st.index("--drafter") + 1], "mtp")
             self.assertEqual(cmd_st[cmd_st.index("--vision") + 1], "off")
 
+    def test_basalt_runtime_flags_supports_v07_and_v08_toml(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "data"
+            data_dir.mkdir()
+            (data_dir / "flags.toml").write_text(
+                "[engine]\n"
+                "dmtp-weights.flag = {value = 'FORMAT'}\n"
+                "serve.help = 'stay resident'\n"
+                "short-read.flag = {value = 'N', default = 64}\n"
+                "[server]\n"
+                "kv-pool.flag = {value = 'on|full|N'}\n"
+                "[bench]\n"
+                "community.flag = {}\n",
+                encoding="utf-8",
+            )
+            flags = basalt_engine.runtime_flags(root)
+            self.assertTrue({"dmtp-weights", "serve", "short-read", "kv-pool"}.issubset(flags))
+            self.assertNotIn("community", flags)
+            self.assertTrue(basalt_engine.runtime_supports_flag(root, "dmtp-weights"))
+            self.assertFalse(basalt_engine.runtime_supports_flag(root, "community"))
+
+            (data_dir / "flags.toml").write_text(
+                "[engine.adapt-every]\ndefault = 4\n[server.prompt-cache]\ndefault = 6\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(basalt_engine.runtime_flags(root), frozenset({"adapt-every", "prompt-cache"}))
+
+    def test_basalt_pack_header_supports_v3_single_file(self) -> None:
+        import struct
+
+        def _write(path: Path, ver: int, part: int = 0, extra: int = 0) -> None:
+            names = sorted(basalt_ista.REQUIRED_SECTIONS) + ["head_i8"]
+            total = 65536 + 4096
+            buf = bytearray(total)
+            struct.pack_into("<8sIIQBB", buf, 0, b"BASALTMF", ver, len(names), total, part, extra)
+            for idx, sname in enumerate(names):
+                pos = 64 + idx * 128
+                raw = sname.encode("utf-8")
+                buf[pos:pos + len(raw)] = raw
+                struct.pack_into("<QQ", buf, pos + 64, 65536, 16)
+            path.write_bytes(bytes(buf))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            v3 = root / "single-v3.basalt"
+            _write(v3, 3, part=0, extra=0)
+            self.assertTrue(basalt_ista.verify_pack_header(v3, min_bytes=65536))
+            self.assertIn("head_i8", basalt_ista.pack_sections(v3))
+
+            v3_multi = root / "multi-v3.basalt"
+            _write(v3_multi, 3, part=0, extra=1)
+            self.assertFalse(basalt_ista.verify_pack_header(v3_multi, min_bytes=65536))
+
+            v3_part2 = root / "part2-v3.basalt"
+            _write(v3_part2, 3, part=1, extra=1)
+            self.assertFalse(basalt_ista.verify_pack_header(v3_part2, min_bytes=65536))
+
+            v4 = root / "future-v4.basalt"
+            _write(v4, 4)
+            self.assertFalse(basalt_ista.verify_pack_header(v4, min_bytes=65536))
+            self.assertEqual(basalt_ista.pack_sections(v4), set())
+
     def test_basalt_command_conversation_cache_flags(self) -> None:
         cfg = Config(model="qwen4-basalt", slots=4)
         root = Path("/tmp/ai-station-test")
