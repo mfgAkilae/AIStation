@@ -1,8 +1,17 @@
 # On-demand CUDA model pool
 
-Run one headless pool for all local projects. Each project uses the same OpenAI base URL and sends a different `model`. The desktop station keeps its existing single-engine behavior. The pool runs independently of the dashboard, uses its own workers and never stops another application's process.
+Each project uses the same OpenAI base URL and sends a different `model`. The pool runs inside AI Station or as a separate headless process.
 
-## Start
+## Set up the pool in AI Station
+
+1. Install the models in **Models**, then open **Model pool** or find it with Ctrl+K. Choose **Add model** for each additional project. Give each row a unique API name, such as `main` or `helper`.
+2. Select a GPU for each row. Choose **Split** to use two GPUs for a supported model. The first GPU is the primary. Enable **Keep in RAM** on models you switch between frequently. The shared RAM limit appears when needed. **Advanced** contains the port and extra VRAM reserve.
+3. **Save** keeps the setup for later. To switch modes now, stop any running single model, then choose **Save & start pool**. Copy the local URL into each project and use the API name from its row. The first request loads the model.
+4. **Overview** shows which models are loaded, parked in RAM or available on demand. Use **Load**, **Park in RAM**, **Unload** and **Free RAM** to change residency manually. **Manage pool → Stop pool** returns to the editor and releases the workers and RAM locks. Wait for active requests before stopping.
+
+Single-model mode remains the default. The optional startup checkbox makes the pool take precedence when AI Station starts. Clear it and save to restore the previous startup behavior. Exiting AI Station stops its pool. The desktop stores the profile beside its settings as `ai-station.pool.json`. On first use it can import `model-pool.json` from the configured storage directory. The original CLI file stays unchanged.
+
+## Headless alternative
 
 1. Install the engines and models through AI Station. Use `python run-station.py --list-models` for curated IDs and `python run-station.py --scan` for local GGUF IDs. Check GPU indices with `nvidia-smi -L`.
 2. Copy [model-pool.example.json](../model-pool.example.json) to `pool.json` and edit the routes. Use a RAM budget suitable for your machine. The example assumes a large host with an RTX 5090 at index 0 and a 3080 Ti at index 1.

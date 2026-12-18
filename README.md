@@ -4,13 +4,13 @@
 
 One unified desktop app and CLI for **Qwen4 35B A3B**, **GLM-5.3 / Steam 320B**, **Qwen3.8 27B**, **Gemma 4**, **Inkling 2 Mini**, and arbitrary **Local GGUFs** across **Basalt**, **Strata** (AMD HIP / NVIDIA CUDA), **q27**, and **llama.cpp** (CUDA / Vulkan / ROCm) — **no Docker, no WSL, no ROCm toolkit, no Python install, and no admin rights required**.
 
-**[Download AI Station v1.1.33](https://github.com/mfgAkilae/AIStation/releases/latest)** — per-user Windows installer (`.exe`), Linux x86_64 `.AppImage` (Ubuntu & FHS Linux), and native NixOS `flake.nix` (`nix run github:mfgAkilae/AIStation`).
+**[Download AI Station v1.1.34](https://github.com/mfgAkilae/AIStation/releases/latest)** — per-user Windows installer (`.exe`), Linux x86_64 `.AppImage` (Ubuntu & FHS Linux), and native NixOS `flake.nix` (`nix run github:mfgAkilae/AIStation`).
 
 ---
 
 ## Start with your GPU
 
-For several projects sharing NVIDIA GPUs, use the optional [on-demand model pool](docs/model-pool.md). Give each project a model name, pin a model to one GPU or split it across two, and keep selected weights in RAM between requests.
+For several projects sharing NVIDIA GPUs, open **Models → Model pool**. Assign an API name and GPU to each model. Enable **Keep in RAM** for faster switches. **Save & start pool** serves all configured names on one local API. See the [model pool guide](docs/model-pool.md) for supported splits and memory limits.
 
 Open **Overview** and keep **GPU: Auto (Best)** or select a specific GPU. AI Station picks a model and engine, tunes the launch settings, and checks the plan against available VRAM. If the first choice does not fit, it checks smaller alternatives. **Preset details** explains the choice. Use **Auto**, **Fastest**, **Multi Agent**, **Cybersecurity** or **Creative Writing** to preview a preset for the selected GPU. Fastest prioritizes single-session speed. Multi Agent requires two slots. The preview shows the model, context, slots and estimated VRAM. Only the start button applies settings or downloads a model.
 
@@ -101,23 +101,23 @@ No model weights or sibling installations are replaced.
 
 ## Install on Windows
 
-Download **`AI-Station-Setup-1.1.33.exe`** (plus its `.sha256` checksum) from the [latest GitHub Release](https://github.com/mfgAkilae/AIStation/releases/latest) and run it. No Python install or admin rights required — the Inno Setup installer installs cleanly into `%LOCALAPPDATA%\Programs\AI Station` with Start Menu and Desktop shortcuts and supports verified 1-click silent self-updates.
+Download **`AI-Station-Setup-1.1.34.exe`** (plus its `.sha256` checksum) from the [latest GitHub Release](https://github.com/mfgAkilae/AIStation/releases/latest) and run it. No Python install or admin rights required — the Inno Setup installer installs cleanly into `%LOCALAPPDATA%\Programs\AI Station` with Start Menu and Desktop shortcuts and supports verified 1-click silent self-updates.
 
 ## Install on Linux (Ubuntu & NixOS)
 
 ### Ubuntu / Debian / Fedora / Arch (AppImage)
 
-Download **`AI-Station-1.1.33-x86_64.AppImage`** (plus `.sha256`) from the [latest GitHub Release](https://github.com/mfgAkilae/AIStation/releases/latest):
+Download **`AI-Station-1.1.34-x86_64.AppImage`** (plus `.sha256`) from the [latest GitHub Release](https://github.com/mfgAkilae/AIStation/releases/latest):
 
 ```bash
-chmod +x AI-Station-1.1.33-x86_64.AppImage
-./AI-Station-1.1.33-x86_64.AppImage
+chmod +x AI-Station-1.1.34-x86_64.AppImage
+./AI-Station-1.1.34-x86_64.AppImage
 ```
 
 On **Ubuntu 24.04+** (where `libfuse2` is not installed by default), either install `libfuse2t64` or launch once with `--appimage-extract-and-run` (in-app self-updates also extract automatically without FUSE2):
 
 ```bash
-./AI-Station-1.1.33-x86_64.AppImage --appimage-extract-and-run
+./AI-Station-1.1.34-x86_64.AppImage --appimage-extract-and-run
 ```
 
 On first run it self-installs into `~/.local/share/ai-station/app` with a `~/.local/bin/ai-station` launcher and desktop menu entry (so subsequent launches need neither the AppImage nor FUSE2).
