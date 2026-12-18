@@ -69,10 +69,12 @@ From an installed model in **Models**, choose **Add to pool** to create a row, o
 
 ## Requests
 
-The pool listens on loopback only, even when the desktop has LAN enabled. It uses the configured Bearer API key if present. Send JSON with Content-Length from a local API client. The pool forwards chat, completions, responses and embeddings when supported by the selected engine, including SSE streams. Responses identify the underlying engine model.
+The pool defaults to AI Station's configured API port (8003) because single-model mode and the desktop pool do not run at the same time. Change the port under **Advanced** if you want a separate listener (for example when running a headless pool beside a running single model); only the dashboard/control port (`station_port`, default 8013) is reserved.
+
+The pool follows AI Station's LAN setting (`127.0.0.1` by default, or the configured bind address when LAN sharing is enabled) while keeping internal worker engines bound strictly to loopback. It uses the configured Bearer API key if present. Send JSON with Content-Length from an API client. The pool forwards chat, completions, responses and embeddings when supported by the selected engine, including SSE streams. Responses identify the underlying engine model.
 
 ```sh
-curl http://127.0.0.1:8004/v1/chat/completions -H "Content-Type: application/json" -d '{"model":"helper","messages":[{"role":"user","content":"Say hello."}]}'
+curl http://127.0.0.1:8003/v1/chat/completions -H "Content-Type: application/json" -d '{"model":"helper","messages":[{"role":"user","content":"Say hello."}]}'
 ```
 
 | Endpoint | Behavior |

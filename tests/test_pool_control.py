@@ -3,6 +3,7 @@
 import json
 import socket
 import threading
+import time
 import unittest
 from contextlib import ExitStack
 from unittest.mock import patch
@@ -48,8 +49,9 @@ class DesktopPoolTests(unittest.TestCase):
 
     def test_invalid_or_busy_port_and_missing_device_leave_profile_intact(self):
         control = pool_control.DesktopPool(self.cfg)
+        self.assertEqual(control.settings["port"], self.cfg.api_port)
         self.addCleanup(control.stop, shutdown=True)
-        for port in (0, True, 99999, self.cfg.api_port, self.cfg.station_port):
+        for port in (0, True, 99999, self.cfg.station_port):
             with self.assertRaises(ValueError):
                 control.configure(dict(self.data, port=port), None, self.cards, start=True)
         with self.assertRaisesRegex(ValueError, "NVIDIA"):
@@ -120,3 +122,206 @@ class DesktopPoolTests(unittest.TestCase):
                 single.assert_not_called()
                 self.assertIsNotNone(station.desktop_pool.pool)
             self.cfg.mock = True
+
+    def test_pool_reuses_default_api_port_and_follows_bind_host(self):
+        shared_port = free_port()
+        cfg = Config(storage_dir=str(self.root), config_path=str(self.root / "lan.json"),
+                     api_port=shared_port, station_port=free_port(), lan=True,
+                     check_updates=False, open_window=False)
+        control = pool_control.DesktopPool(cfg)
+        self.assertEqual(control.settings["port"], shared_port)
+        seen = []
+
+        class FakeServer:
+            def __init__(self, addr, _handler):
+                seen.append(addr)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return False
+
+            def serve_forever(self, *_a):
+                pass
+
+            def shutdown(self):
+                pass
+
+        with patch.object(pool_control.model_pool, "PoolHTTPServer", FakeServer):
+            control.configure(dict(self.data, port=shared_port), None, self.cards, start=True, persist=False)
+            control.stop(shutdown=True)
+        self.assertEqual(seen, [(cfg.bind_host, shared_port)])
+        self.assertEqual(seen[0][0], "0.0.0.0")
+
+    def test_lifecycle_endpoints_expose_and_control_running_pool(self):
+        import types
+        from contextlib import ExitStack as _ES
+        from ai_station.model_pool import Resident
+
+        class FakeWorker:
+            def __init__(self, state="running"):
+                self.state = state
+                self.error = ""
+                self.config = types.SimpleNamespace(
+                    api_key="", key_file_path=self.root_path / "none.key", api_port=0
+                )
+
+            def snapshot(self):
+                return {"state": self.state, "log": []}
+
+            def stop(self):
+                self.state = "stopped"
+                return True, "stopped"
+
+        FakeWorker.root_path = self.root
+
+        self.cfg.mock = False
+        self.cfg.api_port = free_port()
+        station = app.Station(self.cfg)
+        station.gpu_monitor.all_gpus = [
+            {"vendor": "nvidia", "index": 0, "name": "NVIDIA RTX 5090", "short_name": "RTX 5090",
+             "mem_used": 10240, "mem_total": 32768, "mem_free": 22528},
+            {"vendor": "nvidia", "index": 1, "name": "NVIDIA RTX 3080 Ti", "short_name": "RTX 3080 Ti",
+             "mem_used": 4096, "mem_total": 12288, "mem_free": 8192},
+        ]
+        self.addCleanup(station.shutdown)
+        profile = {
+            "ram_gib": 32,
+            "reserve_mib": 512,
+            "models": {
+                "main": {"model": "qwen4-basalt", "gpus": [0], "ram": True},
+                "helper": {"model": "gemma4-e4b-q8-12g", "gpus": [1], "ram": False},
+            },
+        }
+        station.configure_pool({"port": self.cfg.api_port, "autostart": False, "profile": profile},
+                               start=True, persist=False)
+        pool = station.desktop_pool.pool
+        main_res = Resident(FakeWorker("running"), (), active=0, plan={"context": 65536, "slots": 2, "needed_gib": 20.5})
+        helper_res = Resident(FakeWorker("running"), (), active=0, plan={"context": 32768, "slots": 1, "needed_gib": 8.0})
+        pool.live["main"] = main_res
+        pool.live["helper"] = helper_res
+        pool.cache.entries["main"] = (1024, _ES())
+
+        with ExitStack() as stack:
+            httpd = stack.enter_context(app.make_http_server(station))
+            threading.Thread(target=httpd.serve_forever, daemon=True).start()
+            stack.callback(httpd.shutdown)
+            base = f"http://127.0.0.1:{httpd.server_port}"
+            code, ping_raw = _req(f"{base}/api/ping")
+            self.assertEqual(code, 200)
+            ping = json.loads(ping_raw)
+            self.assertTrue(ping["pool_running"])
+            self.assertEqual(ping["pool_port"], self.cfg.api_port)
+
+            code, st_raw = _req(f"{base}/api/lifecycle/status")
+            self.assertEqual(code, 200)
+            st = json.loads(st_raw)
+            self.assertEqual(st["mode"], "pool")
+            self.assertTrue(st["pool_running"])
+            self.assertEqual(st["state"], "running")
+            self.assertEqual(st["loaded"], ["main", "helper"])
+            self.assertEqual(st["pool"]["port"], self.cfg.api_port)
+            self.assertEqual(st["pool"]["models"]["main"]["api_model_id"], "main")
+            self.assertEqual(st["pool"]["models"]["main"]["planned_gib"], 20.5)
+            self.assertEqual(len(st["pool"]["gpus"]), 2)
+
+            # Remote unauthenticated GET /api/pool allowed (same as /api/lifecycle/status), POST /api/pool blocked.
+            with patch.object(app, "_is_loopback_ip", return_value=False):
+                self.assertEqual(_req(f"{base}/api/pool")[0], 200)
+                self.assertEqual(_req(f"{base}/api/pool", {"action": "stop"})[0], 403)
+
+            # Already-loaded pool slot returns already_loaded.
+            code, l_raw = _req(f"{base}/api/lifecycle/load", {"model": "main"})
+            self.assertEqual(code, 200)
+            self.assertEqual(json.loads(l_raw)["status"], "already_loaded")
+
+            # Unknown slot returns 400.
+            code, u_bad = _req(f"{base}/api/lifecycle/unload", {"model": "missing"})
+            self.assertEqual(code, 400)
+            self.assertEqual(json.loads(u_bad)["error"], "unknown_model")
+
+            # Active request blocks GPU unload with 409 without stopping other slots.
+            main_res.active = 1
+            code, u_busy = _req(f"{base}/api/lifecycle/unload", {})
+            self.assertEqual(code, 409)
+            self.assertEqual(json.loads(u_busy)["error"], "active_generations")
+            self.assertIn("helper", pool.live)
+            main_res.active = 0
+
+            # Unload GPU 0 only leaves GPU 1 helper running.
+            with patch.object(pool.cache, "park") as park_mock:
+                code, u0 = _req(f"{base}/api/lifecycle/unload", {"gpus": [0]})
+            self.assertEqual(code, 200)
+            u0_data = json.loads(u0)
+            self.assertEqual(u0_data["unloaded_models"], ["main"])
+            self.assertEqual(u0_data["state"], "running")
+            park_mock.assert_called_once()
+            self.assertNotIn("main", pool.live)
+            self.assertIn("helper", pool.live)
+
+            # Cold unload releases parked RAM cache for main.
+            pool.cache.entries["main"] = (2048, _ES())
+            code, uc = _req(f"{base}/api/lifecycle/unload", {"model": "main", "cold": True})
+            self.assertEqual(code, 200)
+            self.assertEqual(json.loads(uc)["released_models"], ["main"])
+            self.assertNotIn("main", pool.cache.entries)
+
+            # Combining model and gpus is rejected, and non-string load model is rejected.
+            self.assertEqual(_req(f"{base}/api/lifecycle/unload", {"model": "main", "gpus": [0]})[0], 400)
+            self.assertEqual(_req(f"{base}/api/lifecycle/load", {"model": 123})[0], 400)
+            self.assertEqual(_req(f"{base}/api/lifecycle/load", {"model": "   "})[0], 400)
+            self.assertEqual(_req(f"{base}/api/lifecycle/unload", {"force": True})[0], 400)
+
+            # Unload remaining helper transitions state to stopped.
+            code, u1 = _req(f"{base}/api/lifecycle/unload", {})
+            self.assertEqual(code, 200)
+            self.assertEqual(json.loads(u1)["state"], "stopped")
+            self.assertEqual(json.loads(u1)["unloaded_models"], ["helper"])
+
+            # Async load sets pool.starting synchronously so an immediate poll sees starting.
+            gate = threading.Event()
+            def slow_start(name, after_stop):
+                end = time.monotonic() + 5
+                while not gate.is_set() and time.monotonic() < end:
+                    pool.changed.wait(0.02)
+                res = Resident(FakeWorker("running"), ())
+                pool.live[name] = res
+                return res
+
+            with patch.object(pool, "_start", side_effect=slow_start):
+                code, la = _req(f"{base}/api/lifecycle/load", {"model": "helper", "wait": False})
+                self.assertEqual(code, 202)
+                self.assertEqual(json.loads(la)["status"], "loading")
+                _, st_mid = _req(f"{base}/api/lifecycle/status")
+                mid = json.loads(st_mid)
+                self.assertEqual(mid["state"], "starting")
+                self.assertEqual(mid["loading"], ["helper"])
+                # Concurrent unload while starting returns 409.
+                self.assertEqual(_req(f"{base}/api/lifecycle/unload", {"model": "helper"})[0], 409)
+                gate.set()
+                with pool.changed:
+                    pool.changed.notify_all()
+                deadline = time.monotonic() + 5
+                while pool.starting is not None and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                self.assertIn("helper", pool.live)
+
+            # Blocking load returns 504 load_timeout when startup exceeds timeout.
+            gate2 = threading.Event()
+            def blocking_start(name, after_stop):
+                end = time.monotonic() + 5
+                while not gate2.is_set() and time.monotonic() < end:
+                    pool.changed.wait(0.02)
+                raise RuntimeError("cancelled")
+
+            with patch.object(pool, "_start", side_effect=blocking_start):
+                code, lt = _req(f"{base}/api/lifecycle/load", {"model": "main", "wait": True, "timeout": 1.0})
+                self.assertEqual(code, 504)
+                self.assertEqual(json.loads(lt)["error"], "load_timeout")
+                gate2.set()
+                with pool.changed:
+                    pool.changed.notify_all()
+                deadline = time.monotonic() + 5
+                while pool.starting is not None and time.monotonic() < deadline:
+                    time.sleep(0.02)

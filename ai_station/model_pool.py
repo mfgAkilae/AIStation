@@ -6,6 +6,7 @@ import hmac
 import http.client
 import json
 import logging
+import os
 import secrets
 import signal
 import socket
@@ -25,6 +26,24 @@ from .weight_cache import WeightCache
 
 LOG = logging.getLogger(__name__)
 SUPPORTED_ENGINES = ("llama_local", "llama_gemma", "llama_inkling", "llama_qwen4", "basalt")
+
+
+class PoolConflictError(RuntimeError):
+    """Raised when a pool mutation cannot run because a load or request is active."""
+
+    def __init__(self, code: str, message: str):
+        super().__init__(message)
+        self.code = code
+
+
+class PoolHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = os.name != "nt"
+    daemon_threads = True
+
+    def server_bind(self) -> None:
+        if os.name == "nt" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
 
 
 def supports_split(model: str, engine: str) -> bool:
@@ -271,7 +290,7 @@ class Pool:
     def _stop(self, name: str) -> Resident:
         slot = self.live[name]
         if slot.active:
-            raise RuntimeError("Model has active requests")
+            raise PoolConflictError("active_generations", "Model has active requests")
         last = self._session(slot)
         ok, message = slot.worker.stop()
         if not ok:
@@ -299,16 +318,78 @@ class Pool:
     def unload(self, name: str, cold: bool) -> None:
         with self.changed:
             if self.starting:
-                raise RuntimeError("Pool is changing placement")
-            if name in self.live:
-                slot = self._stop(name)
-                if not cold:
-                    self._park(name, slot)
-            if cold:
-                if name in self.cache.entries:
-                    self._event(name, "Released from RAM")
-                self.cache.drop(name)
-                self.warnings.pop(name, None)
+                raise PoolConflictError("model_loading", "Pool is changing placement")
+            mutated = False
+            try:
+                if name in self.live:
+                    slot = self._stop(name)
+                    mutated = True
+                    if not cold:
+                        self._park(name, slot)
+                if cold:
+                    if name in self.cache.entries:
+                        self._event(name, "Released from RAM")
+                        mutated = True
+                    self.cache.drop(name)
+                    self.warnings.pop(name, None)
+            finally:
+                if mutated:
+                    self.changed.notify_all()
+
+    def unload_many(
+        self,
+        names: list[str] | None = None,
+        *,
+        gpus: set[int] | None = None,
+        cold: bool = False,
+    ) -> tuple[list[str], list[str], list[str]]:
+        """Atomically validate and unload targeted slots; returns (unloaded, parked, released)."""
+        with self.changed:
+            if self.starting:
+                raise PoolConflictError("model_loading", "Pool is changing placement")
+            if names is not None and gpus is not None:
+                raise ValueError("Specify either model or gpus, not both")
+            if names is not None:
+                targets: list[str] = []
+                for name in names:
+                    if name not in self.routes:
+                        raise ValueError(f"Unknown pool model: {name}")
+                    if name not in targets:
+                        targets.append(name)
+            else:
+                targets = [
+                    name for name, route in self.routes.items()
+                    if gpus is None or gpus.intersection(route.gpus)
+                ]
+            live_targets = [name for name in targets if name in self.live]
+            busy = [name for name in live_targets if self.live[name].active]
+            if busy:
+                raise PoolConflictError(
+                    "active_generations",
+                    f"Model pool has active requests on: {', '.join(busy)}",
+                )
+            unloaded: list[str] = []
+            parked: list[str] = []
+            released: list[str] = []
+            try:
+                for name in live_targets:
+                    slot = self._stop(name)
+                    unloaded.append(name)
+                    if not cold:
+                        self._park(name, slot)
+                        if name in self.cache.entries:
+                            parked.append(name)
+                if cold:
+                    for name in targets:
+                        if name in self.cache.entries:
+                            self._event(name, "Released from RAM")
+                            released.append(name)
+                        self.cache.drop(name)
+                        self.warnings.pop(name, None)
+            finally:
+                if unloaded or released:
+                    self.changed.notify_all()
+            return unloaded, parked, released
 
     def _start(self, name: str, after_stop: bool) -> Resident:
         route = self.routes[name]
@@ -347,6 +428,88 @@ class Pool:
         self.warnings.pop(name, None)
         return slot
 
+    def _run_reserved_start(self, name: str) -> Resident:
+        """Execute a start whose `self.starting == name` reservation is already held."""
+        devices = set(self.routes[name].gpus)
+        conflicts = [n for n in self.live if devices.intersection(self.routes[n].gpus)]
+        stopped: dict[str, Resident] = {}
+        try:
+            for n in conflicts:
+                stopped[n] = self._stop(n)
+            started = time.monotonic()
+            self._event(name, "Loading parked weights" if name in self.cache.entries else "Starting engine")
+            slot = self._start(name, bool(stopped))
+            self.load_times[name] = round(time.monotonic() - started, 2)
+            self._event(name, f"Ready in {self.load_times[name]} s")
+            return slot
+        except (RuntimeError, ValueError, OSError) as exc:
+            self.warnings[name] = str(exc)
+            self._event(name, f"Load failed: {exc}")
+            raise
+        finally:
+            self.starting = None
+            self.changed.notify_all()
+            # Keep the incoming weights pinned through readiness, even with a one-model cache.
+            for n, previous in stopped.items():
+                if n != name and not self.closing.is_set():
+                    self._park(n, previous)
+
+    def start_async(self, name: str) -> tuple[str, threading.Event, list[BaseException]]:
+        """Atomically reserve `self.starting` and load `name` on a background thread.
+
+        Returns `(status, done_event, error_box)` where `status` is `"already_loaded"`
+        or `"loading"`. `self.starting` is visible before returning so an immediate
+        status poll observes `"starting"` and concurrent mutations cannot race ahead.
+        """
+        done = threading.Event()
+        errors: list[BaseException] = []
+        with self.changed:
+            if self.closing.is_set():
+                raise RuntimeError("Pool is stopping")
+            if name not in self.routes:
+                raise ValueError(f"Unknown pool model: {name}")
+            if self.starting:
+                raise PoolConflictError("model_loading", f"Pool is currently loading {self.starting}")
+            slot = self.live.get(name)
+            if slot and slot.worker.state == "running":
+                done.set()
+                return "already_loaded", done, errors
+            devices = set(self.routes[name].gpus)
+            busy = [
+                n for n in self.live
+                if devices.intersection(self.routes[n].gpus) and self.live[n].active
+            ]
+            if busy:
+                raise PoolConflictError(
+                    "active_generations",
+                    f"GPU in use by active requests on: {', '.join(busy)}",
+                )
+            self.starting = name
+
+        def _worker() -> None:
+            try:
+                with self.changed:
+                    if self.closing.is_set():
+                        self.starting = None
+                        self.changed.notify_all()
+                        raise RuntimeError("Pool is stopping")
+                    self._run_reserved_start(name)
+            except BaseException as exc:
+                errors.append(exc)
+                LOG.warning("Pool load failed for %s: %s", name, exc)
+            finally:
+                done.set()
+
+        try:
+            threading.Thread(target=_worker, daemon=True, name=f"pool-load-{name}").start()
+        except BaseException:
+            with self.changed:
+                if self.starting == name:
+                    self.starting = None
+                    self.changed.notify_all()
+            raise
+        return "loading", done, errors
+
     @contextmanager
     def lease(self, name: str, timeout: float = 120):
         # Serialize admission through readiness. Inference and streaming run outside the lock.
@@ -361,31 +524,17 @@ class Pool:
                     break
                 conflicts = [n for n in self.live if devices.intersection(self.routes[n].gpus)]
                 if not self.starting and not any(self.live[n].active for n in conflicts):
-                    stopped = {}
                     self.starting = name
-                    try:
-                        for n in conflicts:
-                            stopped[n] = self._stop(n)
-                        started = time.monotonic()
-                        self._event(name, "Loading parked weights" if name in self.cache.entries else "Starting engine")
-                        slot = self._start(name, bool(stopped))
-                        self.load_times[name] = round(time.monotonic() - started, 2)
-                        self._event(name, f"Ready in {self.load_times[name]} s")
-                    except (RuntimeError, ValueError, OSError) as exc:
-                        self.warnings[name] = str(exc)
-                        self._event(name, f"Load failed: {exc}")
-                        raise
-                    finally:
-                        self.starting = None
-                        self.changed.notify_all()
-                        # Keep the incoming weights pinned through readiness, even with a one-model cache.
-                        for n, previous in stopped.items():
-                            if n != name and not self.closing.is_set():
-                                self._park(n, previous)
+                    slot = self._run_reserved_start(name)
                     break
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    raise RuntimeError("GPU in use by active requests")
+                    if self.starting:
+                        raise PoolConflictError(
+                            "model_loading",
+                            f"Pool is currently loading {self.starting}",
+                        )
+                    raise PoolConflictError("active_generations", "GPU in use by active requests")
                 self.waiting[name] += 1
                 try:
                     self.changed.wait(remaining)
@@ -508,10 +657,13 @@ def handler_for(pool: Pool):
 
 def serve(config: Config, path: Path) -> int:
     profile = json.loads(path.read_text(encoding="utf-8-sig"))
+    bind_host = config.bind_host
     with tempfile.TemporaryDirectory(prefix="ai-station-pool-") as root:
         pool = Pool(config, profile, Path(root))
-        with ThreadingHTTPServer((LOCAL_HOST, config.api_port), handler_for(pool)) as server:
-            print(f"AI Station model pool on http://{LOCAL_HOST}:{server.server_port}/v1", flush=True)
+        with PoolHTTPServer((bind_host, config.api_port), handler_for(pool)) as server:
+            display_host = LOCAL_HOST if bind_host in (LOCAL_HOST, "0.0.0.0") else bind_host
+            lan_note = f" (LAN bind: {bind_host})" if config.shared else ""
+            print(f"AI Station model pool on http://{display_host}:{server.server_port}/v1{lan_note}", flush=True)
             previous = signal.signal(signal.SIGTERM, signal.default_int_handler)
             try:
                 server.serve_forever()

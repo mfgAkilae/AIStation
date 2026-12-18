@@ -1705,7 +1705,7 @@
           <label><input type="checkbox" id="poolAuto"> Start the pool instead of a single model when AI Station opens</label>
           <details id="poolAdvanced"><summary>Advanced</summary>
             <div class="form-grid">
-              <div class="field"><label for="poolPort">Local API port</label><input type="number" id="poolPort" min="1" max="65535"></div>
+              <div class="field"><label for="poolPort">API port (defaults to station API port)</label><input type="number" id="poolPort" min="1" max="65535"></div>
               <div class="field"><label for="poolReserve">Extra VRAM reserve per GPU (MiB)</label><input type="number" id="poolReserve" min="256"></div>
             </div>
           </details>
@@ -4297,7 +4297,7 @@
       const gpu = d.all_gpus.find(g => g.vendor === "nvidia" && g.index === s.gpus[0]);
       const server = {...sample.server, state:s.state, model_id:s.model, api_model_id:sample.name};
       return {...d, server, gpu, gpu_selection:{backend:"cuda"}, active_model_id:s.model,
-        active_model:{short:sample.name}, api_url:poolURL(d.pool_port),
+        active_model:{short:sample.name}, api_url:poolURL(d.pool_port, Boolean(d.pool_shared)),
         metrics:sample.metrics || {sampled_at:Date.now()/1000, history:[]}};
     }
 
@@ -4414,7 +4414,16 @@
     let poolOptions = [], poolBusy = false, poolPolling = false, poolEpoch = 0;
     const poolCards = () => (state.data?.all_gpus || []).filter(g => g.vendor === "nvidia");
     const poolGPU = i => poolCards().find(g => g.index === i)?.short_name || poolCards().find(g => g.index === i)?.name || `GPU ${i} unavailable`;
-    const poolURL = port => `http://127.0.0.1:${port}/v1`;
+    const poolURL = (port, shared = Boolean(state.data?.shared)) => {
+      if (shared && state.data?.network_url) {
+        try {
+          const u = new URL(state.data.network_url);
+          u.port = String(port);
+          return u.toString();
+        } catch {}
+      }
+      return `http://127.0.0.1:${port}/v1`;
+    };
     const poolRows = () => Array.from($("poolRows").children);
     const poolMessage = msg => { $("poolMessage").textContent = msg; if (msg) $("poolMessage").scrollIntoView({block:"nearest"}); };
 
@@ -4615,7 +4624,7 @@
       livePool = data;
       const stats = data.status;
       if (!stats) return;
-      $("poolHomeUrl").textContent = $("poolUrl").textContent = poolURL(data.settings.port);
+      $("poolHomeUrl").textContent = $("poolUrl").textContent = poolURL(data.settings.port, Boolean(data.shared));
       $("poolUsed").textContent = stats.ram_limit ? `${(stats.ram_bytes/2**30).toFixed(1)} / ${stats.ram_limit/2**30} GiB parked` : "RAM parking off";
       const names = {running:"Loaded", starting:"Loading…", ram:"In RAM", cold:"On demand", error:"Failed"};
       $("poolHomeUsed").textContent = $("poolUsed").textContent;
@@ -4641,7 +4650,9 @@
       for (const id of ["poolEditor","poolSave","poolStart"]) $(id).classList.toggle("hidden", active);
       poolMessage(data.error || "");
       if (active) {
-        $("poolNotice").textContent = "Local API · Loads on demand";
+        const boundShared = Boolean(data.shared);
+        const lanDrift = boundShared !== Boolean(state.data?.shared) ? " · Restart pool to apply LAN change" : "";
+        $("poolNotice").textContent = (boundShared ? "LAN API · Loads on demand" : "Local API · Loads on demand") + lanDrift;
         renderPoolLive(data);
         return;
       }
@@ -5111,14 +5122,14 @@
 
     $("btnCopyApi").onclick = () => {
       if (!state.data) return;
-      const url = state.data.pool_running ? poolURL(state.data.pool_port) : state.data.api_url;
+      const url = state.data.pool_running ? poolURL(state.data.pool_port, Boolean(state.data.pool_shared)) : state.data.api_url;
       navigator.clipboard?.writeText(url);
       toast("Copied API URL: " + url, "good");
     };
     $("btnCopyCurl").onclick = () => {
       if (!state.data) return;
       const model = state.data.pool_running ? monitorName : state.data.active_model?.api_model_id || "ai-station";
-      const url = state.data.pool_running ? poolURL(state.data.pool_port) : state.data.api_url;
+      const url = state.data.pool_running ? poolURL(state.data.pool_port, Boolean(state.data.pool_shared)) : state.data.api_url;
       const snippet = `curl ${url}/chat/completions -H "Content-Type: application/json" -d '${JSON.stringify({model,messages:[{role:"user",content:"Hello!"}]}).replaceAll("'","'\\''")}'`;
       navigator.clipboard?.writeText(snippet);
       toast("Copied curl snippet", "good");

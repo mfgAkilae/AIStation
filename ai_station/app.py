@@ -83,7 +83,7 @@ _ICON_ROUTES = {
     "/manifest.webmanifest": ("application/manifest+json; charset=utf-8", icon_mod.web_manifest),
 }
 _PUBLIC_GET_PATHS = frozenset({"/", "/index.html", "/api/ping", *_ICON_ROUTES})
-_REMOTE_UNAUTH_GET_PATHS = frozenset({"/api/ping", "/api/state", "/api/catalog", "/api/presets", "/api/lifecycle/status"})
+_REMOTE_UNAUTH_GET_PATHS = frozenset({"/api/ping", "/api/state", "/api/pool", "/api/catalog", "/api/presets", "/api/lifecycle/status"})
 _REMOTE_UNAUTH_POST_PATHS = frozenset({
     "/api/plan",
     "/api/lifecycle/unload",
@@ -1354,6 +1354,130 @@ class Station:
 
     def lifecycle_status(self) -> dict:
         """Authoritative residency and model-lifecycle snapshot for external coordinators."""
+        catalog_items = self.get_catalog()
+        catalog_by_id = {item["id"]: item for item in catalog_items if isinstance(item.get("id"), str)}
+        ready_models = []
+        for item in catalog_items:
+            if not item.get("ready") and item.get("id") != self.active_model_id:
+                continue
+            mid = item["id"]
+            fit_ctx = item.get("context_fit_gpu") or item.get("context")
+            ready_models.append({
+                "id": mid,
+                "api_model_id": catalog.model_api_id(mid, self.library),
+                "title": item.get("title") or mid,
+                "family": item.get("family") or "",
+                "context": int(fit_ctx) if isinstance(fit_ctx, int) and fit_ctx > 0 else None,
+                "ready": bool(item.get("ready")),
+                "is_default": bool(item.get("is_default")),
+            })
+            if len(ready_models) >= 64:
+                break
+        pool = self.desktop_pool.pool
+        pool_port = self.desktop_pool.settings["port"]
+        pool_error = self.desktop_pool.error or None
+        if pool is not None:
+            with pool.changed:
+                raw_pool = pool.status()
+                routes = dict(pool.routes)
+            profile = self.desktop_pool.settings.get("profile") or {}
+            pool_models: dict[str, dict] = {}
+            for name, row in raw_pool["models"].items():
+                route = routes.get(name)
+                mid = str(row.get("model") or "")
+                item = catalog_by_id.get(mid) or {}
+                spec = catalog.get_model(mid, self.library) or {}
+                model_cfg = self.config.for_model(mid) if mid else self.config
+                pool_models[name] = {
+                    "model": mid,
+                    "title": str(item.get("title") or spec.get("title") or mid or name),
+                    "family": str(item.get("family") or spec.get("family") or ""),
+                    "engine": str(item.get("engine") or spec.get("engine") or ""),
+                    "api_model_id": name,
+                    "underlying_api_model_id": catalog.model_api_id(mid, self.library) if mid else name,
+                    "vision": bool(model_cfg.vision),
+                    "gpus": [int(i) for i in (row.get("gpus") or ())],
+                    "ram": bool(route.ram) if route else False,
+                    "state": str(row.get("state") or "cold"),
+                    "active": int(row.get("active") or 0),
+                    "waiting": int(row.get("waiting") or 0),
+                    "requests": int(row.get("requests") or 0),
+                    "load_seconds": row.get("load_seconds"),
+                    "context": row.get("context"),
+                    "slots": row.get("slots"),
+                    "planned_gib": row.get("planned_gib"),
+                    "locked_bytes": int(row.get("locked_bytes") or 0),
+                    "warning": row.get("warning"),
+                    "configured_context": route.context_size if route else None,
+                    "configured_slots": route.slots if route else None,
+                }
+            pool_gpus = [
+                {
+                    "index": int(card["index"]),
+                    "name": str(card.get("name") or f"GPU {card['index']}"),
+                    "short_name": str(card.get("short_name") or card.get("name") or f"GPU {card['index']}"),
+                    "mem_used": card.get("mem_used"),
+                    "mem_total": card.get("mem_total"),
+                    "mem_free": card.get("mem_free"),
+                }
+                for card in self.gpu_monitor.all_gpus
+                if card.get("vendor") == "nvidia" and card.get("index") is not None
+            ]
+            loaded = [n for n, m in pool_models.items() if m["state"] in ("running", "sleeping")]
+            loading = [n for n, m in pool_models.items() if m["state"] == "starting"]
+            stopping = [n for n, m in pool_models.items() if m["state"] == "stopping"]
+            if loaded:
+                state = "running"
+            elif loading:
+                state = "starting"
+            elif stopping:
+                state = "stopping"
+            elif any(m["state"] == "error" for m in pool_models.values()):
+                state = "error"
+            else:
+                state = "stopped"
+            primary_name = loaded[0] if loaded else (loading[0] if loading else None)
+            primary = pool_models.get(primary_name) if primary_name else None
+            first_name = next(iter(pool_models), None)
+            active_reqs = sum(m["active"] + m["waiting"] for m in pool_models.values())
+            return {
+                "ok": True,
+                "app": "ai-station",
+                "protocol_version": LIFECYCLE_PROTOCOL_VERSION,
+                "version": __version__,
+                "mode": "pool",
+                "pool_running": True,
+                "pool_port": pool_port,
+                "pool_error": pool_error,
+                "state": state,
+                "loaded": loaded,
+                "loading": loading,
+                "model_id": primary_name,
+                "api_model_id": primary_name,
+                "subagent_model_id": None,
+                "configured_model_id": first_name,
+                "configured_api_model_id": first_name,
+                "family": str(primary["family"]) if primary else "",
+                "engine": str(primary["engine"]) if primary else "",
+                "context": primary["context"] if primary else None,
+                "slots": primary["slots"] if primary else None,
+                "vision": any(pool_models[n]["vision"] for n in loaded),
+                "busy": active_reqs > 0,
+                "active_requests": active_reqs,
+                "external": False,
+                "api_port": self.config.api_port,
+                "station_port": self.config.station_port,
+                "ready_models": ready_models,
+                "pool": {
+                    "port": pool_port,
+                    "ram_bytes": int(raw_pool.get("ram_bytes") or 0),
+                    "ram_limit": int(raw_pool.get("ram_limit") or 0),
+                    "ram_gib": int(profile.get("ram_gib") or 0),
+                    "reserve_mib": int(profile.get("reserve_mib") or 512),
+                    "models": pool_models,
+                    "gpus": pool_gpus,
+                },
+            }
         sup = self.supervisor.snapshot()
         with self._switch_lock:
             switching_to = self._switching_to
@@ -1378,7 +1502,7 @@ class Station:
             if (is_resident and api_model_id and active_cfg.main_first and (slots or 1) > 1)
             else None
         )
-        loaded: list[str] = []
+        loaded = []
         if is_resident:
             if model_id:
                 loaded.append(model_id)
@@ -1389,28 +1513,15 @@ class Station:
         family = (sup.get("family") or "") if (is_resident or is_loading) else str(spec.get("family") or "")
         engine = (sup.get("engine") or "") if (is_resident or is_loading) else str(spec.get("engine") or "")
         active_reqs = self.active_requests_count()
-        ready_models = []
-        for item in self.get_catalog():
-            if not item.get("ready") and item.get("id") != self.active_model_id:
-                continue
-            mid = item["id"]
-            fit_ctx = item.get("context_fit_gpu") or item.get("context")
-            ready_models.append({
-                "id": mid,
-                "api_model_id": catalog.model_api_id(mid, self.library),
-                "title": item.get("title") or mid,
-                "family": item.get("family") or "",
-                "context": int(fit_ctx) if isinstance(fit_ctx, int) and fit_ctx > 0 else None,
-                "ready": bool(item.get("ready")),
-                "is_default": bool(item.get("is_default")),
-            })
-            if len(ready_models) >= 64:
-                break
         return {
             "ok": True,
             "app": "ai-station",
             "protocol_version": LIFECYCLE_PROTOCOL_VERSION,
             "version": __version__,
+            "mode": "single",
+            "pool_running": False,
+            "pool_port": pool_port,
+            "pool_error": pool_error,
             "state": state,
             "loaded": loaded,
             "loading": loading,
@@ -1430,12 +1541,76 @@ class Station:
             "api_port": self.config.api_port,
             "station_port": self.config.station_port,
             "ready_models": ready_models,
+            "pool": None,
         }
 
-    def lifecycle_unload(self, *, force: bool = False, timeout: float = 60.0) -> tuple[int, dict]:
-        """Stop the active inference server and confirm VRAM/port release."""
+    def lifecycle_unload(
+        self,
+        *,
+        model: str | None = None,
+        cold: bool = False,
+        gpus: list[int] | None = None,
+        force: bool = False,
+        timeout: float = 60.0,
+    ) -> tuple[int, dict]:
+        """Stop the active inference server (or targeted pool slots) and confirm VRAM release."""
         wait_limit = max(1.0, min(float(timeout), 300.0))
         with self._lifecycle_lock:
+            pool = self.desktop_pool.pool
+            if pool is not None:
+                if force:
+                    return 400, {
+                        "ok": False,
+                        "error": "force_unsupported",
+                        "message": "Force unload is not supported while model pool is running",
+                    }
+                if model is not None and gpus is not None:
+                    return 400, {
+                        "ok": False,
+                        "error": "invalid_request",
+                        "message": "Specify either model or gpus, not both",
+                    }
+                target_names = [model] if model is not None else None
+                gpu_filter = set(gpus) if gpus is not None else None
+                try:
+                    unloaded, parked, released = pool.unload_many(
+                        names=target_names, gpus=gpu_filter, cold=cold,
+                    )
+                except model_pool.PoolConflictError as exc:
+                    return 409, {"ok": False, "error": exc.code, "message": str(exc)}
+                except ValueError as exc:
+                    return 400, {"ok": False, "error": "unknown_model", "message": str(exc)}
+                except RuntimeError as exc:
+                    return 500, {"ok": False, "error": "unload_failed", "message": str(exc)}
+                still_loaded = [
+                    name for name, row in pool.status()["models"].items()
+                    if row.get("state") in ("running", "sleeping")
+                ]
+                final_state = "running" if still_loaded else "stopped"
+                if not unloaded and not released:
+                    return 200, {
+                        "ok": True,
+                        "status": "already_unloaded",
+                        "unloaded_model_id": None,
+                        "unloaded_api_model_id": None,
+                        "unloaded_models": [],
+                        "parked_models": [],
+                        "released_models": [],
+                        "state": final_state,
+                        "mode": "pool",
+                    }
+                first = unloaded[0] if unloaded else released[0]
+                return 200, {
+                    "ok": True,
+                    "status": "unloaded",
+                    "unloaded_model_id": first,
+                    "unloaded_api_model_id": first,
+                    "unloaded_models": unloaded,
+                    "parked_models": parked,
+                    "released_models": released,
+                    "state": final_state,
+                    "mode": "pool",
+                }
             sup = self.supervisor.snapshot()
             with self._switch_lock:
                 switching_to = self._switching_to
@@ -1518,9 +1693,105 @@ class Station:
         persist: bool = False,
         force: bool = False,
     ) -> tuple[int, dict]:
-        """Load or restore a ready model and optionally block until the API is serving."""
+        """Load or restore a ready model (or pool slot) and optionally block until ready."""
         wait_limit = max(1.0, min(float(timeout), 900.0))
+        pool_wait: tuple[str, threading.Event, list[BaseException]] | None = None
         with self._lifecycle_lock:
+            pool = self.desktop_pool.pool
+            if pool is not None:
+                with pool.changed:
+                    if model is None:
+                        routes = list(pool.routes)
+                        if len(routes) != 1:
+                            return 400, {
+                                "ok": False,
+                                "error": "unknown_model",
+                                "message": "Specify a pool slot alias to load",
+                            }
+                        target = routes[0]
+                    else:
+                        if not isinstance(model, str) or not model.strip():
+                            return 400, {
+                                "ok": False,
+                                "error": "invalid_request",
+                                "message": "model must be a non-empty string",
+                            }
+                        target = model.strip()
+                        if target not in pool.routes:
+                            return 400, {
+                                "ok": False,
+                                "error": "unknown_model",
+                                "message": f"Unknown pool model: {target}",
+                            }
+                    try:
+                        start_status, done_event, errors = pool.start_async(target)
+                    except model_pool.PoolConflictError as exc:
+                        return 409, {"ok": False, "error": exc.code, "message": str(exc)}
+                    except ValueError as exc:
+                        return 400, {"ok": False, "error": "unknown_model", "message": str(exc)}
+                    except (RuntimeError, OSError) as exc:
+                        return 500, {
+                            "ok": False,
+                            "error": "load_failed",
+                            "message": str(exc),
+                            "state": "error",
+                            "mode": "pool",
+                        }
+                if start_status == "already_loaded":
+                    return 200, {
+                        "ok": True,
+                        "status": "already_loaded",
+                        "model_id": target,
+                        "api_model_id": target,
+                        "state": "running",
+                        "mode": "pool",
+                    }
+                if not wait:
+                    return 202, {
+                        "ok": True,
+                        "status": "loading",
+                        "model_id": target,
+                        "api_model_id": target,
+                        "state": "starting",
+                        "mode": "pool",
+                    }
+                pool_wait = (target, done_event, errors)
+        if pool_wait is not None:
+            target, done_event, errors = pool_wait
+            if not done_event.wait(timeout=wait_limit):
+                return 504, {
+                    "ok": False,
+                    "error": "load_timeout",
+                    "message": "Timed out waiting for AI Station pool model to become ready",
+                    "state": "starting",
+                    "mode": "pool",
+                }
+            if errors:
+                exc = errors[0]
+                if isinstance(exc, model_pool.PoolConflictError):
+                    return 409, {"ok": False, "error": exc.code, "message": str(exc)}
+                return 500, {
+                    "ok": False,
+                    "error": "load_failed",
+                    "message": str(exc),
+                    "state": "error",
+                    "mode": "pool",
+                }
+            return 200, {
+                "ok": True,
+                "status": "loaded",
+                "model_id": target,
+                "api_model_id": target,
+                "state": "running",
+                "mode": "pool",
+            }
+        with self._lifecycle_lock:
+            if self.desktop_pool.pool is not None:
+                return 409, {
+                    "ok": False,
+                    "error": "model_loading",
+                    "message": "AI Station model pool started concurrently; retry load",
+                }
             try:
                 target = self.resolve_lifecycle_model_id(model)
             except ValueError as exc:
@@ -1650,12 +1921,14 @@ class Station:
             if guard_applies
             else {"tripped": False, "restart_pending": False, "spill_mib": 0, "at": 0.0, "message": ""}
         )
+        pool_active = self.desktop_pool.pool is not None
         return {
             "version": __version__,
             "app_title": APP_TITLE,
             "api_url": self.config.api_base_url,
-            "pool_running": self.desktop_pool.pool is not None,
+            "pool_running": pool_active,
             "pool_port": self.desktop_pool.settings["port"],
+            "pool_shared": self.desktop_pool.bound_shared if pool_active else False,
             "pool_error": bool(self.desktop_pool.error),
             "network_url": settings_mod.network_url(self.config),
             "lan_script": str(resource_path("setup-lan.ps1")) if os.name == "nt" else "",
@@ -1817,6 +2090,7 @@ def make_http_server(station: Station, on_quit=None) -> ThreadingHTTPServer:
                 self.wfile.write(body)
                 return
             if path == "/api/ping":
+                pool_active = station.desktop_pool.pool is not None
                 self._send_json(200, {
                     "ok": True,
                     "app": "ai-station",
@@ -1824,6 +2098,8 @@ def make_http_server(station: Station, on_quit=None) -> ThreadingHTTPServer:
                     "lifecycle_version": LIFECYCLE_PROTOCOL_VERSION,
                     "api_port": station.config.api_port,
                     "station_port": station.config.station_port,
+                    "pool_running": pool_active,
+                    "pool_port": station.desktop_pool.settings["port"],
                     "auth_required": bool(station.config.api_key),
                 })
                 return
@@ -1948,10 +2224,32 @@ def make_http_server(station: Station, on_quit=None) -> ThreadingHTTPServer:
                     return
                 try:
                     force_flag = _opt_bool(body, "force", False)
+                    cold_flag = _opt_bool(body, "cold", False)
                 except ValueError as exc:
                     self._send_json(400, {"ok": False, "error": str(exc)})
                     return
+                model_raw = body.get("model")
+                model_arg: str | None = None
+                if model_raw is not None:
+                    if not isinstance(model_raw, str) or not model_raw.strip():
+                        self._send_json(400, {"ok": False, "error": "model must be a non-empty string"})
+                        return
+                    model_arg = model_raw.strip()
+                gpus_raw = body.get("gpus")
+                gpus_arg: list[int] | None = None
+                if gpus_raw is not None:
+                    if (not isinstance(gpus_raw, list) or not gpus_raw
+                            or any(type(i) is not int or i < 0 for i in gpus_raw)):
+                        self._send_json(400, {"ok": False, "error": "gpus must be a non-empty list of GPU indices"})
+                        return
+                    gpus_arg = list(gpus_raw)
+                if model_arg is not None and gpus_arg is not None:
+                    self._send_json(400, {"ok": False, "error": "Specify either model or gpus, not both"})
+                    return
                 code, payload = station.lifecycle_unload(
+                    model=model_arg,
+                    cold=cold_flag,
+                    gpus=gpus_arg,
                     force=force_flag,
                     timeout=float(timeout_raw),
                 )
@@ -1972,8 +2270,15 @@ def make_http_server(station: Station, on_quit=None) -> ThreadingHTTPServer:
                 if unauth_remote and persist_flag:
                     self._send_json(403, {"ok": False, "error": "forbidden", "message": "Persisting settings remotely requires an API key"})
                     return
+                model_raw = body.get("model")
+                model_arg = None
+                if model_raw is not None:
+                    if not isinstance(model_raw, str) or not model_raw.strip():
+                        self._send_json(400, {"ok": False, "error": "model must be a non-empty string"})
+                        return
+                    model_arg = model_raw.strip()
                 code, payload = station.lifecycle_load(
-                    model=body.get("model") or None,
+                    model=model_arg,
                     wait=wait_flag,
                     timeout=float(timeout_raw),
                     persist=persist_flag,

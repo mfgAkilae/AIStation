@@ -7,11 +7,10 @@ import json
 import tempfile
 import threading
 from contextlib import ExitStack
-from http.server import ThreadingHTTPServer
 from pathlib import Path
 
 from . import model_pool
-from .config import Config, LOCAL_HOST, _atomic_write_json
+from .config import Config, _atomic_write_json
 
 
 class DesktopPool:
@@ -19,9 +18,11 @@ class DesktopPool:
         self.config = config
         self.path = config.save_path().with_suffix(".pool.json")
         self.pool: model_pool.Pool | None = None
+        self.bound_host: str | None = None
+        self.bound_shared: bool = False
         self.resources = ExitStack()
         self.error = ""
-        self.settings = {"port": 8004, "autostart": False, "profile": {
+        self.settings = {"port": config.api_port, "autostart": False, "profile": {
             "models": {}, "ram_gib": 0, "reserve_mib": 512,
         }}
         try:
@@ -54,9 +55,15 @@ class DesktopPool:
     def snapshot(self, selected: str | None = None) -> dict:
         pool = self.pool
         if not pool:
-            return {"settings": self.settings, "running": False, "error": self.error, "status": None}
+            return {
+                "settings": self.settings, "running": False, "shared": False,
+                "bind_host": None, "error": self.error, "status": None,
+            }
         with pool.changed:
-            data = {"settings": self.settings, "running": True, "error": self.error, "status": pool.status()}
+            data = {
+                "settings": self.settings, "running": True, "shared": self.bound_shared,
+                "bind_host": self.bound_host, "error": self.error, "status": pool.status(),
+            }
             if selected is not None:
                 data["telemetry"] = pool.telemetry(selected)
             return data
@@ -96,8 +103,8 @@ class DesktopPool:
         if self.pool:
             raise RuntimeError("Stop the pool before editing it")
         self._validate_settings(data)
-        if data["port"] in (self.config.api_port, self.config.station_port):
-            raise ValueError("Choose a different port from the station API and dashboard")
+        if data["port"] == self.config.station_port:
+            raise ValueError("Choose a different port from the station dashboard")
         routes, _, _ = model_pool.parse_profile(data["profile"], library)
         available = {c["index"] for c in cards if c.get("vendor") == "nvidia"}
         for name, route in routes.items():
@@ -105,14 +112,16 @@ class DesktopPool:
                 raise ValueError(f"{name}: choose an available NVIDIA GPU")
         with ExitStack() as stack:
             if start:
+                bind_host = self.config.bind_host
+                bind_shared = bool(self.config.shared)
                 if self.config.mock:
                     raise ValueError("Pool inference is unavailable in mock mode")
                 root = stack.enter_context(tempfile.TemporaryDirectory(prefix="ai-station-pool-"))
                 pool = model_pool.Pool(self.config, data["profile"], Path(root))
                 stack.callback(pool.close)
                 try:
-                    server = stack.enter_context(ThreadingHTTPServer(
-                        (LOCAL_HOST, data["port"]), model_pool.handler_for(pool)
+                    server = stack.enter_context(model_pool.PoolHTTPServer(
+                        (bind_host, data["port"]), model_pool.handler_for(pool)
                     ))
                 except OSError as exc:
                     raise RuntimeError(f"Cannot use port {data['port']}. Choose another under Advanced.") from exc
@@ -125,6 +134,8 @@ class DesktopPool:
                 thread.start()
                 stack.callback(server.shutdown)
                 self.resources = stack.pop_all()
+                self.bound_host = bind_host
+                self.bound_shared = bind_shared
                 self.pool = pool
 
     def stop(self, *, shutdown: bool = False) -> None:
@@ -137,6 +148,8 @@ class DesktopPool:
             pool.closing.set()
         self.resources.close()
         self.pool = None
+        self.bound_host = None
+        self.bound_shared = False
 
     def model_action(self, action: str, name: str) -> None:
         pool = self.pool
