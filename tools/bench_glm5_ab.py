@@ -243,7 +243,6 @@ def main(argv: list[str] | None = None) -> int:
         engine_args = [
             "--max-context", str(c.max_context),
             "--spec", str(c.spec),
-            "--vision", "off",
             "--vram-reserve-mib", str(args.vram_reserve_mib),
         ]
         prof = resolve_profile(pack, rt, args.profile)
@@ -256,11 +255,13 @@ def main(argv: list[str] | None = None) -> int:
         engine_args.extend(c.extra)
 
         log_dir = run_dir / "logs" / c.name
+        fixtures = rt / "data" / "bench" / "glm5-next"
         cmd = [
             str(bench),
             "--engine", str(eng),
             "--model", str(pack),
             "--gpu", "0",
+            *(("--fixtures", str(fixtures)) if fixtures.is_dir() else ()),
             "-t", c.decode,
             "-p", c.prefill,
             "-r", str(args.reps),
