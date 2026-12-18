@@ -599,6 +599,10 @@ class UpdaterAndPackagingTests(unittest.TestCase):
                 self.assertIn("updateProgressTrack", html)
                 self.assertIn("btnCancelUpdate", html)
                 self.assertIn("updateCheckNote", html)
+                self.assertIn("btnSettingsInstallUpdate", html)
+                self.assertIn("btnSettingsCancelUpdate", html)
+                self.assertIn("settingsUpdateProgressTrack", html)
+                self.assertIn("settingsUpdateLink", html)
                 self.assertIn("suppressBye", html)
 
                 # /api/update/cancel sets cancelled flag cleanly

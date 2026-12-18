@@ -1,12 +1,13 @@
 # AI Station — Model Catalog
 
-AI Station includes **68 curated models** across **5 model families** plus automatic discovery of arbitrary **Local GGUFs**.
+AI Station includes **69 curated models** across **5 model families** plus automatic discovery of arbitrary **Local GGUFs**.
 
-## 1. Qwen4 35B A3B (24 models · 1M Context)
+## 1. Qwen4 35B A3B (25 models · 1M Context)
 
 | Model ID | Engine | Quant | Best For |
 | :--- | :--- | :--- | :--- |
 | `qwen4-basalt` | Basalt 0.8.0 | Calibrated NVFP4 pack (34.4 GB, DFlash-2 + MTP; zero-copy legacy 45.4 GB reuse) | **32 GB Blackwell Ideal Default** — 1M ctx, tensor-core batched NVFP4 KV, DFlash-2, auto RAM/SSD placement, unified Looped-Qwen4 v2.2 T=2/T=3/LoopCD |
+| `qwen4-basalt-nvidia-nvfp4` | Basalt 0.8.0 | NVIDIA ModelOpt NVFP4 experts + BF16 PLE + INT8 dense/head + RadixArk DFlash-2 & MTP (63.8 GB, `ncls-p/Qwen4-35B-NVIDIA-NVFP4-Basalt`) | **32 GB Blackwell · Official NVIDIA ModelOpt NVFP4** — GPQA Diamond 86.70% / Terminal-Bench 2.1 85.67%, BF16 PLE (direct NVMe or >= 64 GB RAM), ~402–1,289 tok/s decode & ~34.6K tok/s prefill on RTX 5090 |
 | `qwen4-basalt-mxfp8` | Basalt 0.8.0 | 8-bit MXFP8 experts + Q8_0 dense/PLE (61.9 GB, DFlash-2 + MTP) | **32 GB Blackwell Max Precision (>= 64 GB RAM)** — KLD 0.039 / 95.4% BF16 Top-1, 1M ctx, INT8/NVFP4 KV, adaptive GPU/RAM experts, Looped-Qwen4 v2.2 T=2/T=3/LoopCD |
 | `qwen4-basalt-ista-iq3xxs` | Basalt 0.8.0 | Native ISTA GSQ-RCO IQ3_XXS (3.25 bpw, bit-identical experts) + Q8_0 PLE + Dec-7 MTP (auto-converted from ISTA GGUF) | **16–32 GB Blackwell (RTX 5060 Ti 16 GB / 5070 Ti / 5080 / 5090)** — 544 conv / 1,007 struct / 493 prose tok/s & 17K pp16k on RTX 5090 (>2× llama.cpp CUDA), 1M ctx, Looped-Qwen4 v2.2 T=2/T=3/LoopCD |
 | `qwen4-basalt-ista-iq2s` | Basalt 0.8.0 | Native ISTA GSQ-RCO IQ2_S (2.75 bpw, bit-identical experts) + Q8_0 PLE + Dec-7 MTP (auto-converted from ISTA GGUF) | **12–32 GB Blackwell (RTX 5070 / 5060 Ti / 5090 + ComfyUI)** — 562 conv / 1,096 struct / 502 prose tok/s & 16.9K pp16k on RTX 5090 (~14.5 GiB VRAM total), 1M ctx, Looped-Qwen4 v2.2 T=2/T=3/LoopCD |

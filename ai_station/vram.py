@@ -846,6 +846,8 @@ def plan_fit(
             pack_label = "GLM5-Next NVFP4"
         elif is_mxfp8:
             pack_label = "MXFP8 8-bit"
+        elif basalt_engine.is_nvidia_nvfp4(mid):
+            pack_label = "NVIDIA NVFP4 (BF16 PLE)"
         elif mid == basalt_engine.KEY_ISTA_IQ2:
             pack_label = "ISTA IQ2_S"
         elif is_ista:
@@ -861,6 +863,10 @@ def plan_fit(
                 notes.append(f"MoE speed boost active: --route-tail-skip {ts} (opt-in; skips cold tail misses)")
         elif is_mxfp8:
             notes.append("8-bit MXFP8 experts (~86% GPU + adaptive RAM cache) + Q8_0 dense/PLE (KLD 0.039 · 95.4% Top-1)")
+        elif basalt_engine.is_nvidia_nvfp4(mid):
+            notes.append(
+                "NVIDIA ModelOpt NVFP4 routed experts + BF16 PLE (direct NVMe or >= 64 GiB RAM) + INT8 dense/head + RadixArk DFlash-2"
+            )
         elif is_ista:
             notes.append(
                 f"Native ISTA GSQ-RCO ({pack_label.replace('ISTA ', '')}) bit-identical routed experts + Q8_0 PLE + Dec-7 MTP"

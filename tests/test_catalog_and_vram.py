@@ -1,4 +1,4 @@
-"""Tests for the unified 68-model catalog, aliases, and calibrated VRAM planning invariants."""
+"""Tests for the unified 69-model catalog, aliases, and calibrated VRAM planning invariants."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ from ai_station.config import Config
 
 class CatalogAndVramTests(unittest.TestCase):
     def test_catalog_completeness_and_uniqueness(self) -> None:
-        self.assertEqual(len(catalog.MODELS), 68)
+        self.assertEqual(len(catalog.MODELS), 69)
         fams = {m["family"] for m in catalog.MODELS.values()}
         self.assertEqual(fams, {"qwen4", "glm5", "qwen38", "gemma4", "inkling"})
         for mid, spec in catalog.MODELS.items():
@@ -143,6 +143,26 @@ class CatalogAndVramTests(unittest.TestCase):
         p_mxfp8_low_ram = vram.plan_fit(Config(model="qwen4-basalt-mxfp8", slots=1), "qwen4-basalt-mxfp8", rtx5090, host_ram_gib=32.0)
         self.assertTrue(p_mxfp8_low_ram["ok"])
         self.assertEqual(p_mxfp8_low_ram["basalt_memory_effective"], "ssd")
+
+        # NVIDIA ModelOpt NVFP4 (BF16 PLE) requires 32 GB Blackwell, streams BF16 PLE from SSD under 64 GiB RAM, and uses RAM >= 64 GiB
+        p_nv_ram = vram.plan_fit(
+            Config(model="qwen4-basalt-nvidia-nvfp4", slots=1, basalt_kv="auto"),
+            "qwen4-basalt-nvidia-nvfp4", rtx5090, host_ram_gib=128.0,
+        )
+        p_nv_ssd = vram.plan_fit(
+            Config(model="qwen4-basalt-nvidia-nvfp4", slots=1, basalt_kv="auto"),
+            "qwen4-basalt-nvidia-nvfp4", rtx5090, host_ram_gib=48.0,
+        )
+        self.assertTrue(p_nv_ram["ok"])
+        self.assertEqual(p_nv_ram["basalt_memory_effective"], "ram")
+        self.assertEqual(p_nv_ram["basalt_kv_effective"], "nvfp4")
+        self.assertEqual(p_nv_ram["spec_type"], "dflash2")
+        self.assertEqual(p_nv_ram["context"], 1_048_576)
+        self.assertTrue(p_nv_ssd["ok"])
+        self.assertEqual(p_nv_ssd["basalt_memory_effective"], "ssd")
+        self.assertFalse(vram.plan_fit(Config(model="qwen4-basalt-nvidia-nvfp4"), "qwen4-basalt-nvidia-nvfp4", rtx4090, host_ram_gib=128.0)["ok"])
+        self.assertEqual(catalog.resolve_model_id("nvidia-nvfp4"), "qwen4-basalt-nvidia-nvfp4")
+        self.assertEqual(catalog.resolve_model_id("qwen4-nvidia-nvfp4"), "qwen4-basalt-nvidia-nvfp4")
 
     def test_basalt_conversation_cache_sized_from_total_ram(self) -> None:
         rtx5090 = {"index": 0, "name": "NVIDIA GeForce RTX 5090", "vendor": "nvidia", "mem_total": 32607.0, "mem_free": 30000.0}

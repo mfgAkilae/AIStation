@@ -519,6 +519,38 @@ def _qwen4_models() -> dict[str, dict]:
             "best_for": "RTX 5090 (32 GB Blackwell) flagship agentic coding, 1M-context repo analysis, and fast multi-slot serving.",
             "tradeoff": "Requires an RTX 50-series Blackwell GPU (32 GB) and a 34.4 GB pack (48+ GB RAM recommended for RAM PLE).",
         },
+        "qwen4-basalt-nvidia-nvfp4": {
+            "family": "qwen4",
+            "engine": "basalt",
+            "category": "standard",
+            "tone": "accent",
+            "short": "Qwen4 NVIDIA NVFP4",
+            "title": "Qwen4 35B A3B · NVIDIA NVFP4 (BF16 PLE)",
+            "quant_badge": "NVIDIA NVFP4",
+            "badge": "NVIDIA ModelOpt · 1M",
+            "label": "[32 GB Blackwell] Qwen4 35B A3B NVIDIA ModelOpt NVFP4 (BF16 PLE, DFlash-2, 1M)",
+            "tier": "32gb",
+            "min_vram_gib": 28,
+            "blackwell_required": True,
+            "recommended_ram_gib": 64,
+            "api_model_id": "qwen4-35b-a3b-nvidia-nvfp4",
+            "context": 1_048_576,
+            "max_slots": 8,
+            "bytes": basalt_engine.NVIDIA_PACK_SIZE,
+            "vram_gib": 26.5,
+            "variant": "Qwen4 35B A3B NVIDIA NVFP4 (BF16 PLE)",
+            "quality_label": "NVIDIA ModelOpt NVFP4 (GPQA 86.7% · TB2.1 85.7%) + BF16 PLE + DFlash-2 · Basalt 0.8.0",
+            "tagline": (
+                "NVIDIA's official Model Optimizer Qwen4-35B-A3B-NVFP4 checkpoint packaged for Basalt 0.8.0: "
+                "original NVFP4 routed experts, BF16 PLE (0.15% L2 vs FP8 source), INT8 dense/head, RadixArk DFlash-2 & MTP, vision, and 1M context."
+            ),
+            "why_choose": (
+                "Preserves NVIDIA's calibrated ModelOpt NVFP4 expert weights (matching or edging BF16 on GPQA Diamond 86.70% & "
+                "Terminal-Bench 2.1 85.67%) with BF16 PLE streamed from NVMe or RAM — hitting ~402–1,289 tok/s decode and ~34.6K tok/s prefill on RTX 5090."
+            ),
+            "best_for": "RTX 5090 (32 GB Blackwell) users wanting NVIDIA's official ModelOpt NVFP4 quantization with BF16 PLE fidelity and full Basalt DFlash-2 speed.",
+            "tradeoff": "63.8 GB pack (41 GiB BF16 PLE streams from NVMe with ~6 GiB RAM or stays RAM-resident on >= 64 GB RAM); requires Blackwell GPU.",
+        },
         "qwen4-basalt-mxfp8": {
             "family": "qwen4",
             "engine": "basalt",
@@ -1610,6 +1642,11 @@ MODEL_ALIASES: dict[str, str] = {
     "basalt-mxfp8": "qwen4-basalt-mxfp8",
     "qwen4-mxfp8": "qwen4-basalt-mxfp8",
     "mxfp8": "qwen4-basalt-mxfp8",
+    "nvidia-nvfp4": "qwen4-basalt-nvidia-nvfp4",
+    "qwen4-nvidia": "qwen4-basalt-nvidia-nvfp4",
+    "qwen4-nvidia-nvfp4": "qwen4-basalt-nvidia-nvfp4",
+    "basalt-nvidia": "qwen4-basalt-nvidia-nvfp4",
+    "basalt-nvidia-nvfp4": "qwen4-basalt-nvidia-nvfp4",
     "glm-steam": "glm-steam-320b-nvfp4",
     "glm-steam-320b": "glm-steam-320b-nvfp4",
     "glm5": "glm-steam-320b-nvfp4",
