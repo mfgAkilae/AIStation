@@ -959,6 +959,8 @@ def plan_fit(
         tuning = prof["modes"][q4_mode]
         slots = max(1, min(tuning.max_slots, int(config.slots)))
         ctx = tuning.slot_context(slots)
+        if config.context_size > 0:
+            ctx = min(ctx, config.context_size)
         cpu_layers, min_free_mib = qwen4_engine.expert_placement(mid, q4_mode, free_mib if card else None)
         is_nvidia = (card is None) or (card.get("vendor") == "nvidia")
         blackwell_ok = (not spec.get("blackwell_required")) or (card is None) or is_blackwell(card)
@@ -979,7 +981,7 @@ def plan_fit(
             "family": family,
             "engine": engine,
             "context": ctx,
-            "pool_context": tuning.pool_tokens if tuning.shared_pool else ctx * slots,
+            "pool_context": ctx if tuning.shared_pool else ctx * slots,
             "slots": slots,
             "kv_k": tuning.cache_k,
             "kv_v": tuning.cache_v,

@@ -12,13 +12,14 @@ import socket
 import tempfile
 import threading
 import time
+from collections import Counter, deque
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from . import catalog, hardware, supervisor
-from .config import Config, LOCAL_HOST
+from . import catalog, hardware, metrics, supervisor
+from .config import Config, LOCAL_HOST, MAX_SLOTS, MIN_FIT_CONTEXT, NATIVE_MAX_CONTEXT
 from .engines import basalt
 from .weight_cache import WeightCache
 
@@ -37,6 +38,14 @@ class Route:
     model: str
     gpus: tuple[int, ...]
     ram: bool = False
+    context_size: int | None = None
+    slots: int | None = None
+
+
+def slot_limit(model: str, engine: str) -> int:
+    if engine == "basalt":
+        return 1 if basalt.is_glm5(model) else min(MAX_SLOTS, basalt.MAX_SLOTS)
+    return 4
 
 
 def parse_profile(data: dict, library) -> tuple[dict[str, Route], int, int]:
@@ -51,7 +60,7 @@ def parse_profile(data: dict, library) -> tuple[dict[str, Route], int, int]:
         raise ValueError("Pool requires a non-empty models object")
     routes = {}
     for name, row in models.items():
-        if not name.strip() or not isinstance(row, dict) or row.keys() - {"model", "gpus", "ram"}:
+        if not name.strip() or not isinstance(row, dict) or row.keys() - {"model", "gpus", "ram", "tuning"}:
             raise ValueError(f"Invalid route: {name}")
         gpus = row.get("gpus")
         if (not isinstance(gpus, list) or not 1 <= len(gpus) <= 2
@@ -68,7 +77,16 @@ def parse_profile(data: dict, library) -> tuple[dict[str, Route], int, int]:
             raise ValueError(f"{name}: unsupported pool engine {engine}")
         if len(gpus) == 2 and not supports_split(model, engine):
             raise ValueError(f"{name}: split unsupported for {engine}")
-        routes[name] = Route(catalog.resolve_model_id(model), tuple(gpus), ram)
+        tuning = row.get("tuning", {})
+        if not isinstance(tuning, dict) or tuning.keys() - {"context_size", "slots"}:
+            raise ValueError(f"{name}: invalid slot tuning")
+        ctx, slots = tuning.get("context_size"), tuning.get("slots")
+        if "context_size" in tuning and (type(ctx) is not int or (ctx and not MIN_FIT_CONTEXT <= ctx <= NATIVE_MAX_CONTEXT)):
+            raise ValueError(f"{name}: choose Auto or {MIN_FIT_CONTEXT}–{NATIVE_MAX_CONTEXT} tokens")
+        limit = slot_limit(model, engine)
+        if "slots" in tuning and (type(slots) is not int or not 1 <= slots <= limit):
+            raise ValueError(f"{name}: choose 1–{limit} parallel slots")
+        routes[name] = Route(catalog.resolve_model_id(model), tuple(gpus), ram, ctx, slots)
     return routes, budget, reserve
 
 
@@ -82,6 +100,10 @@ class WorkerConfig(Config):
 def worker_config(config: Config, route: Route, root: Path) -> WorkerConfig:
     cfg = WorkerConfig(**vars(config.for_model(route.model)))
     cfg.model_settings = {}
+    if route.context_size is not None:
+        cfg.context_size = route.context_size
+    if route.slots is not None:
+        cfg.slots = route.slots
     cfg.backend = "cuda"
     cfg.lan = False
     cfg.api_host = LOCAL_HOST
@@ -166,6 +188,8 @@ class Resident:
     worker: supervisor.Supervisor
     paths: tuple[Path, ...]
     active: int = 0
+    tracker: metrics.Tracker = field(default_factory=metrics.Tracker)
+    plan: dict = field(default_factory=dict)
 
 
 class Pool:
@@ -180,6 +204,47 @@ class Pool:
         self.changed = threading.Condition()
         self.closing = threading.Event()
         self.starting: str | None = None
+        self.previous: dict[str, dict] = {}
+        self.events = deque(maxlen=80)
+        self.waiting = Counter()
+        self.requests = Counter()
+        self.load_times: dict[str, float] = {}
+
+    def _event(self, name: str, message: str) -> None:
+        self.events.appendleft({"time": time.time(), "name": name, "message": message})
+
+    def poll_targets(self) -> list:
+        # Never hold the admission lock across worker HTTP calls.
+        with self.changed:
+            return [(self.routes[n].gpus[0], s) for n, s in self.live.items()
+                    if s.worker.state == "running"]
+
+    @staticmethod
+    def _session(slot: Resident) -> dict:
+        snap = slot.worker.snapshot()
+        if not isinstance(snap, dict):
+            return {}
+        key = slot.worker.config.api_key
+        if key:
+            snap["log"] = [line.replace(key, "[redacted]") for line in snap.get("log", [])]
+        return {"server": snap, "metrics": slot.tracker.snapshot()}
+
+    def telemetry(self, selected: str) -> dict:
+        with self.changed:
+            if selected not in self.routes:
+                selected = next(iter(self.live), next(iter(self.routes)))
+            slot = self.live.get(selected)
+            session = self._session(slot) if slot else self.previous.get(selected, {})
+            return {"name": selected, "events": list(self.events), **session}
+
+    def reset_stats(self, name: str) -> None:
+        with self.changed:
+            if not isinstance(name, str) or name not in self.routes:
+                raise ValueError("Select a pool slot")
+            self.requests.pop(name, None)
+            self.previous.pop(name, None)
+            if name in self.live:
+                self.live[name].tracker.reset()
 
     def status(self) -> dict:
         with self.changed:
@@ -192,8 +257,14 @@ class Pool:
                     "state": ("starting" if name == self.starting else
                               slot.worker.state if slot else "ram" if cached else "cold"),
                     "active": slot.active if slot else 0,
+                    "waiting": self.waiting[name],
+                    "requests": self.requests[name],
+                    "load_seconds": self.load_times.get(name),
+                    "context": slot.plan.get("context") if slot else None,
+                    "slots": slot.plan.get("slots") if slot else None,
+                    "planned_gib": slot.plan.get("needed_gib") if slot else None,
                     "locked_bytes": cached[0] if cached else 0,
-                    "warning": self.warnings.get(name),
+                    "warning": self.warnings.get(name) or (slot.worker.error if slot and slot.worker.state == "error" else None),
                 }
             return {"models": result, "ram_bytes": self.cache.used, "ram_limit": self.cache.budget}
 
@@ -201,20 +272,29 @@ class Pool:
         slot = self.live[name]
         if slot.active:
             raise RuntimeError("Model has active requests")
+        last = self._session(slot)
         ok, message = slot.worker.stop()
         if not ok:
             raise RuntimeError(message)
         del self.live[name]
+        self.previous[name] = last
+        self._event(name, "Unloaded from GPU")
         slot.worker.config.key_file_path.unlink(missing_ok=True)
         return slot
 
     def _park(self, name: str, slot: Resident) -> None:
         if self.routes[name].ram:
             try:
+                before = set(self.cache.entries)
                 self.cache.park(name, slot.paths)
+                self._event(name, "Parked in RAM")
             except (AttributeError, OSError, ValueError, MemoryError) as exc:
                 self.warnings[name] = f"RAM offload unavailable, cold reload required: {exc}"
                 LOG.warning("%s: %s", name, self.warnings[name])
+                self._event(name, self.warnings[name])
+            finally:
+                for evicted in before.difference(self.cache.entries):
+                    self._event(evicted, "Released from RAM to make space")
 
     def unload(self, name: str, cold: bool) -> None:
         with self.changed:
@@ -225,6 +305,8 @@ class Pool:
                 if not cold:
                     self._park(name, slot)
             if cold:
+                if name in self.cache.entries:
+                    self._event(name, "Released from RAM")
                 self.cache.drop(name)
                 self.warnings.pop(name, None)
 
@@ -242,8 +324,9 @@ class Pool:
                 if time.monotonic() >= deadline or "vram" not in str(exc).lower() or self.closing.is_set():
                     raise
                 self.changed.wait(0.25)
-        worker = supervisor.Supervisor(cfg)
-        slot = Resident(worker, weight_paths(launch["assets"]))
+        tracker = metrics.Tracker()
+        worker = supervisor.Supervisor(cfg, on_log_line=tracker.ingest_log_line)
+        slot = Resident(worker, weight_paths(launch["assets"]), tracker=tracker, plan=launch.get("plan", {}))
         self.live[name] = slot
         try:
             ok, message = worker.start(route.model, "cuda", cards[0], all_gpus=cards,
@@ -260,6 +343,7 @@ class Pool:
             self._stop(name)
             raise
         self.cache.drop(name)
+        self.previous.pop(name, None)
         self.warnings.pop(name, None)
         return slot
 
@@ -267,9 +351,9 @@ class Pool:
     def lease(self, name: str, timeout: float = 120):
         # Serialize admission through readiness. Inference and streaming run outside the lock.
         deadline = time.monotonic() + timeout
-        devices = set(self.routes[name].gpus)
         with self.changed:
             while True:
+                devices = set(self.routes[name].gpus)
                 if self.closing.is_set():
                     raise RuntimeError("Pool is stopping")
                 slot = self.live.get(name)
@@ -282,7 +366,15 @@ class Pool:
                     try:
                         for n in conflicts:
                             stopped[n] = self._stop(n)
+                        started = time.monotonic()
+                        self._event(name, "Loading parked weights" if name in self.cache.entries else "Starting engine")
                         slot = self._start(name, bool(stopped))
+                        self.load_times[name] = round(time.monotonic() - started, 2)
+                        self._event(name, f"Ready in {self.load_times[name]} s")
+                    except (RuntimeError, ValueError, OSError) as exc:
+                        self.warnings[name] = str(exc)
+                        self._event(name, f"Load failed: {exc}")
+                        raise
                     finally:
                         self.starting = None
                         self.changed.notify_all()
@@ -294,7 +386,11 @@ class Pool:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise RuntimeError("GPU in use by active requests")
-                self.changed.wait(remaining)
+                self.waiting[name] += 1
+                try:
+                    self.changed.wait(remaining)
+                finally:
+                    self.waiting[name] -= 1
             slot.active += 1
         try:
             yield slot.worker
@@ -379,6 +475,8 @@ def handler_for(pool: Pool):
                         self.reply(200, pool.status())
                         return
                     body["model"] = worker.api_model_id
+                    with pool.changed:
+                        pool.requests[name] += 1
                     self.forward(worker.config, body)
             except ValueError as exc:
                 self.reply(400, {"error": {"message": str(exc)}})

@@ -1115,7 +1115,9 @@ def build_command(
         ram = config.qwen4_profile in ("coding-ram", "coding-agents")
         ple_in_ram = False
         context = tuning.slot_context(slots)
-        pool_ctx = tuning.pool_tokens if tuning.shared_pool else context * slots
+        if config.context_size > 0:
+            context = min(context, config.context_size)
+        pool_ctx = context if tuning.shared_pool else context * slots
         kv_k, kv_v = tuning.cache_k, tuning.cache_v
         shared_pool = tuning.shared_pool
         cpu_layers, _ = expert_placement(key, config.qwen4_profile, free_mib)

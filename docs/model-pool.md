@@ -7,9 +7,20 @@ Each project uses the same OpenAI base URL and sends a different `model`. The po
 1. Install the models in **Models**, then open **Model pool** or find it with Ctrl+K. Choose **Add model** for each additional project. Give each row a unique API name, such as `main` or `helper`.
 2. Select a GPU for each row. Choose **Split** to use two GPUs for a supported model. The first GPU is the primary. Enable **Keep in RAM** on models you switch between frequently. The shared RAM limit appears when needed. **Advanced** contains the port and extra VRAM reserve.
 3. **Save** keeps the setup for later. To switch modes now, stop any running single model, then choose **Save & start pool**. Copy the local URL into each project and use the API name from its row. The first request loads the model.
-4. **Overview** shows which models are loaded, parked in RAM or available on demand. Use **Load**, **Park in RAM**, **Unload** and **Free RAM** to change residency manually. **Manage pool → Stop pool** returns to the editor and releases the workers and RAM locks. Wait for active requests before stopping.
+4. **Overview** shows which models are loaded, parked in RAM or available on demand. Use **Load**, **Park**, **Unload** and **Free RAM** to change residency manually. **Manage pool → Stop pool** returns to the editor and releases the workers and RAM locks. Wait for active requests before stopping.
 
 Single-model mode remains the default. The optional startup checkbox makes the pool take precedence when AI Station starts. Clear it and save to restore the previous startup behavior. Exiting AI Station stops its pool. The desktop stores the profile beside its settings as `ai-station.pool.json`. On first use it can import `model-pool.json` from the configured storage directory. The original CLI file stays unchanged.
+
+## Slot tuning and telemetry
+
+The API name identifies a model slot. Each slot can serve multiple parallel requests. Choose **Context · slots** in the editor or **Tune** on a running pool. **Profile** inherits the model’s saved setting at launch. **Auto** lets the engine choose the context. Choose a token level or enter a custom value between 8,192 and 1,048,576. Engine limits and auto-fit can reduce the effective context or parallelism.
+
+By default, overrides affect only the selected slot. Two projects can use the same model with different contexts. Select **Also save these values in the model’s tuning profile** to make explicit values available to single-model mode and other slots that inherit the profile. In the editor, save or start the pool to commit the changes. Changing a loaded slot releases its idle worker. Other workers keep running and pick up inherited changes on their next launch.
+
+From an installed model in **Models**, choose **Add to pool** to create a row, or **Assign to slot** to replace a model in a running pool. Confirm the target GPU before saving. To add or remove slots or change the shared RAM budget, stop the pool first.
+
+- **Telemetry → Model pool** shows placement, load time, active and waiting requests, routed requests, context and recent transitions. Select an API name for that worker’s charts, engine slots, requests and logs. After unloading, the last session stays available until the next launch, model replacement, reset or pool shutdown.
+- **Telemetry → GPUs & RAM** shows usage across all applications, the launch estimate for each loaded model and the actual locked weight bytes for parked models. **Free RAM** releases the lock.
 
 ## Headless alternative
 
@@ -31,6 +42,7 @@ Single-model mode remains the default. The optional startup checkbox makes the p
     },
     "helper": {
       "model": "gemma4-e4b-q8-12g",
+      "tuning": {"context_size": 32768, "slots": 2},
       "gpus": [
         1
       ],
