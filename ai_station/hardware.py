@@ -480,8 +480,10 @@ def _nvidia_smi_exe() -> str:
     return "nvidia-smi"
 
 
-def _query_nvidia(timeout: float = 5.0) -> list[dict]:
+def _query_nvidia(timeout: float = 5.0, *, with_uuid: bool = False) -> list[dict]:
     for fields in (_NV_FIELDS, _NV_FIELDS[:-1]):
+        if with_uuid:
+            fields = (*fields, "uuid")
         try:
             result = subprocess.run(
                 [_nvidia_smi_exe(), f"--query-gpu={','.join(fields)}", "--format=csv,noheader,nounits"],
@@ -490,7 +492,15 @@ def _query_nvidia(timeout: float = 5.0) -> list[dict]:
         except (OSError, subprocess.TimeoutExpired):
             return []
         if result.returncode == 0:
-            return [row for row in (parse_nvidia_line(line) for line in result.stdout.splitlines()) if row]
+            rows = []
+            for line in result.stdout.splitlines():
+                data, _, uuid = line.rpartition(",") if with_uuid else (line, "", "")
+                row = parse_nvidia_line(data)
+                if row:
+                    if with_uuid:
+                        row["uuid"] = uuid.strip()
+                    rows.append(row)
+            return rows
         # An older driver may reject the optional PCI subsystem field.
         if "pci.sub_device_id" not in (result.stdout + result.stderr):
             break

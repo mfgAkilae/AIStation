@@ -2308,6 +2308,7 @@ def build_parser() -> argparse.ArgumentParser:
         description="AI Station — Unified local AI hub (Qwen4, Qwen3.8, Gemma 4, Inkling 2 Mini & local GGUFs) with hardware-ideal defaults.",
     )
     p.add_argument("--config", help="Path to ai-station.json")
+    p.add_argument("--model-pool", type=Path, help="Serve a headless, on-demand CUDA model pool from a JSON profile")
     p.add_argument("--model", "--preset", "--weights", dest="model", help="Model ID or alias (e.g. qwen4-basalt, qwen38-gittensor, gemma4-31b-q4xl-32g, iq3-dflash2)")
     p.add_argument("--model-file", help="Run a specific local .gguf file directly")
     p.add_argument("--gpu", dest="gpu_match", help="Select a specific GPU by name substring or index (e.g. '5090', '3080 Ti', '6800')")
@@ -2589,6 +2590,16 @@ def main(argv: list[str] | None = None) -> int:
         if meta:
             config.model = meta["id"]
             config.model_explicit = True
+
+    if args.model_pool:
+        from .model_pool import serve
+
+        if cli_only or config.mock:
+            parser.error("--model-pool cannot be combined with diagnostic, setup or mock modes")
+        try:
+            return serve(config, args.model_pool)
+        except (ValueError, OSError) as exc:
+            parser.error(str(exc))
 
     station = Station(config)
 
