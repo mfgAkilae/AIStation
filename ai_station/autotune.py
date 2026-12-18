@@ -182,8 +182,9 @@ def compute_autotune(
         patch["main_first"] = False
         if is_glm5_b:
             is_glm5_exl3_b = basalt_engine.is_glm5_exl3(mid)
-            q_lbl = "EXL3 3.14bpw" if is_glm5_exl3_b else "NVFP4"
-            exp_gib = "107.6" if is_glm5_exl3_b else "159.5"
+            is_glm5_hybrid_b = basalt_engine.is_glm5_exl3_hybrid(mid)
+            q_lbl = "EXL3 Hybrid 3.14/2.0" if is_glm5_hybrid_b else ("EXL3 3.14bpw" if is_glm5_exl3_b else "NVFP4")
+            exp_gib = "81.9" if is_glm5_hybrid_b else ("107.6" if is_glm5_exl3_b else "159.5")
             patch["basalt_kv"] = "auto"
             patch["basalt_route_tail_skip"] = 0
             patch["basalt_route_prior"] = 0.0
@@ -191,7 +192,8 @@ def compute_autotune(
             if sec is not None and str(sec.get("vendor") or "").lower() == "nvidia":
                 if is_glm5_exl3_b:
                     reasons.append(
-                        f"Keeping GLM-Steam 320B EXL3 on Solo {hardware.short_name(card)}: Basalt does not support EXL3 experts in multi-GPU peer mode."
+                        f"Keeping GLM-Steam 320B EXL3 on Solo {hardware.short_name(card)} (2nd GPU {hardware.short_name(sec)} left opt-in; "
+                        "EXL3 peer mode requires Basalt 0.9.0-loop2+ and enough free VRAM on the peer GPU)."
                     )
                 else:
                     reasons.append(
@@ -474,6 +476,13 @@ INKLING_DEFAULT_PROFILE_IDS: tuple[str, ...] = (
     "inkling_long",
 )
 
+GLM5_DEFAULT_PROFILE_IDS: tuple[str, ...] = (
+    "glm5_speed",
+    "glm5_peer",
+    "glm5_balanced",
+    "glm5_precision",
+)
+
 
 def _fmt_ctx_short(ctx: int) -> str:
     if not ctx:
@@ -486,8 +495,12 @@ def _fmt_ctx_short(ctx: int) -> str:
 def _profile_engine_short(engine: str, plan: dict, card: dict | None = None) -> str:
     if engine == "basalt":
         mid = plan.get("model_id")
+        if basalt_engine.is_glm5_exl3_hybrid(mid):
+            return "Basalt 0.9.0-loop2+ GLM5"
+        if basalt_engine.is_glm5_exl3(mid):
+            return "Basalt 0.9.0+ GLM5"
         if basalt_engine.is_glm5(mid):
-            return "Basalt 0.8.0 GLM5-Next"
+            return "Basalt GLM5-Next"
         loop_sfx = " Loop" if str(plan.get("basalt_loop") or "off") != "off" else ""
         if basalt_engine.is_mxfp8(mid):
             return f"Basalt 0.8.0 MXFP8{loop_sfx}"
@@ -527,7 +540,7 @@ def _profile_plan_line(engine: str, plan: dict) -> str:
     bits = [_fmt_ctx_short(int(plan.get("context") or 0))]
     kv_k = str(plan.get("kv_k") or "").upper()
     kv_v = str(plan.get("kv_v") or "").upper()
-    if kv_k:
+    if kv_k and not (engine == "basalt" and basalt_engine.is_glm5(plan.get("model_id"))):
         bits.append(kv_k if (not kv_v or kv_k == kv_v) else f"{kv_k}/{kv_v}")
     if engine == "strata":
         if plan.get("strata_loop") == "t2":
@@ -550,10 +563,17 @@ def _profile_plan_line(engine: str, plan: dict) -> str:
                 bits.append("MTP")
             if int(plan.get("slots") or 1) > 1:
                 bits.append(f"{plan['slots']} slots")
-            elif basalt_engine.is_glm5_exl3(plan.get("model_id")):
-                bits.append("320B EXL3")
             elif basalt_engine.is_glm5(plan.get("model_id")):
-                bits.append("320B NVFP4")
+                if spec == "none":
+                    bits.append("1-tok")
+                if basalt_engine.is_glm5_exl3_hybrid(plan.get("model_id")):
+                    bits.append("320B Hybrid")
+                elif basalt_engine.is_glm5_exl3(plan.get("model_id")):
+                    bits.append("320B EXL3")
+                else:
+                    bits.append("320B NVFP4")
+                if plan.get("split"):
+                    bits.append("+ Peer")
             elif basalt_engine.is_mxfp8(plan.get("model_id")):
                 bits.append("8-Bit")
             elif basalt_engine.is_nvidia_nvfp4(plan.get("model_id")):
@@ -599,6 +619,14 @@ def _profile_matches_config(config: Config, active_model_id: str, model_id: str,
             return False
     if "slots" in patch and model_id in ("qwen4-basalt", "nvfp4-dflash2-32g") and cfg.slots != patch["slots"]:
         return False
+    if basalt_engine.is_glm5(model_id):
+        for key in ("spec_enabled", "second_gpu", "basalt_route_tail_skip", "basalt_route_prior"):
+            if key in patch and getattr(cfg, key, None) != patch[key]:
+                return False
+        if "context_size" in patch and int(patch["context_size"] or 0) > 0:
+            eff_ctx = basalt_engine.effective_context(cfg, model_id=model_id)
+            if eff_ctx != int(patch["context_size"]):
+                return False
     return True
 
 
@@ -1495,6 +1523,189 @@ def get_inkling_profile(
     return None
 
 
+def build_glm5_profiles(
+    config: Config,
+    card: dict | None,
+    *,
+    active_model_id: str = "",
+    host: dict | None = None,
+    all_gpus: list[dict] | None = None,
+    catalog_items: list[dict] | None = None,
+    library: LocalLibrary | None = None,
+    plat: str | None = None,
+) -> list[dict]:
+    """Build 4 hardware-adapted 1-click GLM-5.3 / Steam 320B default profiles for 32 GB Blackwell + 96+ GB RAM hosts."""
+    h = host or {}
+    host_ram_gib = float(h.get("ram_total_gib") or 0.0)
+    avail_ram_gib = float(h.get("ram_avail_gib") or 0.0)
+    mem_total_mib = float(card.get("mem_total") or 0.0) if card else 0.0
+    total_gib = mem_total_mib / 1024.0
+    if card is None or not is_blackwell(card) or total_gib < 27.5:
+        return []
+    if host_ram_gib > 0.0 and host_ram_gib < 92.0:
+        return []
+
+    rows = all_gpus or [card]
+    ampere_rows = [
+        r for r in rows
+        if r.get("index") == card.get("index")
+        or r.get("compute_major") is None
+        or int(r.get("compute_major") or 0) == 0
+        or int(r["compute_major"]) >= 8
+    ]
+    sec_nvidia = hardware.second_card(ampere_rows, card, min_free_mib=0.0)
+    sec_free_mib = float(sec_nvidia.get("mem_free") or 0.0) if sec_nvidia is not None else 0.0
+    peer_ready = sec_nvidia is not None and sec_free_mib >= vram.MIN_BASALT_PEER_FREE_MIB
+    peer_name = hardware.short_name(sec_nvidia) if sec_nvidia is not None else "2nd GPU"
+
+    def _glm_patch(mode: str, *, ctx: int, spec: bool, second_gpu: bool = False) -> dict:
+        return {
+            "autotune_mode": mode,
+            "backend": "auto",
+            "context_size": ctx,
+            "slots": 1,
+            "main_first": False,
+            "vision": False,
+            "spec_enabled": spec,
+            "second_gpu": second_gpu,
+            "basalt_memory": "auto",
+            "basalt_conversation_cache_gib": -1,
+            "basalt_loop": "off",
+            "basalt_kv": "auto",
+            "basalt_drafter": "auto",
+            "basalt_route_tail_skip": 0,
+            "basalt_route_prior": 0.0,
+        }
+
+    rec_id = "glm5_speed" if (0.0 < host_ram_gib < 120.0) else "glm5_balanced"
+    peer_badge = "2× GPU · 32K" if peer_ready else ("Free GPU 1 · 32K" if sec_nvidia is not None else "Needs 2nd GPU")
+    peer_detail = (
+        f"EXL3 Hybrid 3.14/2.0 split across {hardware.short_name(card)} + {peer_name} (--gpu 0,1 --gpu-mode peer, "
+        "32K ctx, --spec 3, 512 MiB reserve). Requires Basalt 0.9.0-loop2+."
+        if sec_nvidia is not None
+        else "Offloads extra EXL3 Hybrid experts onto a 2nd Ampere/Ada NVIDIA GPU (--gpu 0,1 --gpu-mode peer, 32K ctx). Requires Basalt 0.9.0-loop2+."
+    )
+    defs = [
+        {
+            "id": "glm5_speed",
+            "name": "Hybrid Speed",
+            "badge": "2.30 bpw · 32K",
+            "model_id": basalt_engine.KEY_GLM_STEAM_EXL3_HYBRID,
+            "detail": (
+                "Fastest solo-GPU preset: EXL3 v8 hybrid (top 84/288 hot experts at 3–4 bpw, cold 2.0 bpw; 92.3 GiB), "
+                "32K ctx, exact Top-8 routing, --spec 3, CUDA graphs & 512 MiB reserve (Basalt 0.9.0-loop2+)."
+            ),
+            "patch": _glm_patch("max_speed", ctx=32_768, spec=True, second_gpu=False),
+        },
+        {
+            "id": "glm5_peer",
+            "name": "Dual-GPU Peer",
+            "badge": peer_badge,
+            "model_id": basalt_engine.KEY_GLM_STEAM_EXL3_HYBRID,
+            "detail": peer_detail,
+            "patch": _glm_patch("max_speed", ctx=32_768, spec=True, second_gpu=True),
+        },
+        {
+            "id": "glm5_balanced",
+            "name": "EXL3 Balanced",
+            "badge": "3.14 bpw · 64K",
+            "model_id": basalt_engine.KEY_GLM_STEAM_EXL3,
+            "detail": (
+                "Everyday sweet spot: EXL3 3.14bpw (118.0 GiB, fits under Windows 50% pin cap on 256 GB RAM), "
+                "64K ctx, exact Top-8 routing & pinned blk.45 MTP (--spec 3)."
+            ),
+            "patch": _glm_patch("balanced", ctx=65_536, spec=True, second_gpu=False),
+        },
+        {
+            "id": "glm5_precision",
+            "name": "Max Precision",
+            "badge": "NVFP4 · Exact",
+            "model_id": basalt_engine.KEY_GLM_STEAM_NVFP4,
+            "detail": (
+                "Highest local fidelity: calibrated NVFP4 (170.1 GiB, KLD 0.107 [20c] / 0.124 [100c]), "
+                "strict 1-token decode (--spec 0), exact Top-8 routing, FP32 KDA/MLA caches & 64K ctx."
+            ),
+            "patch": _glm_patch("balanced", ctx=65_536, spec=False, second_gpu=False),
+        },
+    ]
+
+    cat_by_id = {item["id"]: item for item in (catalog_items or []) if isinstance(item, dict) and item.get("id")}
+    profiles: list[dict] = []
+    for raw in defs:
+        mid = raw["model_id"]
+        spec = catalog.get_model(mid, library) or {}
+        engine = str(spec.get("engine") or "basalt")
+        cand = config.for_model(mid)
+        for k, v in raw["patch"].items():
+            setattr(cand, k, v)
+        cand.model = mid
+        cand.validate()
+        plan_sec = sec_nvidia if cand.second_gpu else None
+        plan = vram.plan_fit(
+            cand, mid, card,
+            host_ram_gib=host_ram_gib,
+            avail_ram_gib=avail_ram_gib,
+            second_card=plan_sec,
+            library=library,
+        )
+        ok = bool(plan.get("ok"))
+        summary = _profile_plan_line(engine, plan)
+        if raw["id"] == "glm5_peer":
+            if sec_nvidia is None:
+                ok = False
+                summary = "Requires 2nd NVIDIA GPU (Ampere+, >=2.5 GiB free)"
+            elif not peer_ready:
+                summary = f"{summary} · free >=2.5 GiB on {peer_name}"
+        cat_item = cat_by_id.get(mid)
+        profiles.append({
+            "id": raw["id"],
+            "name": raw["name"],
+            "badge": raw["badge"],
+            "recommended": raw["id"] == rec_id,
+            "active": _profile_matches_config(config, active_model_id, mid, raw["patch"]),
+            "model_id": mid,
+            "model_short": spec.get("short", mid),
+            "model_title": spec.get("title", mid),
+            "engine": engine,
+            "engine_short": _profile_engine_short(engine, plan, card),
+            "summary": summary,
+            "detail": raw["detail"],
+            "ok": ok,
+            "ready": bool(cat_item.get("ready")) if cat_item else None,
+            "missing_gb": float(cat_item.get("missing_gb") or 0.0) if cat_item else None,
+            "patch": dict(raw["patch"]),
+            "plan": plan,
+        })
+    return profiles
+
+
+def get_glm5_profile(
+    preset_id: str,
+    config: Config,
+    card: dict | None,
+    *,
+    active_model_id: str = "",
+    host: dict | None = None,
+    all_gpus: list[dict] | None = None,
+    catalog_items: list[dict] | None = None,
+    library: LocalLibrary | None = None,
+    plat: str | None = None,
+) -> dict | None:
+    key = str(preset_id or "").strip().lower()
+    for prof in build_glm5_profiles(
+        config, card,
+        active_model_id=active_model_id,
+        host=host,
+        all_gpus=all_gpus,
+        catalog_items=catalog_items,
+        library=library,
+        plat=plat,
+    ):
+        if prof["id"] == key:
+            return prof
+    return None
+
+
 def get_profile(
     preset_id: str,
     config: Config,
@@ -1507,8 +1718,18 @@ def get_profile(
     library: LocalLibrary | None = None,
     plat: str | None = None,
 ) -> dict | None:
-    """Resolve any 1-click default profile (`qwen4_*` or `inkling_*`)."""
+    """Resolve any 1-click default profile (`qwen4_*`, `glm5_*`, or `inkling_*`)."""
     key = str(preset_id or "").strip().lower()
+    if key.startswith("glm5_"):
+        return get_glm5_profile(
+            key, config, card,
+            active_model_id=active_model_id,
+            host=host,
+            all_gpus=all_gpus,
+            catalog_items=catalog_items,
+            library=library,
+            plat=plat,
+        )
     if key.startswith("inkling_"):
         return get_inkling_profile(
             key, config, card,

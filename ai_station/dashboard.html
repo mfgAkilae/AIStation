@@ -1326,6 +1326,7 @@
             <span id="qwen4ProfilesTitleText">Qwen4 Default Profiles</span>
             <div class="q4-prof-tabs" id="profileFamilyTabs" role="tablist" aria-label="Profile family">
               <button type="button" class="q4-prof-tab active" data-profile-tab="qwen4" id="profileTabQwen4">Qwen4</button>
+              <button type="button" class="q4-prof-tab" data-profile-tab="glm5" id="profileTabGlm5">GLM-5</button>
               <button type="button" class="q4-prof-tab" data-profile-tab="inkling" id="profileTabInkling">Inkling 2</button>
             </div>
             <span class="pill accent" style="font-size:10.5px;padding:1px 7px">1-Click Tuned</span>
@@ -2041,7 +2042,7 @@
                       <option value="7">Fast — Tail-Skip 7 (Skip 1 cold tail miss · opt-in)</option>
                       <option value="6">Turbo — Tail-Skip 6 (Skip 2 cold tail misses · opt-in)</option>
                     </select>
-                    <span class="help">Opt-in decode boost for RAM-offloaded MoE layers (exact Top-8 + pinned blk.45 MTP is default). On Windows, Solo RTX 5090 is fastest because WDDM multi-GPU halves CUDA host-VMM pinning.</span>
+                    <span class="help">Opt-in decode boost for RAM-offloaded MoE layers (exact Top-8 + pinned blk.45 MTP is default). On Basalt 0.9.0-loop2+, EXL3 packs also support 2nd-GPU peer offload (RTX 30/40/50) and CUDA graphs with a 512 MiB reserve.</span>
                   </div>
                   <div class="field">
                     <label for="s_basalt_route_prior">MoE GPU-Resident Prior (--route-prior)</label>
@@ -3249,24 +3250,28 @@
       const grid = $("qwen4ProfilesGrid");
       if (!panel || !grid) return;
       const q4Profiles = (d && d.qwen4_profiles) || [];
+      const glmProfiles = (d && d.glm5_profiles) || [];
       const inkProfiles = (d && d.inkling_profiles) || [];
-      $("toggleProfiles").classList.toggle("hidden", !q4Profiles.length && !inkProfiles.length);
-      if (!q4Profiles.length && !inkProfiles.length) {
+      const byTab = { qwen4: q4Profiles, glm5: glmProfiles, inkling: inkProfiles };
+      const available = ["qwen4", "glm5", "inkling"].filter((k) => byTab[k].length > 0);
+      $("toggleProfiles").classList.toggle("hidden", !available.length);
+      if (!available.length) {
         panel.classList.add("hidden");
         return;
       }
-      if (state.profileTab === "inkling" && !inkProfiles.length) state.profileTab = "qwen4";
-      if (!q4Profiles.length) state.profileTab = "inkling";
-      const isInk = state.profileTab === "inkling";
-      const profiles = isInk ? inkProfiles : q4Profiles;
+      if (!available.includes(state.profileTab)) state.profileTab = available[0];
+      const profiles = byTab[state.profileTab];
       panel.classList.remove("hidden");
       const titleEl = $("qwen4ProfilesTitleText");
-      if (titleEl) titleEl.textContent = isInk ? "Inkling 2 Default Profiles" : "Qwen4 Default Profiles";
+      const tabTitles = { qwen4: "Qwen4 Default Profiles", glm5: "GLM-5 Default Profiles", inkling: "Inkling 2 Default Profiles" };
+      if (titleEl) titleEl.textContent = tabTitles[state.profileTab] || "Default Profiles";
       const tabBox = $("profileFamilyTabs");
       if (tabBox) {
-        tabBox.classList.toggle("hidden", !inkProfiles.length);
+        tabBox.classList.toggle("hidden", available.length <= 1);
         tabBox.querySelectorAll("[data-profile-tab]").forEach((btn) => {
-          btn.classList.toggle("active", btn.dataset.profileTab === state.profileTab);
+          const k = btn.dataset.profileTab;
+          btn.classList.toggle("hidden", !available.includes(k));
+          btn.classList.toggle("active", k === state.profileTab);
         });
       }
       const subParts = [];
@@ -3275,7 +3280,7 @@
       $("qwen4ProfilesSub").textContent = subParts.length ? `Tuned for ${subParts.join(" · ")}` : "Tuned for this PC";
 
       const srvState = (d.server && d.server.state) || "stopped";
-      const profileKey = JSON.stringify([srvState, profiles.map(p => [p.id, p.model_id, p.summary, p.ok, p.active, p.ready, p.missing_gb, p.recommended])]);
+      const profileKey = JSON.stringify([srvState, state.profileTab, profiles.map(p => [p.id, p.model_id, p.badge, p.summary, p.ok, p.active, p.ready, p.missing_gb, p.recommended])]);
       if (grid.dataset.key === profileKey) return;
       grid.dataset.key = profileKey;
       grid.innerHTML = profiles.map((p) => {
@@ -3283,7 +3288,7 @@
         const ready = p.ready != null ? p.ready : !!(catItem && catItem.ready);
         const missingGb = p.missing_gb != null ? p.missing_gb : (catItem ? catItem.missing_gb : 0);
         const isRunning = p.active && srvState === "running";
-        const badgeCls = p.recommended ? "pill good" : ((p.id === "qwen4_deep" || p.id === "inkling_long") ? "pill warn" : "pill accent");
+        const badgeCls = p.recommended ? "pill good" : ((p.id === "qwen4_deep" || p.id === "inkling_long" || (p.id === "glm5_peer" && String(p.badge || "").startsWith("Free"))) ? "pill warn" : "pill accent");
         let tagHtml = `<span class="q4-prof-tag">${ready ? "On disk" : (missingGb > 0 ? `${missingGb} GB` : "Setup")}</span>`;
         if (isRunning) tagHtml = `<span class="q4-prof-tag accent">Running</span>`;
         else if (p.active) tagHtml = `<span class="q4-prof-tag accent">Active</span>`;
@@ -3379,7 +3384,7 @@
           $("clearFilters").click();
           state.selectedModel = btn.dataset.pick;
           const picked = state.catalog.find((x) => x.id === state.selectedModel);
-          if (picked && (picked.family === "inkling" || picked.family === "qwen4")) {
+          if (picked && (picked.family === "inkling" || picked.family === "qwen4" || picked.family === "glm5")) {
             state.profileTab = picked.family;
             if (state.data) renderQwen4Profiles(state.data);
           }
@@ -5053,7 +5058,7 @@
       c.onclick = () => {
         state.famFilter = c.dataset.fam;
         $("familyChips").querySelectorAll(".fam-tab").forEach((x) => x.classList.toggle("active", x === c));
-        if (c.dataset.fam === "inkling" || c.dataset.fam === "qwen4") {
+        if (c.dataset.fam === "inkling" || c.dataset.fam === "qwen4" || c.dataset.fam === "glm5") {
           state.profileTab = c.dataset.fam;
           if (state.data) renderQwen4Profiles(state.data);
         }

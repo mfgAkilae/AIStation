@@ -363,7 +363,7 @@ class Glm5BasaltTest(unittest.TestCase):
         self.assertTrue(basalt_engine.is_glm5("glm-steam-320b-exl3"))
         self.assertTrue(basalt_engine.is_glm5_exl3("glm-steam-320b-exl3"))
         self.assertFalse(basalt_engine.is_glm5_exl3("glm-steam-320b-nvfp4"))
-        self.assertFalse(model_pool.supports_split("glm-steam-320b-exl3", "basalt"))
+        self.assertTrue(model_pool.supports_split("glm-steam-320b-exl3", "basalt"))
         self.assertTrue(model_pool.supports_split("glm-steam-320b-nvfp4", "basalt"))
 
         rec_128 = hardware.recommend_for_hardware(RTX_5090, host_ram_gib=128.0)
@@ -375,9 +375,9 @@ class Glm5BasaltTest(unittest.TestCase):
             second_card=RTX_3080_TI, host_ram_gib=128.0, avail_ram_gib=120.0,
         )
         self.assertTrue(plan["ok"])
-        self.assertFalse(plan["split"])
-        self.assertIsNone(plan["second_gpu"])
-        self.assertTrue(any("peer mode is disabled" in w for w in plan["warnings"]))
+        self.assertTrue(plan["split"])
+        self.assertEqual(plan["second_gpu"], RTX_3080_TI)
+        self.assertTrue(any("0.9.0-loop2+" in n for n in plan["notes"]))
 
         plan_low = vram.plan_fit(cfg_mod.Config(model="glm-steam-320b-exl3"), "glm-steam-320b-exl3", RTX_5090, host_ram_gib=96.0, avail_ram_gib=80.0)
         self.assertTrue(any("EXL3 3.14bpw" in w for w in plan_low["warnings"]))
@@ -469,6 +469,29 @@ class Glm5BasaltTest(unittest.TestCase):
             self.assertEqual(cmd_090[cmd_090.index("--route-tail-skip") + 1], "7")
             self.assertEqual(cmd_090[cmd_090.index("--route-prior") + 1], "0.05")
             self.assertEqual(Path(cmd_090[cmd_090.index("--expert-profile") + 1]), nvfp4_prof.resolve())
+            self.assertNotIn("--gpu-mode", cmd_090)
+            self.assertEqual(cmd_090[cmd_090.index("--gpu") + 1], "0")
+            self.assertEqual(cmd_090[cmd_090.index("--vram-reserve-mib") + 1], "1920")
+
+            root_090_l2 = Path(td) / "basalt-0.9.0-loop2"
+            (root_090_l2 / "bin").mkdir(parents=True)
+            (root_090_l2 / "python").mkdir(parents=True)
+            (root_090_l2 / "data").mkdir(parents=True)
+            (root_090_l2 / "data" / "flags.toml").write_text(
+                (root_090 / "data" / "flags.toml").read_text(encoding="utf-8"),
+                encoding="utf-8",
+            )
+            cmd_l2, _ = basalt_engine.build_command(
+                cfg, root_090_l2, mdir, boot,
+                model_id="glm-steam-320b-a18b-v2-exl3",
+                model_key="glm-steam-320b-exl3",
+                pack_path=pack_exl3,
+                gpu_index=0,
+                second_gpu_index=1,
+            )
+            self.assertEqual(cmd_l2[cmd_l2.index("--gpu") + 1], "0,1")
+            self.assertEqual(cmd_l2[cmd_l2.index("--gpu-mode") + 1], "peer")
+            self.assertEqual(cmd_l2[cmd_l2.index("--vram-reserve-mib") + 1], "512")
 
     def test_find_runtime_prefers_local_090_loop_over_managed_080(self) -> None:
         from unittest import mock
@@ -498,6 +521,140 @@ class Glm5BasaltTest(unittest.TestCase):
                 runtime_store.save(own, "basalt", {"active": managed_090.name})
                 self.assertEqual(basalt_engine.find_runtime(own, model_id="glm-steam-320b-nvfp4"), local_090)
                 self.assertEqual(basalt_engine.find_runtime(own), managed_090)
+
+                local_090_l2 = own / "engine" / "basalt-0.9.0-loop2"
+                _make_rt(local_090_l2)
+                self.assertEqual(basalt_engine.find_runtime(own, model_id="glm-steam-320b-nvfp4"), local_090_l2)
+
+    def test_exl3_hybrid_catalog_and_glm5_default_profiles(self) -> None:
+        import json
+        import threading
+        import urllib.request
+        from unittest import mock
+        from ai_station import app, model_pool
+        from tests.isolation import isolated_env
+
+        for alias in (
+            "glm-steam-exl3-hybrid", "glm-steam-hybrid", "glm5-hybrid",
+            "glm5-exl3-hybrid", "glm-steam-320b-hybrid", "glm-steam-320b-exl3-hybrid",
+        ):
+            self.assertEqual(catalog.resolve_model_id(alias), "glm-steam-320b-exl3-hybrid")
+        self.assertTrue(basalt_engine.is_glm5("glm-steam-320b-exl3-hybrid"))
+        self.assertTrue(basalt_engine.is_glm5_exl3("glm-steam-320b-exl3-hybrid"))
+        self.assertTrue(basalt_engine.is_glm5_exl3_hybrid("glm-steam-320b-exl3-hybrid"))
+        self.assertFalse(basalt_engine.is_glm5_exl3_hybrid("glm-steam-320b-exl3"))
+        self.assertTrue(model_pool.supports_split("glm-steam-320b-exl3-hybrid", "basalt"))
+
+        rec_104 = hardware.recommend_for_hardware(RTX_5090, host_ram_gib=104.0)
+        self.assertEqual(rec_104["family_picks"].get("glm5"), "glm-steam-320b-exl3-hybrid")
+
+        # Hidden on non-Blackwell / small GPUs or <92 GiB RAM
+        self.assertEqual(autotune.build_glm5_profiles(cfg_mod.Config(), RTX_3080_TI, host={"ram_total_gib": 248.0}), [])
+        self.assertEqual(autotune.build_glm5_profiles(cfg_mod.Config(), RTX_5090, host={"ram_total_gib": 64.0}), [])
+
+        host_256 = {"ram_total_gib": 248.0, "ram_avail_gib": 200.0}
+        profs = {
+            p["id"]: p
+            for p in autotune.build_glm5_profiles(
+                cfg_mod.Config(), RTX_5090, host=host_256, all_gpus=[RTX_5090, RTX_3080_TI],
+            )
+        }
+        self.assertEqual(tuple(profs.keys()), autotune.GLM5_DEFAULT_PROFILE_IDS)
+        self.assertEqual(profs["glm5_speed"]["model_id"], "glm-steam-320b-exl3-hybrid")
+        self.assertEqual(profs["glm5_speed"]["patch"]["context_size"], 32_768)
+        self.assertFalse(profs["glm5_speed"]["patch"]["second_gpu"])
+        self.assertTrue(profs["glm5_speed"]["patch"]["spec_enabled"])
+
+        self.assertEqual(profs["glm5_peer"]["model_id"], "glm-steam-320b-exl3-hybrid")
+        self.assertTrue(profs["glm5_peer"]["patch"]["second_gpu"])
+        self.assertTrue(profs["glm5_peer"]["ok"])
+        self.assertIn("+ Peer", profs["glm5_peer"]["summary"])
+
+        self.assertEqual(profs["glm5_balanced"]["model_id"], "glm-steam-320b-exl3")
+        self.assertTrue(profs["glm5_balanced"]["recommended"])
+        self.assertEqual(profs["glm5_balanced"]["patch"]["context_size"], 65_536)
+
+        self.assertEqual(profs["glm5_precision"]["model_id"], "glm-steam-320b-nvfp4")
+        self.assertFalse(profs["glm5_precision"]["patch"]["spec_enabled"])
+        self.assertIn("1-tok", profs["glm5_precision"]["summary"])
+
+        # Solo 5090 disables glm5_peer; busy 3080 Ti warns to free VRAM while keeping patch selectable
+        profs_solo = {p["id"]: p for p in autotune.build_glm5_profiles(cfg_mod.Config(), RTX_5090, host=host_256)}
+        self.assertFalse(profs_solo["glm5_peer"]["ok"])
+        busy_3080 = {**RTX_3080_TI, "mem_free": 1400.0}
+        profs_busy = {
+            p["id"]: p
+            for p in autotune.build_glm5_profiles(
+                cfg_mod.Config(), RTX_5090, host=host_256, all_gpus=[RTX_5090, busy_3080],
+            )
+        }
+        self.assertTrue(profs_busy["glm5_peer"]["ok"])
+        self.assertIn("Free GPU 1", profs_busy["glm5_peer"]["badge"])
+
+        # 96-119 GiB RAM recommends glm5_speed
+        profs_104 = {
+            p["id"]: p
+            for p in autotune.build_glm5_profiles(cfg_mod.Config(), RTX_5090, host={"ram_total_gib": 104.0})
+        }
+        self.assertTrue(profs_104["glm5_speed"]["recommended"])
+
+        # Active matching distinguishes glm5_speed vs glm5_peer and resolves via get_profile
+        cfg_peer = cfg_mod.Config(model="glm-steam-320b-exl3-hybrid", autotune_mode="max_speed", context_size=32_768, second_gpu=True)
+        profs_act = {
+            p["id"]: p
+            for p in autotune.build_glm5_profiles(
+                cfg_peer, RTX_5090, active_model_id="glm-steam-320b-exl3-hybrid",
+                host=host_256, all_gpus=[RTX_5090, RTX_3080_TI],
+            )
+        }
+        self.assertTrue(profs_act["glm5_peer"]["active"])
+        self.assertFalse(profs_act["glm5_speed"]["active"])
+        self.assertEqual(
+            autotune.get_profile("glm5_precision", cfg_mod.Config(), RTX_5090, host=host_256)["model_id"],
+            "glm-steam-320b-nvfp4",
+        )
+
+        # HTTP dashboard & /api/presets + /api/preset wiring
+        with isolated_env() as tmp, mock.patch("ai_station.mock.MOCK_GPUS", [dict(RTX_5090), dict(RTX_3080_TI)]):
+            st_cfg = cfg_mod.Config(
+                mock=True, station_port=0, storage_dir=str(tmp / "s"), models_dir=str(tmp / "m"), scan_dirs=[],
+            )
+            station = app.Station(st_cfg)
+            station.gpu_monitor.host = {"ram_total_gib": 248.0, "ram_avail_gib": 200.0, "cpu_cores": 16}
+            httpd = app.make_http_server(station)
+            port = httpd.server_address[1]
+            threading.Thread(target=httpd.serve_forever, daemon=True).start()
+            base = f"http://127.0.0.1:{port}"
+            try:
+                html = urllib.request.urlopen(f"{base}/").read().decode("utf-8")
+                self.assertIn("profileTabGlm5", html)
+                pres = json.loads(urllib.request.urlopen(f"{base}/api/presets").read().decode("utf-8"))
+                self.assertEqual(len(pres["glm5_profiles"]), 4)
+                st = json.loads(urllib.request.urlopen(f"{base}/api/state").read().decode("utf-8"))
+                self.assertEqual(len(st["glm5_profiles"]), 4)
+                req = urllib.request.Request(
+                    f"{base}/api/preset",
+                    data=json.dumps({"preset": "glm5_precision", "load": False, "auto_download": False}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                res = json.loads(urllib.request.urlopen(req).read().decode("utf-8"))
+                self.assertTrue(res["ok"])
+                self.assertEqual(res["model_id"], "glm-steam-320b-nvfp4")
+                self.assertFalse(station.config.spec_enabled)
+                req2 = urllib.request.Request(
+                    f"{base}/api/preset",
+                    data=json.dumps({"preset": "glm5_peer", "load": False, "auto_download": False}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                res2 = json.loads(urllib.request.urlopen(req2).read().decode("utf-8"))
+                self.assertTrue(res2["ok"])
+                self.assertEqual(res2["model_id"], "glm-steam-320b-exl3-hybrid")
+                self.assertTrue(station.config.second_gpu)
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
 
 
 if __name__ == "__main__":

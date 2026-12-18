@@ -31,6 +31,7 @@ KEY_ISTA_CYBER_SERGIOGMN = "qwen4-basalt-ista-cyber-sergiogmn"
 KEY_ISTA_CYBER_RUMIII = "qwen4-basalt-ista-cyber-rumiii"
 KEY_GLM_STEAM_NVFP4 = "glm-steam-320b-nvfp4"
 KEY_GLM_STEAM_EXL3 = "glm-steam-320b-exl3"
+KEY_GLM_STEAM_EXL3_HYBRID = "glm-steam-320b-exl3-hybrid"
 ISTA_KEYS = (
     KEY_ISTA_IQ3,
     KEY_ISTA_IQ2,
@@ -47,8 +48,9 @@ CYBER_KEYS = (
     KEY_ISTA_CYBER_SERGIOGMN,
     KEY_ISTA_CYBER_RUMIII,
 )
-GLM5_KEYS = (KEY_GLM_STEAM_NVFP4, KEY_GLM_STEAM_EXL3)
-GLM5_EXL3_KEYS = (KEY_GLM_STEAM_EXL3,)
+GLM5_KEYS = (KEY_GLM_STEAM_NVFP4, KEY_GLM_STEAM_EXL3, KEY_GLM_STEAM_EXL3_HYBRID)
+GLM5_EXL3_KEYS = (KEY_GLM_STEAM_EXL3, KEY_GLM_STEAM_EXL3_HYBRID)
+GLM5_EXL3_HYBRID_KEYS = (KEY_GLM_STEAM_EXL3_HYBRID,)
 KEYS = (
     KEY,
     KEY_NVIDIA_NVFP4,
@@ -61,7 +63,7 @@ KEYS = (
 
 ENGINE = "Basalt 0.8.0"
 BUILD = "basalt-0.8.0-loop1"
-LOCAL_PREFERRED_BUILDS: tuple[str, ...] = ("basalt-0.9.0-loop1",)
+LOCAL_PREFERRED_BUILDS: tuple[str, ...] = ("basalt-0.9.0-loop2", "basalt-0.9.0-loop1")
 RELEASE = "https://github.com/mfgAkilae/AIStation/releases/download/runtime-basalt-0.8.0-loop1"
 ARCHIVE_NAMES = {
     "windows": "basalt-0.8.0-loop1-windows-x64.zip",
@@ -207,6 +209,8 @@ GLM_STEAM_DIR = "TheDrummer"
 GLM_STEAM_EST_SIZE = 182_439_000_000
 GLM_STEAM_EXL3_PACK = "GLM-Steam-320B-A18B-v2-EXL3-3.14bpw.basalt"
 GLM_STEAM_EXL3_EST_SIZE = 126_722_253_595
+GLM_STEAM_EXL3_HYBRID_PACK = "GLM-Steam-320B-A18B-v2-EXL3-hybrid-3.14-2.0.basalt"
+GLM_STEAM_EXL3_HYBRID_SIZE = 99_127_928_019
 
 PACKS: dict[str, dict] = {
     KEY: {
@@ -495,6 +499,28 @@ PACKS: dict[str, dict] = {
         "est_vram_gib": 28.0,
         "ram_thresh_gib": 128.0,
     },
+    KEY_GLM_STEAM_EXL3_HYBRID: {
+        "file": GLM_STEAM_EXL3_HYBRID_PACK,
+        "size": GLM_STEAM_EXL3_HYBRID_SIZE,
+        "sha256": "",
+        "repo": "VRAMPoor/GLM-Steam-320B-A18B-v2-exl3",
+        "rev": "",
+        "dir": GLM_STEAM_DIR,
+        "legacy_sizes": (),
+        "legacy_dirs": ("GLM-Steam-320B-A18B-v2",),
+        "ram_min_gib": 96.0,
+        "legacy_ram_min_gib": 96.0,
+        "placement_ram_gib": {"ram": 96.0, "ssd": 96.0},
+        "vram_reserve_mib": 512,
+        "default_kv": "fp16",
+        "default_context": 65_536,
+        "default_drafter": "mtp",
+        "min_total_mib": 28_000,
+        "min_free_mib": 12_000,
+        "est_vram_gib": 28.0,
+        "ram_thresh_gib": 104.0,
+        "local_build_hint": "Splice locally with Basalt's tools/convert/splice_glm5_exl3_v8.py (requires Basalt 0.9.0-loop2+).",
+    },
 }
 
 MEMORY_MODES = ("auto", "ram", "ssd")
@@ -567,6 +593,10 @@ def is_glm5_exl3(model_id: str | None) -> bool:
     return str(model_id or "").strip().lower() in GLM5_EXL3_KEYS
 
 
+def is_glm5_exl3_hybrid(model_id: str | None) -> bool:
+    return str(model_id or "").strip().lower() in GLM5_EXL3_HYBRID_KEYS
+
+
 def ista_source_key(model_id: str | None) -> str:
     mid = str(model_id or "").strip().lower()
     return str(PACKS.get(mid, {}).get("source_ista_key") or "")
@@ -610,6 +640,14 @@ def is_loop2_v073_runtime(root: Path | None) -> bool:
         return True
     match = re.search(r"-loop(\d+)", name)
     return not name.startswith("basalt-0.6") and match is not None and int(match[1]) >= 2
+
+
+def supports_glm5_exl3_peer(root: Path | None) -> bool:
+    """True for Basalt 0.9.0-loop2+ (and 0.9.1+): EXL3 peer GPU offload and fixed GLM5 VRAM reserve."""
+    if root is None:
+        return False
+    ver = _runtime_version(root)
+    return ver[:3] > (0, 9, 0) or (ver[:3] == (0, 9, 0) and ver[3] >= 2)
 
 
 _FLAGS_TOML_SECTION_RE = re.compile(r"^\[([a-z0-9_.-]+)\]\s*$")
@@ -715,6 +753,7 @@ def find_expert_profile(pack_path: Path, runtime_root: Path | None = None) -> Pa
         pack_path.with_suffix(".prof"),
         pack_path.parent / (pack_path.stem.removesuffix("-opt") + ".prof"),
         pack_path.parent / "GLM-Steam-320B-A18B-v2.prof",
+        pack_path.parent / "GLM-Steam-320B-A18B-v2-EXL3-3.14bpw.prof",
         pack_path.parent / "GLM-Steam-320B-A18B-v2-NVFP4.prof",
     ]
     if runtime_root is not None:
@@ -1316,9 +1355,10 @@ def build_command(
     adapter = find_loop_adapter_path(config.resolved_models_dir(), loop_mode) if loop_mode != "off" else None
     v073 = is_v073_runtime(root)
     v073_loop2 = is_loop2_v073_runtime(root)
+    glm5_loop2 = supports_glm5_exl3_peer(root)
     use_peer = (
         v073
-        and not glm5_exl3
+        and (not glm5_exl3 or glm5_loop2)
         and second_gpu_index is not None
         and gpu_index is not None
         and second_gpu_index != gpu_index
@@ -1328,11 +1368,8 @@ def build_command(
     slots = 1 if glm5_pack else max(1, min(max_slots, int(config.slots)))
     kv_mode = effective_kv(config, slots, model_id=model_key, is_v073=v073)
     max_ctx = effective_context(config, model_id=model_key)
-    reserve_arg = (
-        int(vram_reserve_mib)
-        if vram_reserve_mib is not None
-        else (spec["vram_reserve_mib"] if v073 else 1024)
-    )
+    default_reserve = 512 if (glm5_pack and glm5_loop2) else (spec["vram_reserve_mib"] if v073 else 1024)
+    reserve_arg = int(vram_reserve_mib) if vram_reserve_mib is not None else default_reserve
     pack_secs = basalt_ista.pack_sections(resolved_pack) if (ista_pack and resolved_pack.is_file()) else set()
 
     extra_raw = str(getattr(config, "extra_args", "") or "").strip()
