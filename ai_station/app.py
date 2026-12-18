@@ -1397,7 +1397,7 @@ class Station:
                     "underlying_api_model_id": catalog.model_api_id(mid, self.library) if mid else name,
                     "vision": bool(model_cfg.vision),
                     "gpus": [int(i) for i in (row.get("gpus") or ())],
-                    "ram": bool(route.ram) if route else False,
+                    "ram": bool(row.get("ram")),
                     "state": str(row.get("state") or "cold"),
                     "active": int(row.get("active") or 0),
                     "waiting": int(row.get("waiting") or 0),
@@ -1470,6 +1470,7 @@ class Station:
                 "ready_models": ready_models,
                 "pool": {
                     "port": pool_port,
+                    "dynamic": raw_pool["dynamic"],
                     "ram_bytes": int(raw_pool.get("ram_bytes") or 0),
                     "ram_limit": int(raw_pool.get("ram_limit") or 0),
                     "ram_gib": int(profile.get("ram_gib") or 0),

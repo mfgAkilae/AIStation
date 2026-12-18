@@ -1,4 +1,4 @@
-"""Headless OpenAI endpoint with exclusive CUDA placements and on-demand engine lifetimes."""
+"""Headless OpenAI endpoint with fixed or dynamic CUDA placements and on-demand engine lifetimes."""
 
 from __future__ import annotations
 
@@ -15,17 +15,23 @@ import threading
 import time
 from collections import Counter, deque
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from . import catalog, hardware, metrics, supervisor
-from .config import Config, LOCAL_HOST, MAX_SLOTS, MIN_FIT_CONTEXT, NATIVE_MAX_CONTEXT
+from .config import Config, LOCAL_HOST, MAX_IDLE_UNLOAD_MINUTES, MAX_SLOTS, MIN_FIT_CONTEXT, NATIVE_MAX_CONTEXT
 from .engines import basalt
 from .weight_cache import WeightCache
 
 LOG = logging.getLogger(__name__)
 SUPPORTED_ENGINES = ("llama_local", "llama_gemma", "llama_inkling", "llama_qwen4", "basalt")
+
+
+class _GpuAllocationError(RuntimeError):
+    def __init__(self, message: str, gpus: tuple[int, ...]):
+        super().__init__(message)
+        self.gpus = gpus
 
 
 class PoolConflictError(RuntimeError):
@@ -68,12 +74,20 @@ def slot_limit(model: str, engine: str) -> int:
 
 
 def parse_profile(data: dict, library) -> tuple[dict[str, Route], int, int]:
-    if not isinstance(data, dict) or data.keys() - {"models", "ram_gib", "reserve_mib"}:
-        raise ValueError("Expected models, ram_gib and reserve_mib in pool profile")
+    if not isinstance(data, dict) or data.keys() - {"models", "ram_gib", "reserve_mib", "dynamic", "idle_minutes"}:
+        raise ValueError("Unknown field in pool profile")
+    dynamic = data.get("dynamic", False)
+    idle = data.get("idle_minutes", 0)
+    if type(dynamic) is not bool or type(idle) is not int or not 0 <= idle <= MAX_IDLE_UNLOAD_MINUTES:
+        raise ValueError(f"Use boolean dynamic and integer idle_minutes from 0 to {MAX_IDLE_UNLOAD_MINUTES}")
+    if idle and not dynamic:
+        raise ValueError("idle_minutes requires dynamic mode")
     budget = data.get("ram_gib", 0)
     reserve = data.get("reserve_mib", 512)
     if type(budget) is not int or budget < 0 or type(reserve) is not int or reserve < 256:
         raise ValueError("Use integer ram_gib >= 0 and reserve_mib >= 256")
+    if dynamic and not budget:
+        budget = int(hardware.host_memory_gib()[0] // 2)
     models = data.get("models")
     if not isinstance(models, dict) or not models:
         raise ValueError("Pool requires a non-empty models object")
@@ -86,7 +100,7 @@ def parse_profile(data: dict, library) -> tuple[dict[str, Route], int, int]:
                 or any(type(i) is not int or i < 0 for i in gpus) or len(set(gpus)) != len(gpus)):
             raise ValueError(f"{name}: specify one or two distinct NVIDIA GPU indices")
         ram = row.get("ram", False)
-        if type(ram) is not bool or (ram and not budget):
+        if type(ram) is not bool or (ram and not budget and not dynamic):
             raise ValueError(f"{name}: ram must be boolean and requires a positive ram_gib budget")
         model = row.get("model", name)
         if not isinstance(model, str) or not (spec := catalog.get_model(model, library)):
@@ -142,8 +156,9 @@ def worker_config(config: Config, route: Route, root: Path) -> WorkerConfig:
     return cfg
 
 
-def placement(route: Route, reserve: int) -> list[dict]:
-    rows = {r["index"]: r for r in hardware._query_nvidia(with_uuid=True)}
+def placement(route: Route, reserve: int, rows: dict | None = None) -> list[dict]:
+    if rows is None:
+        rows = {r["index"]: r for r in hardware._query_nvidia(with_uuid=True)}
     cards = []
     for index in route.gpus:
         row = rows.get(index)
@@ -209,6 +224,8 @@ class Resident:
     active: int = 0
     tracker: metrics.Tracker = field(default_factory=metrics.Tracker)
     plan: dict = field(default_factory=dict)
+    gpus: tuple[int, ...] = ()
+    last_used: float = field(default_factory=time.perf_counter)
 
 
 class Pool:
@@ -216,6 +233,8 @@ class Pool:
         self.config = config
         self.library = config.scan_library()
         self.routes, budget, self.reserve = parse_profile(profile, self.library)
+        self.dynamic = profile.get("dynamic", False)
+        self.idle_seconds = 60 * profile.get("idle_minutes", 0)
         self.root = root
         self.cache = WeightCache(budget)
         self.live: dict[str, Resident] = {}
@@ -229,13 +248,46 @@ class Pool:
         self.requests = Counter()
         self.load_times: dict[str, float] = {}
 
+        if self.dynamic:
+            threading.Thread(target=self._maintain, daemon=True, name="pool-memory").start()
+
+    def _maintain(self) -> None:
+        while not self.closing.wait(5):
+            with self.changed:
+                if self.closing.is_set() or self.starting:
+                    continue
+                try:
+                    self._reclaim_idle()
+                except (RuntimeError, OSError):
+                    LOG.exception("Pool memory maintenance failed")
+
+    def _reclaim_idle(self) -> None:
+        if self.idle_seconds:
+            cutoff = time.perf_counter() - self.idle_seconds
+            for name, slot in list(self.live.items()):
+                if not slot.active and not self.waiting[name] and slot.last_used <= cutoff:
+                    self.unload(name, cold=False)
+        for name in self.cache.trim():
+            self._event(name, "Released from RAM under memory pressure")
+
+    def _gpus(self, name: str) -> tuple[int, ...]:
+        slot = self.live.get(name)
+        return slot.gpus if slot and slot.gpus else self.routes[name].gpus
+
+    def _conflicts(self, name: str) -> list[str]:
+        if self.dynamic:
+            # Other residents may fit alongside this one. Decide with fresh telemetry.
+            return [name] if name in self.live else []
+        devices = set(self.routes[name].gpus)
+        return [n for n in self.live if devices.intersection(self._gpus(n))]
+
     def _event(self, name: str, message: str) -> None:
         self.events.appendleft({"time": time.time(), "name": name, "message": message})
 
     def poll_targets(self) -> list:
         # Never hold the admission lock across worker HTTP calls.
         with self.changed:
-            return [(self.routes[n].gpus[0], s) for n, s in self.live.items()
+            return [(self._gpus(n)[0], s) for n, s in self.live.items()
                     if s.worker.state == "running"]
 
     @staticmethod
@@ -272,7 +324,8 @@ class Pool:
                 slot = self.live.get(name)
                 cached = self.cache.entries.get(name)
                 result[name] = {
-                    "model": route.model, "gpus": route.gpus,
+                    "model": route.model, "gpus": self._gpus(name),
+                    "ram": self.dynamic or route.ram,
                     "state": ("starting" if name == self.starting else
                               slot.worker.state if slot else "ram" if cached else "cold"),
                     "active": slot.active if slot else 0,
@@ -285,7 +338,7 @@ class Pool:
                     "locked_bytes": cached[0] if cached else 0,
                     "warning": self.warnings.get(name) or (slot.worker.error if slot and slot.worker.state == "error" else None),
                 }
-            return {"models": result, "ram_bytes": self.cache.used, "ram_limit": self.cache.budget}
+            return {"models": result, "dynamic": self.dynamic, "ram_bytes": self.cache.used, "ram_limit": self.cache.budget}
 
     def _stop(self, name: str) -> Resident:
         slot = self.live[name]
@@ -302,10 +355,10 @@ class Pool:
         return slot
 
     def _park(self, name: str, slot: Resident) -> None:
-        if self.routes[name].ram:
+        if self.dynamic or self.routes[name].ram:
             try:
                 before = set(self.cache.entries)
-                self.cache.park(name, slot.paths)
+                self.cache.park(name, slot.paths, dynamic=self.dynamic)
                 self._event(name, "Parked in RAM")
             except (AttributeError, OSError, ValueError, MemoryError) as exc:
                 self.warnings[name] = f"RAM offload unavailable, cold reload required: {exc}"
@@ -358,8 +411,8 @@ class Pool:
                         targets.append(name)
             else:
                 targets = [
-                    name for name, route in self.routes.items()
-                    if gpus is None or gpus.intersection(route.gpus)
+                    name for name in self.routes
+                    if gpus is None or gpus.intersection(self._gpus(name))
                 ]
             live_targets = [name for name in targets if name in self.live]
             busy = [name for name in live_targets if self.live[name].active]
@@ -391,23 +444,99 @@ class Pool:
                     self.changed.notify_all()
             return unloaded, parked, released
 
-    def _start(self, name: str, after_stop: bool) -> Resident:
+    def _dynamic_plan(self, name: str, cfg: Config, stopped: dict[str, Resident]) -> tuple:
+        """Prefer a live fit. Only consider eviction on devices that could run this model."""
         route = self.routes[name]
-        cfg = worker_config(self.config, route, self.root)
+        candidates = [route]
+        if len(route.gpus) == 1:
+            devices = sorted({i for r in self.routes.values() for i in r.gpus})
+            candidates.extend(replace(route, gpus=(i,)) for i in devices if i not in route.gpus)
+        retry_until = 0.0
+        while not self.closing.is_set():
+            rows = {r["index"]: r for r in hardware._query_nvidia(with_uuid=True)}
+            errors = []
+            victims = []
+            busy = False
+            for candidate in candidates:
+                try:
+                    cards = placement(candidate, self.reserve, rows)
+                    return cards, prepare(cfg, candidate, self.library, cards, self.reserve)
+                except RuntimeError as exc:
+                    errors.append(f"GPU {candidate.gpus}: {exc}")
+                occupants = [n for n in self.live if set(candidate.gpus).intersection(self._gpus(n))]
+                if not occupants:
+                    continue
+                # Probe an upper bound only. Never launch from estimated free memory.
+                possible = dict(rows)
+                for i in candidate.gpus:
+                    if i in rows and rows[i].get("mem_free") is not None:
+                        possible[i] = dict(rows[i], mem_free=rows[i].get("mem_total"))
+                try:
+                    probe = placement(candidate, self.reserve, possible)
+                    prepare(cfg, candidate, self.library, probe, self.reserve)
+                except RuntimeError:
+                    continue
+                idle = [n for n in occupants if not self.live[n].active]
+                if not idle:
+                    busy = True
+                    continue
+                victims.append(min(idle, key=lambda n: self.live[n].last_used))
+            # Drivers may report a stale allocation briefly after process exit.
+            if time.monotonic() < retry_until:
+                self.changed.wait(0.25)
+                continue
+            if victims:
+                victim = victims[0]
+                self._event(victim, f"Making room for {name}")
+                stopped[victim] = self._stop(victim)
+                retry_until = time.monotonic() + 3
+            elif busy:
+                raise PoolConflictError("active_generations", "GPU in use by active requests")
+            else:
+                raise RuntimeError(" / ".join(errors))
+        raise RuntimeError("Pool is stopping")
+
+    def _fixed_plan(self, route: Route, cfg: Config, after_stop: bool) -> tuple:
         # WDDM may report the previous allocation for a short time after process exit.
         deadline = time.monotonic() + (3 if after_stop else 0)
         while True:
             try:
                 cards = placement(route, self.reserve)
-                launch = prepare(cfg, route, self.library, cards, self.reserve)
-                break
+                return cards, prepare(cfg, route, self.library, cards, self.reserve)
             except RuntimeError as exc:
                 if time.monotonic() >= deadline or "vram" not in str(exc).lower() or self.closing.is_set():
                     raise
                 self.changed.wait(0.25)
+
+    def _start(self, name: str, stopped: dict[str, Resident]) -> Resident:
+        while True:
+            try:
+                return self._launch(name, stopped)
+            except _GpuAllocationError as exc:
+                # The engine exceeded its estimate. Each retry must free a real worker.
+                devices = set(exc.gpus)
+                others = [n for n in self.live if devices.intersection(self._gpus(n))]
+                idle = [n for n in others if not self.live[n].active]
+                if not idle:
+                    if others:
+                        self.changed.notify_all()
+                        raise PoolConflictError("active_generations", "GPU in use by active requests")
+                    raise
+                victim = min(idle, key=lambda n: self.live[n].last_used)
+                self._event(victim, f"Retrying {name} after a GPU allocation failure")
+                stopped[victim] = self._stop(victim)
+
+    def _launch(self, name: str, stopped: dict[str, Resident]) -> Resident:
+        route = self.routes[name]
+        cfg = worker_config(self.config, route, self.root)
+        if self.dynamic:
+            cards, launch = self._dynamic_plan(name, cfg, stopped)
+        else:
+            cards, launch = self._fixed_plan(route, cfg, bool(stopped))
         tracker = metrics.Tracker()
         worker = supervisor.Supervisor(cfg, on_log_line=tracker.ingest_log_line)
-        slot = Resident(worker, weight_paths(launch["assets"]), tracker=tracker, plan=launch.get("plan", {}))
+        slot = Resident(worker, weight_paths(launch["assets"]), tracker=tracker, plan=launch.get("plan", {}),
+                        gpus=tuple(card["index"] for card in cards))
         self.live[name] = slot
         try:
             ok, message = worker.start(route.model, "cuda", cards[0], all_gpus=cards,
@@ -419,36 +548,44 @@ class Pool:
                     raise RuntimeError("Pool is stopping")
                 self.changed.wait(0.1)
             if worker.state != "running":
-                raise RuntimeError(worker.error or "Engine failed to start")
+                error = worker.error or "Engine failed to start"
+                if self.dynamic and worker.hint.startswith("GPU ran out of VRAM"):
+                    raise _GpuAllocationError(error, slot.gpus)
+                raise RuntimeError(error)
         except BaseException:
             self._stop(name)
             raise
+        slot.last_used = time.perf_counter()
         self.cache.drop(name)
         self.previous.pop(name, None)
         self.warnings.pop(name, None)
         return slot
 
-    def _run_reserved_start(self, name: str) -> Resident:
+    def _run_reserved_start(self, name: str, *, queued: bool = False) -> Resident:
         """Execute a start whose `self.starting == name` reservation is already held."""
-        devices = set(self.routes[name].gpus)
-        conflicts = [n for n in self.live if devices.intersection(self.routes[n].gpus)]
         stopped: dict[str, Resident] = {}
+        notify = True
         try:
-            for n in conflicts:
+            for n in self._conflicts(name):
                 stopped[n] = self._stop(n)
             started = time.monotonic()
             self._event(name, "Loading parked weights" if name in self.cache.entries else "Starting engine")
-            slot = self._start(name, bool(stopped))
+            slot = self._start(name, stopped)
             self.load_times[name] = round(time.monotonic() - started, 2)
             self._event(name, f"Ready in {self.load_times[name]} s")
             return slot
+        except PoolConflictError:
+            # Two blocked leases must not continually wake each other to re-plan.
+            notify = not queued or bool(stopped)
+            raise
         except (RuntimeError, ValueError, OSError) as exc:
             self.warnings[name] = str(exc)
             self._event(name, f"Load failed: {exc}")
             raise
         finally:
             self.starting = None
-            self.changed.notify_all()
+            if notify:
+                self.changed.notify_all()
             # Keep the incoming weights pinned through readiness, even with a one-model cache.
             for n, previous in stopped.items():
                 if n != name and not self.closing.is_set():
@@ -474,11 +611,7 @@ class Pool:
             if slot and slot.worker.state == "running":
                 done.set()
                 return "already_loaded", done, errors
-            devices = set(self.routes[name].gpus)
-            busy = [
-                n for n in self.live
-                if devices.intersection(self.routes[n].gpus) and self.live[n].active
-            ]
+            busy = [n for n in self._conflicts(name) if self.live[n].active]
             if busy:
                 raise PoolConflictError(
                     "active_generations",
@@ -516,17 +649,19 @@ class Pool:
         deadline = time.monotonic() + timeout
         with self.changed:
             while True:
-                devices = set(self.routes[name].gpus)
                 if self.closing.is_set():
                     raise RuntimeError("Pool is stopping")
                 slot = self.live.get(name)
                 if slot and slot.worker.state == "running" and self.starting != name:
                     break
-                conflicts = [n for n in self.live if devices.intersection(self.routes[n].gpus)]
-                if not self.starting and not any(self.live[n].active for n in conflicts):
+                if not self.starting and not any(self.live[n].active for n in self._conflicts(name)):
                     self.starting = name
-                    slot = self._run_reserved_start(name)
-                    break
+                    try:
+                        slot = self._run_reserved_start(name, queued=True)
+                        break
+                    except PoolConflictError:
+                        if not self.dynamic:
+                            raise
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     if self.starting:
@@ -546,6 +681,7 @@ class Pool:
         finally:
             with self.changed:
                 slot.active -= 1
+                slot.last_used = time.perf_counter()
                 self.changed.notify_all()
 
     def close(self) -> None:

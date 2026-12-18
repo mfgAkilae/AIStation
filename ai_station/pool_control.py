@@ -85,9 +85,10 @@ class DesktopPool:
                 raise RuntimeError("Wait for active requests and loads before changing this slot")
             if new == old:
                 return
+            cold = (not pool.dynamic and not new.ram) or old.model != new.model
             if name in pool.live:
-                pool.unload(name, cold=not new.ram or old.model != new.model)
-            if not new.ram or old.model != new.model:
+                pool.unload(name, cold=cold)
+            if cold:
                 pool.cache.drop(name)
             if not self.config.mock:
                 _atomic_write_json(self.path, data)

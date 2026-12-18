@@ -10,7 +10,7 @@ One unified desktop app and CLI for **Qwen4 35B A3B**, **GLM-5.3 / Steam 320B**,
 
 ## Start with your GPU
 
-For several projects sharing NVIDIA GPUs, open **Models → Model pool**. Assign an API name and GPU to each model. Enable **Keep in RAM** for faster switches. **Save & start pool** serves all configured names on one local API. See the [model pool guide](docs/model-pool.md) for supported splits and memory limits.
+For several projects sharing NVIDIA GPUs, open **Models → Model pool**. Assign an API name and GPU to each model. Enable **Dynamic VRAM and RAM parking** to share spare GPU capacity, park idle models and restore them on demand. Fixed placement also supports **Keep in RAM** per model. **Save & start pool** serves all configured names on one local API. See the [model pool guide](docs/model-pool.md) for supported splits and memory limits.
 
 Open **Telemetry → Model pool** to see running workers, parked weights, queued requests and load times. Choose a slot to inspect its performance, requests and logs. **Tune** changes that slot’s model, GPU, context and parallelism. **GPUs & RAM** shows GPU usage and locked RAM by slot.
 
