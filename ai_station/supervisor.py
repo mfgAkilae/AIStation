@@ -175,6 +175,7 @@ def build_launch_spec(
     avail_ram_gib: float = 0.0,
     library: LocalLibrary | None = None,
     extra_vram_reserve_mib: int = 0,
+    require_split: bool = False,
 ) -> dict:
     """Resolve plan + assets + exact subprocess command & env for any model (shared by start & --dry-run)."""
     mid = catalog.resolve_model_id(model_id)
@@ -188,9 +189,12 @@ def build_launch_spec(
         host_ram_gib=host_ram_gib, avail_ram_gib=avail_ram_gib,
         second_card=second_card, library=library,
         extra_vram_reserve_mib=extra_vram_reserve_mib,
+        require_split=require_split,
     )
     if not plan.get("ok"):
         return {"ok": False, "error": plan.get("error") or "Model does not fit", "plan": plan}
+    if require_split and not plan.get("split"):
+        return {"ok": False, "error": "Requested GPU split is unavailable or does not fit", "plan": plan}
 
     inst = provision.check_installation(
         config, mid, backend, library=library, plan=plan, card=card, host_ram_gib=host_ram_gib,
@@ -945,6 +949,7 @@ class Supervisor:
         avail_ram_gib: float = 0.0,
         library: LocalLibrary | None = None,
         extra_vram_reserve_mib: int = 0,
+        prepared_launch: dict | None = None,
     ) -> tuple[bool, str]:
         stopped_ok, stop_err = self.stop()
         if not stopped_ok:
@@ -964,7 +969,7 @@ class Supervisor:
         sec_min = vram.MIN_BASALT_PEER_FREE_MIB if basalt_engine.is_glm5(resolved_mid) or basalt_engine.is_mxfp8(resolved_mid) else vram.MIN_SECOND_GPU_FREE_MIB
         sec = hardware.second_card(rows, card, min_free_mib=sec_min) if model_cfg.second_gpu else None
 
-        launch = build_launch_spec(
+        launch = prepared_launch or build_launch_spec(
             model_cfg, model_id, backend, card,
             second_card=sec, host_ram_gib=host_ram_gib, avail_ram_gib=avail_ram_gib, library=library,
             extra_vram_reserve_mib=extra_vram_reserve_mib,

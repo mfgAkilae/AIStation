@@ -761,6 +761,7 @@ def plan_fit(
     second_card: dict | None = None,
     library: LocalLibrary | None = None,
     extra_vram_reserve_mib: int = 0,
+    require_split: bool = False,
 ) -> dict:
     """Compute the exact launch plan & VRAM budget for any model across all 4 engines."""
     mid = catalog.resolve_model_id(model_id)
@@ -1321,6 +1322,9 @@ def plan_fit(
     eff_free = free_mib if card else 31_000.0
     card_total = total_mib if card else 32_607.0
     fp4 = has_fp4(card) if card else True
+    if require_split and second_card and not has_fp4(second_card):
+        fp4 = False
+        kv_k, kv_v = kv_for_card(kv_k, kv_v, second_card)
 
     def _run_fit(f_mib: float, d_bytes: int, d_type: str, sec_total: float | None = None) -> dict | None:
         return fit_gemma_for_model(
@@ -1344,6 +1348,8 @@ def plan_fit(
         sec_total = float(second_card.get("mem_total") or second_card["mem_free"])
         fit_both = _run_fit(both_free, drafter_bytes, drafter_type, sec_total=sec_total)
         split_reason = second_gpu_reason(fit, fit_both, target_ctx, context_explicit)
+        if require_split:
+            split_reason = "explicit placement"
         if split_reason and fit_both is not None:
             fit = fit_both
             used_second_gpu = True

@@ -1,0 +1,420 @@
+"""Headless OpenAI endpoint with exclusive CUDA placements and on-demand engine lifetimes."""
+
+from __future__ import annotations
+
+import hmac
+import http.client
+import json
+import logging
+import secrets
+import signal
+import socket
+import tempfile
+import threading
+import time
+from contextlib import contextmanager
+from dataclasses import dataclass
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+from . import catalog, hardware, supervisor
+from .config import Config, LOCAL_HOST
+from .engines import basalt
+from .weight_cache import WeightCache
+
+LOG = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class Route:
+    model: str
+    gpus: tuple[int, ...]
+    ram: bool = False
+
+
+def parse_profile(data: dict, library) -> tuple[dict[str, Route], int, int]:
+    if not isinstance(data, dict) or data.keys() - {"models", "ram_gib", "reserve_mib"}:
+        raise ValueError("Expected models, ram_gib and reserve_mib in pool profile")
+    budget = data.get("ram_gib", 0)
+    reserve = data.get("reserve_mib", 512)
+    if type(budget) is not int or budget < 0 or type(reserve) is not int or reserve < 256:
+        raise ValueError("Use integer ram_gib >= 0 and reserve_mib >= 256")
+    models = data.get("models")
+    if not isinstance(models, dict) or not models:
+        raise ValueError("Pool requires a non-empty models object")
+    routes = {}
+    for name, row in models.items():
+        if not name.strip() or not isinstance(row, dict) or row.keys() - {"model", "gpus", "ram"}:
+            raise ValueError(f"Invalid route: {name}")
+        gpus = row.get("gpus")
+        if (not isinstance(gpus, list) or not 1 <= len(gpus) <= 2
+                or any(type(i) is not int or i < 0 for i in gpus) or len(set(gpus)) != len(gpus)):
+            raise ValueError(f"{name}: specify one or two distinct NVIDIA GPU indices")
+        ram = row.get("ram", False)
+        if type(ram) is not bool or (ram and not budget):
+            raise ValueError(f"{name}: ram must be boolean and requires a positive ram_gib budget")
+        model = row.get("model", name)
+        if not isinstance(model, str) or not (spec := catalog.get_model(model, library)):
+            raise ValueError(f"{name}: unknown model {model}")
+        engine = spec["engine"]
+        if engine not in ("llama_local", "llama_gemma", "llama_inkling", "llama_qwen4", "basalt"):
+            raise ValueError(f"{name}: unsupported pool engine {engine}")
+        if len(gpus) == 2 and engine not in ("llama_gemma", "llama_local", "basalt"):
+            raise ValueError(f"{name}: split unsupported for {engine}")
+        if len(gpus) == 2 and engine == "basalt" and not (basalt.is_mxfp8(model) or basalt.is_glm5(model)):
+            raise ValueError(f"{name}: Basalt peer placement requires MXFP8 or GLM")
+        routes[name] = Route(catalog.resolve_model_id(model), tuple(gpus), ram)
+    return routes, budget, reserve
+
+
+class WorkerConfig(Config):
+    # Do not let an independent pool overwrite the desktop station's key file.
+    @property
+    def key_file_path(self) -> Path:
+        return self._pool_key_path
+
+
+def worker_config(config: Config, route: Route, root: Path) -> WorkerConfig:
+    cfg = WorkerConfig(**vars(config.for_model(route.model)))
+    cfg.model_settings = {}
+    cfg.backend = "cuda"
+    cfg.lan = False
+    cfg.api_host = LOCAL_HOST
+    cfg.register_clients = False
+    cfg.agents = []
+    cfg.api_key = secrets.token_hex(24)
+    with socket.socket() as sock:
+        sock.bind((LOCAL_HOST, 0))
+        cfg.api_port = sock.getsockname()[1]
+    cfg._pool_key_path = root / f"{cfg.api_port}.key"
+    cfg.second_gpu = len(route.gpus) == 2
+    cfg.idle_unload_minutes = 0
+    cfg.fit_context = True
+    cfg.extra_args = cfg.extra_env = ""
+    if route.ram:
+        cfg.basalt_memory = "ram"
+    return cfg
+
+
+def placement(route: Route, reserve: int) -> list[dict]:
+    rows = {r["index"]: r for r in hardware._query_nvidia(with_uuid=True)}
+    cards = []
+    for index in route.gpus:
+        row = rows.get(index)
+        if not row or not str(row.get("uuid", "")).startswith("GPU-") or not row.get("mem_total"):
+            raise RuntimeError(f"Missing telemetry for GPU {index}")
+        free = (row.get("mem_free") or 0) - reserve
+        if free <= 0:
+            raise RuntimeError(f"GPU {index} has insufficient free VRAM after reserve")
+        cards.append(dict(row, mem_free=free))
+    return cards
+
+
+def prepare(cfg: Config, route: Route, library, cards: list[dict], reserve: int) -> dict:
+    total, avail = hardware.host_memory_gib()
+    split = len(cards) == 2
+    launch = supervisor.build_launch_spec(
+        cfg, route.model, "cuda", cards[0], second_card=cards[1] if split else None,
+        host_ram_gib=total, avail_ram_gib=avail, library=library, require_split=split,
+    )
+    if not launch["ok"]:
+        raise RuntimeError(launch["error"])
+    plan = launch["plan"]
+    cmd = launch["cmd"]
+    if launch["assets"].get("runtime_backend", "cuda") != "cuda" or "CUDA_VISIBLE_DEVICES" not in launch["env"]:
+        raise RuntimeError("Engine does not support isolated CUDA placement")
+    # CUDA device order may differ from nvidia-smi, in particular on heterogeneous hosts.
+    launch["env"]["CUDA_VISIBLE_DEVICES"] = ",".join(c["uuid"] for c in cards)
+    if launch["engine"] == "basalt":
+        if split and "--peer-reserve-mib" not in cmd:
+            raise RuntimeError("Installed Basalt runtime lacks peer support")
+        for flag in ("--vram-reserve-mib", "--peer-reserve-mib"):
+            if flag in cmd:
+                i = cmd.index(flag) + 1
+                cmd[i] = str(max(int(cmd[i]), reserve))
+        # Basalt plans for adaptive expert residency on the primary alone.
+        capacity = cards[0]["mem_free"]
+    elif split:
+        if min(c["mem_free"] for c in cards) < 2048:
+            raise RuntimeError("Insufficient per-device VRAM for layer split")
+        capacity = sum(c["mem_free"] for c in cards)
+        i = cmd.index("--fit-target") + 1
+        cmd[i] = str(int(cmd[i]) + reserve)
+        # Force layer distribution even when the primary alone would suffice.
+        cmd += ["--tensor-split", ",".join(str(int(c["mem_free"]) - 768) for c in cards)]
+    else:
+        capacity = cards[0]["mem_free"]
+    needed = float(plan["needed_gib"]) * 1024
+    if not 0 < needed <= capacity:
+        raise RuntimeError(f"Plan needs {needed:.0f} MiB VRAM, only {capacity:.0f} MiB available after reserve")
+    return launch
+
+
+def weight_paths(assets: dict) -> tuple[Path, ...]:
+    paths = [assets.get(k) for k in ("target_path", "drafter_path", "mmproj_path")]
+    paths.extend((assets.get("file_paths") or {}).values())
+    return tuple(dict.fromkeys(Path(p) for p in paths if p))
+
+
+@dataclass
+class Resident:
+    worker: supervisor.Supervisor
+    paths: tuple[Path, ...]
+    active: int = 0
+
+
+class Pool:
+    def __init__(self, config: Config, profile: dict, root: Path):
+        self.config = config
+        self.library = config.scan_library()
+        self.routes, budget, self.reserve = parse_profile(profile, self.library)
+        self.root = root
+        self.cache = WeightCache(budget)
+        self.live: dict[str, Resident] = {}
+        self.warnings: dict[str, str] = {}
+        self.changed = threading.Condition()
+        self.closing = threading.Event()
+        self.starting: str | None = None
+
+    def status(self) -> dict:
+        with self.changed:
+            result = {}
+            for name, route in self.routes.items():
+                slot = self.live.get(name)
+                cached = self.cache.entries.get(name)
+                result[name] = {
+                    "model": route.model, "gpus": route.gpus,
+                    "state": ("starting" if name == self.starting else
+                              slot.worker.state if slot else "ram" if cached else "cold"),
+                    "active": slot.active if slot else 0,
+                    "locked_bytes": cached[0] if cached else 0,
+                    "warning": self.warnings.get(name),
+                }
+            return {"models": result, "ram_bytes": self.cache.used, "ram_limit": self.cache.budget}
+
+    def _stop(self, name: str) -> Resident:
+        slot = self.live[name]
+        if slot.active:
+            raise RuntimeError("Model has active requests")
+        ok, message = slot.worker.stop()
+        if not ok:
+            raise RuntimeError(message)
+        del self.live[name]
+        slot.worker.config.key_file_path.unlink(missing_ok=True)
+        return slot
+
+    def _park(self, name: str, slot: Resident) -> None:
+        if self.routes[name].ram:
+            try:
+                self.cache.park(name, slot.paths)
+            except (AttributeError, OSError, ValueError, MemoryError) as exc:
+                self.warnings[name] = f"RAM offload unavailable, cold reload required: {exc}"
+                LOG.warning("%s: %s", name, self.warnings[name])
+
+    def unload(self, name: str, cold: bool) -> None:
+        with self.changed:
+            if self.starting:
+                raise RuntimeError("Pool is changing placement")
+            if name in self.live:
+                slot = self._stop(name)
+                if not cold:
+                    self._park(name, slot)
+            if cold:
+                self.cache.drop(name)
+                self.warnings.pop(name, None)
+
+    def _start(self, name: str, after_stop: bool) -> Resident:
+        route = self.routes[name]
+        cfg = worker_config(self.config, route, self.root)
+        # WDDM may report the previous allocation for a short time after process exit.
+        deadline = time.monotonic() + (3 if after_stop else 0)
+        while True:
+            try:
+                cards = placement(route, self.reserve)
+                launch = prepare(cfg, route, self.library, cards, self.reserve)
+                break
+            except RuntimeError as exc:
+                if time.monotonic() >= deadline or "vram" not in str(exc).lower() or self.closing.is_set():
+                    raise
+                self.changed.wait(0.25)
+        worker = supervisor.Supervisor(cfg)
+        slot = Resident(worker, weight_paths(launch["assets"]))
+        self.live[name] = slot
+        try:
+            ok, message = worker.start(route.model, "cuda", cards[0], all_gpus=cards,
+                                       library=self.library, prepared_launch=launch)
+            if not ok:
+                raise RuntimeError(message)
+            while worker.state == "starting":
+                if self.closing.is_set():
+                    raise RuntimeError("Pool is stopping")
+                self.changed.wait(0.1)
+            if worker.state != "running":
+                raise RuntimeError(worker.error or "Engine failed to start")
+        except BaseException:
+            self._stop(name)
+            raise
+        self.cache.drop(name)
+        self.warnings.pop(name, None)
+        return slot
+
+    @contextmanager
+    def lease(self, name: str, timeout: float = 120):
+        # Serialize admission through readiness. Inference and streaming run outside the lock.
+        deadline = time.monotonic() + timeout
+        devices = set(self.routes[name].gpus)
+        with self.changed:
+            while True:
+                if self.closing.is_set():
+                    raise RuntimeError("Pool is stopping")
+                slot = self.live.get(name)
+                if slot and slot.worker.state == "running" and self.starting != name:
+                    break
+                conflicts = [n for n in self.live if devices.intersection(self.routes[n].gpus)]
+                if not self.starting and not any(self.live[n].active for n in conflicts):
+                    stopped = {}
+                    self.starting = name
+                    try:
+                        for n in conflicts:
+                            stopped[n] = self._stop(n)
+                        slot = self._start(name, bool(stopped))
+                    finally:
+                        self.starting = None
+                        self.changed.notify_all()
+                        # Keep the incoming weights pinned through readiness, even with a one-model cache.
+                        for n, previous in stopped.items():
+                            if n != name and not self.closing.is_set():
+                                self._park(n, previous)
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise RuntimeError("GPU in use by active requests")
+                self.changed.wait(remaining)
+            slot.active += 1
+        try:
+            yield slot.worker
+        finally:
+            with self.changed:
+                slot.active -= 1
+                self.changed.notify_all()
+
+    def close(self) -> None:
+        self.closing.set()
+        with self.changed:
+            self.changed.notify_all()
+            self.changed.wait_for(lambda: self.starting is None)
+            for slot in self.live.values():
+                slot.worker.stop()
+            self.live.clear()
+            self.cache.close()
+
+
+def handler_for(pool: Pool):
+    class Handler(BaseHTTPRequestHandler):
+        timeout = 900
+
+        def log_message(self, format, *args):
+            LOG.debug(format, *args)
+
+        def reply(self, status: int, data: dict) -> None:
+            body = json.dumps(data).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def authorized(self) -> bool:
+            key = pool.config.api_key
+            if key and not hmac.compare_digest(self.headers.get("Authorization", "").encode(),
+                                               f"Bearer {key}".encode()):
+                self.reply(401, {"error": {"message": "Invalid API key"}})
+                return False
+            return True
+
+        def do_GET(self):
+            if not self.authorized():
+                return
+            if self.path == "/v1/models":
+                self.reply(200, {"object": "list", "data": [
+                    {"object": "model", "id": name, "owned_by": "ai-station"} for name in pool.routes
+                ]})
+            elif self.path == "/pool/status":
+                self.reply(200, pool.status())
+            else:
+                self.reply(404, {"error": {"message": "Unknown endpoint"}})
+
+        def do_POST(self):
+            if not self.authorized():
+                return
+            if self.headers.get("Origin"):
+                self.reply(403, {"error": {"message": "Use a local API client"}})
+                return
+            if self.path not in ("/v1/chat/completions", "/v1/completions", "/v1/responses",
+                                 "/v1/embeddings", "/pool/load", "/pool/unload"):
+                self.reply(404, {"error": {"message": "Unknown endpoint"}})
+                return
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                if not 0 < length <= 64 * 1024 ** 2 or self.headers.get("Transfer-Encoding"):
+                    raise ValueError("Expected a JSON body up to 64 MiB with Content-Length")
+                body = json.loads(self.rfile.read(length))
+                if not isinstance(body, dict) or not isinstance(body.get("model"), str):
+                    raise ValueError("Expected a model name")
+                name = body["model"]
+                if name not in pool.routes:
+                    self.reply(404, {"error": {"message": "Unknown pool model"}})
+                    return
+                if self.path == "/pool/unload":
+                    pool.unload(name, body.get("cold") is True)
+                    self.reply(200, pool.status())
+                    return
+                with pool.lease(name) as worker:
+                    if self.path == "/pool/load":
+                        self.reply(200, pool.status())
+                        return
+                    body["model"] = worker.api_model_id
+                    self.forward(worker.config, body)
+            except ValueError as exc:
+                self.reply(400, {"error": {"message": str(exc)}})
+            except (RuntimeError, OSError, http.client.HTTPException) as exc:
+                self.reply(503, {"error": {"message": str(exc)}})
+
+        def forward(self, cfg: Config, body: dict) -> None:
+            conn = http.client.HTTPConnection(LOCAL_HOST, cfg.api_port, timeout=self.timeout)
+            try:
+                conn.request("POST", self.path, json.dumps(body).encode(), {
+                    "Content-Type": "application/json", "Authorization": f"Bearer {cfg.api_key}",
+                })
+                with conn.getresponse() as result:
+                    self.send_response(result.status)
+                    self.send_header("Content-Type", result.getheader("Content-Type", "application/json"))
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    try:
+                        while chunk := result.read1(65536):
+                            self.wfile.write(chunk)
+                    except (OSError, http.client.HTTPException):
+                        # The response has started. Never inject a second HTTP header into an SSE stream.
+                        self.close_connection = True
+            finally:
+                conn.close()
+
+    return Handler
+
+
+def serve(config: Config, path: Path) -> int:
+    profile = json.loads(path.read_text(encoding="utf-8-sig"))
+    with tempfile.TemporaryDirectory(prefix="ai-station-pool-") as root:
+        pool = Pool(config, profile, Path(root))
+        with ThreadingHTTPServer((LOCAL_HOST, config.api_port), handler_for(pool)) as server:
+            print(f"AI Station model pool on http://{LOCAL_HOST}:{server.server_port}/v1", flush=True)
+            previous = signal.signal(signal.SIGTERM, signal.default_int_handler)
+            try:
+                server.serve_forever()
+            except KeyboardInterrupt:
+                pass
+            finally:
+                signal.signal(signal.SIGTERM, previous)
+                pool.close()
+    return 0

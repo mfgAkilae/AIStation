@@ -10,6 +10,8 @@ One unified desktop app and CLI for **Qwen4 35B A3B**, **GLM-5.3 / Steam 320B**,
 
 ## Start with your GPU
 
+For several projects sharing NVIDIA GPUs, use the optional [on-demand model pool](docs/model-pool.md). Give each project a model name, pin a model to one GPU or split it across two, and keep selected weights in RAM between requests.
+
 Open **Overview** and keep **GPU: Auto (Best)** or select a specific GPU. AI Station picks a model and engine, tunes the launch settings, and checks the plan against available VRAM. If the first choice does not fit, it checks smaller alternatives. **Preset details** explains the choice. Use **Auto**, **Fastest**, **Multi Agent**, **Cybersecurity** or **Creative Writing** to preview a preset for the selected GPU. Fastest prioritizes single-session speed. Multi Agent requires two slots. The preview shows the model, context, slots and estimated VRAM. Only the start button applies settings or downloads a model.
 
 **Tune preset** saves a local model choice, parallel slots and context in tokens for the selected GPU and preset. Leave fields at their recommended values to keep automatic tuning. Multi Agent requires at least two slots. Saving checks the plan without interrupting the current session. **Reset to defaults** clears only this preset on this GPU.

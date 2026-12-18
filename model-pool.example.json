@@ -1,0 +1,28 @@
+{
+  "ram_gib": 96,
+  "reserve_mib": 512,
+  "models": {
+    "main": {
+      "model": "qwen4-basalt-nvidia-nvfp4",
+      "gpus": [
+        0
+      ],
+      "ram": true
+    },
+    "helper": {
+      "model": "gemma4-e4b-q8-12g",
+      "gpus": [
+        1
+      ],
+      "ram": true
+    },
+    "shared": {
+      "model": "gemma4-31b-q4xl-32g",
+      "gpus": [
+        0,
+        1
+      ],
+      "ram": true
+    }
+  }
+}
