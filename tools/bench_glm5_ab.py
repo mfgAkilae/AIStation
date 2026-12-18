@@ -124,25 +124,27 @@ def extract_metrics(payload: dict) -> dict[str, float]:
     out: dict[str, float] = {}
     if not isinstance(payload, dict):
         return out
+    summary = payload.get("summary")
+    if isinstance(summary, list):
+        for item in summary:
+            if not isinstance(item, dict):
+                continue
+            label = str(item.get("test") or item.get("name") or "").strip()
+            val = item.get("tok_s_mean")
+            if label and isinstance(val, (int, float)):
+                out[label] = float(val)
+        if out:
+            return out
     for key in ("decode", "prefill", "fixtures", "results"):
         val = payload.get(key)
-        if isinstance(val, dict):
-            for k, v in val.items():
-                if isinstance(v, (int, float)):
-                    out[f"{key}:{k}"] = float(v)
-                elif isinstance(v, dict):
-                    for field in ("tps", "tok_s", "mean_tps", "tokens_per_s", "mean"):
-                        if isinstance(v.get(field), (int, float)):
-                            out[f"{key}:{k}"] = float(v[field])
-                            break
-        elif isinstance(val, list):
+        if isinstance(val, list):
             for item in val:
                 if not isinstance(item, dict):
                     continue
-                label = str(item.get("name") or item.get("fixture") or item.get("depth") or "").strip()
+                label = str(item.get("test") or item.get("name") or "").strip()
                 if not label:
                     continue
-                for field in ("tps", "tok_s", "mean_tps", "tokens_per_s", "mean"):
+                for field in ("tok_s", "engine_tok_s", "mean_tps", "tokens_per_s"):
                     if isinstance(item.get(field), (int, float)):
                         out[label] = float(item[field])
                         break
