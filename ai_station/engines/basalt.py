@@ -31,6 +31,7 @@ KEY_ISTA_CYBER_SERGIOGMN = "qwen4-basalt-ista-cyber-sergiogmn"
 KEY_ISTA_CYBER_RUMIII = "qwen4-basalt-ista-cyber-rumiii"
 KEY_GLM_STEAM_NVFP4 = "glm-steam-320b-nvfp4"
 KEY_GLM_STEAM_EXL3 = "glm-steam-320b-exl3"
+KEY_GLM_STEAM_EXL3_HYBRID = "glm-steam-320b-exl3-hybrid"
 ISTA_KEYS = (
     KEY_ISTA_IQ3,
     KEY_ISTA_IQ2,
@@ -47,8 +48,9 @@ CYBER_KEYS = (
     KEY_ISTA_CYBER_SERGIOGMN,
     KEY_ISTA_CYBER_RUMIII,
 )
-GLM5_KEYS = (KEY_GLM_STEAM_NVFP4, KEY_GLM_STEAM_EXL3)
-GLM5_EXL3_KEYS = (KEY_GLM_STEAM_EXL3,)
+GLM5_KEYS = (KEY_GLM_STEAM_NVFP4, KEY_GLM_STEAM_EXL3, KEY_GLM_STEAM_EXL3_HYBRID)
+GLM5_EXL3_KEYS = (KEY_GLM_STEAM_EXL3, KEY_GLM_STEAM_EXL3_HYBRID)
+GLM5_EXL3_HYBRID_KEYS = (KEY_GLM_STEAM_EXL3_HYBRID,)
 KEYS = (
     KEY,
     KEY_NVIDIA_NVFP4,
@@ -207,6 +209,8 @@ GLM_STEAM_DIR = "TheDrummer"
 GLM_STEAM_EST_SIZE = 182_439_000_000
 GLM_STEAM_EXL3_PACK = "GLM-Steam-320B-A18B-v2-EXL3-3.14bpw.basalt"
 GLM_STEAM_EXL3_EST_SIZE = 126_722_253_595
+GLM_STEAM_EXL3_HYBRID_PACK = "GLM-Steam-320B-A18B-v2-EXL3-hybrid-3.14-2.0.basalt"
+GLM_STEAM_EXL3_HYBRID_SIZE = 99_127_928_019
 
 PACKS: dict[str, dict] = {
     KEY: {
@@ -495,6 +499,28 @@ PACKS: dict[str, dict] = {
         "est_vram_gib": 28.0,
         "ram_thresh_gib": 128.0,
     },
+    KEY_GLM_STEAM_EXL3_HYBRID: {
+        "file": GLM_STEAM_EXL3_HYBRID_PACK,
+        "size": GLM_STEAM_EXL3_HYBRID_SIZE,
+        "sha256": "",
+        "repo": "VRAMPoor/GLM-Steam-320B-A18B-v2-exl3",
+        "rev": "",
+        "dir": GLM_STEAM_DIR,
+        "legacy_sizes": (),
+        "legacy_dirs": ("GLM-Steam-320B-A18B-v2",),
+        "ram_min_gib": 96.0,
+        "legacy_ram_min_gib": 96.0,
+        "placement_ram_gib": {"ram": 96.0, "ssd": 96.0},
+        "vram_reserve_mib": 512,
+        "default_kv": "fp16",
+        "default_context": 65_536,
+        "default_drafter": "mtp",
+        "min_total_mib": 28_000,
+        "min_free_mib": 12_000,
+        "est_vram_gib": 28.0,
+        "ram_thresh_gib": 104.0,
+        "local_build_hint": "Splice locally with Basalt's tools/convert/splice_glm5_exl3_v8.py (requires Basalt 0.9.0-loop2+).",
+    },
 }
 
 MEMORY_MODES = ("auto", "ram", "ssd")
@@ -565,6 +591,10 @@ def is_glm5(model_id: str | None) -> bool:
 
 def is_glm5_exl3(model_id: str | None) -> bool:
     return str(model_id or "").strip().lower() in GLM5_EXL3_KEYS
+
+
+def is_glm5_exl3_hybrid(model_id: str | None) -> bool:
+    return str(model_id or "").strip().lower() in GLM5_EXL3_HYBRID_KEYS
 
 
 def ista_source_key(model_id: str | None) -> str:
@@ -723,6 +753,7 @@ def find_expert_profile(pack_path: Path, runtime_root: Path | None = None) -> Pa
         pack_path.with_suffix(".prof"),
         pack_path.parent / (pack_path.stem.removesuffix("-opt") + ".prof"),
         pack_path.parent / "GLM-Steam-320B-A18B-v2.prof",
+        pack_path.parent / "GLM-Steam-320B-A18B-v2-EXL3-3.14bpw.prof",
         pack_path.parent / "GLM-Steam-320B-A18B-v2-NVFP4.prof",
     ]
     if runtime_root is not None:

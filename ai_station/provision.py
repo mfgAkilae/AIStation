@@ -1417,6 +1417,9 @@ def provision_model(
             else:
                 dest_dir = own_models / spec_pack["dir"]
                 fname = spec_pack["file"]
+                if not spec_pack.get("repo") or not spec_pack.get("rev"):
+                    hint = spec_pack.get("local_build_hint") or "Convert locally with Basalt's converter."
+                    raise RuntimeError(f"{fname} is a locally built Basalt pack — place it in {dest_dir}. {hint}")
                 remote_path = spec_pack.get("remote") or fname
                 fsize = int(spec_pack["size"])
                 fsha = spec_pack.get("sha256") or None

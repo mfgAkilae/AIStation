@@ -805,6 +805,7 @@ def plan_fit(
         is_ista = basalt_engine.is_ista_basalt(mid)
         is_glm5 = basalt_engine.is_glm5(mid)
         is_glm5_exl3 = basalt_engine.is_glm5_exl3(mid)
+        is_glm5_hybrid = basalt_engine.is_glm5_exl3_hybrid(mid)
         spec_pack = basalt_engine.pack_spec(mid)
         blackwell = is_blackwell(card)
         if card and not blackwell:
@@ -813,10 +814,12 @@ def plan_fit(
         ram_thresh = float(spec_pack.get("ram_thresh_gib", 56.0 if is_mxfp8 else 48.0))
         if is_glm5:
             effective_mem = "ram"
-            need_total = 120.0 if is_glm5_exl3 else 180.0
-            need_free = 112.0 if is_glm5_exl3 else 165.0
-            need_lbl = "116" if is_glm5_exl3 else "168"
-            variant_lbl = "EXL3 3.14bpw" if is_glm5_exl3 else "NVFP4"
+            if is_glm5_hybrid:
+                need_total, need_free, need_lbl, variant_lbl = 96.0, 92.0, "96", "EXL3 Hybrid 3.14/2.0"
+            elif is_glm5_exl3:
+                need_total, need_free, need_lbl, variant_lbl = 120.0, 112.0, "116", "EXL3 3.14bpw"
+            else:
+                need_total, need_free, need_lbl, variant_lbl = 180.0, 165.0, "168", "NVFP4"
             if host_ram_gib > 0 and host_ram_gib < need_total:
                 warnings.append(
                     f"GLM-Steam 320B {variant_lbl} needs ~{need_lbl} GiB host RAM for routed experts (detected {host_ram_gib:.0f} GiB total)."
@@ -849,7 +852,12 @@ def plan_fit(
         batched = (not is_glm5) and slots > 1
         kv_note = ("FP16 KDA/MLA" if is_glm5 else f"{kv_mode.upper()} elastic" + (" batched" if batched else ""))
         if is_glm5:
-            pack_label = "GLM5-Next EXL3 3.14bpw" if is_glm5_exl3 else "GLM5-Next NVFP4"
+            if is_glm5_hybrid:
+                pack_label = "GLM5-Next EXL3 Hybrid (2.30 bpw)"
+            elif is_glm5_exl3:
+                pack_label = "GLM5-Next EXL3 3.14bpw"
+            else:
+                pack_label = "GLM5-Next NVFP4"
         elif is_mxfp8:
             pack_label = "MXFP8 8-bit"
         elif basalt_engine.is_nvidia_nvfp4(mid):
@@ -863,7 +871,9 @@ def plan_fit(
         eng_ver = "Basalt 0.8.0 Loop" if loop_mode != "off" else "Basalt 0.8.0"
         notes.append(f"{eng_ver} {pack_label} · placement: {effective_mem.upper()} · {slots} slot(s) · {kv_note} KV")
         if is_glm5:
-            if is_glm5_exl3:
+            if is_glm5_hybrid:
+                notes.append("320B A18B MoE: ~6.6 GiB Q5_K/Q6_K dense + hot EXL3 experts cached in VRAM, 81.9 GiB routed experts in host RAM (EXL3 v8: top 84/288 at 3–4 bpw, cold 2.0 bpw; AVX2 CPU path; requires Basalt 0.9.0-loop2+)")
+            elif is_glm5_exl3:
                 notes.append("320B A18B MoE: ~6.6 GiB Q5_K/Q6_K dense + hot EXL3 experts cached in VRAM, 107.6 GiB routed experts in host RAM (fits under Windows 50% pin cap on 256 GB RAM; AVX2 CPU path)")
             else:
                 notes.append("320B A18B MoE: ~6.0 GiB Q5_K/Q6_K dense + hot NVFP4 experts cached in VRAM, 159.5 GiB routed experts in host RAM")

@@ -1612,14 +1612,47 @@ def _glm5_models() -> dict[str, dict]:
             "tagline": (
                 "TheDrummer's GLM-Steam-320B-A18B-v2 spliced with EXL3 3.14bpw routed experts (107.6 GiB total — fits under "
                 "Windows WDDM's 50% pin cap on 256 GB RAM), plus ~6.6 GiB Q5_K/Q6_K dense/KDA/MLA layers and blk.45 MTP (--spec 3). "
-                "Uses AVX-512 CPU EXL3 kernels on Zen 5 / AVX-512 hosts."
+                "Uses AVX2 CPU EXL3 kernels (plus optional 2nd-GPU peer offload on Basalt 0.9.0-loop2+)."
             ),
             "why_choose": (
                 "~33% smaller expert footprint than NVFP4 (107.6 vs 159.5 GiB) for noticeably faster RAM-bound decode and "
                 "full host-VMM pinning on 256 GB Windows systems, while keeping Q5_K/Q6_K dense layers and NVFP4 MTP intact."
             ),
             "best_for": "RTX 5090 workstations with 128–256 GB RAM prioritizing decode throughput or staying under Windows' pin cap.",
-            "tradeoff": "Requires Basalt 0.9.0-loop1+ (PR #2297 EXL3 support), solo GPU only (no peer mode for EXL3), slightly lower quant precision than NVFP4, 1 slot only.",
+            "tradeoff": "Requires Basalt 0.9.0-loop1+ (0.9.0-loop2+ for 2nd-GPU peer offload & CUDA graphs), slightly lower quant precision than NVFP4, 1 slot only.",
+        },
+        "glm-steam-320b-exl3-hybrid": {
+            "family": "glm5",
+            "engine": "basalt",
+            "category": "finetune",
+            "tone": "good",
+            "short": "GLM-Steam 320B EXL3 Hybrid",
+            "title": "GLM-Steam 320B A18B v2 · Basalt EXL3 Hybrid 3.14/2.0",
+            "quant_badge": "EXL3 HYBRID",
+            "badge": "320B MoE · 2.30 bpw · 96+ GB RAM",
+            "label": "[32 GB Blackwell + 96+ GB RAM] GLM-Steam 320B A18B v2 Basalt EXL3 Hybrid 3.14/2.0 (81.9 GiB experts, hot-84 v8 + MTP)",
+            "tier": "32gb",
+            "min_vram_gib": 28,
+            "blackwell_required": True,
+            "recommended_ram_gib": 96,
+            "api_model_id": "glm-steam-320b-a18b-v2-exl3-hybrid",
+            "context": 1_048_576,
+            "max_slots": 1,
+            "bytes": basalt_engine.GLM_STEAM_EXL3_HYBRID_SIZE,
+            "vram_gib": 28.0,
+            "variant": "EXL3 v8 Hybrid 3.14/2.0 bpw (hot-84, avg 2.299 bpw)",
+            "quality_label": "EXL3 v8 per-expert hybrid (top 84/288 at 3–4 bpw, cold at 2.0 bpw) + Q5_K/Q6_K dense + blk.45 MTP · Basalt 0.9.0-loop2+",
+            "tagline": (
+                "Per-expert EXL3 v8 splice keeping the top 84 of 288 hottest experts per layer at 3–4 bpw (from 3.14bpw) and "
+                "cold experts at 2.0 bpw (81.9 GiB experts, 92.3 GiB total, avg 2.299 bpw). Cuts 25.7 GiB off 3.14bpw for "
+                "faster RAM-bound decode and higher GPU/peer expert residency on Basalt 0.9.0-loop2+."
+            ),
+            "why_choose": (
+                "Smallest high-hit-rate GLM-Steam 320B pack (92.3 vs 118.0 GiB EXL3 3.14bpw / 170.1 GiB NVFP4), keeping hot "
+                "experts at full 3–4 bpw and supporting CUDA graphs, 512 MiB reserve, and Ampere/Ada 2nd-GPU peer offload."
+            ),
+            "best_for": "RTX 5090 (solo or dual-GPU peer) workstations with 96–256 GB RAM maximizing GLM-5.3 decode throughput.",
+            "tradeoff": "Requires Basalt 0.9.0-loop2+ (# experts v8 loader); locally spliced via splice_glm5_exl3_v8.py; cold experts drop to 2.0 bpw; 1 slot only.",
         },
     }
 
@@ -1688,6 +1721,11 @@ MODEL_ALIASES: dict[str, str] = {
     "glm-steam-exl3": "glm-steam-320b-exl3",
     "glm5-exl3": "glm-steam-320b-exl3",
     "glm-steam-320b-3bpw": "glm-steam-320b-exl3",
+    "glm-steam-exl3-hybrid": "glm-steam-320b-exl3-hybrid",
+    "glm-steam-hybrid": "glm-steam-320b-exl3-hybrid",
+    "glm5-hybrid": "glm-steam-320b-exl3-hybrid",
+    "glm5-exl3-hybrid": "glm-steam-320b-exl3-hybrid",
+    "glm-steam-320b-hybrid": "glm-steam-320b-exl3-hybrid",
     "gittensor": "qwen38-gittensor",
     "gdnfp4": "qwen38-gdnfp4",
     "whitehat": "qwen38-whitehat",
