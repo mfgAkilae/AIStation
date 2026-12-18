@@ -126,7 +126,13 @@ def llama_release(backend: str, releases: list[dict]) -> Release:
     builds = [r for r in releases if not r.get("draft") and re.fullmatch(r"b\d+", r["tag_name"])]
     for release in sorted(builds, key=lambda r: numbers(r["tag_name"]), reverse=True):
         tag = release["tag_name"]
-        tail = f"bin-{plat}-{'cuda-13.5' if backend == 'cuda' else 'vulkan'}-x64.{SUFFIX}"
+        if backend == "cuda":
+            flavor = "cuda-13.5"
+        elif backend == "rocm":
+            flavor = "rocm-10.0"
+        else:
+            flavor = "vulkan"
+        tail = f"bin-{plat}-{flavor}-x64.{SUFFIX}"
         names = [f"llama-{tag}-{tail}"]
         if backend == "cuda":
             names.append(f"cudart-llama-{'' if WIN else tag + '-'}{tail}")
@@ -144,12 +150,11 @@ def strata_release(pkg: dict, account=None) -> Release:
     platform = pkg["platform_tag"]
     ctrl = data["control"]
     control = next((p for p in ctrl["packages"] if p["platform"] == platform), None)
-    # Strata 0.1.81+ CUDA q4_lite archives (tagged with strata_q4s_tier) omit the standalone
-    # strata-q4-lite binary; keep selecting the newest archive that still bundles it.
+    # Both AMD HIP and NVIDIA CUDA 0.1.81+ run `.strata` tiers on the main `strata` engine
+    # (HIP archives also keep `strata-q4-lite` for Loop T=2 and multi-slot). Pick highest semver.
     candidates = [p for p in data["shape_engines"]["packages"]
                   if p["platform"] == platform and p["shape"] == "q4_lite"
                   and p["backend"] == pkg["backend"] and p["variant"] == pkg["variant"]
-                  and (pkg["backend"] != "cuda" or "strata_q4s_tier" not in (p.get("features") or ()))
                   and re.fullmatch(SEMVER, str(p.get("version") or ""))]
     shape = max(candidates, key=lambda p: numbers(p["version"]), default=None)
     if not control or not shape:

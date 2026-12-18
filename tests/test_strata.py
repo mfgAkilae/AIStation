@@ -17,9 +17,9 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from unittest import mock
 
-from ai_station import app, autotune, catalog, clients, hardware, metrics, provision, supervisor as sup_mod, vram
+from ai_station import app, autotune, catalog, clients, hardware, metrics, provision, settings as settings_mod, supervisor as sup_mod, vram
 from ai_station.config import Config, is_rx9070_16gb
-from ai_station.engines import qwen4 as qwen4_engine, strata as strata_engine
+from ai_station.engines import llamacpp as llamacpp_engine, qwen4 as qwen4_engine, strata as strata_engine, strata_runner
 from tests.isolation import isolated_env
 
 RX_6800_XT_DESKTOP_3GB = {
@@ -222,8 +222,18 @@ class StrataEngineTests(unittest.TestCase):
         # On >= 28 GiB RAM (32 GB Radeon PC), auto PLE prefers Q8_0 (~6% less drift, 0 GiB VRAM)
         self.assertEqual(p_compact_3gb["strata_ple"], "q8")
         self.assertEqual(p_compact_3gb["spec_type"], "mtp")
+        self.assertEqual(p_compact_3gb["strata_route"], "main")
         self.assertGreaterEqual(p_compact_3gb["strata_expert_gpu_pct"], 70)
-        self.assertTrue(any("STRATA_HIP_PROMPT_F16=1" in n for n in p_compact_3gb["notes"]))
+        p_compact_q4 = strata_engine.plan_strata(
+            Config(model="qwen4-strata-compact", extra_env="STRATA_QWEN4_ON_MAIN=0"),
+            "qwen4-strata-compact",
+            RX_6800_XT_DESKTOP_3GB,
+            host_ram_gib=32.0,
+            avail_ram_gib=24.0,
+            plat="windows",
+        )
+        self.assertEqual(p_compact_q4["strata_route"], "q4_lite")
+        self.assertTrue(any("STRATA_HIP_PROMPT_F16=1" in n for n in p_compact_q4["notes"]))
         desc_3gb = vram.describe_plan(p_compact_3gb)
         self.assertIn("256K ctx", desc_3gb)
         self.assertIn("spec: mtp", desc_3gb)
@@ -1411,7 +1421,12 @@ strata:last_hit_rate{model_name="qwen4-35b-a3b-compact"} 0.945
             self.assertTrue(plan["ok"], (plat, loop))
             self.assertEqual(plan["strata_variant"], "rx9070")
             self.assertEqual(plan["strata_vram_reserve_mib"], exp_res, (plat, loop))
-            self.assertTrue(any("STRATA_Q4_PF_I8=1" in n for n in plan["notes"]))
+            if loop == "t2":
+                self.assertEqual(plan["strata_route"], "q4_lite", (plat, loop))
+                self.assertTrue(any("STRATA_Q4_PF_I8=1" in n for n in plan["notes"]))
+            else:
+                self.assertEqual(plan["strata_route"], "main", (plat, loop))
+                self.assertFalse(any("STRATA_Q4_PF_I8=1" in n for n in plan["notes"]))
             self.assertFalse(any("STRATA_HIP_PROMPT_F16" in n for n in plan["notes"]))
 
         # Explicit user reserve overrides the RX 9070 auto floor; multi-slot auto context caps to 128K (2) / 64K (4)
@@ -1477,9 +1492,11 @@ strata:last_hit_rate{model_name="qwen4-35b-a3b-compact"} 0.945
             if free_mib >= 14848.0:
                 self.assertEqual(q4["qwen4_fast"]["plan"]["strata_expert_gpu_pct"], 100)
                 self.assertEqual(q4["qwen4_deep"]["plan"]["strata_expert_gpu_pct"], 100)
-            self.assertEqual(q4["qwen4_balanced"]["model_id"], "qwen4-ista-iq2s")
-            self.assertEqual(q4["qwen4_balanced"]["plan"]["runtime_backend"], "vulkan")
-            self.assertEqual(q4["qwen4_precision"]["model_id"], "qwen4-ista-iq3xxs")
+            self.assertEqual(q4["qwen4_balanced"]["model_id"], "qwen4-strata-iq2s")
+            self.assertEqual(q4["qwen4_balanced"]["plan"]["engine"], "strata")
+            self.assertEqual(q4["qwen4_balanced"]["plan"]["strata_route"], "main")
+            self.assertEqual(q4["qwen4_precision"]["model_id"], "qwen4-strata-iq3xxs")
+            self.assertEqual(q4["qwen4_precision"]["plan"]["engine"], "strata")
             self.assertEqual(q4["qwen4_deep"]["model_id"], "qwen4-strata-compact")
             self.assertEqual(q4["qwen4_deep"]["patch"]["strata_loop"], "t2")
             self.assertFalse(q4["qwen4_deep"]["patch"]["spec_enabled"])
@@ -1560,6 +1577,327 @@ strata:last_hit_rate{model_name="qwen4-35b-a3b-compact"} 0.945
                 httpd.shutdown()
                 httpd.server_close()
                 station.shutdown()
+
+    def test_rx9070_main_route_gguf_ple_io_dflash2_and_rocm(self) -> None:
+        import types
+
+        card_9070 = {
+            "index": 0,
+            "name": "AMD Radeon RX 9070 XT",
+            "vendor": "amd",
+            "mem_total": 16304.0,
+            "mem_free": 15564.0,
+            "mem_used": 740.0,
+            "mem_budget": 15536.0,
+        }
+        card_4090 = {
+            "index": 0,
+            "name": "NVIDIA GeForce RTX 4090",
+            "vendor": "nvidia",
+            "mem_total": 24564.0,
+            "mem_free": 23500.0,
+            "mem_used": 1064.0,
+        }
+
+        # 1. Config / settings / CLI validation for strata_ple_io & strata_drafting
+        self.assertEqual(Config().strata_ple_io, "auto")
+        self.assertEqual(Config().strata_drafting, "auto")
+        with self.assertRaises(ValueError):
+            Config(strata_ple_io="bogus").validate()
+        with self.assertRaises(ValueError):
+            Config(strata_drafting="bogus").validate()
+        exported = settings_mod.export_settings(Config())
+        self.assertEqual(exported["choices"]["strata_ple_io"], ["auto", "mmap", "ram", "direct"])
+        self.assertEqual(exported["choices"]["strata_drafting"], ["auto", "mtp", "dflash2", "off"])
+        parsed = app.build_parser().parse_args(["--strata-ple-io", "mmap", "--strata-drafting", "dflash2"])
+        self.assertEqual(parsed.strata_ple_io, "mmap")
+        self.assertEqual(parsed.strata_drafting, "dflash2")
+
+        # 2. select_route across HIP/CUDA/.strata/GGUF and fallback gates
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            eng_q4_only = td_p / "q4_only"
+            eng_q4_only.mkdir()
+            (eng_q4_only / strata_engine.engine_exe_name()).write_bytes(b"q4")
+            eng_main_only = td_p / "main_only"
+            eng_main_only.mkdir()
+            (eng_main_only / strata_engine.main_engine_exe_name()).write_bytes(b"main")
+
+            self.assertEqual(strata_engine.select_route("qwen4-strata-compact", "hip", "rx9070")[0], "main")
+            self.assertEqual(strata_engine.select_route("qwen4-strata-compact", "hip", "rx9070", loop_on=True)[0], "q4_lite")
+            self.assertEqual(strata_engine.select_route("qwen4-strata-compact", "hip", "rx9070", slots=2)[0], "q4_lite")
+            self.assertEqual(
+                strata_engine.select_route("qwen4-strata-compact", "hip", "rx9070", extra_env="STRATA_QWEN4_ON_MAIN=0")[0],
+                "q4_lite",
+            )
+            self.assertEqual(strata_engine.select_route("qwen4-strata-compact", "hip", "rx9070", disk_ok=False)[0], "q4_lite")
+            self.assertEqual(
+                strata_engine.select_route("qwen4-strata-compact", "hip", "rx9070", engine_dir=eng_q4_only)[0],
+                "q4_lite",
+            )
+            self.assertEqual(
+                strata_engine.select_route("qwen4-strata-compact", "cuda", "cuda13", slots=2, engine_dir=eng_main_only)[0],
+                "main",
+            )
+            self.assertEqual(
+                strata_engine.select_route("qwen4-strata-compact", "cuda", "cuda13", engine_dir=eng_q4_only)[0],
+                "q4_lite",
+            )
+            self.assertEqual(strata_engine.select_route("qwen4-strata-iq2s", "hip", "rx9070")[0], "main")
+            self.assertIn("require the main", strata_engine.select_route("qwen4-strata-iq2s", "hip", "rx9070", engine_dir=eng_q4_only)[1] or "")
+
+        # 3. GGUF builds on HIP cap slots=1 and disable Loop T=2; CUDA allows 2 slots; DFlash-2 only on 1-slot main
+        p_gg_hip = strata_engine.plan_strata(
+            Config(model="qwen4-strata-iq2s", slots=2, strata_loop="t2"),
+            "qwen4-strata-iq2s", card_9070, host_ram_gib=64.0, avail_ram_gib=52.0, plat="linux",
+        )
+        self.assertTrue(p_gg_hip["ok"])
+        self.assertEqual(p_gg_hip["strata_route"], "main")
+        self.assertEqual(p_gg_hip["slots"], 1)
+        self.assertEqual(p_gg_hip["strata_loop"], "off")
+        p_df2_multi = strata_engine.plan_strata(
+            Config(model="qwen4-strata-compact", slots=2, strata_drafting="dflash2"),
+            "qwen4-strata-compact", card_4090, host_ram_gib=64.0, plat="linux",
+        )
+        self.assertEqual(p_df2_multi["spec_type"], "mtp")
+        self.assertEqual(p_df2_multi["slots"], 2)
+        p_df2_hip = strata_engine.plan_strata(
+            Config(model="qwen4-strata-compact", strata_drafting="dflash2"),
+            "qwen4-strata-compact", card_9070, host_ram_gib=64.0, avail_ram_gib=52.0, plat="windows",
+        )
+        self.assertEqual(p_df2_hip["spec_type"], "dflash2")
+        self.assertEqual(p_df2_hip["strata_ple_io"], "mmap")
+
+        # 4. effective_ple_io (RDNA 4 64 GB -> mmap; tight RAM -> direct/auto; explicit override)
+        self.assertEqual(
+            strata_engine.effective_ple_io(
+                Config(), backend="hip", variant="rx9070", route="q4_lite",
+                host_ram_gib=64.0, avail_ram_gib=50.0, ple_gib=20.3, spill_gib=0.0,
+            )[0],
+            "mmap",
+        )
+        self.assertEqual(
+            strata_engine.effective_ple_io(
+                Config(), backend="hip", variant="rx9070", route="main",
+                host_ram_gib=32.0, avail_ram_gib=18.0, ple_gib=20.3, spill_gib=4.0,
+            )[0],
+            "direct",
+        )
+        self.assertEqual(
+            strata_engine.effective_ple_io(
+                Config(), backend="hip", variant="rx9070", route="q4_lite",
+                host_ram_gib=32.0, avail_ram_gib=18.0, ple_gib=20.3, spill_gib=4.0,
+            )[0],
+            "auto",
+        )
+        self.assertEqual(
+            strata_engine.effective_ple_io(
+                Config(strata_ple_io="ram"), backend="hip", variant="rdna2", route="q4_lite",
+                host_ram_gib=32.0, avail_ram_gib=10.0, ple_gib=20.3, spill_gib=0.0,
+            )[0],
+            "ram",
+        )
+
+        # 5. build_run_config / build_command + strata_runner hooks (DFlash-2 native path & q4_lite --ple-io)
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            ctrl = td_p / "ctrl"
+            ctrl.mkdir()
+            eng = td_p / "eng"
+            eng.mkdir()
+            (eng / strata_engine.main_engine_exe_name()).write_bytes(b"m")
+            (eng / strata_engine.engine_exe_name()).write_bytes(b"q")
+            mp = strata_engine.main_tier_paths(td_p / "models" / strata_engine.MODEL_DIR, "Compact")
+            (mp["pack"] / "tokenizer").mkdir(parents=True)
+            for fn in ("vocab.json", "merges.txt", "token_type.json", "chat_template.jinja"):
+                (mp["pack"] / "tokenizer" / fn).write_text("{}")
+            mp["gguf"].write_bytes(b"g")
+            mp["profile"].write_bytes(b"p")
+            ple = td_p / "ple.gguf"
+            ple.write_bytes(b"p")
+            raw = td_p / "raw.strata"
+            raw.write_bytes(b"r")
+            df2_root = td_p / "sibling_strata"
+            df2_pack = df2_root / "dflash2" / "qwen4-35b-a3b-dflash2.q4_0-selq4.pack"
+            df2_pack.parent.mkdir(parents=True)
+            df2_pack.write_bytes(b"DF2P")
+
+            cfg_df2 = Config(model="qwen4-strata-compact", strata_drafting="dflash2")
+            cmd, env, rc = strata_engine.build_command(
+                cfg_df2,
+                model_id="qwen4-strata-compact",
+                api_model_id="qwen4-35b-a3b-compact",
+                subagent_model_id="qwen4-sub",
+                control_root=ctrl,
+                engine_dir=eng,
+                comp_dir=td_p / "comps",
+                bootstrap=td_p / "runner.py",
+                model_path=raw,
+                ple_path=ple,
+                tokenizer_dir=None,
+                plan=p_df2_hip,
+                run_config_path=td_p / "run.json",
+                prep_paths=mp,
+                dflash2_path=df2_pack,
+                strata_data_root=td_p / "own_data",
+            )
+            self.assertEqual(rc["drafting"], "dflash2")
+            self.assertNotIn("draft_model", rc)
+            self.assertEqual(env.get("AI_STATION_STRATA_DFLASH2_DATA_DIR"), str(df2_root.resolve()))
+            self.assertIn("--ple-io", rc["args"])
+            self.assertEqual(rc["args"][rc["args"].index("--ple-io") + 1], "mmap")
+
+            # Fallback from main (ple_io="direct") to q4_lite with auto config omits --ple-io
+            p_rdna2 = strata_engine.plan_strata(
+                Config(model="qwen4-strata-compact"), "qwen4-strata-compact", RX_6800_XT_DESKTOP_3GB,
+                host_ram_gib=32.0, avail_ram_gib=20.0, plat="windows",
+            )
+            self.assertEqual(p_rdna2["strata_ple_io"], "direct")
+            p_rdna2["strata_route"] = "q4_lite"
+            rc_fb = strata_engine.build_run_config(
+                Config(model="qwen4-strata-compact"),
+                model_id="qwen4-strata-compact",
+                api_model_id="qwen4-35b-a3b-compact",
+                subagent_model_id="qwen4-sub",
+                control_root=ctrl,
+                engine_dir=eng,
+                model_path=raw,
+                ple_path=ple,
+                tokenizer_dir=mp["pack"] / "tokenizer",
+                plan=p_rdna2,
+            )
+            self.assertNotIn("--ple-io", rc_fb["args"])
+
+            # Verify strata_runner hooks with stubbed strata_control package
+            class _FakeHaloDict(dict):
+                def __setitem__(self, k, v):
+                    raise AssertionError("must bypass overridden __setitem__")
+
+            fake_pkg = types.ModuleType("strata_control")
+            fake_qf = types.ModuleType("strata_control.qwen4_family")
+            fake_qf.STRATA_SERVE_FLAGS = _FakeHaloDict({"--model": 1})
+            fake_qf.STRATA_SERVE_IGNORED = frozenset({"--ple-io"})
+            fake_df = types.ModuleType("strata_control.drafting")
+            fake_df.QWEN4_CONVERTED_NAME = "qwen4-35b-a3b-dflash2.q4_0-selq4.pack"
+            fake_df.QWEN4_PACK_NAME = "qwen4-35b-a3b-dflash2.q4_0.pack"
+            fake_df.data_dir_of = lambda _args: td_p / "models"
+            fake_pkg.qwen4_family = fake_qf
+            fake_pkg.drafting = fake_df
+            q4_cfg_file = td_p / "q4.json"
+            q4_cfg_file.write_text(json.dumps({"exe": str(eng / "strata-q4-lite.exe"), "args": ["--ple-io", "mmap"]}))
+            with mock.patch.dict(sys.modules, {
+                "strata_control": fake_pkg,
+                "strata_control.qwen4_family": fake_qf,
+                "strata_control.drafting": fake_df,
+            }):
+                strata_runner._allow_strata_q4lite_ple_io(q4_cfg_file)
+                self.assertEqual(fake_qf.STRATA_SERVE_FLAGS.get("--ple-io"), 1)
+                self.assertNotIn("--ple-io", fake_qf.STRATA_SERVE_IGNORED)
+                strata_runner._route_strata_dflash2_data_dir(td_p / "run.json", str(df2_root))
+                self.assertEqual(fake_df.data_dir_of([]), df2_root)
+
+            # GGUF run_env (STRATA_SPEC_COST=1 on IQ2_S)
+            rc_iq2 = strata_engine.build_run_config(
+                Config(model="qwen4-strata-iq2s"),
+                model_id="qwen4-strata-iq2s",
+                api_model_id="qwen4-35b-a3b-gsq-rco-iq2_s",
+                subagent_model_id="qwen4-sub",
+                control_root=ctrl,
+                engine_dir=eng,
+                model_path=raw,
+                ple_path=ple,
+                tokenizer_dir=None,
+                plan=p_gg_hip,
+                prep_paths=mp,
+            )
+            self.assertEqual(rc_iq2["env"].get("STRATA_SPEC_COST"), "1")
+
+        # 6. CUDA ENGINE_PACKAGES upgraded to 0.1.83, GGUF_FILES pinned SHA-256s & aliases, provision asset keys
+        for plat in ("windows", "linux"):
+            for var in ("cuda12", "cuda13"):
+                pkg = strata_engine.ENGINE_PACKAGES[(plat, "cuda", var)]
+                self.assertEqual(pkg["version"], "0.1.83", (plat, var))
+                self.assertEqual(len(pkg["sha256"]), 64)
+        for fname, (repo, rev, remote, size, sha) in strata_engine.GGUF_FILES.items():
+            self.assertEqual(len(rev), 40, fname)
+            self.assertGreater(size, 100_000_000, fname)
+            self.assertTrue(re.fullmatch(r"[0-9a-f]{64}", sha), fname)
+            self.assertIn(f"/{repo}/resolve/{rev}/{remote}", strata_engine.gguf_hf_url(fname))
+        for alias, target in (
+            ("strata-iq2s", "qwen4-strata-iq2s"),
+            ("strata-iq3xxs", "qwen4-strata-iq3xxs"),
+            ("strata-q3kxxs", "qwen4-strata-q3kxxs"),
+            ("strata-q3k", "qwen4-strata-q3k"),
+        ):
+            self.assertEqual(catalog.resolve_model_id(alias), target)
+
+        with isolated_env() as root, _FakeExactFiles() as ff:
+            work, models = root / "work", root / "models"
+            ista_dir = models / strata_engine.ISTA_DIR
+            ista_dir.mkdir(parents=True)
+            s1_name = strata_engine.BUILDS["qwen4-strata-iq2s"]["file"]
+            ff.touch(ista_dir / s1_name, strata_engine.GGUF_FILES[s1_name][3])
+            ff.touch(ista_dir / strata_engine.ISTA_PLE_Q8_FILE, strata_engine.GGUF_FILES[strata_engine.ISTA_PLE_Q8_FILE][3])
+            cfg_p = Config(model="qwen4-strata-iq2s", storage_dir=str(work), models_dir=str(models), vision=False, scan_dirs=[])
+            assets_gg = provision.resolve_model_assets(cfg_p, "qwen4-strata-iq2s", {}, card=card_9070, host_ram_gib=64.0)
+            miss_keys = {f["key"] for f in assets_gg["missing"]}
+            self.assertEqual(miss_keys, {"strata_gguf_prep"})
+            self.assertEqual(assets_gg["strata_route"], "main")
+            cfg_df = Config(
+                model="qwen4-strata-compact", strata_drafting="dflash2",
+                storage_dir=str(work), models_dir=str(models), vision=False, scan_dirs=[],
+            )
+            with mock.patch.object(strata_engine, "main_disk_ok", return_value=(True, 1, 100)):
+                assets_df = provision.resolve_model_assets(cfg_df, "qwen4-strata-compact", {}, card=card_9070, host_ram_gib=64.0)
+            self.assertIn("strata_main_prep", {f["key"] for f in assets_df["missing"]})
+            self.assertIn("strata_dflash2", {f["key"] for f in assets_df["missing"]})
+
+        # 7. qwen4.plan_ista keeps PLE Q8_0 in RAM when cpu_layers > 0 and 64 GB RAM fits
+        card_tight = dict(card_9070, mem_free=10240.0, mem_used=6064.0)
+        p_ista_64 = qwen4_engine.plan_ista(
+            Config(model="qwen4-ista-iq3xxs", backend="vulkan"),
+            "qwen4-ista-iq3xxs", card_tight, host_ram_gib=64.0, avail_ram_gib=52.0,
+        )
+        self.assertGreater(p_ista_64["cpu_layers"], 0)
+        self.assertTrue(p_ista_64["ple_in_ram"])
+        p_ista_low = qwen4_engine.plan_ista(
+            Config(model="qwen4-ista-iq3xxs", backend="vulkan"),
+            "qwen4-ista-iq3xxs", card_tight, host_ram_gib=64.0, avail_ram_gib=18.0,
+        )
+        self.assertFalse(p_ista_low["ple_in_ram"])
+
+        # 8. llama.cpp ROCm 10.0 assets, HSA_OVERRIDE_GFX_VERSION scoping, BLAS check, backend routing
+        rocm_assets = llamacpp_engine.release_assets("rocm")
+        self.assertEqual(len(rocm_assets), 1)
+        rocm_url, rocm_name = rocm_assets[0]
+        self.assertIn("rocm-10.0", rocm_url)
+        self.assertIn("rocm-10.0", rocm_name)
+        self.assertIn(rocm_name, llamacpp_engine.ENGINE_SHA256)
+        self.assertTrue(llamacpp_engine.needs_hsa_gfx1030_override({"name": "AMD Radeon RX 6700 XT"}, plat="linux"))
+        self.assertTrue(llamacpp_engine.needs_hsa_gfx1030_override({"name": "AMD Radeon RX 6600"}, plat="linux"))
+        self.assertFalse(llamacpp_engine.needs_hsa_gfx1030_override({"name": "AMD Radeon RX 9070 XT"}, plat="linux"))
+        self.assertFalse(llamacpp_engine.needs_hsa_gfx1030_override({"name": "AMD Radeon RX 9070"}, plat="linux"))
+        self.assertFalse(llamacpp_engine.needs_hsa_gfx1030_override({"name": "AMD Radeon RX 7900 XTX"}, plat="linux"))
+        self.assertFalse(llamacpp_engine.needs_hsa_gfx1030_override({"name": "AMD Radeon RX 6800 XT"}, plat="linux"))
+        self.assertFalse(llamacpp_engine.needs_hsa_gfx1030_override({"name": "AMD Radeon RX 6700 XT"}, plat="windows"))
+        self.assertEqual(qwen4_engine.effective_runtime_backend("qwen4-ista-iq2s", "rocm", card_9070), "rocm")
+        self.assertEqual(qwen4_engine.effective_runtime_backend("qwen4-ista-iq2s", "auto", card_9070), "vulkan")
+        with isolated_env() as root:
+            cfg_r = Config(storage_dir=str(root / "w"), models_dir=str(root / "m"), scan_dirs=[])
+            self.assertEqual(llamacpp_engine.backend_bin_dir(cfg_r, "rocm").name, f"{llamacpp_engine.LLAMA_CPP_TAG}-rocm")
+            legacy = cfg_r.resolved_bin_dir() / "rocm-gfx1030"
+            legacy.mkdir(parents=True)
+            exe_name = "llama-server.exe" if os.name == "nt" else "llama-server"
+            (legacy / exe_name).write_bytes(b"bin")
+            self.assertEqual(llamacpp_engine.find_llama_server(cfg_r, "rocm"), legacy / exe_name)
+        if os.name == "nt":
+            self.assertEqual(llamacpp_engine.rocm_windows_blas_missing(env={"PATH": ""}), ["rocblas.dll", "hipblaslt.dll"])
+            with tempfile.TemporaryDirectory() as td:
+                bdir = Path(td) / "bin"
+                bdir.mkdir()
+                (bdir / "rocblas.dll").write_bytes(b"x")
+                (bdir / "hipblaslt.dll").write_bytes(b"x")
+                self.assertEqual(llamacpp_engine.rocm_windows_blas_missing(env={"HIP_PATH": td, "PATH": ""}), [])
 
 
 if __name__ == "__main__":

@@ -116,6 +116,85 @@ def _ensure_compiled_tokenizer(config_path: Path, hf_hint: str) -> None:
         print(f"[ai-station] Compiled Strata tokenizer -> {compiled}", flush=True)
 
 
+def _allow_strata_q4lite_ple_io(config_path: Path) -> None:
+    """Permit `--ple-io` through Strata Control's `strata-q4-lite` flag whitelist on non-Halo cards.
+
+    `q4_main.cpp` parses `--ple-io auto|direct|ram|mmap` on every GPU, while Strata Control's
+    `STRATA_SERVE_FLAGS` only exposes it when `halo_q4_active()` is true. Without this hook,
+    `qwen4_kind.strata_engine_args` strips `--ple-io mmap` on RDNA 4 and `strata-q4-lite` can
+    fall back to unbuffered 4 KiB direct SSD reads when `VirtualLock`/`mlock` fails.
+    """
+    try:
+        cfg = json.loads(config_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    if not isinstance(cfg, dict):
+        return
+    exe = str(cfg.get("exe") or "").replace("\\", "/").rsplit("/", 1)[-1].lower()
+    args = [str(a) for a in (cfg.get("args") or [])]
+    if not exe.startswith("strata-q4-lite") or "--ple-io" not in args:
+        return
+    try:
+        from strata_control import qwen4_family
+        dict.__setitem__(qwen4_family.STRATA_SERVE_FLAGS, "--ple-io", 1)
+        ignored = getattr(qwen4_family, "STRATA_SERVE_IGNORED", None)
+        if ignored is not None and "--ple-io" in ignored:
+            qwen4_family.STRATA_SERVE_IGNORED = frozenset(ignored) - {"--ple-io"}
+    except Exception:
+        pass
+
+
+def _route_strata_dflash2_data_dir(config_path: Path, hint: str) -> None:
+    """Resolve Strata's native Qwen4 DFlash-2 pack root when models and data dirs are separate.
+
+    `serve.server.engine_args` passes `drafting.data_dir_of(args)` (inferred from `--pack`) into
+    `drafting.apply`. When AI Station stores packs under `models_dir` and the packed DFlash-2 file
+    under `storage_dir/strata-data/dflash2` (or reuses a sibling Strata install), redirect
+    `data_dir_of` to `hint` only when the inferred folder lacks a Qwen4 DFlash-2 pack.
+    """
+    raw = hint.strip() or os.environ.get("STRATA_DATA_DIR", "").strip()
+    if not raw:
+        return
+    target = Path(raw)
+    if not (target / "dflash2").is_dir():
+        return
+    try:
+        cfg = json.loads(config_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    if not isinstance(cfg, dict) or str(cfg.get("drafting") or "").strip().lower() != "dflash2":
+        return
+    try:
+        from strata_control import drafting
+        orig = drafting.data_dir_of
+        if getattr(orig, "_ai_station_dflash2_wrapped", False):
+            return
+
+        def _has_qwen4_pack(root: Path | None) -> bool:
+            if root is None:
+                return False
+            df_dir = Path(root) / "dflash2"
+            try:
+                return df_dir.is_dir() and any(
+                    (df_dir / n).is_file()
+                    for n in (
+                        getattr(drafting, "QWEN4_CONVERTED_NAME", "qwen4-35b-a3b-dflash2.q4_0-selq4.pack"),
+                        getattr(drafting, "QWEN4_PACK_NAME", "qwen4-35b-a3b-dflash2.q4_0.pack"),
+                    )
+                )
+            except OSError:
+                return False
+
+        def _wrapped(args):
+            found = orig(args)
+            return found if _has_qwen4_pack(found) else target
+
+        _wrapped._ai_station_dflash2_wrapped = True  # type: ignore[attr-defined]
+        drafting.data_dir_of = _wrapped  # type: ignore[assignment]
+    except Exception:
+        pass
+
+
 def main() -> None:
     if len(sys.argv) < 3:
         raise SystemExit("Usage: strata_runner.py <control_root> <config_json> [server args...]")
@@ -129,7 +208,10 @@ def main() -> None:
     os.chdir(control_root)
 
     hf_hint = os.environ.pop("AI_STATION_STRATA_HF_TOKENIZER", "").strip()
+    df2_hint = os.environ.pop("AI_STATION_STRATA_DFLASH2_DATA_DIR", "").strip()
     _ensure_compiled_tokenizer(config_path, hf_hint)
+    _allow_strata_q4lite_ple_io(config_path)
+    _route_strata_dflash2_data_dir(config_path, df2_hint)
 
     rest = list(sys.argv[1:])
     server_script = control_root / "serve" / "server.py"

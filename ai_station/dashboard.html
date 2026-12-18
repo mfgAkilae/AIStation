@@ -1725,12 +1725,20 @@
                     <select id="s_strata_kv"><option value="auto">Auto (INT8 → K8V4 → Q4_0 as needed)</option><option value="int8">INT8 (Balanced quality &amp; VRAM)</option><option value="k8v4">K8V4 (Saves ~23% KV VRAM)</option><option value="q4_0">Q4_0 (Min VRAM · max GPU experts)</option><option value="fp16">FP16 (Exact · high VRAM)</option><option value="fp8">FP8 (CUDA only)</option></select>
                   </div>
                   <div class="field">
-                    <label for="s_strata_ple">Strata PLE Table (0 GiB VRAM · SSD mmap)</label>
+                    <label for="s_strata_ple">Strata PLE Table (0 GiB VRAM)</label>
                     <select id="s_strata_ple"><option value="auto">Auto (reuse on disk / Q8_0 on >= 28 GB RAM)</option><option value="q8">Q8_0 (21.8 GB · recommended, ~6% less drift)</option><option value="q4">Q4 (11.5 GB · tight RAM/disk)</option></select>
+                  </div>
+                  <div class="field">
+                    <label for="s_strata_ple_io">Strata PLE I/O Mode</label>
+                    <select id="s_strata_ple_io"><option value="auto">Auto (mmap on RDNA 4 with ample RAM)</option><option value="mmap">mmap (OS page cache in RAM)</option><option value="ram">ram (locked / mlock in RAM)</option><option value="direct">direct (4 KiB SSD reads)</option></select>
                   </div>
                   <div class="field">
                     <label for="s_strata_loop">Strata Looped-Qwen4 Depth</label>
                     <select id="s_strata_loop"><option value="off">Off (T=1 Base Speed + MTP)</option><option value="t2">Deep (T=2 · disables MTP, 1 slot)</option></select>
+                  </div>
+                  <div class="field">
+                    <label for="s_strata_drafting">Strata Speculative Drafter</label>
+                    <select id="s_strata_drafting"><option value="auto">Auto (MTP default)</option><option value="mtp">MTP (built-in draft layer)</option><option value="dflash2">DFlash-2 (opt-in · single-slot main engine)</option><option value="off">Off (plain decode)</option></select>
                   </div>
                   <div class="field">
                     <label for="s_strata_vram_reserve_mib">Strata Desktop VRAM Reserve</label>
@@ -4486,7 +4494,7 @@
 
       for (const id of [
         "backend", "autotune_mode", "context_size", "kv_cache", "slots", "subagent_context", "idle_unload_minutes", "ram_cache_gib",
-        "strata_kv", "strata_ple", "strata_loop", "strata_vram_reserve_mib",
+        "strata_kv", "strata_ple", "strata_ple_io", "strata_loop", "strata_drafting", "strata_vram_reserve_mib",
         "basalt_memory", "basalt_loop", "basalt_kv", "basalt_drafter", "basalt_conversation_cache_gib", "basalt_route_tail_skip", "qwen4_profile", "q27_spec", "q27_kv",
         "tuning_profile", "reasoning_mode", "chat_template_mode", "reasoning_effort", "draft_tokens", "draft_sampling",
         "storage_dir", "models_dir", "api_host", "api_port", "station_port", "api_key", "close_action",
@@ -4734,7 +4742,9 @@
         ram_cache_gib: Number($("s_ram_cache_gib").value) || 0,
         strata_kv: $("s_strata_kv").value,
         strata_ple: $("s_strata_ple").value,
+        strata_ple_io: $("s_strata_ple_io").value,
         strata_loop: $("s_strata_loop").value,
+        strata_drafting: $("s_strata_drafting").value,
         strata_vram_reserve_mib: Number($("s_strata_vram_reserve_mib").value),
         basalt_memory: $("s_basalt_memory").value,
         basalt_loop: $("s_basalt_loop").value,

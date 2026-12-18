@@ -11,6 +11,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import stat
 import subprocess
 import sys
@@ -29,7 +30,7 @@ from .runtime_download import (
     replace_dir_with_retry,
 )
 
-ENGINE_LABEL = "Strata 0.2.33 (q4_lite)"
+ENGINE_LABEL = "Strata 0.2.33"
 SHAPE = "q4_lite"
 ARCH = "qwen4exp_q4_lite"
 NATIVE_CONTEXT = 1_048_576
@@ -38,7 +39,33 @@ MIN_CONTEXT = 8_192
 
 STRATA_KV_MODES: tuple[str, ...] = ("auto", "int8", "k8v4", "q4_0", "fp16", "fp8")
 STRATA_PLE_MODES: tuple[str, ...] = ("auto", "q4", "q8")
+STRATA_PLE_IO_MODES: tuple[str, ...] = ("auto", "mmap", "ram", "direct")
 STRATA_LOOP_MODES: tuple[str, ...] = ("off", "t2")
+STRATA_DRAFTING_MODES: tuple[str, ...] = ("auto", "mtp", "dflash2", "off")
+
+# AMD HIP variants whose card classes pass Strata 0.2.33's main-engine default gate (gfx12 / gfx11 / gfx103).
+HIP_MAIN_VARIANTS: frozenset[str] = frozenset({"rx9070", "rdna3", "rx7900", "halo", "rdna2", "rx6000"})
+MAIN_SUBDIR = "main"
+GGUF_PREP_SUBDIR = "gguf"
+MAIN_DENSE_BYTES: dict[str, int] = {
+    "Compact": 3_600_000_000,
+    "Balanced": 3_600_000_000,
+    "Ultra": 5_700_000_000,
+}
+MAIN_PACK_OVERHEAD_BYTES = 100_000_000
+MAIN_MTP_RT_BYTES = 120_000_000
+MAIN_VISION_MMPROJ_BYTES = 902_822_144
+MAIN_DISK_HEADROOM_BYTES = 5_000_000_000
+MAIN_VISION_GGUF = "mmproj-Qwen4-35B-A3B-Vision.gguf"
+MAIN_PROFILE_FILE = "profile.bin"
+MAIN_ENV: tuple[tuple[str, str], ...] = (("STRATA_PREFILL_CPU_SHARE", "auto"),)
+STRATA_QWEN4_ON_MAIN_ENV = "STRATA_QWEN4_ON_MAIN"
+
+DFLASH2_DOWNLOAD_BYTES = 790_000_000
+DFLASH2_PACK_NAMES: tuple[str, ...] = (
+    "qwen4-35b-a3b-dflash2.q4_0-selq4.pack",
+    "qwen4-35b-a3b-dflash2.q4_0.pack",
+)
 
 # ---- Pinned Strata Control packages (Niko1221/Strata v0.2.33, MIT license) ----
 CONTROL_VERSION = "0.1.83"
@@ -58,9 +85,9 @@ CONTROL_ASSETS: dict[str, tuple[str, int, str]] = {
 
 # ---- Pinned strata-q4-lite shape engine packages (from Niko1221/Strata v0.2.33 strata-feed.json) ----
 # Key: (platform, backend, variant) -> package metadata with exact URL, byte size & SHA-256.
-# AMD HIP bundles both `strata` and `strata-q4-lite` through 0.1.83. Starting in 0.1.81 (v0.2.32),
-# CUDA q4_lite archives dropped the standalone `strata-q4-lite` binary (main-route only), so CUDA
-# stays on the latest feed-listed package that still carries `strata-q4-lite` (0.1.79 from v0.2.30).
+# AMD HIP bundles both `strata` (main engine) and `strata-q4-lite` (Loop T=2 / multi-slot fallback)
+# through 0.1.83. NVIDIA CUDA 0.1.83 bundles `strata` (main-engine route for both `.strata` tiers
+# after one-time local dense-GGUF conversion and native GGUF builds).
 ENGINE_PACKAGES: dict[tuple[str, str, str], dict] = {
     ("windows", "hip", "rdna2"): {
         "version": "0.1.83",
@@ -99,28 +126,28 @@ ENGINE_PACKAGES: dict[tuple[str, str, str], dict] = {
         "sha256": "25ae68848d7094797143963ef72a229cb675daf1acb54344fb260cf3ece37743",
     },
     ("windows", "cuda", "cuda13"): {
-        "version": "0.1.79",
+        "version": "0.1.83",
         "platform_tag": "windows-x86_64",
         "backend": "cuda",
         "variant": "cuda13",
         "archs": ("sm_75", "sm_86", "sm_89", "sm_120", "compute_120"),
-        "label": "Strata q4_lite 0.1.79 (CUDA 13)",
-        "asset": "strata-q4-lite-0.1.79-windows-x86_64-cuda-cuda13.tar.gz",
-        "url": "https://github.com/Niko1221/Strata/releases/download/v0.2.30/strata-q4-lite-0.1.79-windows-x86_64-cuda-cuda13.tar.gz",
-        "size": 756_392_366,
-        "sha256": "b0c3e95ac45bc3dd25aa7139e426fb53cc9fbbe9b3ca7d05f73c95d927d90425",
+        "label": "Strata 0.1.83 (CUDA 13)",
+        "asset": "strata-q4-lite-0.1.83-windows-x86_64-cuda-cuda13.tar.gz",
+        "url": "https://github.com/Niko1221/Strata/releases/download/v0.2.33/strata-q4-lite-0.1.83-windows-x86_64-cuda-cuda13.tar.gz",
+        "size": 532_511_735,
+        "sha256": "16760826261733fd46a5707fd23f4f90011babf01a794aa394e41942aadaea3a",
     },
     ("windows", "cuda", "cuda12"): {
-        "version": "0.1.79",
+        "version": "0.1.83",
         "platform_tag": "windows-x86_64",
         "backend": "cuda",
         "variant": "cuda12",
         "archs": ("sm_60", "sm_61", "sm_70", "sm_75", "sm_80", "sm_86", "sm_89", "sm_120"),
-        "label": "Strata q4_lite 0.1.79 (CUDA 12)",
-        "asset": "strata-q4-lite-0.1.79-windows-x86_64-cuda-cuda12.tar.gz",
-        "url": "https://github.com/Niko1221/Strata/releases/download/v0.2.30/strata-q4-lite-0.1.79-windows-x86_64-cuda-cuda12.tar.gz",
-        "size": 1_292_520_881,
-        "sha256": "54c7c99d548f90021e8a748838bc98f1cebdd483348ece4e32679f1a0b9915d5",
+        "label": "Strata 0.1.83 (CUDA 12)",
+        "asset": "strata-q4-lite-0.1.83-windows-x86_64-cuda-cuda12.tar.gz",
+        "url": "https://github.com/Niko1221/Strata/releases/download/v0.2.33/strata-q4-lite-0.1.83-windows-x86_64-cuda-cuda12.tar.gz",
+        "size": 794_616_121,
+        "sha256": "ec22119d343a062952cdb33d77c878b0af27244e85c6657d5257a25d1f56932d",
     },
     ("linux", "hip", "rx6000"): {
         "version": "0.1.83",
@@ -171,28 +198,28 @@ ENGINE_PACKAGES: dict[tuple[str, str, str], dict] = {
         "sha256": "73a21b0370a492dc0c0014efb7b0f2f45fd0a512030629056b5c1eee3bee113d",
     },
     ("linux", "cuda", "cuda13"): {
-        "version": "0.1.79",
+        "version": "0.1.83",
         "platform_tag": "linux-x86_64",
         "backend": "cuda",
         "variant": "cuda13",
         "archs": ("sm_75", "sm_86", "sm_89", "sm_120", "compute_120"),
-        "label": "Strata q4_lite 0.1.79 (CUDA 13)",
-        "asset": "strata-q4-lite-0.1.79-linux-x86_64-cuda-cuda13.tar.gz",
-        "url": "https://github.com/Niko1221/Strata/releases/download/v0.2.30/strata-q4-lite-0.1.79-linux-x86_64-cuda-cuda13.tar.gz",
-        "size": 779_599_156,
-        "sha256": "86058b4f6d539ec4996482e623a42451b4be27dc43c04ed0eeecd0d0033b90a6",
+        "label": "Strata 0.1.83 (CUDA 13)",
+        "asset": "strata-q4-lite-0.1.83-linux-x86_64-cuda-cuda13.tar.gz",
+        "url": "https://github.com/Niko1221/Strata/releases/download/v0.2.33/strata-q4-lite-0.1.83-linux-x86_64-cuda-cuda13.tar.gz",
+        "size": 555_937_360,
+        "sha256": "0246ef46406122beaf94a7646db4ffa99fb38dd492dea4ee282dc3b759c6c927",
     },
     ("linux", "cuda", "cuda12"): {
-        "version": "0.1.79",
+        "version": "0.1.83",
         "platform_tag": "linux-x86_64",
         "backend": "cuda",
         "variant": "cuda12",
         "archs": ("sm_60", "sm_61", "sm_70", "sm_75", "sm_80", "sm_86", "sm_89", "sm_120"),
-        "label": "Strata q4_lite 0.1.79 (CUDA 12)",
-        "asset": "strata-q4-lite-0.1.79-linux-x86_64-cuda-cuda12.tar.gz",
-        "url": "https://github.com/Niko1221/Strata/releases/download/v0.2.30/strata-q4-lite-0.1.79-linux-x86_64-cuda-cuda12.tar.gz",
-        "size": 1_319_751_105,
-        "sha256": "20ccd6096ab17da3182ec3f11cdf57eeecf38ecaada5b8a672a61bd06f6da1ed",
+        "label": "Strata 0.1.83 (CUDA 12)",
+        "asset": "strata-q4-lite-0.1.83-linux-x86_64-cuda-cuda12.tar.gz",
+        "url": "https://github.com/Niko1221/Strata/releases/download/v0.2.33/strata-q4-lite-0.1.83-linux-x86_64-cuda-cuda12.tar.gz",
+        "size": 863_293_259,
+        "sha256": "ae23cd19ba3e550e0daa826ae3eae43acf8d881a02f58c109a79f0e97b6c2d98",
     },
 }
 
@@ -394,7 +421,182 @@ BUILDS: dict[str, dict] = {
         "best_for": "32 GB AMD (R9700) and non-Blackwell 32 GB NVIDIA workstations, or 24 GB GPUs with >= 48 GB RAM.",
         "tradeoff": "28.1 GB pack; spills cold experts to host RAM on < 32 GB GPUs.",
     },
+    "qwen4-strata-iq2s": {
+        "source": "gguf",
+        "build": "GSQ-RCO-IQ2_S",
+        "prep_slug": "gsq-rco-iq2_s",
+        "file": "Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf",
+        "bytes": 13_386_391_840,
+        "trunk_view_bytes": 12_899_605_824,
+        "pack_bytes": 1_800_000_000,
+        "expert_gib": 9.8,
+        "api_model_id": "qwen4-35b-a3b-gsq-rco-iq2_s",
+        "short": "Qwen4 Strata IQ2_S",
+        "title": "Qwen4 35B A3B · Strata GSQ-RCO IQ2_S",
+        "quant_badge": "STRATA 2.75-BIT",
+        "badge": "AMD HIP · 16 GB",
+        "tier": "16gb",
+        "min_vram_gib": 10,
+        "recommended_ram_gib": 32,
+        "bpw": 2.75,
+        "recovery_pct": 95.3,
+        "top1_pct": None,
+        "kl": None,
+        "run_env": {"STRATA_SPEC_COST": "1"},
+        "tagline": (
+            "ISTA-DASLab 2.75-bit GSQ-RCO GGUF (13.4 GB, 95.3% BF16 recovery) on Strata's native HIP/CUDA main engine "
+            "with embedded MTP drafting and STRATA_SPEC_COST=1 — reuses the existing ISTA IQ2_S GGUF."
+        ),
+        "why_choose": (
+            "Much higher fidelity than Strata Compact while keeping near-resident speed on 16 GB AMD RDNA 4 "
+            "and faster prefill/decode than llama.cpp Vulkan (shares shard 1 + Q8_0 PLE with ISTA/Basalt)."
+        ),
+        "best_for": "16 GB AMD RX 9070 / RX 9070 XT / RX 7900 / RX 6800 XT and non-Blackwell 16–24 GB NVIDIA GPUs.",
+        "tradeoff": "Requires one-time local trunk/pack preparation (~15.5 GB extra disk, 0 GB extra download).",
+    },
+    "qwen4-strata-iq3xxs": {
+        "source": "gguf",
+        "build": "GSQ-RCO-IQ3_XXS",
+        "prep_slug": "gsq-rco-iq3_xxs",
+        "file": "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf",
+        "bytes": 15_537_914_144,
+        "trunk_view_bytes": 15_051_128_128,
+        "pack_bytes": 1_800_000_000,
+        "expert_gib": 11.7,
+        "api_model_id": "qwen4-35b-a3b-gsq-rco-iq3_xxs",
+        "short": "Qwen4 Strata IQ3_XXS",
+        "title": "Qwen4 35B A3B · Strata GSQ-RCO IQ3_XXS",
+        "quant_badge": "STRATA 3.25-BIT",
+        "badge": "Near-BF16 · HIP",
+        "tier": "16gb",
+        "min_vram_gib": 10,
+        "recommended_ram_gib": 48,
+        "bpw": 3.25,
+        "recovery_pct": 100.0,
+        "top1_pct": None,
+        "kl": None,
+        "run_env": {},
+        "tagline": (
+            "ISTA-DASLab 3.25-bit GSQ-RCO GGUF (15.5 GB, near-BF16 avg) on Strata's native HIP/CUDA main engine "
+            "with embedded MTP drafting and dynamic expert cache — reuses the existing ISTA IQ3_XXS GGUF."
+        ),
+        "why_choose": (
+            "Near-BF16 quality via native HIP/CUDA main engine with zero Vulkan offload penalty; "
+            "hot experts stay in 16 GB VRAM while any overflow streams from host RAM."
+        ),
+        "best_for": "16–32 GB AMD RX 9070 / XT / RX 7900 / R9700 (with >= 32–64 GB RAM) and non-Blackwell NVIDIA GPUs.",
+        "tradeoff": "Requires one-time local trunk/pack preparation (~17.5 GB extra disk, 0 GB extra download); 1 slot on AMD HIP.",
+    },
+    "qwen4-strata-q3kxxs": {
+        "source": "gguf",
+        "build": "GSQ-RCO-Q3_K_XXS",
+        "prep_slug": "gsq-rco-q3_k_xxs",
+        "file": "Qwen4-35B-A3B-GSQ-RCO-Q3_K_XXS-00001-of-00002.gguf",
+        "bytes": 14_460_526_880,
+        "trunk_view_bytes": 13_973_740_864,
+        "pack_bytes": 1_800_000_000,
+        "expert_gib": 10.7,
+        "api_model_id": "qwen4-35b-a3b-gsq-rco-q3_k_xxs",
+        "short": "Qwen4 Strata Q3_K_XXS",
+        "title": "Qwen4 35B A3B · Strata GSQ-RCO Q3_K_XXS",
+        "quant_badge": "STRATA 3.0-BIT K",
+        "badge": "K-Quant · 16 GB",
+        "tier": "16gb",
+        "min_vram_gib": 10,
+        "recommended_ram_gib": 48,
+        "bpw": 3.00,
+        "recovery_pct": None,
+        "top1_pct": None,
+        "kl": 0.098,
+        "run_env": {},
+        "tagline": (
+            "ISTA-DASLab 3.0-bit GSQ-RCO K-quant GGUF (14.5 GB, KL 0.098) on Strata's HIP/CUDA main engine "
+            "with MMQ K-quant prefill on RDNA 4 and embedded MTP drafting."
+        ),
+        "why_choose": (
+            "Uses standard K-quant experts (Q2_K/Q3_K) sized specifically for 16 GB cards, enabling Strata's "
+            "STRATA_MMQ_KQ prompt kernels (+10–17% prefill on gfx12) without sacrificing accuracy."
+        ),
+        "best_for": "16 GB AMD RX 9070 / XT with >= 48–64 GB RAM wanting K-quant MMQ prefill speed.",
+        "tradeoff": "Requires one-time local trunk/pack preparation (~16.5 GB extra disk); 1 slot on AMD HIP.",
+    },
+    "qwen4-strata-q3k": {
+        "source": "gguf",
+        "build": "GSQ-RCO-Q3_K",
+        "prep_slug": "gsq-rco-q3_k",
+        "file": "Qwen4-35B-A3B-GSQ-RCO-Q3_K-00001-of-00002.gguf",
+        "bytes": 16_614_736_160,
+        "trunk_view_bytes": 16_127_950_144,
+        "pack_bytes": 1_800_000_000,
+        "expert_gib": 12.6,
+        "api_model_id": "qwen4-35b-a3b-gsq-rco-q3_k",
+        "short": "Qwen4 Strata Q3_K",
+        "title": "Qwen4 35B A3B · Strata GSQ-RCO Q3_K",
+        "quant_badge": "STRATA 3.5-BIT K",
+        "badge": "K-Quant · 16–24 GB",
+        "tier": "16gb",
+        "min_vram_gib": 12,
+        "recommended_ram_gib": 48,
+        "bpw": 3.50,
+        "recovery_pct": None,
+        "top1_pct": None,
+        "kl": None,
+        "run_env": {},
+        "tagline": (
+            "ISTA-DASLab 3.5-bit GSQ-RCO K-quant GGUF (16.6 GB) on Strata's HIP/CUDA main engine "
+            "with MMQ K-quant prefill on RDNA 4 and embedded MTP drafting."
+        ),
+        "why_choose": (
+            "Higher 3.5-bit K-quant precision for 16 GB cards with >= 48–64 GB RAM (small hybrid expert overflow) "
+            "or 24 GB GPUs (100% resident), using Strata's fast MMQ K-quant prefill path."
+        ),
+        "best_for": "16–24 GB AMD RX 9070 / XT / RX 7900 XTX with >= 48–64 GB RAM.",
+        "tradeoff": "Requires one-time local trunk/pack preparation (~19.5 GB extra disk); 1 slot on AMD HIP.",
+    },
 }
+
+# Pinned Hugging Face GGUF artifacts for native Strata GSQ-RCO builds (shared with `qwen4-ista-*`).
+# Key: local filename -> (repo, revision, remote_path, bytes, sha256)
+ISTA_DIR = "Qwen4-35B-A3B-ISTA-GSQ-RCO"
+ISTA_REPO = "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF"
+ISTA_REV = "57c1c9fe6aeb68330d48cbe970f17e514896ba88"
+ISTA_KQ_REV = "fb2076cf859b596140ca665b2f51b4d5ed91568d"
+ISTA_PLE_Q8_FILE = "Qwen4-35B-A3B-ngram-Q8_0.gguf"
+ISTA_PLE_Q8_ALT = "Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00002.gguf"
+ISTA_VISION_FILE = "mmproj-Qwen4-35B-A3B-BF16.gguf"
+GGUF_MTP_BYTES = 576 * 1024 * 1024
+GGUF_MTP_RT_DIR = "mtp-rt-blk40"
+GGUF_PROFILE_FILE = "expert-profile-40x256.bin"
+GGUF_FILES: dict[str, tuple[str, str, str, int, str]] = {
+    "Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf": (
+        ISTA_REPO, ISTA_REV, "Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf",
+        13_386_391_840, "d7d93422aa6c6dc9b98aec2e641f4d623c01345e51a7252056694c794e09af11",
+    ),
+    "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf": (
+        ISTA_REPO, ISTA_REV, "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf",
+        15_537_914_144, "6c9edd5ee7913f23bb57160408b0f9c7acf9d92354b84dcaba7bdbc0a0e5b033",
+    ),
+    "Qwen4-35B-A3B-GSQ-RCO-Q3_K_XXS-00001-of-00002.gguf": (
+        ISTA_REPO, ISTA_KQ_REV, "Qwen4-35B-A3B-GSQ-RCO-Q3_K_XXS-00001-of-00002.gguf",
+        14_460_526_880, "34b840dd43e0fe8a261718571c7e0d114a201cdf2369e2bdbe492ee292d1a6fe",
+    ),
+    "Qwen4-35B-A3B-GSQ-RCO-Q3_K-00001-of-00002.gguf": (
+        ISTA_REPO, ISTA_KQ_REV, "Qwen4-35B-A3B-GSQ-RCO-Q3_K-00001-of-00002.gguf",
+        16_614_736_160, "9dfb9b4696d471f16497e8053fd209550858f3dd64ebee7e2572a6e76cfc54f5",
+    ),
+    ISTA_PLE_Q8_FILE: (
+        ISTA_REPO, ISTA_REV, f"ngram/{ISTA_PLE_Q8_FILE}",
+        21_760_487_616, "537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e",
+    ),
+    ISTA_VISION_FILE: (
+        ISTA_REPO, ISTA_REV, ISTA_VISION_FILE,
+        902_822_048, "93d26db1c905ea7fe0635cd85ff7622c477b94dc5d6fbe3f9926a14ad123d69a",
+    ),
+}
+
+
+def is_gguf_build(model_id: str | None) -> bool:
+    return bool(model_id and model_id in BUILDS and BUILDS[model_id].get("source") == "gguf")
 
 _RDNA4_RE = re.compile(r"\b(?:rx\s*90[67]0(?:\s*(?:xt|gre))?|r9700|ai\s*pro\s*r9|gfx120[01])\b", re.I)
 _STRIX_HALO_RE = re.compile(r"\b(?:8060s|strix\s*halo|ryzen\s*ai\s*max|gfx1151)\b", re.I)
@@ -464,6 +666,11 @@ def components_root(own_prefix: Path) -> Path:
     return own_prefix / "engine" / "strata-components"
 
 
+def strata_data_dir(own_prefix: Path) -> Path:
+    """STRATA_DATA_DIR managed by AI Station (stores packed DFlash2 drafters and Control state)."""
+    return own_prefix / "engine" / "strata-data"
+
+
 def control_python(control_root: Path) -> Path:
     if os.name == "nt":
         return control_root / "python" / "python.exe"
@@ -493,8 +700,36 @@ def engine_exe_name() -> str:
     return "strata-q4-lite.exe" if os.name == "nt" else "strata-q4-lite"
 
 
+def main_engine_exe_name() -> str:
+    return "strata.exe" if os.name == "nt" else "strata"
+
+
+def vision_exe_names() -> tuple[str, ...]:
+    if os.name == "nt":
+        return ("strata-vision.exe", "strata-vision-hip.exe")
+    return ("strata-vision", "strata-vision-hip")
+
+
+def has_q4lite_engine(folder: Path | None) -> bool:
+    return bool(folder and (folder / engine_exe_name()).is_file())
+
+
+def has_main_engine(folder: Path | None) -> bool:
+    return bool(folder and (folder / main_engine_exe_name()).is_file())
+
+
+def find_vision_exe(engine_dir: Path | None) -> Path | None:
+    if not engine_dir:
+        return None
+    for name in vision_exe_names():
+        cand = engine_dir / name
+        if cand.is_file():
+            return cand
+    return None
+
+
 def _engine_complete(folder: Path) -> bool:
-    return (folder / engine_exe_name()).is_file() and (folder / "engine-component.json").is_file()
+    return (has_main_engine(folder) or has_q4lite_engine(folder)) and (folder / "engine-component.json").is_file()
 
 
 def _locate_engine_root(folder: Path) -> Path | None:
@@ -617,6 +852,81 @@ def find_model_file(own_models_dir: Path, filename: str) -> Path | None:
     return None
 
 
+def candidate_gguf_dirs(own_models_dir: Path) -> list[Path]:
+    dirs = [own_models_dir / ISTA_DIR, own_models_dir / MODEL_DIR]
+    for mdir in discover_sibling_assets()["model_dirs"]:
+        dirs.append(mdir / ISTA_DIR)
+        dirs.append(mdir / "qwen4-35b-a3b")
+        dirs.append(mdir / MODEL_DIR)
+    for sib in _sibling_strata_roots():
+        dirs.append(sib / "models" / "qwen4-35b-a3b")
+        dirs.append(sib / "models" / ISTA_DIR)
+    seen: set[str] = set()
+    out: list[Path] = []
+    for d in dirs:
+        key = str(d).lower()
+        if key not in seen:
+            seen.add(key)
+            out.append(d)
+    return out
+
+
+def find_gguf_file(own_models_dir: Path, filename: str, *, alt_names: tuple[str, ...] = ()) -> Path | None:
+    """Locate a pinned GGUF shard / PLE / mmproj across `ISTA_DIR`, Strata folders, and sibling installs."""
+    meta = GGUF_FILES.get(filename)
+    expected_size = meta[3] if meta else None
+    names = (filename, *alt_names)
+    for folder in candidate_gguf_dirs(own_models_dir):
+        for name in names:
+            cand = folder / name
+            try:
+                if cand.is_file() and (expected_size is None or cand.stat().st_size == expected_size):
+                    return cand
+            except OSError:
+                continue
+    return None
+
+
+def gguf_hf_url(filename: str) -> str:
+    repo, rev, remote_path, _size, _sha = GGUF_FILES[filename]
+    return f"https://huggingface.co/{repo}/resolve/{rev}/{remote_path}?download=true"
+
+
+def find_dflash2_pack(data_root: Path | None) -> Path | None:
+    """Locate a packed Qwen4 DFlash2 drafter (`.q4_0-selq4.pack` preferred over `.q4_0.pack`)."""
+    roots: list[Path] = []
+    if data_root is not None:
+        roots.append(data_root)
+    roots.extend(_sibling_strata_roots())
+    for root in roots:
+        df_dir = root / "dflash2"
+        if not df_dir.is_dir():
+            continue
+        for name in DFLASH2_PACK_NAMES:
+            cand = df_dir / name
+            try:
+                if cand.is_file() and cand.stat().st_size > 100_000_000:
+                    return cand
+            except OSError:
+                continue
+    return None
+
+
+def find_raw_tokenizer_dir(own_models_dir: Path) -> Path | None:
+    """Locate the 4 raw Hugging Face tokenizer files required by `qwen4_main_prepare`."""
+    for folder in candidate_model_dirs(own_models_dir):
+        tok_dir = folder / "tokenizer"
+        try:
+            if tok_dir.is_dir() and all(
+                (tok_dir / name).is_file() and (tok_dir / name).stat().st_size == size
+                for name, (_, size, _) in TOKENIZER_FILES.items()
+            ):
+                return tok_dir
+        except OSError:
+            continue
+    return None
+
+
 def is_compiled_tokenizer_dir(folder: Path) -> bool:
     """Return True if `folder` holds a Strata-compiled tokenizer (`vocab.json`, `merges.txt`, `token_type.json`, `chat_template.jinja`)."""
     try:
@@ -730,16 +1040,364 @@ def ensure_compiled_tokenizer(
     return target
 
 
+def main_disk_need_bytes(build_name: str, *, mtp: bool = True, vision: bool = False) -> int:
+    """Local disk bytes needed to convert a `.strata` tier for the main `strata` engine (excluding 5 GB headroom)."""
+    dense = MAIN_DENSE_BYTES.get(build_name, MAIN_DENSE_BYTES["Compact"])
+    return int(dense + MAIN_PACK_OVERHEAD_BYTES + (MAIN_MTP_RT_BYTES if mtp else 0) + (MAIN_VISION_MMPROJ_BYTES if vision else 0))
+
+
+def _free_disk_bytes(probe: Path) -> int | None:
+    cur = probe
+    while not cur.exists() and cur != cur.parent:
+        cur = cur.parent
+    try:
+        return int(shutil.disk_usage(cur).free)
+    except OSError:
+        return None
+
+
+def main_disk_ok(base_dir: Path, build_name: str, *, mtp: bool = True, vision: bool = False, free_bytes: int | None = None) -> tuple[bool, int, int | None]:
+    need = main_disk_need_bytes(build_name, mtp=mtp, vision=vision) + MAIN_DISK_HEADROOM_BYTES
+    free = free_bytes if free_bytes is not None else _free_disk_bytes(base_dir)
+    if free is None:
+        return True, need, None
+    return free >= need, need, free
+
+
+def gguf_disk_need_bytes(build: dict, *, mtp: bool = True) -> int:
+    trunk = int(build.get("trunk_view_bytes") or build["bytes"])
+    pack = int(build.get("pack_bytes") or 1_800_000_000)
+    return trunk + pack + (GGUF_MTP_BYTES if mtp else 0)
+
+
+def main_tier_paths(base_dir: Path, build_name: str) -> dict[str, Path]:
+    """Layout matching `qwen4_family.main_paths(base_dir, build_name)` (`<base>/main/<tier>/...`)."""
+    d = base_dir / MAIN_SUBDIR / build_name.lower()
+    return {
+        "dir": d,
+        "hf": d / "hf",
+        "gguf": d / f"{build_name}.gguf",
+        "pack": d / "pack",
+        "profile": d / MAIN_PROFILE_FILE,
+        "mtp_dir": d / "mtp",
+        "mtp_rt": d / "mtp" / "rt",
+        "vision_dir": d / "vision",
+        "mmproj": d / "vision" / MAIN_VISION_GGUF,
+    }
+
+
+def is_main_tier_prepared(paths: dict[str, Path], *, need_mtp: bool = False, need_vision: bool = False) -> bool:
+    try:
+        if not (
+            paths["gguf"].is_file()
+            and (paths["pack"] / "native_experts.txt").is_file()
+            and (paths["pack"] / ".strata-q4s-pack-fixed").is_file()
+            and (paths["pack"] / "tokenizer" / "vocab.json").is_file()
+            and paths["profile"].is_file()
+        ):
+            return False
+        if need_mtp and not all((paths["mtp_rt"] / f).is_file() for f in ("dense.bin", "dense.txt", "experts.txt")):
+            return False
+        if need_vision and not paths["mmproj"].is_file():
+            return False
+        return True
+    except OSError:
+        return False
+
+
+def find_main_tier_paths(
+    own_models_dir: Path,
+    model_path: Path | None,
+    build_name: str,
+    *,
+    need_mtp: bool = False,
+    need_vision: bool = False,
+) -> dict[str, Path] | None:
+    """Locate an already-converted main-route tier (reusing sibling Strata conversions when present)."""
+    bases: list[Path] = []
+    if model_path is not None:
+        bases.append(model_path.parent)
+    bases.append(own_models_dir / MODEL_DIR)
+    bases.append(data_dir() / "strata-packs" / MODEL_DIR)
+    bases.extend(candidate_model_dirs(own_models_dir))
+    seen: set[str] = set()
+    for base in bases:
+        k = str(base).lower()
+        if k in seen:
+            continue
+        seen.add(k)
+        cand = main_tier_paths(base, build_name)
+        if is_main_tier_prepared(cand, need_mtp=need_mtp, need_vision=need_vision):
+            return cand
+    return None
+
+
+def gguf_prep_paths(base_dir: Path, build: dict) -> dict[str, Path]:
+    """Prepared trunk view, native pack, STRP profile, and blk.40 MTP runtime for a GSQ-RCO GGUF build."""
+    slug = str(build.get("prep_slug") or build["build"].lower())
+    d = base_dir / GGUF_PREP_SUBDIR / slug
+    trunk_name = f"trunk40-{build['build']}.gguf"
+    return {
+        "dir": d,
+        "gguf": d / trunk_name,
+        "pack": d / "pack",
+        "profile": d / GGUF_PROFILE_FILE,
+        "mtp_rt": d / GGUF_MTP_RT_DIR,
+    }
+
+
+def is_gguf_prepared(paths: dict[str, Path], *, need_mtp: bool = False) -> bool:
+    try:
+        if not (
+            paths["gguf"].is_file()
+            and (paths["pack"] / "native_experts.txt").is_file()
+            and (paths["pack"] / "tokenizer" / "vocab.json").is_file()
+            and paths["profile"].is_file()
+        ):
+            return False
+        if need_mtp and not (paths["mtp_rt"] / "dense.bin").is_file():
+            return False
+        return True
+    except OSError:
+        return False
+
+
+def _run_control_script(
+    control_root: Path,
+    code: str,
+    args: list[str],
+    *,
+    data_root: Path | None = None,
+    timeout: int = 3600,
+    log: Callable[[str], None] | None = None,
+) -> dict:
+    py = control_python(control_root.resolve())
+    if not py.is_file():
+        raise RuntimeError(f"Strata Control Python missing: {py}")
+    env = dict(os.environ)
+    if data_root is not None:
+        env["STRATA_DATA_DIR"] = str(data_root.resolve())
+    env.setdefault("PYTHONIOENCODING", "utf-8")
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+    prelude = "import sys\nif sys.platform == 'win32': sys.modules['_wmi'] = None\n"
+    proc = subprocess.run(
+        [str(py), "-I", "-B", "-u", "-c", prelude + code, str(control_root.resolve()), *args],
+        cwd=str(control_root.resolve()),
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout,
+        creationflags=creationflags,
+    )
+    payload: dict | None = None
+    for raw in (proc.stdout or "").splitlines():
+        if raw.startswith("AI_STATION_JSON:"):
+            try:
+                payload = json.loads(raw[len("AI_STATION_JSON:"):])
+            except ValueError:
+                pass
+        elif log and raw.strip():
+            log(f"[strata] {raw.strip()}")
+    if proc.returncode != 0 or payload is None:
+        tail = ((proc.stderr or "") + "\n" + (proc.stdout or "")).strip().splitlines()[-8:]
+        raise RuntimeError(f"Strata helper failed (exit {proc.returncode}): {' | '.join(tail)}")
+    return payload
+
+
+def _writable_prep_base(preferred: Path) -> Path:
+    try:
+        preferred.mkdir(parents=True, exist_ok=True)
+        probe = preferred / ".ai-station-write-test"
+        probe.write_text("", encoding="utf-8")
+        probe.unlink(missing_ok=True)
+        return preferred
+    except OSError:
+        fallback = data_dir() / "strata-packs" / MODEL_DIR
+        fallback.mkdir(parents=True, exist_ok=True)
+        return fallback
+
+
+def ensure_main_tier_prepared(
+    control_root: Path,
+    model_path: Path,
+    ple_path: Path,
+    raw_tokenizer_dir: Path,
+    build_name: str,
+    *,
+    mtp_path: Path | None = None,
+    vision_path: Path | None = None,
+    out_base: Path | None = None,
+    data_root: Path | None = None,
+    log: Callable[[str], None] | None = None,
+) -> dict:
+    """Run Strata Control's one-time `setup.qwen4_main_prepare` (local conversion, 0 GB download)."""
+    base = _writable_prep_base(out_base or model_path.parent)
+    paths = main_tier_paths(base, build_name)
+    if is_main_tier_prepared(paths, need_mtp=mtp_path is not None, need_vision=vision_path is not None):
+        return {"ok": True, "reason": None, "paths": paths, "mtp_ok": mtp_path is not None, "vision_ok": vision_path is not None}
+    if log:
+        need_gb = main_disk_need_bytes(build_name, mtp=mtp_path is not None, vision=vision_path is not None) / 1e9
+        log(f"Preparing Strata {build_name} for the main engine (~{need_gb:.1f} GB local conversion, 0 GB download)...")
+    code = """
+import json, sys
+from pathlib import Path
+ctrl = Path(sys.argv[1])
+base, strata_p, ple_p, tok_p = Path(sys.argv[2]), Path(sys.argv[3]), Path(sys.argv[4]), Path(sys.argv[5])
+build_name = sys.argv[6]
+mtp_p = Path(sys.argv[7]) if sys.argv[7] else None
+vis_p = Path(sys.argv[8]) if sys.argv[8] else None
+sys.path.insert(0, str(ctrl / 'tools'))
+sys.path.insert(0, str(ctrl))
+from strata_control import qwen4_family as qf
+import setup
+tok = {name: tok_p / name for name in qf.TOKENIZER_FILES if (tok_p / name).is_file()}
+if len(tok) != len(qf.TOKENIZER_FILES):
+    raise RuntimeError(f"Missing raw HF tokenizer files in {tok_p}")
+mp = qf.main_paths(base, build_name)
+res = setup.qwen4_main_prepare(mp, strata_p, ple_p, tok, mtp_p, vis_p, build=build_name)
+print("AI_STATION_JSON:" + json.dumps({
+    "ok": bool(res.get("ok")),
+    "reason": res.get("reason"),
+    "message": res.get("message"),
+    "mtp_ok": bool(res.get("mtp_ok")),
+    "vision_ok": bool(res.get("vision_ok")),
+}))
+"""
+    res = _run_control_script(
+        control_root,
+        code,
+        [
+            str(base.resolve()),
+            str(model_path.resolve()),
+            str(ple_path.resolve()),
+            str(raw_tokenizer_dir.resolve()),
+            build_name,
+            str(mtp_path.resolve()) if mtp_path is not None else "",
+            str(vision_path.resolve()) if vision_path is not None else "",
+        ],
+        data_root=data_root,
+        log=log,
+    )
+    res["paths"] = paths
+    return res
+
+
+def ensure_gguf_prepared(
+    control_root: Path,
+    shard1_path: Path,
+    build: dict,
+    *,
+    backend: str = "hip",
+    prepare_mtp: bool = True,
+    out_base: Path | None = None,
+    data_root: Path | None = None,
+    log: Callable[[str], None] | None = None,
+) -> dict:
+    """Run Strata Control's one-time GGUF trunk split, native pack, profile, and blk.40 MTP extraction."""
+    base = _writable_prep_base(out_base or shard1_path.parent)
+    paths = gguf_prep_paths(base, build)
+    if is_gguf_prepared(paths, need_mtp=prepare_mtp):
+        return {"ok": True, "paths": paths, "mtp_ok": prepare_mtp}
+    if log:
+        need_gb = gguf_disk_need_bytes(build, mtp=prepare_mtp) / 1e9
+        log(f"Preparing {build['build']} for Strata main engine (~{need_gb:.1f} GB local conversion, 0 GB download)...")
+    code = """
+import json, sys
+from pathlib import Path
+ctrl = Path(sys.argv[1])
+prep_dir, shard1, build_name, backend, want_mtp = Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4], sys.argv[5], sys.argv[6] == '1'
+sys.path.insert(0, str(ctrl / 'tools'))
+sys.path.insert(0, str(ctrl))
+from strata_control import qwen4_family as qf
+import setup
+prep_dir.mkdir(parents=True, exist_ok=True)
+pack = prep_dir / 'pack'
+trunk = setup.qwen4_gguf_prepare(prep_dir, shard1, pack, build_name)
+tokdir = pack / 'tokenizer'
+if not (tokdir / 'vocab.json').is_file():
+    setup.qwen4_tokenizer_dir(trunk, tokdir, None, shard1.parent)
+profile = prep_dir / qf.GGUF_PROFILE_FILE
+qf.ensure_gguf_profile(profile, backend=backend)
+mtp_rt = setup.qwen4_gguf_file_mtp_rt(prep_dir, build_name, shard1) if want_mtp else None
+print("AI_STATION_JSON:" + json.dumps({
+    "ok": bool(trunk and Path(trunk).is_file() and (pack / 'native_experts.txt').is_file() and profile.is_file()),
+    "trunk": str(trunk),
+    "mtp_ok": bool(mtp_rt and (Path(mtp_rt) / 'dense.bin').is_file()),
+}))
+"""
+    res = _run_control_script(
+        control_root,
+        code,
+        [
+            str(paths["dir"].resolve()),
+            str(shard1_path.resolve()),
+            str(build["build"]),
+            backend,
+            "1" if prepare_mtp else "0",
+        ],
+        data_root=data_root,
+        log=log,
+    )
+    if res.get("trunk"):
+        paths["gguf"] = Path(str(res["trunk"]))
+    res["paths"] = paths
+    if not res.get("ok"):
+        raise RuntimeError(f"Failed to prepare {build['build']} for Strata main engine")
+    return res
+
+
+def ensure_dflash2_pack(
+    control_root: Path,
+    data_root: Path,
+    engine_exe: Path | None = None,
+    *,
+    log: Callable[[str], None] | None = None,
+) -> Path:
+    """Download, verify, and pack `RadixArk/Qwen4-35B-A3B-Dflash2` using Strata Control's `drafting_fetch`."""
+    existing = find_dflash2_pack(data_root)
+    if existing is not None:
+        return existing
+    data_root.mkdir(parents=True, exist_ok=True)
+    if log:
+        log("Downloading and packing Qwen4 DFlash-2 drafter (~0.79 GB download) via Strata Control...")
+    code = """
+import json, sys
+from pathlib import Path
+ctrl, data_dir = Path(sys.argv[1]), Path(sys.argv[2])
+eng = sys.argv[3] or None
+sys.path.insert(0, str(ctrl / 'tools'))
+sys.path.insert(0, str(ctrl))
+from strata_control import drafting_fetch
+pack = drafting_fetch.ensure_qwen4(data_dir, engine=eng, progress=lambda msg, d, t: print(f"{msg} ({d}/{t})" if t else msg, flush=True))
+print("AI_STATION_JSON:" + json.dumps({"ok": bool(pack and Path(pack).is_file()), "pack": str(pack)}))
+"""
+    res = _run_control_script(
+        control_root,
+        code,
+        [str(data_root.resolve()), str(engine_exe.resolve()) if engine_exe is not None else ""],
+        data_root=data_root,
+        log=log,
+    )
+    pack = Path(str(res["pack"]))
+    if not pack.is_file():
+        raise RuntimeError("Strata DFlash-2 drafter pack was not created")
+    return pack
+
+
 def kv_gib(context: int, slots: int = 1, kv: str = "int8") -> float:
     bpt = KV_BYTES_PER_TOKEN.get(kv, KV_BYTES_PER_TOKEN["int8"])
     return (max(MIN_CONTEXT, int(context)) * (bpt + INDEXER_BYTES_PER_TOKEN) + GDN_STATE_BYTES) * max(1, int(slots)) / GIB
 
 
-def weights_gib(model_id: str, *, mtp: bool = True, loop: bool = False, vision: bool = False) -> float:
+def weights_gib(model_id: str, *, mtp: bool = True, dflash2: bool = False, loop: bool = False, vision: bool = False) -> float:
     b = BUILDS[model_id]
     n = int(b["bytes"])
-    if mtp and not loop:
-        n += FILES[MTP_FILE][1]
+    if dflash2 and not loop:
+        n += 755_000_000  # ~0.72 GiB DFlash-2 Q4_0-selq4 runtime + scratch
+    elif mtp and not loop:
+        n += GGUF_MTP_BYTES if is_gguf_build(model_id) else FILES[MTP_FILE][1]
     if loop:
         n += FILES[LOOP_FILE][1]
     return n / GIB + (VISION_GPU_GIB if vision else 0.0)
@@ -757,7 +1415,9 @@ def effective_ple(
     Unsloth benchmarks show Q8_0 PLE drifts ~6% less than 4-bit PLE (while BF16 adds no gain over Q8_0),
     and the table uses 0 GiB VRAM (read 1 row/token from OS page cache / SSD mmap).
     """
-    del model_id, free_vram_gib
+    if is_gguf_build(model_id):
+        return "q8", None
+    del free_vram_gib
     asked = str(getattr(config, "strata_ple", "auto") or "auto").strip().lower()
     if asked in ("q4", "q8"):
         return asked, None
@@ -779,14 +1439,106 @@ def rx9070_vram_reserve_mib(*, is_windows: bool, mtp_on: bool = True) -> int:
     return RX9070_LINUX_MTP_VRAM_RESERVE_MIB if mtp_on else RX9070_LINUX_VRAM_RESERVE_MIB
 
 
-def _extra_env_keys(extra_env: str | None) -> set[str]:
-    keys: set[str] = set()
+def _extra_env_map(extra_env: str | None) -> dict[str, str]:
+    out: dict[str, str] = {}
     for pair in str(extra_env or "").strip().split():
         if "=" in pair:
-            k = pair.split("=", 1)[0].strip()
+            k, v = pair.split("=", 1)
+            k = k.strip()
             if k:
-                keys.add(k)
-    return keys
+                out[k] = v.strip()
+    return out
+
+
+def _extra_env_keys(extra_env: str | None) -> set[str]:
+    return set(_extra_env_map(extra_env))
+
+
+def _extra_arg_flags(extra_tokens: list[str]) -> set[str]:
+    return {tok.split("=", 1)[0] for tok in extra_tokens if tok.startswith("--")}
+
+
+def select_route(
+    model_id: str,
+    backend: str,
+    variant: str,
+    *,
+    slots: int = 1,
+    loop_on: bool = False,
+    engine_dir: Path | None = None,
+    extra_env: str | None = None,
+    disk_ok: bool = True,
+) -> tuple[str, str | None]:
+    """Choose `'main'` (`strata` binary) or `'q4_lite'` (`strata-q4-lite`), returning `(route, reason)`."""
+    if is_gguf_build(model_id):
+        if engine_dir is not None and not has_main_engine(engine_dir):
+            return "main", "Strata GGUF builds require the main `strata` engine binary (0.1.83+)."
+        return "main", None
+    be = str(backend or "hip").strip().lower()
+    if be == "cuda":
+        if engine_dir is not None and not has_main_engine(engine_dir) and has_q4lite_engine(engine_dir):
+            return "q4_lite", "Installed CUDA engine only bundles `strata-q4-lite`; update to 0.1.83 for main engine."
+        return "main", None
+    # AMD HIP `.strata` tiers
+    env_map = _extra_env_map(extra_env)
+    forced_raw = env_map.get(STRATA_QWEN4_ON_MAIN_ENV)
+    if forced_raw is None:
+        forced_raw = os.environ.get(STRATA_QWEN4_ON_MAIN_ENV)
+    if forced_raw is not None and str(forced_raw).strip() != "":
+        want_main = str(forced_raw).strip().lower() not in ("0", "false", "off", "no")
+        if not want_main:
+            return "q4_lite", f"{STRATA_QWEN4_ON_MAIN_ENV}=0 forces `strata-q4-lite`."
+        if loop_on:
+            return "q4_lite", "Loop T=2 on AMD HIP is supported on `strata-q4-lite` only in Strata 0.2.33."
+        if slots > 1:
+            return "q4_lite", "Multi-slot on AMD HIP stays on `strata-q4-lite` in Strata 0.2.33."
+        return "main", None
+    if loop_on:
+        return "q4_lite", "Loop T=2 on AMD HIP uses `strata-q4-lite` (LOOP_READY[gguf, hip]=False in 0.2.33)."
+    if slots > 1:
+        return "q4_lite", "Multi-slot on AMD HIP stays on `strata-q4-lite` in Strata 0.2.33."
+    if engine_dir is not None and not has_main_engine(engine_dir) and has_q4lite_engine(engine_dir):
+        return "q4_lite", "Installed HIP engine only bundles `strata-q4-lite`."
+    if not disk_ok:
+        return "q4_lite", "Insufficient free disk space for one-time main-engine conversion; keeping `strata-q4-lite`."
+    if variant in HIP_MAIN_VARIANTS:
+        return "main", None
+    return "q4_lite", None
+
+
+def effective_ple_io(
+    config,
+    *,
+    backend: str,
+    variant: str,
+    route: str,
+    host_ram_gib: float,
+    avail_ram_gib: float,
+    ple_gib: float,
+    spill_gib: float,
+) -> tuple[str, str | None]:
+    """Choose `--ple-io` mode.
+
+    On RDNA 4 (`rx9070`) with ample host RAM (e.g. 64 GB), `mmap` keeps the 20.3 GiB PLE table in
+    the OS page cache instead of falling back to 4 KiB direct SSD reads if `VirtualLock`/`mlock` fails
+    in `strata-q4-lite` (`q4_main.cpp:752`) or defaulting to `--ple-io direct` on `main`.
+    """
+    asked = str(getattr(config, "strata_ple_io", "auto") or "auto").strip().lower()
+    if asked in ("mmap", "ram", "direct"):
+        return asked, None
+    need_total = ple_gib + spill_gib
+    room_ok = (
+        host_ram_gib >= need_total + 12.0
+        and (avail_ram_gib <= 0.0 or avail_ram_gib >= need_total + 6.0)
+    )
+    if backend == "hip" and variant == "rx9070" and room_ok:
+        return (
+            "mmap",
+            "PLE I/O set to mmap (OS page cache in RAM) on RDNA 4 — avoids VirtualLock/mlock fallback to direct SSD reads.",
+        )
+    if route == "main":
+        return "direct", None
+    return "auto", None
 
 
 def effective_vram_reserve_mib(
@@ -888,6 +1640,8 @@ def plan_strata(
     avail_ram_gib: float = 0.0,
     own_models_dir: Path | None = None,
     plat: str | None = None,
+    engine_dir: Path | None = None,
+    disk_ok: bool = True,
 ) -> dict:
     """Compute exact Strata launch plan, KV step-down, residency mode, and desktop-VRAM headroom."""
     p = plat or current_platform()
@@ -927,21 +1681,54 @@ def plan_strata(
 
     backend = pkg["backend"]
     variant = pkg["variant"]
+    is_gguf = is_gguf_build(model_id)
     loop_mode = str(getattr(config, "strata_loop", "off") or "off").strip().lower()
     loop_on = loop_mode == "t2"
-    # Loop on forces 1 slot and disables MTP in strata-q4-lite (matching qwen4_family.loop_drops_mtp)
-    mtp_on = bool(config.spec_enabled) and not loop_on
-    if loop_on and config.spec_enabled:
-        notes.append("MTP drafting automatically off while Strata Loop (T=2) is active")
+    if loop_on and is_gguf and backend == "hip":
+        loop_on = False
+        notes.append("Strata Loop (T=2) is disabled for GGUF builds on AMD HIP in Strata 0.2.33; use Strata Compact for Loop.")
     slots = 1 if loop_on else max(1, min(4, int(config.slots)))
     if loop_on and int(config.slots) > 1:
         notes.append("Slots capped to 1 while Strata Loop (T=2) is active")
+    if is_gguf and backend == "hip" and slots > 1:
+        slots = 1
+        notes.append("Slots capped to 1 for Strata GGUF builds on AMD HIP in Strata 0.2.33; use Strata Compact for multi-slot.")
+
+    route, route_note = select_route(
+        model_id,
+        backend,
+        variant,
+        slots=slots,
+        loop_on=loop_on,
+        engine_dir=engine_dir,
+        extra_env=getattr(config, "extra_env", ""),
+        disk_ok=disk_ok,
+    )
+    if route_note:
+        notes.append(route_note)
+
+    req_draft = str(getattr(config, "strata_drafting", "auto") or "auto").strip().lower()
+    if loop_on or not config.spec_enabled or req_draft == "off":
+        draft_mode = "off"
+        if loop_on and config.spec_enabled and req_draft != "off":
+            notes.append("Speculative drafting automatically off while Strata Loop (T=2) is active")
+    elif req_draft == "dflash2":
+        if route == "main" and slots == 1:
+            draft_mode = "dflash2"
+        else:
+            draft_mode = "mtp"
+            notes.append("DFlash-2 requires the single-slot Strata main engine; falling back to MTP.")
+    else:
+        draft_mode = "mtp"
+    dflash2_on = draft_mode == "dflash2"
+    mtp_on = draft_mode == "mtp"
+    draft_on = mtp_on or dflash2_on
 
     vram_reserve_mib = effective_vram_reserve_mib(
         config, free_mib, is_windows=is_win,
         desktop_used_mib=float(card.get("mem_used")) if (card and card.get("mem_used") is not None) else None,
         card=card,
-        mtp_on=mtp_on,
+        mtp_on=draft_on,
     )
     vram_reserve_gib = vram_reserve_mib / 1024.0
     usable_vram_gib = max(0.0, free_gib - vram_reserve_gib)
@@ -982,14 +1769,19 @@ def plan_strata(
             model_id, usable_vram_gib, host_ram_gib, slots, autotune_mode=at_mode, card=card,
         )
 
+    vision_gpu = bool(config.vision) and not (route == "main" and backend == "hip")
+    draft_bytes = (
+        755_000_000 if dflash2_on
+        else ((GGUF_MTP_BYTES if is_gguf else FILES[MTP_FILE][1]) if mtp_on else 0)
+    )
     trunk_overhead = (
         TRUNK_GIB + WORK_GIB
-        + (FILES[MTP_FILE][1] / GIB if mtp_on else 0.0)
+        + (draft_bytes / GIB)
         + (FILES[LOOP_FILE][1] / GIB if loop_on else 0.0)
-        + (VISION_GPU_GIB if config.vision else 0.0)
+        + (VISION_GPU_GIB if vision_gpu else 0.0)
     )
     expert_total_gib = float(build["expert_gib"])
-    w_full_gib = weights_gib(model_id, mtp=mtp_on, loop=loop_on, vision=bool(config.vision))
+    w_full_gib = weights_gib(model_id, mtp=mtp_on, dflash2=dflash2_on, loop=loop_on, vision=vision_gpu)
 
     # Resolve KV cache format (auto steps int8 -> k8v4 -> q4_0 to protect GPU expert cache; fp8 is CUDA-only)
     req_kv = str(getattr(config, "strata_kv", "auto") or "auto").strip().lower()
@@ -1084,9 +1876,19 @@ def plan_strata(
     expert_gpu_pct = min(100, int(round(100.0 * expert_budget_gib / expert_total_gib))) if expert_total_gib > 0 else 100
 
     ple_kind, ple_note = effective_ple(config, model_id, host_ram_gib, usable_vram_gib, own_models_dir=own_models_dir)
-    ple_gib = FILES[PLE_FILES[ple_kind]][1] / GIB
+    ple_gib = (GGUF_FILES[ISTA_PLE_Q8_FILE][3] if is_gguf else FILES[PLE_FILES[ple_kind]][1]) / GIB
     ram_reserve_mib = effective_ram_reserve_mib(host_ram_gib, autotune_mode=at_mode)
     ram_need_gib = round(ple_gib + spill_gib + OS_RAM_RESERVE_GIB, 1)
+    ple_io, ple_io_note = effective_ple_io(
+        config,
+        backend=backend,
+        variant=variant,
+        route=route,
+        host_ram_gib=host_ram_gib,
+        avail_ram_gib=avail_ram_gib,
+        ple_gib=ple_gib,
+        spill_gib=spill_gib,
+    )
 
     if spill_gib <= 0.05:
         placement = "resident"
@@ -1109,29 +1911,39 @@ def plan_strata(
     if backend == "hip" and ctx > 262_144 and expert_gpu_pct < 70:
         ctx_lbl = "1M" if ctx >= 1_000_000 else f"{ctx // 1024}K"
         warnings.append(
-            f"{ctx_lbl} context on AMD HIP grows KV elastically as prompts lengthen; at full context ~{expert_gpu_pct}% of experts remain in VRAM."
+            f"{ctx_lbl} context on AMD HIP leaves ~{expert_gpu_pct}% of experts in VRAM at full context."
         )
-    if backend == "hip" and config.vision:
+    if backend == "hip" and config.vision and vision_gpu:
         warnings.append(
             "Vision encoder on AMD HIP takes ~1.2 GiB VRAM from the expert cache (Strata recommends keeping Vision off on AMD unless needed)."
         )
 
-    if backend == "hip" and variant in ("rdna2", "rx6000"):
+    if route == "main":
+        if backend == "hip":
+            notes.append("Strata 0.2.33 main engine (`strata`) · KV allocated upfront (--kv-grow omitted for ROCm VMM stability)")
+        else:
+            notes.append("Strata 0.2.33 main engine (`strata`) · elastic --kv-grow")
+    elif backend == "hip" and variant in ("rdna2", "rx6000"):
         notes.append("AMD RDNA 2 (gfx103x) HIP path · STRATA_HIP_PROMPT_F16=1 for fast FP16 prompt prefill")
     elif backend == "hip" and variant == "rx9070":
         notes.append("AMD RDNA 4 (gfx120x) HIP path · WMMA INT8/GDN prompt kernels (STRATA_Q4_PF_I8=1, STRATA_Q4_PF_GDN_TC=1)")
-    notes.append(f"{pkg['label']} · {placement_label} · PLE-{ple_kind.upper()} (0 GiB VRAM)")
+    notes.append(f"{pkg['label']} · {placement_label} · PLE-{ple_kind.upper()} ({ple_io}, 0 GiB VRAM)")
     notes.append(f"Desktop VRAM reserve: {vram_reserve_mib} MiB (usable ~{usable_vram_gib:.1f} GiB of {free_gib:.1f} GiB free)")
     if kv_downgraded:
         notes.append(f"KV stepped down to {kv_mode.upper()} (~{cur_kv_gib:.2f} GiB) to maximize GPU expert cache")
     if ple_note:
         notes.append(ple_note)
+    if ple_io_note:
+        notes.append(ple_io_note)
+    if dflash2_on:
+        notes.append("DFlash-2 parallel drafter active (opt-in on Strata main engine; window 6 on RDNA 4)")
     if loop_on:
         notes.append("Strata Looped-Qwen4 active: 2 recurrent passes (bypasses loop when effort=off)")
     if backend == "hip" and slots > 1:
         notes.append("Multi-slot on AMD HIP shares expert cache; 1 slot gives fastest solo decode")
 
     needed_vram_gib = round(min(usable_vram_gib + vram_reserve_gib, full_need_gib + vram_reserve_gib), 1)
+    kv_lbl = f"{kv_mode.upper()}" if (route == "main" and backend == "hip") else f"{kv_mode.upper()} elastic"
     return {
         "ok": True,
         "model_id": model_id,
@@ -1141,18 +1953,22 @@ def plan_strata(
         "slots": slots,
         "kv_k": kv_mode,
         "kv_v": kv_mode,
-        "kv_label": f"{kv_mode.upper()} elastic",
+        "kv_label": kv_lbl,
         "kv_downgraded": kv_downgraded,
         "fixed_gib": round(min(usable_vram_gib, w_full_gib + WORK_GIB), 2),
         "kv_gib": round(cur_kv_gib, 2),
         "needed_gib": needed_vram_gib,
         "free_gib": round(free_gib, 2),
-        "spec_type": "mtp" if mtp_on else "none",
+        "spec_type": draft_mode if draft_mode in ("mtp", "dflash2") else "none",
         "strata_build": build["build"],
+        "strata_source": "gguf" if is_gguf else "strata",
+        "strata_route": route,
         "strata_backend": backend,
         "strata_variant": variant,
         "strata_pkg": pkg,
         "strata_ple": ple_kind,
+        "strata_ple_io": ple_io,
+        "strata_drafting": draft_mode,
         "strata_loop": "t2" if loop_on else "off",
         "strata_placement": placement,
         "strata_expert_gpu_pct": expert_gpu_pct,
@@ -1232,7 +2048,10 @@ def install_engine(
         extract_archive(archive, stage)
         inner = _locate_engine_root(stage) or _flatten_single_subdir(stage)
         if not _engine_complete(inner):
-            raise RuntimeError(f"Strata engine archive {pkg['asset']} is incomplete (missing {engine_exe_name()}).")
+            raise RuntimeError(
+                f"Strata engine archive {pkg['asset']} is incomplete "
+                f"(missing {main_engine_exe_name()} / {engine_exe_name()})."
+            )
         if os.name != "nt":
             for cand_name in ("strata-q4-lite", "strata", "strata-vision", "strata-vision-hip", "strata-device"):
                 p = inner / cand_name
@@ -1274,14 +2093,18 @@ def build_run_config(
     engine_dir: Path,
     model_path: Path,
     ple_path: Path,
-    tokenizer_dir: Path,
+    tokenizer_dir: Path | None,
     plan: dict,
     mtp_path: Path | None = None,
     loop_path: Path | None = None,
     vision_path: Path | None = None,
     gpu_index: int | None = None,
+    prep_paths: dict[str, Path] | None = None,
+    dflash2_path: Path | None = None,
 ) -> dict:
-    """Build the Strata `serve/server.py` JSON configuration dict."""
+    """Build the Strata `serve/server.py` JSON configuration dict (main `strata` or `strata-q4-lite`)."""
+    build = BUILDS[model_id]
+    is_gguf = is_gguf_build(model_id)
     backend = str(plan.get("strata_backend") or "hip")
     variant = str(plan.get("strata_variant") or "")
     ctx = int(plan.get("context") or DEFAULT_CONTEXT)
@@ -1289,46 +2112,126 @@ def build_run_config(
     slots = max(1, min(4, int(plan.get("slots") or 1)))
     vram_reserve_mib = int(plan.get("strata_vram_reserve_mib") or 512)
     ram_reserve_mib = int(plan.get("strata_ram_reserve_mib") or 0)
-    loop_on = plan.get("strata_loop") == "t2" and loop_path is not None
-    mtp_on = plan.get("spec_type") == "mtp" and mtp_path is not None and not loop_on
+    ple_io = str(plan.get("strata_ple_io") or "auto").strip().lower()
+    loop_on = plan.get("strata_loop") == "t2" and loop_path is not None and not (is_gguf and backend == "hip")
+    draft_mode = str(plan.get("strata_drafting") or ("mtp" if plan.get("spec_type") == "mtp" else "off")).strip().lower()
+    if loop_on:
+        draft_mode = "off"
 
-    engine_args: list[str] = [
-        "--model", str(model_path.resolve()),
-        "--ple-gguf", str(ple_path.resolve()),
-        "--max-ctx", str(ctx),
-        "--kv", kv,
-        "--vram-reserve", str(vram_reserve_mib),
-    ]
-    if backend == "cuda":
-        engine_args += ["--device", "0"]
-    if ram_reserve_mib > 0:
-        engine_args += ["--ram-reserve-mib", str(ram_reserve_mib)]
-    if slots > 1 and not loop_on:
-        engine_args += ["--parallel", str(slots)]
-    if config.vision and vision_path is not None:
-        engine_args += ["--vision", str(vision_path.resolve())]
-    if config.extra_args.strip():
-        engine_args += shlex.split(config.extra_args.strip(), posix=os.name != "nt")
+    route = str(plan.get("strata_route") or "q4_lite")
+    if route == "main" and not is_gguf and (not has_main_engine(engine_dir) or not prep_paths):
+        if has_q4lite_engine(engine_dir):
+            route = "q4_lite"
+    if route == "q4_lite" and not has_q4lite_engine(engine_dir) and has_main_engine(engine_dir) and prep_paths:
+        route = "main"
+    use_main = route == "main"
+
+    extra_tokens = shlex.split(config.extra_args.strip(), posix=os.name != "nt") if config.extra_args.strip() else []
+    extra_flags = _extra_arg_flags(extra_tokens)
+    user_env_keys = _extra_env_keys(getattr(config, "extra_env", ""))
+    child_env: dict[str, str] = {}
+
+    if use_main:
+        if not prep_paths:
+            raise RuntimeError(f"Strata main engine requires prepared pack/GGUF files for {model_id}.")
+        native_gguf = Path(prep_paths["gguf"]).resolve()
+        pack_dir = Path(prep_paths["pack"]).resolve()
+        profile_path = Path(prep_paths["profile"]).resolve()
+        engine_args: list[str] = [
+            "--pack", str(pack_dir),
+            "--native", str(native_gguf),
+            "--native-dense-gguf", str(native_gguf),
+            "--ple-gguf", str(ple_path.resolve()),
+            "--expert-profile", str(profile_path),
+            "--expert-cache", "auto",
+            "--max-context", str(ctx),
+            "--kv", kv,
+        ]
+        if "--ple-io" not in extra_flags:
+            engine_args += ["--ple-io", ple_io if ple_io in ("mmap", "ram", "direct") else "direct"]
+        if backend == "cuda":
+            engine_args += ["--kv-grow", "--device", "0"]
+        if "--prefill" not in extra_flags:
+            engine_args += ["--prefill", "4096"]
+        if "--vram-reserve-mib" not in extra_flags and "--vram-reserve" not in extra_flags:
+            engine_args += ["--vram-reserve-mib", str(vram_reserve_mib)]
+
+        reader = find_vision_exe(engine_dir) if config.vision else None
+        vis_mmproj: Path | None = None
+        if config.vision and reader is not None:
+            if is_gguf and vision_path is not None:
+                vis_mmproj = Path(vision_path).resolve()
+            elif prep_paths.get("mmproj") and Path(prep_paths["mmproj"]).is_file():
+                vis_mmproj = Path(prep_paths["mmproj"]).resolve()
+        vision_ok = bool(reader is not None and vis_mmproj is not None)
+        if vision_ok:
+            engine_args.append("--vision")
+        if extra_tokens:
+            engine_args += extra_tokens
+
+        for env_key, env_val in MAIN_ENV:
+            if env_key not in user_env_keys and env_key not in os.environ:
+                child_env[env_key] = env_val
+        for env_key, env_val in (build.get("run_env") or {}).items():
+            if env_key not in user_env_keys and env_key not in os.environ:
+                child_env[str(env_key)] = str(env_val)
+
+        pack_tok = pack_dir / "tokenizer"
+        tok_out = pack_tok if is_compiled_tokenizer_dir(pack_tok) else (
+            compiled_tokenizer_dir(tokenizer_dir).resolve() if tokenizer_dir is not None else pack_tok
+        )
+        exe_path = (engine_dir / main_engine_exe_name()).resolve()
+        eff_mtp = Path(prep_paths["mtp_rt"]).resolve() if (prep_paths.get("mtp_rt") and Path(prep_paths["mtp_rt"]).is_dir()) else None
+    else:
+        engine_args = [
+            "--model", str(model_path.resolve()),
+            "--ple-gguf", str(ple_path.resolve()),
+            "--max-ctx", str(ctx),
+            "--kv", kv,
+            "--vram-reserve", str(vram_reserve_mib),
+        ]
+        if backend == "cuda":
+            engine_args += ["--device", "0"]
+        if ram_reserve_mib > 0:
+            engine_args += ["--ram-reserve-mib", str(ram_reserve_mib)]
+        asked_ple_io = str(getattr(config, "strata_ple_io", "auto") or "auto").strip().lower()
+        if ple_io in ("mmap", "ram") or (ple_io == "direct" and asked_ple_io == "direct"):
+            if "--ple-io" not in extra_flags:
+                engine_args += ["--ple-io", ple_io]
+        if slots > 1 and not loop_on:
+            engine_args += ["--parallel", str(slots)]
+        if config.vision and vision_path is not None:
+            engine_args += ["--vision", str(vision_path.resolve())]
+        if extra_tokens:
+            engine_args += extra_tokens
+
+        if backend == "hip" and variant in ("rdna2", "rx6000"):
+            if "STRATA_HIP_PROMPT_F16" not in user_env_keys and "STRATA_HIP_PROMPT_F16" not in os.environ:
+                child_env["STRATA_HIP_PROMPT_F16"] = "1"
+        elif backend == "hip" and variant == "rx9070":
+            for env_key, env_val in RDNA4_Q4_DEFAULT_ENV:
+                if env_key not in user_env_keys and env_key not in os.environ:
+                    child_env[env_key] = env_val
+
+        assert tokenizer_dir is not None
+        tok_out = compiled_tokenizer_dir(tokenizer_dir).resolve()
+        exe_path = (engine_dir / engine_exe_name()).resolve()
+        eff_mtp = mtp_path.resolve() if mtp_path is not None else None
+        reader = None
+        vis_mmproj = None
+        vision_ok = False
+        native_gguf = None
 
     effort = map_effort(getattr(config, "reasoning_effort", "high"))
     aliases: list[str] = []
     if config.main_first and slots > 1 and subagent_model_id and subagent_model_id != api_model_id:
         aliases.append(subagent_model_id)
 
-    child_env: dict[str, str] = {}
-    user_env_keys = _extra_env_keys(getattr(config, "extra_env", ""))
-    if backend == "hip" and variant in ("rdna2", "rx6000"):
-        child_env["STRATA_HIP_PROMPT_F16"] = "1"
-    elif backend == "hip" and variant == "rx9070":
-        for env_key, env_val in RDNA4_Q4_DEFAULT_ENV:
-            if env_key not in user_env_keys and env_key not in os.environ:
-                child_env[env_key] = env_val
-
     cfg: dict = {
-        "exe": str((engine_dir / engine_exe_name()).resolve()),
+        "exe": str(exe_path),
         "args": engine_args,
         "cwd": str(control_root.resolve()),
-        "tokenizer": str(compiled_tokenizer_dir(tokenizer_dir).resolve()),
+        "tokenizer": str(tok_out),
         "model_name": api_model_id,
         "arch": ARCH,
         "backend": backend,
@@ -1342,16 +2245,37 @@ def build_run_config(
         "ui_thinking_written": "off" if effort == "off" else "on",
         "env": child_env,
     }
+    if use_main and backend == "cuda" and slots > 1 and not loop_on:
+        cfg["parallel"] = slots
     if aliases:
         cfg["aliases"] = aliases
-    if mtp_on and mtp_path is not None:
-        cfg["qwen4_mtp"] = str(mtp_path.resolve())
+
+    if use_main and draft_mode == "dflash2" and dflash2_path is not None and not loop_on:
+        # Leave `draft_model` unset so Strata Control runs its native Qwen4 DFlash-2 path
+        # (pinned pack check, `--draft-tap block-input`, and arch-capped `--spec` / `--draft-conf`).
+        cfg["drafting"] = "dflash2"
+        if eff_mtp is not None:
+            cfg["qwen4_mtp"] = str(eff_mtp)
+            cfg["qwen4_mtp_mode"] = "auto"
+    elif draft_mode in ("mtp", "dflash2") and eff_mtp is not None and not loop_on:
+        cfg["qwen4_mtp"] = str(eff_mtp)
         cfg["qwen4_mtp_mode"] = "on"
     else:
         cfg["mtp"] = False
+
     if loop_on and loop_path is not None:
         cfg["qwen4_loop"] = str(loop_path.resolve())
         cfg["loop_direct_t1"] = True
+    if use_main and vision_ok and reader is not None and vis_mmproj is not None and native_gguf is not None:
+        use_gpu_vision = backend == "cuda"
+        cfg["vision"] = {
+            "exe": str(reader.resolve()),
+            "mmproj": str(vis_mmproj),
+            "model": str(native_gguf),
+            "gpu": use_gpu_vision,
+            "max_tokens": 2048 if use_gpu_vision else 1024,
+            "threads": max(1, min(8, os.cpu_count() or 4)),
+        }
     if config.idle_unload_minutes > 0:
         cfg["idle_unload_s"] = int(config.idle_unload_minutes) * 60
     return cfg
@@ -1385,13 +2309,16 @@ def build_command(
     bootstrap: Path,
     model_path: Path,
     ple_path: Path,
-    tokenizer_dir: Path,
+    tokenizer_dir: Path | None,
     plan: dict,
     mtp_path: Path | None = None,
     loop_path: Path | None = None,
     vision_path: Path | None = None,
     gpu_index: int | None = None,
     run_config_path: Path | None = None,
+    prep_paths: dict[str, Path] | None = None,
+    dflash2_path: Path | None = None,
+    strata_data_root: Path | None = None,
 ) -> tuple[list[str], dict[str, str], dict]:
     """Build `(cmd, env, run_cfg)` to launch Strata `serve.server` via `strata_runner.py`."""
     run_cfg = build_run_config(
@@ -1409,6 +2336,8 @@ def build_command(
         loop_path=loop_path,
         vision_path=vision_path,
         gpu_index=gpu_index,
+        prep_paths=prep_paths,
+        dflash2_path=dflash2_path,
     )
     cfg_file = write_run_config(run_cfg, model_id, path=run_config_path)
     py = control_python(control_root.resolve())
@@ -1423,28 +2352,29 @@ def build_command(
         args += ["--idle-unload", str(int(config.idle_unload_minutes) * 60)]
 
     backend = str(plan.get("strata_backend") or "hip")
-    variant = str(plan.get("strata_variant") or "")
     env = dict(os.environ)
     env["STRATA_COMPONENTS_DIR"] = str(comp_dir.resolve())
+    if strata_data_root is not None:
+        env["STRATA_DATA_DIR"] = str(strata_data_root.resolve())
+    if run_cfg.get("drafting") == "dflash2" and dflash2_path is not None:
+        df2_resolved = Path(dflash2_path).resolve()
+        df2_root = df2_resolved.parent.parent if df2_resolved.parent.name.lower() == "dflash2" else df2_resolved.parent
+        env["AI_STATION_STRATA_DFLASH2_DATA_DIR"] = str(df2_root)
+    else:
+        env.pop("AI_STATION_STRATA_DFLASH2_DATA_DIR", None)
     if backend == "cuda":
         env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
         if gpu_index is not None:
             env["CUDA_VISIBLE_DEVICES"] = str(gpu_index)
-    elif backend == "hip":
-        # Let Strata's own `strata-device` skip integrated GPUs and select the discrete Radeon card
-        # automatically (Windows WDDM adapter indices don't always match HIP ordinals when an iGPU exists).
-        if variant in ("rdna2", "rx6000"):
-            env.setdefault("STRATA_HIP_PROMPT_F16", "1")
-        elif variant == "rx9070":
-            for env_key, env_val in RDNA4_Q4_DEFAULT_ENV:
-                env.setdefault(env_key, env_val)
+    for env_key, env_val in (run_cfg.get("env") or {}).items():
+        env.setdefault(str(env_key), str(env_val))
 
     if os.name == "nt":
         env["PATH"] = os.pathsep.join(filter(None, (str(engine_dir.resolve()), env.get("PATH"))))
     else:
         env["LD_LIBRARY_PATH"] = linux_ld_library_path(env.get("LD_LIBRARY_PATH"), engine_dir.resolve())
 
-    if not is_compiled_tokenizer_dir(tokenizer_dir):
+    if tokenizer_dir is not None and not is_compiled_tokenizer_dir(Path(run_cfg["tokenizer"])) and not is_compiled_tokenizer_dir(tokenizer_dir):
         env["AI_STATION_STRATA_HF_TOKENIZER"] = str(tokenizer_dir.resolve())
     else:
         env.pop("AI_STATION_STRATA_HF_TOKENIZER", None)

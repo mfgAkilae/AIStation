@@ -501,7 +501,8 @@ def _profile_engine_short(engine: str, plan: dict, card: dict | None = None) -> 
         return f"Strata {be}" + (f" {tag}" if tag else "")
     if engine == "llama_qwen4":
         rt = str(plan.get("runtime_backend") or "cuda")
-        return f"Vulkan {qwen4_engine.ISTA_BUILD}" if rt == "vulkan" else f"CUDA {qwen4_engine.ISTA_BUILD}"
+        lbl = {"cuda": "CUDA", "rocm": "ROCm", "vulkan": "Vulkan"}.get(rt, "Vulkan")
+        return f"{lbl} {qwen4_engine.ISTA_BUILD}"
     if engine == "llama_inkling":
         be = resolve_backend("auto", card) if card is not None else "cuda"
         be_lbl = {"cuda": "CUDA", "rocm": "ROCm", "vulkan": "Vulkan"}.get(be, be.upper())
@@ -520,6 +521,8 @@ def _profile_plan_line(engine: str, plan: dict) -> str:
     if engine == "strata":
         if plan.get("strata_loop") == "t2":
             bits.append("Loop T=2")
+        elif plan.get("spec_type") == "dflash2":
+            bits.append("DFlash-2")
         elif plan.get("spec_type") == "mtp":
             bits.append("MTP")
         pct = int(plan.get("strata_expert_gpu_pct") or 100)
@@ -649,9 +652,9 @@ def build_qwen4_profiles(
             "badge": "100% VRAM",
             "model_id": "qwen4-strata-compact",
             "detail": (
-                f"Tuned for {gpu_lbl}: native RDNA 4 HIP + WMMA INT8/GDN prefill + MTP with "
+                f"Tuned for {gpu_lbl}: Strata 0.2.33 main engine (HIP RDNA 4) + MTP with "
                 f"{rx9070_mtp_reserve} MiB {'WDDM' if is_win else 'MTP'} reserve "
-                "(128K when idle, steps to 64K under desktop load)."
+                "(128K idle, 64K desktop; auto mmap PLE when RAM fits)."
             ),
             "patch": {
                 "autotune_mode": "max_speed",
@@ -776,6 +779,30 @@ def build_qwen4_profiles(
                 "spec_enabled": True,
             },
         }
+    elif rx9070 and strata_ok:
+        bal_def = {
+            "id": "qwen4_balanced",
+            "name": "Allrounder",
+            "badge": "Fast + Precise",
+            "model_id": "qwen4-strata-iq2s",
+            "detail": (
+                f"Tuned for {gpu_lbl}: GSQ-RCO 2.75-bit natively on Strata HIP main engine + "
+                "STRATA_SPEC_COST=1 + embedded MTP + Q8_0 PLE (reuses ISTA IQ2_S GGUF)."
+            ),
+            "patch": {
+                "autotune_mode": "balanced",
+                "backend": "auto",
+                "context_size": 0,
+                "slots": 1,
+                "main_first": False,
+                "vision": False,
+                "spec_enabled": True,
+                "strata_kv": "auto",
+                "strata_ple": "q8",
+                "strata_loop": "off",
+                "strata_vram_reserve_mib": -1,
+            },
+        }
     else:
         # RX 6800 XT (16 GB AMD / 32 GB RAM), 8–12 GB GPUs (RTX 4070 Ti / 3080 Ti / 4070), Intel Vulkan: ISTA IQ2_S sweet spot
         bal_detail = (
@@ -836,6 +863,30 @@ def build_qwen4_profiles(
             "badge": "97.6% BF16",
             "model_id": "qwen4-strata-ultra",
             "detail": "Highest Strata accuracy (KL 0.013) + Q8_0 PLE on 32 GB AMD HIP.",
+            "patch": {
+                "autotune_mode": "balanced",
+                "backend": "auto",
+                "context_size": 0,
+                "slots": 1,
+                "main_first": False,
+                "vision": False,
+                "spec_enabled": True,
+                "strata_kv": "auto",
+                "strata_ple": "q8",
+                "strata_loop": "off",
+                "strata_vram_reserve_mib": -1,
+            },
+        }
+    elif rx9070 and strata_ok:
+        prec_def = {
+            "id": "qwen4_precision",
+            "name": "Max Precision",
+            "badge": "Near-BF16",
+            "model_id": "qwen4-strata-iq3xxs",
+            "detail": (
+                f"Tuned for {gpu_lbl}: GSQ-RCO 3.25-bit (near-BF16) natively on Strata HIP main engine + "
+                "embedded MTP + Q8_0 PLE (dynamic RAM expert cache, reuses ISTA IQ3_XXS GGUF)."
+            ),
             "patch": {
                 "autotune_mode": "balanced",
                 "backend": "auto",

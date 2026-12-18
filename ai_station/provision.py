@@ -442,9 +442,10 @@ def resolve_model_assets(
             "reused_from": reused_sources,
         }
 
-    # ---- Strata (Qwen4-35B-A3B cross-vendor AMD HIP / NVIDIA CUDA) ----
+    # ---- Strata (Qwen4-35B-A3B cross-vendor AMD HIP / NVIDIA CUDA: main `strata` & `strata-q4-lite`) ----
     if engine == "strata":
         build = strata_engine.BUILDS[mid]
+        is_gguf = strata_engine.is_gguf_build(mid)
         pkg = (plan or {}).get("strata_pkg")
         if pkg is None and card is not None:
             pkg = strata_engine.select_engine_package(card)
@@ -459,13 +460,38 @@ def resolve_model_assets(
         ctrl_src = _track_reuse(control)
         eng_src = _track_reuse(eng_dir)
 
+        backend = str((plan or {}).get("strata_backend") or (pkg["backend"] if pkg else "hip"))
+        variant = str((plan or {}).get("strata_variant") or (pkg["variant"] if pkg else ""))
+        loop_on = (plan.get("strata_loop") == "t2") if (plan and "strata_loop" in plan) else (config.strata_loop == "t2")
+        if is_gguf and backend == "hip":
+            loop_on = False
+        slots = int((plan or {}).get("slots") or (1 if loop_on else max(1, min(4, int(config.slots or 1)))))
+        if is_gguf and backend == "hip":
+            slots = 1
+        req_draft = str(getattr(config, "strata_drafting", "auto") or "auto").strip().lower()
+        if plan and "strata_drafting" in plan:
+            draft_mode = str(plan["strata_drafting"])
+        elif loop_on or not config.spec_enabled or req_draft == "off":
+            draft_mode = "off"
+        elif req_draft == "dflash2" and slots == 1:
+            draft_mode = "dflash2"
+        else:
+            draft_mode = "mtp"
+        dflash2_on = draft_mode == "dflash2"
+        mtp_on = draft_mode == "mtp"
+
         pack_name = build["file"]
         pack_size = int(build["bytes"])
-        pack_path = strata_engine.find_model_file(own_models, pack_name)
+        pack_path = (
+            strata_engine.find_gguf_file(own_models, pack_name)
+            if is_gguf
+            else strata_engine.find_model_file(own_models, pack_name)
+        )
         files.append({
             "key": f"strata_pack_{mid}",
             "name": pack_name,
             "role": "target",
+            "source": "gguf" if is_gguf else "strata",
             "bytes": pack_size,
             "gb": round(pack_size / 1e9, 2),
             "present": pack_path is not None,
@@ -473,20 +499,29 @@ def resolve_model_assets(
             "reused_from": _track_reuse(pack_path),
         })
 
-        if plan and plan.get("strata_ple") in strata_engine.PLE_FILES:
-            ple_kind = str(plan["strata_ple"])
-        else:
-            free_vram_gib = float((card or {}).get("mem_free") or (card or {}).get("mem_total") or 0.0) / 1024.0
-            ple_kind, _ = strata_engine.effective_ple(
-                config, mid, host_ram_gib, free_vram_gib, own_models_dir=own_models,
+        if is_gguf:
+            ple_kind = "q8"
+            ple_name = strata_engine.ISTA_PLE_Q8_FILE
+            ple_size = int(strata_engine.GGUF_FILES[ple_name][3])
+            ple_path = strata_engine.find_gguf_file(
+                own_models, ple_name, alt_names=(strata_engine.ISTA_PLE_Q8_ALT,),
             )
-        ple_name = strata_engine.PLE_FILES[ple_kind]
-        ple_size = int(strata_engine.FILES[ple_name][1])
-        ple_path = strata_engine.find_model_file(own_models, ple_name)
+        else:
+            if plan and plan.get("strata_ple") in strata_engine.PLE_FILES:
+                ple_kind = str(plan["strata_ple"])
+            else:
+                free_vram_gib = float((card or {}).get("mem_free") or (card or {}).get("mem_total") or 0.0) / 1024.0
+                ple_kind, _ = strata_engine.effective_ple(
+                    config, mid, host_ram_gib, free_vram_gib, own_models_dir=own_models,
+                )
+            ple_name = strata_engine.PLE_FILES[ple_kind]
+            ple_size = int(strata_engine.FILES[ple_name][1])
+            ple_path = strata_engine.find_model_file(own_models, ple_name)
         files.append({
             "key": f"strata_ple_{ple_kind}",
             "name": ple_name,
             "role": "ple",
+            "source": "gguf" if is_gguf else "strata",
             "bytes": ple_size,
             "gb": round(ple_size / 1e9, 2),
             "present": ple_path is not None,
@@ -494,24 +529,84 @@ def resolve_model_assets(
             "reused_from": _track_reuse(ple_path),
         })
 
-        tok_dir = strata_engine.find_tokenizer_dir(own_models)
-        tok_size = sum(int(sz) for _, sz, _ in strata_engine.TOKENIZER_FILES.values())
-        files.append({
-            "key": "strata_tokenizer",
-            "name": "tokenizer (4 files)",
-            "role": "tokenizer",
-            "bytes": tok_size,
-            "gb": round(tok_size / 1e9, 3),
-            "present": tok_dir is not None,
-            "path": str(tok_dir) if tok_dir else "",
-            "reused_from": _track_reuse(tok_dir),
-        })
+        data_root = strata_engine.strata_data_dir(own_work)
+        prep_paths: dict[str, Path] | None = None
+        if is_gguf:
+            eff_route = "main"
+            prep_base = own_models / strata_engine.MODEL_DIR
+            cand_prep = strata_engine.gguf_prep_paths(prep_base, build)
+            prep_ok = strata_engine.is_gguf_prepared(cand_prep, need_mtp=mtp_on)
+            if prep_ok:
+                prep_paths = cand_prep
+            need_gb = strata_engine.gguf_disk_need_bytes(build, mtp=mtp_on) / 1e9
+            files.append({
+                "key": "strata_gguf_prep",
+                "name": f"Strata main pack for {build['build']} (~{need_gb:.1f} GB disk, 0 GB download)",
+                "role": "convert",
+                "bytes": 0,
+                "gb": 0.0,
+                "present": prep_ok,
+                "path": str(cand_prep["gguf"]) if prep_ok else "",
+                "reused_from": "",
+            })
+            tok_dir = (prep_paths["pack"] / "tokenizer") if (prep_paths and (prep_paths["pack"] / "tokenizer" / "vocab.json").is_file()) else None
+        else:
+            existing_any_main = strata_engine.find_main_tier_paths(
+                own_models, pack_path, build["build"], need_mtp=False, need_vision=False,
+            )
+            probe_base = pack_path.parent if pack_path is not None else (own_models / strata_engine.MODEL_DIR)
+            disk_ok = True if existing_any_main is not None else strata_engine.main_disk_ok(
+                probe_base, build["build"], mtp=mtp_on, vision=bool(config.vision),
+            )[0]
+            eff_route, _ = strata_engine.select_route(
+                mid, backend, variant,
+                slots=slots, loop_on=loop_on, engine_dir=eng_dir,
+                extra_env=getattr(config, "extra_env", ""), disk_ok=disk_ok,
+            )
+            if eff_route != "main" and dflash2_on:
+                dflash2_on = False
+                mtp_on = bool(config.spec_enabled) and not loop_on
+            if eff_route == "main":
+                prep_paths = strata_engine.find_main_tier_paths(
+                    own_models, pack_path, build["build"], need_mtp=mtp_on, need_vision=bool(config.vision),
+                )
+                tok_dir = (
+                    strata_engine.find_tokenizer_dir(own_models) or (prep_paths["pack"] / "tokenizer")
+                    if prep_paths is not None
+                    else strata_engine.find_raw_tokenizer_dir(own_models)
+                )
+            else:
+                tok_dir = strata_engine.find_tokenizer_dir(own_models)
+            tok_size = sum(int(sz) for _, sz, _ in strata_engine.TOKENIZER_FILES.values())
+            files.append({
+                "key": "strata_tokenizer",
+                "name": "tokenizer (4 files)",
+                "role": "tokenizer",
+                "bytes": tok_size,
+                "gb": round(tok_size / 1e9, 3),
+                "present": tok_dir is not None,
+                "path": str(tok_dir) if tok_dir else "",
+                "reused_from": _track_reuse(tok_dir),
+            })
+            if eff_route == "main":
+                need_gb = strata_engine.main_disk_need_bytes(
+                    build["build"], mtp=mtp_on, vision=bool(config.vision),
+                ) / 1e9
+                files.append({
+                    "key": "strata_main_prep",
+                    "name": f"Strata main conversion for {build['build']} (~{need_gb:.1f} GB disk, 0 GB download)",
+                    "role": "convert",
+                    "bytes": 0,
+                    "gb": 0.0,
+                    "present": prep_paths is not None,
+                    "path": str(prep_paths["gguf"]) if prep_paths is not None else "",
+                    "reused_from": _track_reuse(prep_paths["dir"]) if prep_paths is not None else "",
+                })
 
-        loop_on = (plan.get("strata_loop") == "t2") if (plan and "strata_loop" in plan) else (config.strata_loop == "t2")
-        mtp_on = (plan.get("spec_type") == "mtp") if (plan and "spec_type" in plan) else (bool(config.spec_enabled) and not loop_on)
         loop_path: Path | None = None
         mtp_path: Path | None = None
         vision_path: Path | None = None
+        df2_path: Path | None = None
 
         if loop_on:
             lsize = int(strata_engine.FILES[strata_engine.LOOP_FILE][1])
@@ -527,7 +622,7 @@ def resolve_model_assets(
                 "reused_from": _track_reuse(loop_path),
             })
 
-        if mtp_on:
+        if mtp_on and not is_gguf:
             msize = int(strata_engine.FILES[strata_engine.MTP_FILE][1])
             mtp_path = strata_engine.find_model_file(own_models, strata_engine.MTP_FILE)
             files.append({
@@ -541,13 +636,33 @@ def resolve_model_assets(
                 "reused_from": _track_reuse(mtp_path),
             })
 
+        if dflash2_on and eff_route == "main":
+            df2_path = strata_engine.find_dflash2_pack(data_root)
+            files.append({
+                "key": "strata_dflash2",
+                "name": "Qwen4-35B-A3B DFlash-2 drafter",
+                "role": "drafter",
+                "bytes": strata_engine.DFLASH2_DOWNLOAD_BYTES,
+                "gb": round(strata_engine.DFLASH2_DOWNLOAD_BYTES / 1e9, 2),
+                "present": df2_path is not None,
+                "path": str(df2_path) if df2_path else "",
+                "reused_from": _track_reuse(df2_path),
+            })
+
         if config.vision:
-            vsize = int(strata_engine.FILES[strata_engine.VISION_FILE][1])
-            vision_path = strata_engine.find_model_file(own_models, strata_engine.VISION_FILE)
+            if is_gguf:
+                vname = strata_engine.ISTA_VISION_FILE
+                vsize = int(strata_engine.GGUF_FILES[vname][3])
+                vision_path = strata_engine.find_gguf_file(own_models, vname)
+            else:
+                vname = strata_engine.VISION_FILE
+                vsize = int(strata_engine.FILES[vname][1])
+                vision_path = strata_engine.find_model_file(own_models, vname)
             files.append({
                 "key": "strata_vision",
-                "name": strata_engine.VISION_FILE,
+                "name": vname,
                 "role": "mmproj",
+                "source": "gguf" if is_gguf else "strata",
                 "bytes": vsize,
                 "gb": round(vsize / 1e9, 3),
                 "present": vision_path is not None,
@@ -555,12 +670,15 @@ def resolve_model_assets(
                 "reused_from": _track_reuse(vision_path),
             })
 
+        engine_ok = control is not None and eng_dir is not None and comp_dir is not None
+        if engine_ok and is_gguf and not strata_engine.has_main_engine(eng_dir):
+            engine_ok = False
         return {
             "ok": True,
             "engine": engine,
-            "engine_ready": control is not None and eng_dir is not None and comp_dir is not None,
+            "engine_ready": engine_ok,
             "control_ready": control is not None,
-            "shape_engine_ready": eng_dir is not None and comp_dir is not None,
+            "shape_engine_ready": eng_dir is not None and comp_dir is not None and (not is_gguf or strata_engine.has_main_engine(eng_dir)),
             "control_path": str(control) if control else "",
             "engine_path": str(eng_dir) if eng_dir else "",
             "comp_dir": str(comp_dir) if comp_dir else "",
@@ -568,6 +686,10 @@ def resolve_model_assets(
             "engine_label": pkg["label"] if pkg else strata_engine.ENGINE_LABEL,
             "strata_pkg": pkg,
             "strata_ple": ple_kind,
+            "strata_route": eff_route,
+            "strata_data_root": str(data_root),
+            "prep_paths": {k: str(v) for k, v in prep_paths.items()} if prep_paths else {},
+            "dflash2_path": str(df2_path) if df2_path else "",
             "model_dir": str(pack_path.parent) if pack_path else "",
             "target_path": str(pack_path) if pack_path else "",
             "ple_path": str(ple_path) if ple_path else "",
@@ -894,9 +1016,10 @@ def check_installation(
         elif engine == "q27":
             missing_bytes += 290_000_000
         elif engine == "llama_qwen4":
-            missing_bytes += 40_000_000 if assets.get("runtime_backend") == "vulkan" else 660_000_000
+            rt_be = assets.get("runtime_backend")
+            missing_bytes += 40_000_000 if rt_be == "vulkan" else (450_000_000 if rt_be == "rocm" else 660_000_000)
         else:
-            missing_bytes += 660_000_000 if backend == "cuda" else 40_000_000
+            missing_bytes += 660_000_000 if backend == "cuda" else (450_000_000 if backend == "rocm" else 40_000_000)
     return {
         "ready": engine_ready and weights_ready,
         "engine_ready": engine_ready,
@@ -1322,30 +1445,52 @@ def provision_model(
             )
     elif engine == "strata":
         assets = resolve_model_assets(config, mid, library, plan=plan, card=card, host_ram_gib=host_ram_gib)
+        build = strata_engine.BUILDS[mid]
+        is_gguf = strata_engine.is_gguf_build(mid)
         dest_dir = own_models / strata_engine.MODEL_DIR
+        ista_dest = own_models / strata_engine.ISTA_DIR
         dest_dir.mkdir(parents=True, exist_ok=True)
-        downloads: list[tuple[str, Path, str, int, str, str]] = []
+        missing_keys = {item["key"] for item in (assets.get("missing") or [])}
+        downloads: list[tuple[str, Path, str, int, str, str, str]] = []
         for item in assets.get("missing") or []:
-            if item["key"] == "strata_tokenizer":
+            key = item["key"]
+            if key in ("strata_main_prep", "strata_gguf_prep", "strata_dflash2"):
+                continue
+            if key == "strata_tokenizer":
                 tok_dir = dest_dir / "tokenizer"
                 tok_dir.mkdir(parents=True, exist_ok=True)
                 for tname, (tremote, tsize, tsha) in strata_engine.TOKENIZER_FILES.items():
                     tdest = tok_dir / tname
                     if not (tdest.is_file() and tdest.stat().st_size == tsize):
-                        downloads.append(("tokenizer", tdest, tremote, int(tsize), tsha, f"tokenizer/{tname}"))
+                        downloads.append((
+                            "tokenizer", tdest, strata_engine.hf_url(tremote),
+                            int(tsize), tsha, f"tokenizer/{tname}", strata_engine.HF_REPO,
+                        ))
+            elif item.get("source") == "gguf":
+                fname = item["name"]
+                if fname not in strata_engine.GGUF_FILES:
+                    raise RuntimeError(f"Unknown Strata GGUF artifact: {fname}")
+                repo, _rev, _remote, fsize, fsha = strata_engine.GGUF_FILES[fname]
+                ista_dest.mkdir(parents=True, exist_ok=True)
+                downloads.append((
+                    item["role"], ista_dest / fname, strata_engine.gguf_hf_url(fname),
+                    int(fsize), fsha, fname, repo,
+                ))
             else:
                 fname = item["name"]
                 if fname not in strata_engine.FILES:
                     raise RuntimeError(f"Unknown Strata model artifact: {fname}")
                 fremote, fsize, fsha = strata_engine.FILES[fname]
-                downloads.append((item["role"], dest_dir / fname, fremote, int(fsize), fsha, fname))
+                downloads.append((
+                    item["role"], dest_dir / fname, strata_engine.hf_url(fremote),
+                    int(fsize), fsha, fname, strata_engine.HF_REPO,
+                ))
         total_b = sum(row[3] for row in downloads)
         done_b = 0
-        for role, dest, remote_path, fsize, fsha, label in downloads:
+        for role, dest, url, fsize, fsha, label, repo_lbl in downloads:
             if cancelled():
                 raise DownloadCancelled("Cancelled")
-            url = strata_engine.hf_url(remote_path)
-            log(f"Downloading {label} ({fsize / 1e9:.2f} GB) from {strata_engine.HF_REPO}")
+            log(f"Downloading {label} ({fsize / 1e9:.2f} GB) from {repo_lbl}")
             base = done_b
             step_name = "model" if role in ("target", "ple", "tokenizer") else role
             try:
@@ -1362,14 +1507,69 @@ def provision_model(
                 if not (dest.is_file() and dest.stat().st_size == fsize):
                     raise
             done_b += fsize
-        # Compile HF tokenizer.json -> Strata vocab.json / merges.txt / token_type.json right after download
-        ctrl_root = strata_engine.resolve_runtime(own_work, pkg)[0]
-        raw_tok = strata_engine.find_tokenizer_dir(own_models)
-        if ctrl_root is not None and raw_tok is not None and not strata_engine.is_compiled_tokenizer_dir(raw_tok):
-            try:
-                strata_engine.ensure_compiled_tokenizer(ctrl_root, raw_tok, log=log)
-            except Exception as exc:
-                log(f"Deferred Strata tokenizer compilation to launch ({exc})")
+
+        ctrl_root, eng_dir, _, _ = strata_engine.resolve_runtime(own_work, pkg)
+        data_root = strata_engine.strata_data_dir(own_work)
+        if ctrl_root is not None and not cancelled():
+            eff_route = str(assets.get("strata_route") or "q4_lite")
+            if is_gguf and "strata_gguf_prep" in missing_keys:
+                shard1 = strata_engine.find_gguf_file(own_models, build["file"])
+                if shard1 is None:
+                    raise RuntimeError(f"Missing downloaded GSQ-RCO shard: {build['file']}")
+                want_mtp = (plan.get("spec_type") != "none") if plan else bool(config.spec_enabled)
+                if str(getattr(config, "strata_drafting", "auto") or "auto").lower() == "dflash2":
+                    want_mtp = False
+                emit("model", 0, 1, f"Preparing {build['build']} for Strata main engine")
+                strata_engine.ensure_gguf_prepared(
+                    ctrl_root,
+                    shard1,
+                    build,
+                    backend=str((pkg or {}).get("backend") or "hip"),
+                    prepare_mtp=want_mtp,
+                    out_base=dest_dir,
+                    data_root=data_root,
+                    log=log,
+                )
+            elif not is_gguf and eff_route == "main" and "strata_main_prep" in missing_keys:
+                model_p = strata_engine.find_model_file(own_models, build["file"])
+                ple_kind = str(assets.get("strata_ple") or "q8")
+                ple_p = strata_engine.find_model_file(own_models, strata_engine.PLE_FILES[ple_kind])
+                raw_tok = strata_engine.find_raw_tokenizer_dir(own_models)
+                mtp_p = strata_engine.find_model_file(own_models, strata_engine.MTP_FILE) if (
+                    bool(config.spec_enabled) and config.strata_loop != "t2" and str(getattr(config, "strata_drafting", "auto") or "auto").lower() != "off"
+                ) else None
+                vis_p = strata_engine.find_model_file(own_models, strata_engine.VISION_FILE) if config.vision else None
+                if model_p is not None and ple_p is not None and raw_tok is not None:
+                    emit("model", 0, 1, f"Preparing Strata {build['build']} for main engine")
+                    prep_res = strata_engine.ensure_main_tier_prepared(
+                        ctrl_root,
+                        model_p,
+                        ple_p,
+                        raw_tok,
+                        build["build"],
+                        mtp_path=mtp_p,
+                        vision_path=vis_p,
+                        out_base=model_p.parent,
+                        data_root=data_root,
+                        log=log,
+                    )
+                    if not prep_res.get("ok"):
+                        if prep_res.get("reason") == "disk" and strata_engine.has_q4lite_engine(eng_dir):
+                            log(f"WARNING: {prep_res.get('message') or 'Not enough disk space for main-engine conversion'}; staying on strata-q4-lite.")
+                        else:
+                            raise RuntimeError(str(prep_res.get("message") or f"Failed to prepare Strata {build['build']} for main engine"))
+            elif not is_gguf:
+                raw_tok = strata_engine.find_tokenizer_dir(own_models)
+                if raw_tok is not None and not strata_engine.is_compiled_tokenizer_dir(raw_tok):
+                    try:
+                        strata_engine.ensure_compiled_tokenizer(ctrl_root, raw_tok, log=log)
+                    except Exception as exc:
+                        log(f"Deferred Strata tokenizer compilation to launch ({exc})")
+
+            if "strata_dflash2" in missing_keys and not cancelled():
+                emit("drafter", 0, 1, "Downloading & packing Qwen4 DFlash-2 drafter")
+                main_exe = (eng_dir / strata_engine.main_engine_exe_name()) if (eng_dir and strata_engine.has_main_engine(eng_dir)) else None
+                strata_engine.ensure_dflash2_pack(ctrl_root, data_root, engine_exe=main_exe, log=log)
     elif engine == "llama_qwen4":
         prof = qwen4_engine.GGUF_PROFILES[mid]
         dest_dir = own_models / prof["dir"]
