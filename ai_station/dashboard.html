@@ -959,6 +959,47 @@
       .local-drawer input { min-width: 0; flex-basis: 100%; }
     }
 
+    /* Model pool uses the same modal shell and controls as Settings. */
+    dialog.pool-dialog { width: min(890px, calc(100vw - 24px)); max-height: 90dvh; }
+    dialog.pool-dialog[open] { display: flex; flex-direction: column; }
+    .pool-dialog .dlg-body { padding: 18px; gap: 14px; }
+    .pool-dialog .dlg-head, .pool-dialog .dlg-foot { flex-shrink: 0; }
+    .pool-dialog .field, .pool-dialog .field select { min-width: 0; }
+    .pool-dialog .field select, .pool-dialog .field input { min-height: 36px; }
+    .pool-dialog input[type=checkbox] { width: 16px; height: 16px; accent-color: var(--data); }
+    .pool-dialog label:has(input[type=checkbox]) { display: inline-flex; gap: 7px; align-items: center; cursor: pointer; font-size: 13px; }
+    .pool-note { color: var(--muted); line-height: 1.5; font-size: 13px; margin: 0; }
+    .pool-edit-row { display: grid; grid-template-columns: 1fr 2.45fr 1.65fr auto auto; gap: 10px; align-items: end; }
+    .pool-edit-row > label { min-height: 36px; }
+    .pool-edit-row .field label { display: grid; gap: 5px; grid-template-columns: minmax(0, 1fr); }
+    .pool-edit-row .field :is(select,input) { font-weight: 400; color: var(--text); }
+    @media (min-width: 761px) {
+      .pool-edit-row + .pool-edit-row .field label { font-size: 0; gap: 0; }
+    }
+    .pool-edit-row + .pool-edit-row { margin-top: 12px; }
+    .pool-dialog summary { cursor: pointer; color: var(--muted); font-weight: 600; font-size: 13px; }
+    .pool-dialog details[open] summary { margin-bottom: 12px; }
+    .pool-dialog :focus-visible { outline: 2px solid var(--data); outline-offset: 2px; }
+    #poolEditor, #poolLive, #poolSettings { display: grid; gap: 14px; min-width: 0; grid-template-columns: minmax(0, 1fr); }
+    .pool-live-row { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; padding: 12px 0; border-top: 1px solid var(--border); }
+    .pool-live-row > div:first-child { flex: 1; min-width: min(200px,100%); overflow-wrap: anywhere; }
+    .pool-live-row strong { display: block; font-size: 14px; margin-bottom: 4px; }
+    .pool-live-row .pool-note { font-size: 12px; }
+    .pool-live-row small { width: 100%; color: var(--warn); overflow-wrap: anywhere; }
+    #poolMessage { color: var(--bad); overflow-wrap: anywhere; font-size: 13px; }
+    #poolMessage:empty { display: none; }
+    #poolHome { padding: 20px; border: 1px solid var(--border); border-radius: 14px; background: var(--panel); }
+    #poolHome > .actions { margin-bottom: 14px; }
+    .pool-on #viewHome > :is(.preset-card, .session), .pool-on #gpuSelect, .pool-on #btnStart { display: none; }
+    @media (max-width: 760px) {
+      .pool-edit-row { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto; background: var(--bg2); border: 1px solid var(--border); border-radius: 10px; padding: 12px; }
+      .pool-edit-row .pool-model { grid-row: 1; grid-column: 1 / -1; }
+      .pool-edit-row .pool-gpu { grid-column: span 2; }
+      .pool-edit-row > label { grid-column: span 2; }
+      .pool-dialog .dlg-body { padding: 12px; }
+      .pool-dialog .dlg-foot { padding: 10px 12px; }
+      .pool-dialog .btn { min-height: 40px; }
+    }
   </style>
 </head>
 <body>
@@ -1067,6 +1108,14 @@
         <h1>Overview</h1>
         <select class="gpu-inline-select hidden" id="gpuSelect" title="Select active GPU" aria-label="Select active GPU"></select>
       </div>
+      <section id="poolHome" class="hidden">
+        <div class="actions">
+          <h2>Model pool</h2><span class="pill good">Running</span><span id="poolHomeUsed" class="pool-note"></span>
+          <div class="spacer"></div><button class="btn primary" id="managePool">Manage pool</button>
+        </div>
+        <div class="actions"><code id="poolHomeUrl"></code><button class="btn sm" id="poolHomeCopy">Copy URL</button></div>
+        <div id="poolHomeRows"></div>
+      </section>
       <div class="preset-card">
         <div class="preset-body">
           <div class="eyebrow"><svg class="icon" aria-hidden="true"><use href="#spark"/></svg> GPU presets</div>
@@ -1218,6 +1267,7 @@
       <div class="page-head">
         <h1>Model library</h1>
         <div class="actions">
+          <button type="button" class="btn" id="btnPool" aria-haspopup="dialog">Model pool</button>
           <button class="btn" id="toggleRecommendations" aria-expanded="false" aria-controls="heroCard">Recommendations</button>
           <button class="btn" id="toggleProfiles" aria-expanded="false" aria-controls="profileDrawer">Profiles</button>
           <button type="button" class="btn primary" id="btnToggleLocal">+ Local GGUF</button>
@@ -1560,6 +1610,62 @@
       </div>
     </section>
   </main>
+
+  <dialog class="as-dialog pool-dialog" id="poolDialog" aria-labelledby="poolTitle">
+    <div class="dlg-head">
+      <h2 id="poolTitle">Model pool</h2>
+      <button type="button" class="btn ghost icon-only" id="closePool" aria-label="Close model pool">
+        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg>
+      </button>
+    </div>
+    <div class="dlg-body">
+      <div id="poolEditor" class="hidden">
+        <p class="pool-note">Use one local API for several projects. Each project requests a model by its API name. Models on separate GPUs can run together. Models sharing a GPU take turns.</p>
+        <div id="poolRows"></div>
+        <div class="actions">
+          <button type="button" class="btn" id="poolAdd">+ Add model</button>
+          <span class="pool-note" id="poolHint"></span>
+        </div>
+        <div id="poolSettings">
+          <div class="s-card hidden" id="poolMemory">
+            <div class="actions">
+              <label for="poolRam">RAM limit for parked models (GiB)</label>
+              <div class="field"><input type="number" id="poolRam" min="1" step="1" style="width:92px"></div>
+              <span class="pool-note" id="poolAvailable"></span>
+            </div>
+            <p class="pool-note">Keep weights in RAM when switching models. The oldest parked weights are released first. The engine starts again on demand.</p>
+          </div>
+          <label><input type="checkbox" id="poolAuto"> Start the pool instead of a single model when AI Station opens</label>
+          <details id="poolAdvanced"><summary>Advanced</summary>
+            <div class="form-grid">
+              <div class="field"><label for="poolPort">Local API port</label><input type="number" id="poolPort" min="1" max="65535"></div>
+              <div class="field"><label for="poolReserve">Extra VRAM reserve per GPU (MiB)</label><input type="number" id="poolReserve" min="256"></div>
+            </div>
+          </details>
+          <div class="actions hidden" id="poolSingle">
+            <span class="pool-note">Stop the single model before starting the pool.</span>
+            <button type="button" class="btn sm" id="poolStopSingle">Stop single model</button>
+          </div>
+        </div>
+      </div>
+      <div id="poolLive" class="hidden">
+        <div class="actions"><span class="pill good">Running</span><code id="poolUrl"></code>
+          <button class="btn sm" id="poolCopy">Copy URL</button><div class="spacer"></div><span class="pool-note" id="poolUsed"></span>
+        </div>
+        <p class="pool-note">Send a request with the API name below to load a model automatically, or load it here. Stop the pool to edit its settings.</p>
+        <div id="poolLiveRows"></div>
+      </div>
+      <div id="poolMessage" role="alert"></div>
+    </div>
+    <div class="dlg-foot">
+      <span class="pool-note" role="status" id="poolNotice">Loading…</span>
+      <div class="actions">
+        <button type="button" class="btn hidden" id="poolSave">Save</button>
+        <button type="button" class="btn primary hidden" id="poolStart">Save &amp; start pool</button>
+        <button type="button" class="btn danger hidden" id="poolStop">Stop pool</button>
+      </div>
+    </div>
+  </dialog>
 
   <!-- COMMAND PALETTE (cmdk-style quick switcher, native accessible <dialog>) -->
   <dialog class="as-dialog cmd-dialog" id="cmdDialog" aria-label="Quick Switcher">
@@ -2467,6 +2573,7 @@
     };
 
     function renderHome(d) {
+      if (d.pool_running) return;
       refreshPreset(d);
       renderPreset(d);
       const m = d.metrics || {}, srv = d.server;
@@ -2683,6 +2790,7 @@
     });
 
     function renderTopbar(d) {
+      updatePool(d);
       $("verTag").textContent = "v" + d.version;
       $("mockTag").classList.toggle("hidden", !d.mock);
       const st = d.server.state || "stopped";
@@ -2696,6 +2804,11 @@
       }
       $("statusState").textContent = topStateTxt;
       $("statusModel").textContent = sessionModel(d);
+      if (d.pool_running) {
+        $("statusModel").textContent = "Model pool";
+        $("statusState").textContent = "running";
+        $("statusDot").className = "dot running";
+      }
 
       const running = st === "running" || st === "starting" || st === "sleeping";
       $("btnStart").classList.toggle("hidden", running);
@@ -3403,6 +3516,7 @@
     }
 
     async function switchAndLoadModel(m, btn) {
+      if (state.data?.pool_running) return openPool();
       try {
         if (btn) btn.disabled = true;
         const res = await api("/api/switch", {
@@ -4078,6 +4192,228 @@
     };
 
     // ---- Command Palette (Ctrl+K / ⌘K) ----
+    const poolDialog = $("poolDialog");
+    let poolOptions = [], poolBusy = false, poolPolling = false, poolEpoch = 0;
+    const poolCards = () => (state.data?.all_gpus || []).filter(g => g.vendor === "nvidia");
+    const poolGPU = i => poolCards().find(g => g.index === i)?.short_name || poolCards().find(g => g.index === i)?.name || `GPU ${i} unavailable`;
+    const poolURL = port => `http://127.0.0.1:${port}/v1`;
+    const poolRows = () => Array.from($("poolRows").children);
+    const poolMessage = msg => { $("poolMessage").textContent = msg; if (msg) $("poolMessage").scrollIntoView({block:"nearest"}); };
+
+    function syncPoolEditor() {
+      const rows = poolRows(), cards = poolCards();
+      const single = !["stopped", "error"].includes(state.data?.server?.state);
+      const ram = rows.some(row => row.querySelector("input[type=checkbox]").checked);
+      $("poolSingle").classList.toggle("hidden", !single);
+      $("poolMemory").classList.toggle("hidden", !ram);
+      $("poolHint").textContent = !cards.length ? "No NVIDIA GPU detected." :
+        !rows.length ? "Choose an installed model to get started." : "Use installed models. Set up missing models in the library first.";
+      $("poolStart").disabled = poolBusy || single || !rows.length || !cards.length || state.data?.mock;
+      $("poolSave").disabled = poolBusy || !rows.length || !cards.length;
+      $("poolAdd").disabled = poolBusy || !cards.length || !poolOptions.length;
+      if (!poolBusy) $("poolNotice").textContent = state.data?.mock ? "Preview only" : poolURL($("poolPort").value);
+    }
+
+    function addPoolRow(name, route) {
+      const row = document.createElement("div");
+      row.className = "pool-edit-row";
+      row.innerHTML = `<div class="field"><label>API name<input type="text" autocomplete="off" placeholder="helper"></label></div>
+        <div class="field pool-model"><label>Model<select></select></label></div>
+        <div class="field pool-gpu"><label>GPU placement<select></select></label></div>
+        <label><input type="checkbox"> Keep in RAM</label>
+        <button type="button" class="btn ghost sm">Remove</button>`;
+      const [alias, ram] = row.querySelectorAll("input");
+      const [model, gpu] = row.querySelectorAll("select");
+      const cards = poolCards(), count = poolRows().length;
+      const usedNames = poolRows().map(r => r.querySelector("input").value);
+      let next = count + 1;
+      while (usedNames.includes("model-" + next)) next++;
+      alias.value = name ?? (["main","helper"].find(n => !usedNames.includes(n)) || "model-" + next);
+      ram.checked = !!route?.ram;
+      const selected = route?.model || poolOptions.find(o => o.ready && o.id === state.data?.active_model_id && !count)?.id
+        || poolOptions.find(o => o.ready && !poolRows().some(r => r.querySelector("select").value === o.id))?.id;
+      for (const o of poolOptions) model.add(new Option(o.title + (o.ready ? "" : " · Setup needed"), o.id));
+      if (selected) {
+        if (!poolOptions.some(o => o.id === selected)) model.add(new Option(selected + " · Unavailable", selected));
+        model.value = selected;
+      }
+      function placements(preferred) {
+        const option = poolOptions.find(o => o.id === model.value);
+        gpu.replaceChildren();
+        for (const g of cards) gpu.add(new Option(poolGPU(g.index), g.index));
+        if (option?.split) {
+          for (const a of cards) for (const b of cards) if (a.index !== b.index)
+            gpu.add(new Option(`Split · ${poolGPU(a.index).replace(/^RTX /,"")} + ${poolGPU(b.index).replace(/^RTX /,"")}`, [a.index,b.index].join(",")));
+        }
+        if (preferred != null) {
+          const key = String(preferred);
+          if (!Array.from(gpu.options).some(o => o.value === key)) gpu.add(new Option("Choose a GPU", ""));
+          gpu.value = key;
+        }
+        gpu.title = gpu.selectedOptions[0]?.text || "Choose a GPU";
+        model.title = model.selectedOptions[0]?.text || "";
+      }
+      placements(route?.gpus || cards[count % cards.length]?.index);
+      model.onchange = () => placements(gpu.value.split(",")[0]);
+      gpu.onchange = () => { gpu.title = gpu.selectedOptions[0].text; };
+      row.querySelector("button").onclick = () => { row.remove(); syncPoolEditor(); $("poolAdd").focus(); };
+      $("poolRows").append(row);
+      if (!route) { alias.focus(); alias.select(); }
+      syncPoolEditor();
+    }
+
+    function poolSettings() {
+      const models = Object.create(null);
+      for (const row of poolRows()) {
+        const [alias, ram] = row.querySelectorAll("input");
+        const [model, gpu] = row.querySelectorAll("select");
+        const name = alias.value.trim();
+        if (!name || models[name]) { alias.focus(); throw Error("Give each model a unique API name."); }
+        if (!gpu.value) { gpu.focus(); throw Error("Choose an available GPU for " + name + "."); }
+        models[name] = {model:model.value, gpus:gpu.value.split(",").map(Number), ram:ram.checked};
+      }
+      for (const id of ["poolRam","poolPort","poolReserve"]) {
+        const input = $(id);
+        if (id === "poolRam" && $("poolMemory").classList.contains("hidden")) continue;
+        if (!input.value || !input.validity.valid) {
+          if (id !== "poolRam") $("poolAdvanced").open = true;
+          input.focus();
+          throw Error("Check the value for " + input.labels[0].textContent + ".");
+        }
+      }
+      return {port:+$("poolPort").value, autostart:$("poolAuto").checked,
+        profile:{models, ram_gib:$("poolMemory").classList.contains("hidden") ? 0 : +$("poolRam").value,
+          reserve_mib:+$("poolReserve").value}};
+    }
+
+    function renderPoolLive(data) {
+      const stats = data.status;
+      if (!stats) return;
+      $("poolHomeUrl").textContent = $("poolUrl").textContent = poolURL(data.settings.port);
+      $("poolUsed").textContent = stats.ram_limit ? `${(stats.ram_bytes/2**30).toFixed(1)} / ${stats.ram_limit/2**30} GiB parked` : "RAM parking off";
+      const names = {running:"Loaded", starting:"Loading…", ram:"In RAM", cold:"On demand", error:"Failed"};
+      $("poolHomeUsed").textContent = $("poolUsed").textContent;
+      const html = Object.entries(stats.models).map(([name,s]) => {
+        const route = data.settings.profile.models[name];
+        const title = poolOptions.find(o => o.id === s.model)?.title || s.model;
+        const action = s.state === "running" ? "unload" : "load";
+        const label = action === "load" ? "Load" : route.ram ? "Park in RAM" : "Unload";
+        const disabled = s.active || s.state === "starting" || poolBusy ? "disabled" : "";
+        return `<div class="pool-live-row"><div><strong>${esc(name)}</strong>
+          <div class="pool-note">${esc(title)} · ${esc(s.gpus.map(poolGPU).join(" + "))}</div></div>
+          <span class="pill ${s.state === "running" ? "good" : "accent"}">${esc(names[s.state] || s.state)}${s.active ? " · "+s.active+" active" : ""}</span>
+          <div class="actions"><button class="btn sm" data-pool="${action}" data-name="${esc(name)}" ${disabled}>${label}</button>
+          ${s.state === "ram" ? `<button class="btn sm" data-pool="release" data-name="${esc(name)}" ${disabled}>Free RAM</button>` : ""}</div>
+          ${s.warning ? `<small>${esc(s.warning)}</small>` : ""}</div>`;
+      }).join("");
+      for (const id of ["poolLiveRows","poolHomeRows"]) {
+        const el = $(id);
+        if (el.dataset.render !== html) { el.innerHTML = html; el.dataset.render = html; }
+      }
+    }
+
+    function showPool(data) {
+      const active = data.running, settings = data.settings, p = settings.profile;
+      if (data.options) poolOptions = data.options.sort((a,b) => Number(b.ready)-Number(a.ready) || a.title.localeCompare(b.title));
+      for (const id of ["poolLive","poolStop"]) $(id).classList.toggle("hidden", !active);
+      for (const id of ["poolEditor","poolSave","poolStart"]) $(id).classList.toggle("hidden", active);
+      poolMessage(data.error || "");
+      if (active) {
+        $("poolNotice").textContent = "Local API · Loads on demand";
+        renderPoolLive(data);
+        return;
+      }
+      const avail = state.data?.host?.ram_avail_gib || 0;
+      $("poolAvailable").textContent = avail ? `${Math.floor(avail)} GiB available now` : "";
+      $("poolRam").value = p.ram_gib || Math.max(1, Math.min(96, Math.floor(avail / 2)));
+      $("poolReserve").value = p.reserve_mib ?? 512;
+      $("poolAuto").checked = settings.autostart;
+      $("poolPort").value = settings.port;
+      $("poolRows").replaceChildren();
+      for (const [name,route] of Object.entries(p.models)) addPoolRow(name,route);
+      if (!poolRows().length && poolCards().length && poolOptions.length) addPoolRow();
+      syncPoolEditor();
+    }
+
+    async function openPool() {
+      const epoch = ++poolEpoch;
+      for (const id of ["poolLive","poolEditor","poolStart","poolStop","poolSave"]) $(id).classList.add("hidden");
+      poolMessage("");
+      $("poolNotice").textContent = "Loading…";
+      if (!poolDialog.open) poolDialog.showModal();
+      try {
+        const data = await api("/api/pool?options=1");
+        if (epoch === poolEpoch) showPool(data);
+      } catch(e) { poolMessage(e.message); }
+    }
+
+    async function poolAction(action, name) {
+      if (poolBusy) return;
+      ++poolEpoch;
+      poolBusy = true;
+      poolMessage("");
+      $("poolNotice").textContent = action === "load" ? "Loading " + name + "…" : "Working…";
+      $("poolStop").disabled = true;
+      syncPoolEditor();
+      try {
+        const settings = ["save","start"].includes(action) ? poolSettings() : undefined;
+        $("poolEditor").inert = true;
+        const data = await api("/api/pool", {method:"POST", headers:{"Content-Type":"application/json"},
+          body:JSON.stringify({action,settings,name})});
+        poolBusy = false;
+        showPool(data);
+        if (action === "save") { poolDialog.close(); toast("Model pool saved", "good"); }
+        if (action === "stop") toast("Pool stopped. Single-model mode is available.", "good");
+        await pollState();
+      } catch(e) {
+        if (poolDialog.open) poolMessage(e.message); else toast(e.message, "bad");
+      } finally {
+        poolBusy = false;
+        $("poolEditor").inert = false;
+        $("poolStop").disabled = false;
+        if (!$("poolEditor").classList.contains("hidden")) syncPoolEditor();
+        else $("poolNotice").textContent = "Local API · Loads on demand";
+      }
+    }
+
+    async function updatePool(d) {
+      document.body.classList.toggle("pool-on", d.pool_running);
+      $("poolHome").classList.toggle("hidden", !d.pool_running);
+      $("btnPool").textContent = d.pool_running ? "Manage pool" : d.pool_error ? "Model pool · Check settings" : "Model pool";
+      if (poolDialog.open && !d.pool_running && !poolBusy) syncPoolEditor();
+      if (!d.pool_running || poolPolling || (state.view !== "home" && !poolDialog.open)) return;
+      poolPolling = true;
+      const epoch = poolEpoch;
+      try {
+        const data = await api(poolOptions.length ? "/api/pool" : "/api/pool?options=1");
+        if (data.options) poolOptions = data.options;
+        if (epoch === poolEpoch && data.running) renderPoolLive(data);
+      } catch(e) { if (poolDialog.open) poolMessage(e.message); }
+      finally { poolPolling = false; }
+    }
+
+    $("btnPool").onclick = $("managePool").onclick = openPool;
+    $("closePool").onclick = () => poolDialog.close();
+    $("poolAdd").onclick = () => addPoolRow();
+    $("poolEditor").onchange = syncPoolEditor;
+    $("poolSave").onclick = () => poolAction("save");
+    $("poolStart").onclick = () => poolAction("start");
+    $("poolStop").onclick = () => poolAction("stop");
+    $("poolStopSingle").onclick = async () => {
+      try {
+        await api("/api/lifecycle/unload", {method:"POST", body:"{}"});
+        await pollState();
+        poolMessage("");
+      } catch(e) { poolMessage("Could not stop the single model. " + e.message); }
+    };
+    $("poolHomeCopy").onclick = $("poolCopy").onclick = async () => {
+      try { await navigator.clipboard.writeText($("poolUrl").textContent); toast("Pool URL copied", "good"); }
+      catch { toast($("poolUrl").textContent); }
+    };
+    $("poolLiveRows").onclick = $("poolHomeRows").onclick = e => {
+      const b = e.target.closest("[data-pool]");
+      if (b) poolAction(b.dataset.pool, b.dataset.name);
+    };
     const cmdDialog = $("cmdDialog");
     function buildCmdItems(q) {
       const term = (q || "").trim().toLowerCase();
@@ -4088,7 +4424,8 @@
 
       const actions = [
         { label: "GPU preset", sub: "Open Overview", run: () => setView("home") },
-        { label: running ? "Stop active model" : "Start active model", sub: d?.active_model?.short || "", run: () => (running ? $("btnStop").click() : $("btnStart").click()) },
+        { label: "Model pool", sub: "Run multiple models on demand", run: openPool },
+        ...(!d?.pool_running ? [{ label: running ? "Stop active model" : "Start active model", sub: d?.active_model?.short || "", run: () => (running ? $("btnStop").click() : $("btnStart").click()) }] : []),
         { label: "Switch to Models", sub: "Browse & load models", run: () => setView("studio") },
         { label: "Switch to Telemetry", sub: "Live metrics & charts", run: () => setView("telemetry") },
         { label: "Open Settings", sub: "Engine, storage, API & agents", run: () => openSettings("tuning") },
@@ -4198,7 +4535,7 @@
 
     document.addEventListener("keydown", (e) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
-        if (settingsModal.open) return;
+        if (settingsModal.open || poolDialog.open) return;
         e.preventDefault();
         if (cmdDialog.open) cmdDialog.close();
         else openCmdPalette();
@@ -4256,6 +4593,7 @@
     };
 
     $("btnLoadIdeal").onclick = async () => {
+      if (state.data?.pool_running) return openPool();
       if (!state.data || !state.data.recommendation) return;
       const rec = state.data.recommendation;
       const mid = rec.model_id;

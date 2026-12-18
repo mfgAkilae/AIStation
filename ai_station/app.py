@@ -38,6 +38,8 @@ from . import (
     installer,
     metrics,
     migrate,
+    model_pool,
+    pool_control,
     mock as mock_mod,
     engine_updates,
     provision,
@@ -277,6 +279,7 @@ class Station:
         self.tracker = metrics.Tracker()
         self.vram_guard = vram_guard.VramGuard()
         self.library = config.scan_library()
+        self.desktop_pool = pool_control.DesktopPool(config)
         self.setup = setup_mod.SetupManager(config)
         self.github = github_account.GitHubAccount(persist=not config.mock)
         self.engine_updates = engine_updates.EngineUpdates(
@@ -298,7 +301,7 @@ class Station:
             self.supervisor = sup_mod.Supervisor(config, on_log_line=self.tracker.ingest_log_line)
 
         self._catalog_cache: tuple[float, list[dict]] | None = None
-        self._lifecycle_lock = threading.Lock()
+        self._lifecycle_lock = threading.RLock()
         self._switch_lock = threading.Lock()
         self._switching_to: str = ""
         self._launch_gpu: str | None = None
@@ -748,6 +751,12 @@ class Station:
         }
 
     def start_model(self, model_id: str | None = None, *, auto_download: bool = False) -> tuple[bool, str]:
+        with self._lifecycle_lock:
+            if self.desktop_pool.pool:
+                return False, "Stop the model pool before starting a single model"
+            return self._start_single(model_id, auto_download=auto_download)
+
+    def _start_single(self, model_id: str | None, *, auto_download: bool) -> tuple[bool, str]:
         mid = catalog.resolve_model_id(model_id or self.active_model_id)
         if catalog.get_model(mid, self.library) is None:
             return False, f"Unknown model: {mid}"
@@ -921,6 +930,8 @@ class Station:
         persist: bool = True,
         async_start: bool = False,
     ) -> tuple[bool, str]:
+        if self.desktop_pool.pool:
+            return False, "Stop the model pool before switching to a single model"
         mid = catalog.resolve_model_id(model_id)
         if catalog.get_model(mid, self.library) is None:
             return False, f"Unknown model: {model_id}"
@@ -980,6 +991,12 @@ class Station:
         self.updates.check_async()
         threading.Thread(target=self._poll_metrics_loop, name="metrics-poller", daemon=True).start()
 
+        if auto_start_model and self.desktop_pool.settings["autostart"] and not self.config.mock:
+            try:
+                self.configure_pool(self.desktop_pool.settings, start=True, persist=False)
+            except (OSError, RuntimeError, ValueError) as exc:
+                self.desktop_pool.error = str(exc)
+            return
         if auto_start_model and self.config.autostart:
             if not self.config.mock and self.supervisor.adopt_external():
                 return
@@ -1193,8 +1210,18 @@ class Station:
                 ctx_cap = int((snap.get("plan") or {}).get("context") or 0)
                 self.tracker.ingest_llamacpp(prom, slots, context_cap=ctx_cap, gpu=gpu, host=host)
 
+    def configure_pool(self, data: dict, *, start: bool, persist: bool = True) -> None:
+        with self._lifecycle_lock:
+            if start and (self.supervisor.state not in ("stopped", "error") or self._switching_to
+                          or self.setup.snapshot()["state"] == "running"):
+                raise RuntimeError("Stop the single model and finish any downloads first")
+            self.desktop_pool.configure(data, self.library, self.gpu_monitor.all_gpus,
+                                        start=start, persist=persist)
+
     def shutdown(self, keep_model: bool = False) -> None:
         self._stop.set()
+        with self._lifecycle_lock:
+            self.desktop_pool.stop(shutdown=True)
         self.setup.cancel()
         if keep_model:
             self.supervisor.prepare_keep_on_exit()
@@ -1610,6 +1637,9 @@ class Station:
             "version": __version__,
             "app_title": APP_TITLE,
             "api_url": self.config.api_base_url,
+            "pool_running": self.desktop_pool.pool is not None,
+            "pool_port": self.desktop_pool.settings["port"],
+            "pool_error": bool(self.desktop_pool.error),
             "network_url": settings_mod.network_url(self.config),
             "lan_script": str(resource_path("setup-lan.ps1")) if os.name == "nt" else "",
             "api_host": self.config.bind_host,
@@ -1796,6 +1826,16 @@ def make_http_server(station: Station, on_quit=None) -> ThreadingHTTPServer:
                     payload["github"] = None
                 self._send_json(200, payload)
                 return
+            if path == "/api/pool":
+                payload = station.desktop_pool.snapshot()
+                if "options=1" in self.path:
+                    payload["options"] = [
+                        {"id": m["id"], "title": m["title"], "ready": m["ready"],
+                         "split": model_pool.supports_split(m["id"], m["engine"])}
+                        for m in station.get_catalog() if m["engine"] in model_pool.SUPPORTED_ENGINES
+                    ]
+                self._send_json(200, payload)
+                return
             if path == "/api/catalog":
                 force = "refresh=1" in self.path
                 self._send_json(200, {
@@ -1861,6 +1901,22 @@ def make_http_server(station: Station, on_quit=None) -> ThreadingHTTPServer:
                 return
 
             unauth_remote = self._is_unauth_remote()
+
+            if path == "/api/pool":
+                action = body.get("action")
+                try:
+                    if action in ("save", "start"):
+                        station.configure_pool(body.get("settings"), start=action == "start")
+                    elif action == "stop":
+                        with station._lifecycle_lock:
+                            station.desktop_pool.stop()
+                    else:
+                        station.desktop_pool.model_action(action, body.get("name"))
+                except (ValueError, RuntimeError, OSError) as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                    return
+                self._send_json(200, station.desktop_pool.snapshot())
+                return
 
             if path == "/api/lifecycle/unload":
                 timeout_raw = body.get("timeout", 60.0)
@@ -2711,7 +2767,7 @@ def main(argv: list[str] | None = None) -> int:
     if hasattr(signal, "SIGTERM"):
         signal.signal(signal.SIGTERM, _sig_handler)
 
-    station.start_background(auto_start_model=True)
+    station.start_background(auto_start_model=not args.no_autostart)
     server_thread = threading.Thread(target=httpd.serve_forever, name="http-server", daemon=True)
     server_thread.start()
     lan_note = f"  (LAN bind: {config.bind_host})" if config.shared else ""

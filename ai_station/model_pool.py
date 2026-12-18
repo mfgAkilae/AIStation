@@ -23,6 +23,13 @@ from .engines import basalt
 from .weight_cache import WeightCache
 
 LOG = logging.getLogger(__name__)
+SUPPORTED_ENGINES = ("llama_local", "llama_gemma", "llama_inkling", "llama_qwen4", "basalt")
+
+
+def supports_split(model: str, engine: str) -> bool:
+    return engine in ("llama_gemma", "llama_local") or (
+        engine == "basalt" and (basalt.is_mxfp8(model) or basalt.is_glm5(model))
+    )
 
 
 @dataclass(frozen=True)
@@ -57,12 +64,10 @@ def parse_profile(data: dict, library) -> tuple[dict[str, Route], int, int]:
         if not isinstance(model, str) or not (spec := catalog.get_model(model, library)):
             raise ValueError(f"{name}: unknown model {model}")
         engine = spec["engine"]
-        if engine not in ("llama_local", "llama_gemma", "llama_inkling", "llama_qwen4", "basalt"):
+        if engine not in SUPPORTED_ENGINES:
             raise ValueError(f"{name}: unsupported pool engine {engine}")
-        if len(gpus) == 2 and engine not in ("llama_gemma", "llama_local", "basalt"):
+        if len(gpus) == 2 and not supports_split(model, engine):
             raise ValueError(f"{name}: split unsupported for {engine}")
-        if len(gpus) == 2 and engine == "basalt" and not (basalt.is_mxfp8(model) or basalt.is_glm5(model)):
-            raise ValueError(f"{name}: Basalt peer placement requires MXFP8 or GLM")
         routes[name] = Route(catalog.resolve_model_id(model), tuple(gpus), ram)
     return routes, budget, reserve
 
