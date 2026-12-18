@@ -13,8 +13,8 @@ import socket
 import tempfile
 import threading
 import time
-from collections import Counter, deque
-from contextlib import contextmanager
+from collections import Counter, OrderedDict, deque
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -22,7 +22,7 @@ from pathlib import Path
 from . import catalog, hardware, metrics, supervisor
 from .config import Config, LOCAL_HOST, MAX_IDLE_UNLOAD_MINUTES, MAX_SLOTS, MIN_FIT_CONTEXT, NATIVE_MAX_CONTEXT
 from .engines import basalt
-from .weight_cache import WeightCache
+from .weight_cache import PinCancelled, WeightCache
 
 LOG = logging.getLogger(__name__)
 SUPPORTED_ENGINES = ("llama_local", "llama_gemma", "llama_inkling", "llama_qwen4", "basalt")
@@ -130,7 +130,7 @@ class WorkerConfig(Config):
         return self._pool_key_path
 
 
-def worker_config(config: Config, route: Route, root: Path) -> WorkerConfig:
+def worker_config(config: Config, route: Route, root: Path, *, dynamic: bool = False) -> WorkerConfig:
     cfg = WorkerConfig(**vars(config.for_model(route.model)))
     cfg.model_settings = {}
     if route.context_size is not None:
@@ -151,7 +151,7 @@ def worker_config(config: Config, route: Route, root: Path) -> WorkerConfig:
     cfg.idle_unload_minutes = 0
     cfg.fit_context = True
     cfg.extra_args = cfg.extra_env = ""
-    if route.ram:
+    if dynamic or route.ram:
         cfg.basalt_memory = "ram"
     return cfg
 
@@ -169,6 +169,10 @@ def placement(route: Route, reserve: int, rows: dict | None = None) -> list[dict
             raise RuntimeError(f"GPU {index} has insufficient free VRAM after reserve")
         cards.append(dict(row, mem_free=free))
     return cards
+
+
+def _has_flag(cmd: list[str], *flags: str) -> bool:
+    return any(tok == f or tok.startswith(f + "=") for tok in cmd for f in flags)
 
 
 def prepare(cfg: Config, route: Route, library, cards: list[dict], reserve: int) -> dict:
@@ -195,16 +199,25 @@ def prepare(cfg: Config, route: Route, library, cards: list[dict], reserve: int)
                 cmd[i] = str(max(int(cmd[i]), reserve))
         # Basalt plans for adaptive expert residency on the primary alone.
         capacity = cards[0]["mem_free"]
-    elif split:
-        if min(c["mem_free"] for c in cards) < 2048:
-            raise RuntimeError("Insufficient per-device VRAM for layer split")
-        capacity = sum(c["mem_free"] for c in cards)
-        i = cmd.index("--fit-target") + 1
-        cmd[i] = str(int(cmd[i]) + reserve)
-        # Force layer distribution even when the primary alone would suffice.
-        cmd += ["--tensor-split", ",".join(str(int(c["mem_free"]) - 768) for c in cards)]
     else:
-        capacity = cards[0]["mem_free"]
+        if split:
+            if min(c["mem_free"] for c in cards) < 2048:
+                raise RuntimeError("Insufficient per-device VRAM for layer split")
+            capacity = sum(c["mem_free"] for c in cards)
+            i = cmd.index("--fit-target") + 1
+            cmd[i] = str(int(cmd[i]) + reserve)
+            # Force layer distribution even when the primary alone would suffice.
+            cmd += ["--tensor-split", ",".join(str(int(c["mem_free"]) - 768) for c in cards)]
+        else:
+            capacity = cards[0]["mem_free"]
+            # Pool already sized context and GPU layers; skip llama.cpp's redundant dry-run fit pass.
+            if not _has_flag(cmd, "--fit", "-fit"):
+                cmd += ["--fit", "off"]
+        # On Windows, buffered reads avoid millions of 4 KiB mmap soft faults on load
+        # and multi-second PTE teardown when terminating a swapped-out llama-server worker.
+        if (os.name == "nt" and launch["engine"] in ("llama_local", "llama_gemma", "llama_inkling")
+                and not _has_flag(cmd, "--load-mode", "-lm")):
+            cmd += ["--load-mode", "none"]
     needed = float(plan["needed_gib"]) * 1024
     if not 0 < needed <= capacity:
         raise RuntimeError(f"Plan needs {needed:.0f} MiB VRAM, only {capacity:.0f} MiB available after reserve")
@@ -247,6 +260,13 @@ class Pool:
         self.waiting = Counter()
         self.requests = Counter()
         self.load_times: dict[str, float] = {}
+        self._park_seq = 0
+        self._park_generation: dict[str, int] = {}
+        self._park_queue: OrderedDict[str, tuple[int, tuple[Path, ...]]] = OrderedDict()
+        self._parking_name: str | None = None
+        self._parking_bytes = 0
+        self._parking_cancel: threading.Event | None = None
+        self._park_thread: threading.Thread | None = None
 
         if self.dynamic:
             threading.Thread(target=self._maintain, daemon=True, name="pool-memory").start()
@@ -267,7 +287,7 @@ class Pool:
             for name, slot in list(self.live.items()):
                 if not slot.active and not self.waiting[name] and slot.last_used <= cutoff:
                     self.unload(name, cold=False)
-        for name in self.cache.trim():
+        for name in self.cache.trim(prefer_evict=set(self.live)):
             self._event(name, "Released from RAM under memory pressure")
 
     def _gpus(self, name: str) -> tuple[int, ...]:
@@ -327,7 +347,8 @@ class Pool:
                     "model": route.model, "gpus": self._gpus(name),
                     "ram": self.dynamic or route.ram,
                     "state": ("starting" if name == self.starting else
-                              slot.worker.state if slot else "ram" if cached else "cold"),
+                              slot.worker.state if slot else "ram" if cached else
+                              "parking" if (name == self._parking_name or name in self._park_queue) else "cold"),
                     "active": slot.active if slot else 0,
                     "waiting": self.waiting[name],
                     "requests": self.requests[name],
@@ -354,26 +375,172 @@ class Pool:
         slot.worker.config.key_file_path.unlink(missing_ok=True)
         return slot
 
+    def _notify_changed(self) -> None:
+        with self.changed:
+            self.changed.notify_all()
+
+    def _eviction_sets(self) -> tuple[set[str], set[str]]:
+        protected = {self.starting} if self.starting else set()
+        return set(self.live) - protected, protected
+
+    def _record_evictions(self, before: set[str], name: str) -> None:
+        for evicted in before.difference(self.cache.entries):
+            if evicted != name:
+                self._event(evicted, "Released from RAM to make space")
+
+    def _record_park_failure(self, name: str, exc: BaseException) -> None:
+        self.warnings[name] = f"RAM offload unavailable, cold reload required: {exc}"
+        LOG.warning("%s: %s", name, self.warnings[name])
+        self._event(name, self.warnings[name])
+
     def _park(self, name: str, slot: Resident) -> None:
         if self.dynamic or self.routes[name].ram:
+            before = set(self.cache.entries)
             try:
-                before = set(self.cache.entries)
-                self.cache.park(name, slot.paths, dynamic=self.dynamic)
+                prefer, protected = self._eviction_sets()
+                self.cache.park(
+                    name, slot.paths, dynamic=self.dynamic,
+                    prefer_evict=prefer, protected=protected, extra_locked=self._parking_bytes,
+                )
                 self._event(name, "Parked in RAM")
             except (AttributeError, OSError, ValueError, MemoryError) as exc:
-                self.warnings[name] = f"RAM offload unavailable, cold reload required: {exc}"
-                LOG.warning("%s: %s", name, self.warnings[name])
-                self._event(name, self.warnings[name])
+                self._record_park_failure(name, exc)
             finally:
-                for evicted in before.difference(self.cache.entries):
-                    self._event(evicted, "Released from RAM to make space")
+                self._record_evictions(before, name)
+
+    def _cancel_park(self, name: str, *, wait: bool = False) -> None:
+        self._park_queue.pop(name, None)
+        self._park_seq += 1
+        self._park_generation[name] = self._park_seq
+        if self._parking_name == name and self._parking_cancel is not None:
+            self._parking_cancel.set()
+        if wait:
+            self.changed.wait_for(lambda: self._parking_name != name)
+
+    def _schedule_park(self, name: str, slot: Resident) -> None:
+        """Pin displaced weights asynchronously so the incoming request runs immediately."""
+        if not (self.dynamic or (name in self.routes and self.routes[name].ram)) or self.closing.is_set():
+            return
+        if self.cache.touch_if_cached(name, slot.paths):
+            self._park_queue.pop(name, None)
+            self._event(name, "Parked in RAM")
+            return
+        self._park_seq += 1
+        gen = self._park_seq
+        self._park_generation[name] = gen
+        self._park_queue.pop(name, None)
+        self._park_queue[name] = (gen, slot.paths)
+        if self._park_thread is None or not self._park_thread.is_alive():
+            thread = threading.Thread(target=self._park_loop, daemon=True, name="pool-park")
+            self._park_thread = thread
+            thread.start()
+        self.changed.notify_all()
+
+    def _park_loop(self) -> None:
+        try:
+            while True:
+                to_close: list[ExitStack] = []
+                with self.changed:
+                    while self.starting is not None and not self.closing.is_set() and self._park_queue:
+                        self.changed.wait()
+                    if self.closing.is_set() or not self._park_queue:
+                        return
+                    name, (gen, paths) = self._park_queue.popitem(last=False)
+                    if self._park_generation.get(name) != gen:
+                        continue
+                    if not (self.dynamic or (name in self.routes and self.routes[name].ram)):
+                        continue
+                    if self.cache.touch_if_cached(name, paths):
+                        self._event(name, "Parked in RAM")
+                        self.changed.notify_all()
+                        continue
+                    before = set(self.cache.entries)
+                    try:
+                        prefer, protected = self._eviction_sets()
+                        self.cache.drop(name)
+                        size, sig = self.cache.measure(paths)
+                        self.cache.make_room(size, dynamic=self.dynamic, prefer_evict=prefer, protected=protected)
+                    except (AttributeError, OSError, ValueError, MemoryError) as exc:
+                        self._record_park_failure(name, exc)
+                        self.changed.notify_all()
+                        continue
+                    finally:
+                        self._record_evictions(before, name)
+                    cancel = threading.Event()
+                    self._parking_name = name
+                    self._parking_bytes = size
+                    self._parking_cancel = cancel
+                    self.changed.notify_all()
+
+                mapped = 0
+                stack: ExitStack | None = None
+                err: BaseException | None = None
+                cancelled = False
+                try:
+                    mapped, stack = self.cache.map_and_pin(paths, size, cancel=cancel)
+                except PinCancelled:
+                    cancelled = True
+                except (AttributeError, OSError, ValueError, MemoryError) as exc:
+                    err = exc
+
+                with self.changed:
+                    self._parking_name = None
+                    self._parking_bytes = 0
+                    self._parking_cancel = None
+                    stale = (cancelled or cancel.is_set() or self.closing.is_set()
+                             or self._park_generation.get(name) != gen)
+                    if stale:
+                        if stack is not None:
+                            to_close.append(stack)
+                    elif err is not None:
+                        self._record_park_failure(name, err)
+                    else:
+                        before = set(self.cache.entries)
+                        try:
+                            prefer, protected = self._eviction_sets()
+                            self.cache.drop(name)
+                            self.cache.make_room(
+                                mapped, dynamic=self.dynamic, prefer_evict=prefer,
+                                protected=protected, already_locked=True,
+                            )
+                            self.cache.entries[name] = (mapped, stack)
+                            self.cache.files[name] = sig
+                            self._event(name, "Parked in RAM")
+                            stack = None
+                        except (AttributeError, OSError, ValueError, MemoryError) as exc:
+                            self._record_park_failure(name, exc)
+                            if stack is not None:
+                                to_close.append(stack)
+                        finally:
+                            self._record_evictions(before, name)
+                    self.changed.notify_all()
+
+                for item in to_close:
+                    item.close()
+        finally:
+            with self.changed:
+                self._parking_name = None
+                self._parking_bytes = 0
+                self._parking_cancel = None
+                if self._park_thread is threading.current_thread():
+                    self._park_thread = None
+                self.changed.notify_all()
 
     def unload(self, name: str, cold: bool) -> None:
         with self.changed:
-            if self.starting:
-                raise PoolConflictError("model_loading", "Pool is changing placement")
             mutated = False
             try:
+                while True:
+                    if self.starting:
+                        raise PoolConflictError("model_loading", "Pool is changing placement")
+                    if not (cold or name in self.live) or self._parking_name != name:
+                        break
+                    self._cancel_park(name, wait=True)
+                    mutated = True
+                if cold or name in self.live:
+                    if name in self._park_queue:
+                        mutated = True
+                    self._cancel_park(name)
                 if name in self.live:
                     slot = self._stop(name)
                     mutated = True
@@ -398,33 +565,48 @@ class Pool:
     ) -> tuple[list[str], list[str], list[str]]:
         """Atomically validate and unload targeted slots; returns (unloaded, parked, released)."""
         with self.changed:
-            if self.starting:
-                raise PoolConflictError("model_loading", "Pool is changing placement")
-            if names is not None and gpus is not None:
-                raise ValueError("Specify either model or gpus, not both")
-            if names is not None:
-                targets: list[str] = []
-                for name in names:
-                    if name not in self.routes:
-                        raise ValueError(f"Unknown pool model: {name}")
-                    if name not in targets:
-                        targets.append(name)
-            else:
-                targets = [
-                    name for name in self.routes
-                    if gpus is None or gpus.intersection(self._gpus(name))
-                ]
-            live_targets = [name for name in targets if name in self.live]
-            busy = [name for name in live_targets if self.live[name].active]
-            if busy:
-                raise PoolConflictError(
-                    "active_generations",
-                    f"Model pool has active requests on: {', '.join(busy)}",
-                )
             unloaded: list[str] = []
             parked: list[str] = []
             released: list[str] = []
+            cancelled_park = False
             try:
+                while True:
+                    if self.starting:
+                        raise PoolConflictError("model_loading", "Pool is changing placement")
+                    if names is not None and gpus is not None:
+                        raise ValueError("Specify either model or gpus, not both")
+                    if names is not None:
+                        targets = []
+                        for name in names:
+                            if name not in self.routes:
+                                raise ValueError(f"Unknown pool model: {name}")
+                            if name not in targets:
+                                targets.append(name)
+                    else:
+                        targets = [
+                            name for name in self.routes
+                            if gpus is None or gpus.intersection(self._gpus(name))
+                        ]
+                    live_targets = [name for name in targets if name in self.live]
+                    busy = [name for name in live_targets if self.live[name].active]
+                    if busy:
+                        raise PoolConflictError(
+                            "active_generations",
+                            f"Model pool has active requests on: {', '.join(busy)}",
+                        )
+                    active_park = next(
+                        (name for name in targets if (cold or name in live_targets) and self._parking_name == name),
+                        None,
+                    )
+                    if active_park is None:
+                        break
+                    self._cancel_park(active_park, wait=True)
+                    cancelled_park = True
+                for name in targets:
+                    if cold or name in live_targets:
+                        if name in self._park_queue:
+                            cancelled_park = True
+                        self._cancel_park(name)
                 for name in live_targets:
                     slot = self._stop(name)
                     unloaded.append(name)
@@ -440,7 +622,7 @@ class Pool:
                         self.cache.drop(name)
                         self.warnings.pop(name, None)
             finally:
-                if unloaded or released:
+                if unloaded or released or cancelled_park:
                     self.changed.notify_all()
             return unloaded, parked, released
 
@@ -483,7 +665,7 @@ class Pool:
                 victims.append(min(idle, key=lambda n: self.live[n].last_used))
             # Drivers may report a stale allocation briefly after process exit.
             if time.monotonic() < retry_until:
-                self.changed.wait(0.25)
+                self.changed.wait(0.05)
                 continue
             if victims:
                 victim = victims[0]
@@ -506,7 +688,7 @@ class Pool:
             except RuntimeError as exc:
                 if time.monotonic() >= deadline or "vram" not in str(exc).lower() or self.closing.is_set():
                     raise
-                self.changed.wait(0.25)
+                self.changed.wait(0.05)
 
     def _start(self, name: str, stopped: dict[str, Resident]) -> Resident:
         while True:
@@ -528,7 +710,11 @@ class Pool:
 
     def _launch(self, name: str, stopped: dict[str, Resident]) -> Resident:
         route = self.routes[name]
-        cfg = worker_config(self.config, route, self.root)
+        # Avoid competing with an unfinished background VirtualLock for the model about to load.
+        self._cancel_park(name, wait=True)
+        if self.closing.is_set():
+            raise RuntimeError("Pool is stopping")
+        cfg = worker_config(self.config, route, self.root, dynamic=self.dynamic)
         if self.dynamic:
             cards, launch = self._dynamic_plan(name, cfg, stopped)
         else:
@@ -539,8 +725,10 @@ class Pool:
                         gpus=tuple(card["index"] for card in cards))
         self.live[name] = slot
         try:
-            ok, message = worker.start(route.model, "cuda", cards[0], all_gpus=cards,
-                                       library=self.library, prepared_launch=launch)
+            ok, message = worker.start(
+                route.model, "cuda", cards[0], all_gpus=cards, library=self.library,
+                prepared_launch=launch, skip_port_probe=True, on_state_change=self._notify_changed,
+            )
             if not ok:
                 raise RuntimeError(message)
             while worker.state == "starting":
@@ -556,7 +744,10 @@ class Pool:
             self._stop(name)
             raise
         slot.last_used = time.perf_counter()
-        self.cache.drop(name)
+        # Keep unchanged pinned mappings across reloads (they share physical pages with the OS cache)
+        # so the next eviction avoids re-locking tens of GiB.
+        if not (self.dynamic or route.ram) or not self.cache.touch_if_cached(name, slot.paths):
+            self.cache.drop(name)
         self.previous.pop(name, None)
         self.warnings.pop(name, None)
         return slot
@@ -589,7 +780,7 @@ class Pool:
             # Keep the incoming weights pinned through readiness, even with a one-model cache.
             for n, previous in stopped.items():
                 if n != name and not self.closing.is_set():
-                    self._park(n, previous)
+                    self._schedule_park(n, previous)
 
     def start_async(self, name: str) -> tuple[str, threading.Event, list[BaseException]]:
         """Atomically reserve `self.starting` and load `name` on a background thread.
@@ -687,8 +878,11 @@ class Pool:
     def close(self) -> None:
         self.closing.set()
         with self.changed:
+            self._park_queue.clear()
+            if self._parking_cancel is not None:
+                self._parking_cancel.set()
             self.changed.notify_all()
-            self.changed.wait_for(lambda: self.starting is None)
+            self.changed.wait_for(lambda: self.starting is None and self._parking_name is None)
             for slot in self.live.values():
                 slot.worker.stop()
             self.live.clear()

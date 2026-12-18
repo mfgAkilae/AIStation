@@ -109,8 +109,37 @@ class PlacementTests(unittest.TestCase):
         self.assertTrue(build.call_args.kwargs["require_split"])
         self.assertIn("--tensor-split", launch["cmd"])
         self.assertEqual(launch["cmd"][1], "1280")
+        self.assertNotIn("--fit", launch["cmd"])
         with self.assertRaisesRegex(RuntimeError, "available"):
             mp.prepare(Config(), mp.Route(GEMMA, (0,)), None, CARDS[:1], 512)
+
+    @patch.object(mp.supervisor, "build_launch_spec")
+    def test_prepare_adds_fast_llama_flags_without_overriding(self, build):
+        cfg = Config()
+        route = mp.Route(GEMMA, (0,))
+        for os_name, engine, expect_none in (
+            ("nt", "llama_local", True),
+            ("nt", "llama_gemma", True),
+            ("nt", "llama_qwen4", False),
+            ("posix", "llama_gemma", False),
+        ):
+            with (self.subTest(os_name=os_name, engine=engine),
+                  patch.object(hardware, "host_memory_gib", return_value=(64.0, 32.0)),
+                  patch.object(mp.os, "name", os_name)):
+                spec = dict(ok=True, assets={}, engine=engine, env={"CUDA_VISIBLE_DEVICES": "0"},
+                            cmd=["llama-server"], plan={"needed_gib": 20})
+                build.return_value = spec
+                mp.prepare(cfg, route, None, CARDS[:1], 512)
+                self.assertEqual(spec["cmd"][spec["cmd"].index("--fit") + 1], "off")
+                if expect_none:
+                    self.assertEqual(spec["cmd"][spec["cmd"].index("--load-mode") + 1], "none")
+                else:
+                    self.assertNotIn("--load-mode", spec["cmd"])
+
+    def test_dynamic_worker_config_enables_basalt_ram_memory(self):
+        cfg = Config(basalt_memory="auto")
+        self.assertEqual(mp.worker_config(cfg, mp.Route(MAIN, (0,)), Path("private")).basalt_memory, "auto")
+        self.assertEqual(mp.worker_config(cfg, mp.Route(MAIN, (0,)), Path("private"), dynamic=True).basalt_memory, "ram")
 
     @patch.object(mp.supervisor, "build_launch_spec")
     def test_basalt_peer_requires_supported_runtime(self, build):
@@ -158,6 +187,11 @@ class PoolTests(unittest.TestCase):
         worker.start.return_value = worker.stop.return_value = (True, "")
         return worker
 
+    def wait_parked(self, pool=None, timeout=2.0):
+        pool = pool or self.pool
+        with pool.changed:
+            self.assertTrue(pool.changed.wait_for(lambda: not pool._park_queue and pool._parking_name is None, timeout))
+
     def dynamic_pool(self, capacity=1, dual=False):
         models = {n: {"model": GEMMA, "gpus": [0]} for n in ("a", "b", "c")}
         if dual:
@@ -184,10 +218,12 @@ class PoolTests(unittest.TestCase):
         with pool.lease("c"):
             first.stop.assert_not_called()
             second.stop.assert_called_once()
+            self.wait_parked(pool)
             self.assertEqual(pool.status()["models"]["b"]["state"], "ram")
         pool.cache.budget = 7
         with pool.lease("b") as restored:
             self.assertIsNot(restored, second)
+            self.wait_parked(pool)
             self.assertEqual(list(pool.cache.entries), ["a"])
             self.assertTrue(any(e["message"] == "Loading parked weights" for e in pool.events))
 
@@ -220,6 +256,7 @@ class PoolTests(unittest.TestCase):
                     self.assertTrue(pool.changed.wait_for(lambda: pool.waiting["b"], 1))
                 worker.stop.assert_not_called()
             self.assertTrue(future.result(timeout=3))
+        self.wait_parked(pool)
         self.assertEqual(pool.status()["models"]["a"]["state"], "ram")
 
     def test_dynamic_does_not_evict_for_impossible_plan(self):
@@ -246,6 +283,7 @@ class PoolTests(unittest.TestCase):
         mp.supervisor.Supervisor.side_effect = fail_once
         with pool.lease("b"):
             first.stop.assert_called_once()
+            self.wait_parked(pool)
             self.assertEqual(pool.status()["models"]["a"]["state"], "ram")
 
     def test_dynamic_idle_parking_and_pressure(self):
@@ -320,14 +358,80 @@ class PoolTests(unittest.TestCase):
         with self.pool.lease("other"):
             main.stop.assert_called_once()
             helper.stop.assert_not_called()
+            self.wait_parked()
             self.assertEqual(self.pool.status()["ram_bytes"], 7)
         with self.pool.lease("main"):
-            self.assertEqual(self.pool.status()["ram_bytes"], 0)
+            # Unchanged pinned weights remain locked across reload to avoid re-locking on next eviction.
+            self.assertEqual(self.pool.status()["ram_bytes"], 7)
         with self.pool.lease("both"):
             helper.stop.assert_called_once()
             self.assertEqual(list(self.pool.live), ["both"])
+        self.assertEqual(self.pin.call_count, 1)
         self.pool.unload("main", True)
         self.assertFalse(self.pool.cache.used)
+
+    def test_async_parking_does_not_block_incoming_lease_and_reuses_pins(self):
+        pool = self.dynamic_pool(capacity=1)
+        pin_started = threading.Event()
+        pin_release = threading.Event()
+
+        def blocking_pin(_view, cancel=None):
+            pin_started.set()
+            while not pin_release.wait(0.01):
+                if cancel is not None and cancel.is_set():
+                    raise weight_cache.PinCancelled()
+
+        self.pin.side_effect = blocking_pin
+        with pool.lease("a"):
+            pass
+        # lease("b") must yield immediately even while "a" is still blocked inside _pin.
+        with pool.lease("b"):
+            self.assertTrue(pin_started.wait(2))
+            self.assertEqual(pool.status()["models"]["a"]["state"], "parking")
+            pin_release.set()
+        self.wait_parked(pool)
+        self.assertEqual(pool.status()["models"]["a"]["state"], "ram")
+        self.assertEqual(self.pin.call_count, 1)
+        # Switch back to "a" (pins "b"), then back to "b" ("a" is already pinned -> no 3rd pin call).
+        with pool.lease("a"):
+            pass
+        self.wait_parked(pool)
+        self.assertEqual(self.pin.call_count, 2)
+        with pool.lease("b"):
+            pass
+        self.wait_parked(pool)
+        self.assertEqual(self.pin.call_count, 2)
+
+    def test_cold_unload_cancels_inflight_background_park(self):
+        pool = self.dynamic_pool(capacity=1)
+        pin_started = threading.Event()
+        cancelled = threading.Event()
+
+        def slow_pin(_view, cancel=None):
+            pin_started.set()
+            while cancel is None or not cancel.wait(0.01):
+                pass
+            cancelled.set()
+            raise weight_cache.PinCancelled()
+
+        self.pin.side_effect = slow_pin
+        with pool.lease("a"):
+            pass
+        with pool.lease("b"):
+            self.assertTrue(pin_started.wait(2))
+            pool.unload("a", cold=True)
+            self.assertTrue(cancelled.is_set())
+            self.assertNotIn("a", pool.cache.entries)
+            self.assertEqual(pool.status()["models"]["a"]["state"], "cold")
+
+    def test_cache_eviction_prefers_running_entries_over_parked_ones(self):
+        cache = WeightCache(1)
+        self.addCleanup(cache.close)
+        cache.budget = 14
+        cache.park("parked", (self.file,))
+        cache.park("running", (self.file,))
+        cache.park("incoming", (self.file,), prefer_evict={"running"})
+        self.assertEqual(set(cache.entries), {"parked", "incoming"})
 
     def test_wait_for_stream_before_switch(self):
         entered = threading.Event()
