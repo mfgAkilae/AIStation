@@ -9,7 +9,8 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from ai_station import hardware, model_pool as mp, vram, weight_cache
+from ai_station import app, hardware, model_pool as mp, pool_control, vram, weight_cache
+from ai_station.engines import qwen4
 from ai_station.config import Config
 from ai_station.weight_cache import WeightCache
 
@@ -25,6 +26,27 @@ CARDS = [
 
 
 class PlacementTests(unittest.TestCase):
+    def test_tuning_overrides_are_per_alias_and_validated(self):
+        cfg = Config(model_settings={MAIN: {"context_size": 65536, "slots": 2}})
+        common = {"model": MAIN, "gpus": [0]}
+        profile = {"models": {"a": common, "b": dict(common, tuning={"context_size": 0, "slots": 1})}}
+        routes, _, _ = mp.parse_profile(profile, None)
+        a, b = [mp.worker_config(cfg, r, Path("private")).for_model(MAIN) for r in routes.values()]
+        self.assertEqual((a.context_size, a.slots), (65536, 2))
+        self.assertEqual((b.context_size, b.slots), (0, 1))
+        for bad in (None, {"slots": True}, {"slots": 9}, {"context_size": 4096},
+                    {"context_size": None}, {"context_size": 1048577}, {"extra_args": "--port"}):
+            profile["models"]["b"]["tuning"] = bad
+            with self.assertRaises(ValueError):
+                mp.parse_profile(profile, None)
+
+    def test_qwen4_explicit_context_reaches_command_and_plan(self):
+        cfg = Config(model="qwen4-q4", context_size=16384, slots=2)
+        plan = vram.plan_fit(cfg, cfg.model, CARDS[0])
+        cmd, _ = qwen4.build_command(cfg, cfg.model, Path("server"), Path("models"), plan=plan)
+        self.assertEqual(plan["context"], 16384)
+        self.assertEqual(int(cmd[cmd.index("--ctx-size")+1]), plan["pool_context"])
+
     def test_dense_local_model_has_no_phantom_swa_allocation(self):
         geom = mp.catalog.geometry_for_model("local:dense", {"geometry": {
             "n_swa_kv_layers": 0, "swa_kv_heads": 0, "head_dim_swa": 0, "sliding_window": 0,
@@ -104,6 +126,7 @@ class PoolTests(unittest.TestCase):
             "helper": {"model": GEMMA, "gpus": [1]},
             "both": {"model": GEMMA, "gpus": [0, 1]},
         }}
+        self.profile = profile
         self.pool = mp.Pool(cfg, profile, root)
         self.addCleanup(self.pool.close)
         for obj, attr, result in [
@@ -120,10 +143,52 @@ class PoolTests(unittest.TestCase):
         return p.start()
 
     @staticmethod
-    def worker(cfg):
+    def worker(cfg, on_log_line=None):
         worker = Mock(config=cfg, state="running", api_model_id="backend-id")
         worker.start.return_value = worker.stop.return_value = (True, "")
         return worker
+
+    def test_live_tuning_protects_active_workers_and_keeps_other_devices(self):
+        control = pool_control.DesktopPool(Config(mock=True))
+        control.pool = self.pool
+        control.settings["profile"] = self.profile
+        row = dict(self.profile["models"]["main"], tuning={"context_size": 32768})
+        with self.pool.lease("helper") as helper:
+            with self.pool.lease("main") as main:
+                with self.assertRaisesRegex(RuntimeError, "active"):
+                    control.tune("main", row, CARDS)
+            control.tune("main", row, CARDS)
+            helper.stop.assert_not_called()
+            main.stop.assert_called_once()
+            self.assertEqual(self.pool.status()["models"]["main"]["state"], "ram")
+            with self.pool.lease("main") as new:
+                self.assertEqual(new.config.context_size, 32768)
+
+    def test_metrics_are_sampled_per_worker_and_archived_on_park(self):
+        station = Mock()
+        station.desktop_pool.pool = self.pool
+        station.supervisor.snapshot.return_value = {"state": "stopped"}
+        station.gpu_monitor.all_gpus = CARDS
+        with self.pool.lease("main") as main, self.pool.lease("helper") as helper:
+            main.snapshot.return_value = {"log": ["private " + main.config.api_key], "engine": "basalt"}
+            helper.snapshot.return_value = {"log": ["helper"], "engine": "llama_local"}
+            app.Station._poll_metrics_once(station)
+            self.assertEqual(station._poll_engine.call_count, 2)
+            for i, name in enumerate(("main", "helper")):
+                call = station._poll_engine.call_args_list[i]
+                slot = self.pool.live[name]
+                self.assertEqual(call.args[1], CARDS[i])
+                self.assertIs(call.kwargs["tracker"], slot.tracker)
+                self.assertIs(call.kwargs["config"], slot.worker.config)
+            self.pool.live["main"].tracker.ingest_log_line("eval time = 1000 ms / 120 tokens (120 tokens per second)")
+            self.assertFalse(self.pool.telemetry("helper")["metrics"]["requests"])
+        self.pool.unload("main", False)
+        saved = self.pool.telemetry("main")
+        self.assertNotIn(main.config.api_key, json.dumps(saved))
+        self.assertEqual(saved["metrics"]["requests"][0]["gen_tokens"], 120)
+        self.assertEqual(saved["events"][0]["message"], "Parked in RAM")
+        self.pool.reset_stats("main")
+        self.assertNotIn("metrics", self.pool.telemetry("main"))
 
     def test_parallel_pins_and_ram_reuse(self):
         with self.pool.lease("main") as main, self.pool.lease("helper") as helper:

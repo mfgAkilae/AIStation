@@ -41,6 +41,20 @@ DSH_PATCH = """# Existing DeepSeek Harness patch layer
 
 
 class MetricsAndClientsTests(unittest.TestCase):
+    def test_short_requests_before_first_poll_use_actual_llama_slot(self):
+        tracker = metrics.Tracker()
+        for slot, tokens in [(2, 36), (1, 50)]:
+            tracker.ingest_log_line(
+                f"slot print_timing: id {slot} | task 0 | prompt eval time = 24.82 ms / {tokens} tokens "
+                "( 0.69 ms per token, 1450.15 tokens per second)"
+            )
+        tracker.ingest_log_line("slot print_timing: id 2 | task 0 | eval time = 25.34 ms / 9 tokens "
+                                "( 3.17 ms per token, 315.77 tokens per second)")
+        tracker.ingest_llamacpp("llamacpp:tokens_predicted_total 9\nllamacpp:requests_processing 0\n")
+        rows = tracker.snapshot()["requests"]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual((rows[0]["slot"], rows[0]["prompt_tokens"], rows[0]["gen_tokens"]), (2, 36, 9))
+
     def test_metrics_tracker_llamacpp_basalt_q27_and_logs(self) -> None:
         tr = metrics.Tracker()
         tr.ingest_llamacpp(

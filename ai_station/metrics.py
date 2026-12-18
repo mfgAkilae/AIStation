@@ -23,7 +23,7 @@ _SAMPLE = re.compile(r"^([A-Za-z_:][A-Za-z0-9_:]*)(?:\{(.*)\})?\s+(\S+)(?:\s+\S+
 _LABEL = re.compile(r'([A-Za-z_][A-Za-z0-9_]*)="((?:[^"\\]|\\.)*)"')
 
 _PROMPT_TIMING = re.compile(
-    r"prompt eval time\s*=\s*([\d.]+)\s*ms\s*/\s*(\d+)\s*tokens.*?\(\s*([\d.]+)\s*tokens per second\)",
+    r"prompt eval time\s*=\s*([\d.]+)\s*ms\s*/\s*(\d+)\s*tokens.*?\(\s*(?:[\d.]+ ms per token,\s*)?([\d.]+)\s*tokens per second\)",
     re.I,
 )
 _PROMPT_PROGRESS_TIMING = re.compile(
@@ -43,7 +43,7 @@ _PROMPT_TASK_TOTAL = re.compile(
 )
 _SLOT_ID_TAG = re.compile(r"\bid\s+(\d+)\s*\|\s*task\s+(\d+)\b", re.I)
 _EVAL_TIMING = re.compile(
-    r"(?<!prompt )eval time\s*=\s*([\d.]+)\s*ms\s*/\s*(\d+)\s*tokens.*?\(\s*([\d.]+)\s*tokens per second\)",
+    r"(?<!prompt )eval time\s*=\s*([\d.]+)\s*ms\s*/\s*(\d+)\s*tokens.*?\(\s*(?:[\d.]+ ms per token,\s*)?([\d.]+)\s*tokens per second\)",
     re.I,
 )
 _DRAFT_TIMING = re.compile(
@@ -340,7 +340,7 @@ class Tracker:
         self._engine: str = ""
         self._activity: str = "idle"
         self._activity_since: float = time.time()
-        self._pending_prompt: tuple[int, float] | None = None
+        self._pending_prompt: dict[int, tuple[int, float]] = {}
 
         # Sliding windows for live zero-spike rates
         self._last_t: float = 0.0
@@ -2960,7 +2960,7 @@ class Tracker:
             )
             tag = _SLOT_ID_TAG.search(line)
             with self._lock:
-                self._pending_prompt = (toks, valid_p_tps or 0.0)
+                self._pending_prompt[int(tag.group(1)) if tag else 0] = (toks, valid_p_tps or 0.0)
                 if tag:
                     self._llama_prefill_log.pop(int(tag.group(1)), None)
                 else:
@@ -2979,8 +2979,8 @@ class Tracker:
                     self._llama_prefill_log.pop(int(tag.group(1)), None)
                 else:
                     self._llama_prefill_log.clear()
-                p_toks, p_tps = self._pending_prompt or (0, 0.0)
-                self._pending_prompt = None
+                slot_id = int(tag.group(1)) if tag else 0
+                p_toks, p_tps = self._pending_prompt.pop(slot_id, (0, 0.0))
                 if valid_tps is not None:
                     self._totals["last_gen_tps"] = round(valid_tps, 1)
                     if valid_tps > float(self._totals.get("peak_gen_tps") or 0.0):
@@ -2998,6 +2998,7 @@ class Tracker:
                 )
                 if recent_metrics_dup:
                     last = self._requests[-1]
+                    last["slot"] = slot_id
                     if p_tps > 0 and not last.get("prompt_tps"):
                         last["prompt_tps"] = round(p_tps, 1)
                     if valid_tps is not None and not last.get("gen_tps"):
@@ -3011,7 +3012,7 @@ class Tracker:
                     "_ts": ts,
                     "id": f"r_{self._totals['requests']:04d}",
                     "t": _fmt_time(ts),
-                    "slot": 0,
+                    "slot": slot_id,
                     "prompt_tokens": p_toks,
                     "cached_tokens": 0,
                     "new_prompt_tokens": p_toks,

@@ -152,6 +152,9 @@ class _LocalHttpPool:
                 conn = self._conns.get(key)
                 reused = conn is not None
                 if conn is None:
+                    # Pool workers get a fresh local port on every cold or parked start.
+                    if len(self._conns) >= 16:
+                        self._conns.pop(next(iter(self._conns))).close()
                     conn = http.client.HTTPConnection(host, port, timeout=timeout)
                     self._conns[key] = conn
                 else:
@@ -421,6 +424,8 @@ class Station:
             library=self.library,
             recommendation=rec,
         )
+        for item in items:
+            item["pool_supported"] = item.get("engine") in model_pool.SUPPORTED_ENGINES
         with self._lock:
             self._catalog_cache = (now, items)
         return items
@@ -1044,6 +1049,15 @@ class Station:
             self._vram_guard_tick(snap)
             if snap["state"] == "running":
                 self._poll_engine(snap, gpu, host)
+            pool = getattr(getattr(self, "desktop_pool", None), "pool", None)
+            if pool:
+                cards = {c["index"]: c for c in self.gpu_monitor.all_gpus if c.get("vendor") == "nvidia"}
+                for index, slot in pool.poll_targets():
+                    try:
+                        self._poll_engine(slot.worker.snapshot(), cards.get(index), host,
+                                          config=slot.worker.config, tracker=slot.tracker)
+                    except Exception:
+                        LOG.exception("Cannot sample pool worker on GPU %s", index)
         finally:
             # GPU/host charts must keep moving while the engine loads, answers slowly or returns bad data,
             # and when only the host sample is available (GPU query still warming up or failing).
@@ -1135,9 +1149,12 @@ class Station:
         except Exception:
             LOG.exception("VRAM guard: restart failed")
 
-    def _poll_engine(self, snap: dict, gpu: dict | None, host: dict | None) -> None:
-        base = f"http://{self.config.local_host}:{self.config.api_port}"
-        key = self.config.api_key
+    def _poll_engine(self, snap: dict, gpu: dict | None, host: dict | None,
+                     *, config: Config | None = None, tracker: metrics.Tracker | None = None) -> None:
+        config = config or self.config
+        tracker = tracker or self.tracker
+        base = f"http://{config.local_host}:{config.api_port}"
+        key = config.api_key
         eng = snap["engine"]
         if eng == "basalt":
             jmetrics = _http_get_json(f"{base}/metrics", api_key=key)
@@ -1155,7 +1172,7 @@ class Station:
             if ui_active or basalt_active or not isinstance(jmetrics, dict):
                 slots = _http_get_json(f"{base}/slots", api_key=key)
             if prom or isinstance(jmetrics, dict) or isinstance(slots, list):
-                self.tracker.ingest_basalt(
+                tracker.ingest_basalt(
                     prom, slots, json_metrics=jmetrics if isinstance(jmetrics, dict) else None,
                     gpu=gpu, host=host,
                 )
@@ -1168,10 +1185,10 @@ class Station:
                 or metrics.to_int(live_dict.get("running")) > 0
             )
             slots = None
-            if self.config.idle_unload_minutes == 0 or strata_active:
+            if config.idle_unload_minutes == 0 or strata_active:
                 slots = _http_get_json(f"{base}/slots", api_key=key)
             if prom or isinstance(jmetrics, dict) or isinstance(slots, list):
-                self.tracker.ingest_strata(
+                tracker.ingest_strata(
                     prom, slots, json_metrics=jmetrics if isinstance(jmetrics, dict) else None,
                     gpu=gpu, host=host,
                 )
@@ -1179,36 +1196,36 @@ class Station:
             prom = _http_get_text(f"{base}/metrics", api_key=key, accept="text/plain") or ""
             ui_state = _http_get_json(f"{base}/ui/state", api_key=key)
             if prom or isinstance(ui_state, dict):
-                self.tracker.ingest_q27(prom, ui_state, gpu=gpu, host=host)
+                tracker.ingest_q27(prom, ui_state, gpu=gpu, host=host)
         else:
             prom = _http_get_text(f"{base}/metrics", api_key=key, accept="text/plain") or ""
             # Auto-detect adopted Basalt / Strata / q27 if engine was unknown
             if not eng and prom and "basalt_generation_tokens_total" in prom:
                 jmetrics = _http_get_json(f"{base}/metrics", api_key=key)
                 slots = _http_get_json(f"{base}/slots", api_key=key)
-                self.tracker.ingest_basalt(
+                tracker.ingest_basalt(
                     prom, slots, json_metrics=jmetrics if isinstance(jmetrics, dict) else None,
                     gpu=gpu, host=host,
                 )
             elif not eng and prom and ("strata:" in prom or "vllm:generation_tokens_total" in prom):
                 jmetrics = _http_get_json(f"{base}/metrics", api_key=key)
                 slots = _http_get_json(f"{base}/slots", api_key=key)
-                self.tracker.ingest_strata(
+                tracker.ingest_strata(
                     prom, slots, json_metrics=jmetrics if isinstance(jmetrics, dict) else None,
                     gpu=gpu, host=host,
                 )
             elif not eng and prom and "q27:" in prom:
                 ui_state = _http_get_json(f"{base}/ui/state", api_key=key)
-                self.tracker.ingest_q27(prom, ui_state, gpu=gpu, host=host)
+                tracker.ingest_q27(prom, ui_state, gpu=gpu, host=host)
             elif prom:
                 # Respect idle unload: NEVER hit /slots when idle_unload_minutes > 0 unless actively processing!
                 parsed = metrics.parse_prometheus(prom)
                 active_reqs = int(parsed.get("llamacpp:requests_processing", 0))
                 slots = None
-                if self.config.idle_unload_minutes == 0 or active_reqs > 0:
+                if config.idle_unload_minutes == 0 or active_reqs > 0:
                     slots = _http_get_json(f"{base}/slots", api_key=key)
                 ctx_cap = int((snap.get("plan") or {}).get("context") or 0)
-                self.tracker.ingest_llamacpp(prom, slots, context_cap=ctx_cap, gpu=gpu, host=host)
+                tracker.ingest_llamacpp(prom, slots, context_cap=ctx_cap, gpu=gpu, host=host)
 
     def configure_pool(self, data: dict, *, start: bool, persist: bool = True) -> None:
         with self._lifecycle_lock:
@@ -1827,10 +1844,12 @@ def make_http_server(station: Station, on_quit=None) -> ThreadingHTTPServer:
                 self._send_json(200, payload)
                 return
             if path == "/api/pool":
-                payload = station.desktop_pool.snapshot()
-                if "options=1" in self.path:
+                query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query, keep_blank_values=True)
+                payload = station.desktop_pool.snapshot(query.get("telemetry", [None])[0])
+                if query.get("options") == ["1"]:
                     payload["options"] = [
                         {"id": m["id"], "title": m["title"], "ready": m["ready"],
+                         "max_slots": model_pool.slot_limit(m["id"], m["engine"]),
                          "split": model_pool.supports_split(m["id"], m["engine"])}
                         for m in station.get_catalog() if m["engine"] in model_pool.SUPPORTED_ENGINES
                     ]
@@ -1910,6 +1929,10 @@ def make_http_server(station: Station, on_quit=None) -> ThreadingHTTPServer:
                     elif action == "stop":
                         with station._lifecycle_lock:
                             station.desktop_pool.stop()
+                    elif action == "tune":
+                        with station._lifecycle_lock:
+                            station.desktop_pool.tune(body.get("name"), body.get("route"),
+                                                      station.gpu_monitor.all_gpus)
                     else:
                         station.desktop_pool.model_action(action, body.get("name"))
                 except (ValueError, RuntimeError, OSError) as exc:
@@ -2054,7 +2077,15 @@ def make_http_server(station: Station, on_quit=None) -> ThreadingHTTPServer:
                     self._send_json(code, {"ok": False, "error": err_key, "message": msg})
                 return
             if path == "/api/metrics/reset":
-                station.tracker.reset()
+                pool = station.desktop_pool.pool
+                if pool:
+                    try:
+                        pool.reset_stats(body.get("name"))
+                    except ValueError as exc:
+                        self._send_json(400, {"ok": False, "error": str(exc)})
+                        return
+                else:
+                    station.tracker.reset()
                 self._send_json(200, {"ok": True})
                 return
             if path == "/api/restart":

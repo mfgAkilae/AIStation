@@ -960,7 +960,27 @@
     }
 
     /* Model pool uses the same modal shell and controls as Settings. */
-    dialog.pool-dialog { width: min(890px, calc(100vw - 24px)); max-height: 90dvh; }
+    dialog.pool-dialog { width: min(1020px, calc(100vw - 24px)); max-height: 90dvh; }
+    dialog#slotDialog { width: min(570px, calc(100vw - 24px)); }
+    #slotError { color: var(--bad); }
+    #slotError:empty { display: none; }
+    .pool-scope { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; }
+    .pool-scope select { max-width: min(390px,65vw); padding: 7px; background: var(--panel2); color: var(--text); border: 1px solid var(--border2); border-radius: 8px; }
+    .pool-summary { display: grid; grid-template-columns: repeat(auto-fit,minmax(170px,1fr)); gap: 12px; }
+    .pool-summary .panel { padding: 16px; }
+    .pool-summary strong { display: block; font-size: 22px; margin: 6px 0; }
+    .pool-summary .vram-bar { margin: 10px 0; }
+    #poolInventory .tbl td { padding: 12px 9px; }
+    #poolInventory tr.selected { background: var(--panel2); }
+    #poolInventory .pool-note, #poolTimeline .pool-note { font-size: 12px; }
+    #poolInventory .actions { flex-wrap: nowrap; gap: 6px; }
+    #poolTimeline { max-height: 310px; overflow: auto; }
+    #poolTimeline > div { display: grid; grid-template-columns: auto minmax(75px, 16%) 1fr; gap: 14px; padding: 9px 0; overflow-wrap: anywhere; border-top: 1px solid var(--border); }
+    .pool-on #logs .grid-2 { grid-template-columns: 1fr; }
+    .pool-on #logs .panel:has(#agentsList) { display:none; }
+    .pool-on #btnLoadSelected, .pool-on #btnLoadIdeal { display:none; }
+    .slot-loading :is(.telem-ribbon,#performance,#engine,#requests,#logs,#export) { visibility: hidden; }
+    .pool-global :is(#export,#windowChips,.telem-ribbon) { display: none; }
     dialog.pool-dialog[open] { display: flex; flex-direction: column; }
     .pool-dialog .dlg-body { padding: 18px; gap: 14px; }
     .pool-dialog .dlg-head, .pool-dialog .dlg-foot { flex-shrink: 0; }
@@ -969,12 +989,14 @@
     .pool-dialog input[type=checkbox] { width: 16px; height: 16px; accent-color: var(--data); }
     .pool-dialog label:has(input[type=checkbox]) { display: inline-flex; gap: 7px; align-items: center; cursor: pointer; font-size: 13px; }
     .pool-note { color: var(--muted); line-height: 1.5; font-size: 13px; margin: 0; }
-    .pool-edit-row { display: grid; grid-template-columns: 1fr 2.45fr 1.65fr auto auto; gap: 10px; align-items: end; }
+    .pool-edit-row { display: grid; grid-template-columns: 1fr 2.45fr 1.65fr 110px auto auto; gap: 10px; align-items: end; }
+    .pool-edit-row .tune-slot { width: 100%; min-height: 36px; }
     .pool-edit-row > label { min-height: 36px; }
     .pool-edit-row .field label { display: grid; gap: 5px; grid-template-columns: minmax(0, 1fr); }
     .pool-edit-row .field :is(select,input) { font-weight: 400; color: var(--text); }
-    @media (min-width: 761px) {
+    @media (min-width: 901px) {
       .pool-edit-row + .pool-edit-row .field label { font-size: 0; gap: 0; }
+      .pool-edit-row + .pool-edit-row .tune-head { display:none; }
     }
     .pool-edit-row + .pool-edit-row { margin-top: 12px; }
     .pool-dialog summary { cursor: pointer; color: var(--muted); font-weight: 600; font-size: 13px; }
@@ -991,11 +1013,11 @@
     #poolHome { padding: 20px; border: 1px solid var(--border); border-radius: 14px; background: var(--panel); }
     #poolHome > .actions { margin-bottom: 14px; }
     .pool-on #viewHome > :is(.preset-card, .session), .pool-on #gpuSelect, .pool-on #btnStart { display: none; }
-    @media (max-width: 760px) {
+    @media (max-width: 900px) {
       .pool-edit-row { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto; background: var(--bg2); border: 1px solid var(--border); border-radius: 10px; padding: 12px; }
       .pool-edit-row .pool-model { grid-row: 1; grid-column: 1 / -1; }
       .pool-edit-row .pool-gpu { grid-column: span 2; }
-      .pool-edit-row > label { grid-column: span 2; }
+      .pool-edit-row > label { font-size: 12px; }
       .pool-dialog .dlg-body { padding: 12px; }
       .pool-dialog .dlg-foot { padding: 10px 12px; }
       .pool-dialog .btn { min-height: 40px; }
@@ -1111,7 +1133,7 @@
       <section id="poolHome" class="hidden">
         <div class="actions">
           <h2>Model pool</h2><span class="pill good">Running</span><span id="poolHomeUsed" class="pool-note"></span>
-          <div class="spacer"></div><button class="btn primary" id="managePool">Manage pool</button>
+          <div class="spacer"></div><button class="btn" id="poolMonitor">Telemetry</button><button class="btn primary" id="managePool">Manage pool</button>
         </div>
         <div class="actions"><code id="poolHomeUrl"></code><button class="btn sm" id="poolHomeCopy">Copy URL</button></div>
         <div id="poolHomeRows"></div>
@@ -1379,6 +1401,12 @@
           <button class="btn" id="export" title="Export chart samples to CSV">Export CSV</button>
         </div>
       </div>
+      <div class="pool-scope hidden" id="poolScope">
+        <label for="monitorSlot">Model slot</label><select id="monitorSlot"></select>
+        <button class="btn sm" id="monitorTune">Tune slot</button>
+        <span class="pool-note" id="monitorSlotInfo"></span>
+        <div class="spacer"></div><button class="btn" id="monitorManage">Manage pool</button>
+      </div>
       <!-- Live Activity Ribbon -->
       <div class="telem-ribbon">
         <strong id="kpiModel" style="font-size:15px">—</strong>
@@ -1394,11 +1422,30 @@
       </div>
 
       <div class="fam-tabs monitor-nav" role="group" aria-label="Telemetry sections">
+        <button class="fam-tab hidden" data-panel="poolInventory" aria-pressed="false">Model pool</button>
+        <button class="fam-tab hidden" data-panel="poolMemoryPanel" aria-pressed="false">GPUs &amp; RAM</button>
         <button class="fam-tab active" data-panel="performance" aria-pressed="true">Performance</button>
         <button class="fam-tab" data-panel="engine" aria-pressed="false">Slots &amp; engine</button>
         <button class="fam-tab" data-panel="requests" aria-pressed="false">Requests</button>
         <button class="fam-tab" data-panel="logs" aria-pressed="false">Logs &amp; agents</button>
       </div>
+      <section id="poolInventory" class="monitor-section hidden">
+        <div class="pool-summary" id="poolTotals"></div>
+        <div class="panel">
+          <div class="panel-head"><div class="panel-title">Model slots</div><span class="pool-note">Select an API name to inspect its performance.</span></div>
+          <div style="overflow:auto"><table class="tbl"><thead><tr>
+            <th>API name / model</th><th>Status</th><th>GPU</th><th>Context / parallel</th><th>Requests</th><th>Last load</th><th>Actions</th>
+          </tr></thead><tbody id="poolTable"></tbody></table></div>
+        </div>
+        <div class="panel"><div class="panel-head"><div class="panel-title">Pool activity</div></div><div id="poolTimeline"></div></div>
+      </section>
+      <section id="poolMemoryPanel" class="monitor-section hidden">
+        <div id="poolDevices" class="pool-summary"></div>
+        <div class="panel"><div class="panel-head"><div class="panel-title">Memory by model</div></div>
+          <p class="pool-note">GPU usage includes all applications. The plan estimates VRAM at launch. Parked RAM only counts locked weights.</p>
+          <div style="overflow:auto"><table class="tbl"><thead><tr><th>API name</th><th>Placement</th><th>VRAM plan</th><th>Parked RAM</th><th>Keep in RAM</th></tr></thead><tbody id="poolMemoryRows"></tbody></table></div>
+        </div>
+      </section>
       <div id="performance" class="monitor-section">
       <div class="kpi-grid">
         <div class="kpi">
@@ -1611,6 +1658,26 @@
     </section>
   </main>
 
+  <dialog class="as-dialog pool-dialog" id="slotDialog" aria-labelledby="slotTitle">
+    <div class="dlg-head"><h2 id="slotTitle">Tune slot</h2><button class="btn ghost" id="cancelSlot">Cancel</button></div>
+    <div class="dlg-body">
+      <div class="field hidden" id="slotTargetField"><label for="slotTarget">Replace model in slot</label><select id="slotTarget"></select></div>
+      <div class="field"><label for="slotModel">Model</label><select id="slotModel"></select></div>
+      <div class="field"><label for="slotGpu">GPU placement</label><select id="slotGpu"></select></div>
+      <label id="slotRamField"><input type="checkbox" id="slotRam"> Keep weights in RAM when unloaded</label>
+      <div class="form-grid">
+        <div class="field"><label for="slotContext">Context level</label><select id="slotContext"></select></div>
+        <div class="field"><label for="slotParallel">Parallel requests</label><select id="slotParallel"></select></div>
+      </div>
+      <div class="field hidden" id="customPoolContext"><label for="slotTokens">Context in tokens</label><input id="slotTokens" type="number" min="8192" max="1048576" step="1"></div>
+      <p class="pool-note" id="slotProfile"></p>
+      <label><input id="slotDefault" type="checkbox"> Also save these values in the model’s tuning profile</label>
+      <p class="pool-note" id="slotEffect"></p>
+      <div role="alert" id="slotError"></div>
+    </div>
+    <div class="dlg-foot"><span class="pool-note">Auto-fit may lower the context to fit VRAM.</span><button class="btn primary" id="saveSlot">Save slot</button></div>
+  </dialog>
+
   <dialog class="as-dialog pool-dialog" id="poolDialog" aria-labelledby="poolTitle">
     <div class="dlg-head">
       <h2 id="poolTitle">Model pool</h2>
@@ -1652,7 +1719,7 @@
         <div class="actions"><span class="pill good">Running</span><code id="poolUrl"></code>
           <button class="btn sm" id="poolCopy">Copy URL</button><div class="spacer"></div><span class="pool-note" id="poolUsed"></span>
         </div>
-        <p class="pool-note">Send a request with the API name below to load a model automatically, or load it here. Stop the pool to edit its settings.</p>
+        <p class="pool-note">Use the API name to load a model on demand. Tune an idle slot here. Stop the pool to add or remove slots.</p>
         <div id="poolLiveRows"></div>
       </div>
       <div id="poolMessage" role="alert"></div>
@@ -2256,7 +2323,7 @@
       }
       if (state.data) {
         if (v === "home") renderHome(state.data);
-        if (v === "telemetry") updateMonitor();
+        if (v === "telemetry") { updateMonitor(); updatePool(state.data); }
       }
       window.scrollTo(0,0);
     }
@@ -2685,7 +2752,7 @@
         );
         const prevActive = state.data ? state.data.active_model_id : "";
         state.data = d;
-        if (state.frozen && (state.frozen.server.state !== d.server.state ||
+        if (state.frozen && (state.frozen.pool_running !== d.pool_running || state.frozen.server.state !== d.server.state ||
             state.frozen.server.model_id !== d.server.model_id ||
             (d.server.uptime || 0) < (state.frozen.server.uptime || 0))) {
           $("freeze").click();
@@ -2813,7 +2880,7 @@
       const running = st === "running" || st === "starting" || st === "sleeping";
       $("btnStart").classList.toggle("hidden", running);
       $("btnStop").classList.toggle("hidden", !running);
-      $("tabLiveDot").classList.toggle("on", st === "running" || st === "starting");
+      $("tabLiveDot").classList.toggle("on", d.pool_running || st === "running" || st === "starting");
 
       // Automatic selection remains available on multi-GPU systems.
       const sel = $("gpuSelect");
@@ -3509,6 +3576,55 @@
           switchAndLoadModel(m, loadBtn);
         };
       }
+      if (m.ready && poolCards().length && m.pool_supported) {
+        const assign = document.createElement("button");
+        assign.className = "btn";
+        assign.id = "assignPool";
+        assign.textContent = state.data?.pool_running ? "Assign to slot…" : "Add to pool…";
+        assign.onclick = async () => {
+          if (poolBusy) return;
+          if (!state.data.pool_running) {
+            const data = await openPool();
+            if (!data || data.running) return;
+            if (!Object.keys(data.settings.profile.models).length) $("poolRows").replaceChildren();
+            addPoolRow(undefined,{model:m.id});
+            const input = poolRows().at(-1).querySelector("input");
+            input.focus();
+            input.select();
+            return;
+          }
+          try {
+            const data = await api("/api/pool?options=1");
+            if (!data.running) return;
+            livePool = data;
+            poolOptions = data.options;
+            const choices = Object.entries(data.status.models).map(([name,s]) => {
+              const opt = new Option(name+" · "+(data.options.find(o => o.id === s.model)?.title || s.model)+" · "+poolStateLabel(s.state),name);
+              opt.disabled = !!(s.active || s.waiting || s.state === "starting");
+              return opt;
+            });
+            const target = $("slotTarget");
+            target.replaceChildren(new Option("Choose a slot…",""),...choices);
+            target.onchange = () => {
+              const route = data.settings.profile.models[target.value];
+              if (!route) { $("saveSlot").disabled = true; return; }
+              slotEdit = {row:null,name:target.value,route};
+              $("slotRam").checked = !!route.ram;
+              slotModel.value = m.id;
+              slotFields(route.model === m.id ? route.tuning || {} : {},route.gpus);
+              $("saveSlot").disabled = false;
+            };
+            tunePoolSlot(choices[0].value);
+            $("slotTargetField").classList.remove("hidden");
+            $("slotTitle").textContent = "Assign model";
+            slotModel.value = m.id;
+            slotFields({},poolCards()[0].index);
+            $("saveSlot").disabled = true;
+            target.focus();
+          } catch (e) { toast(e.message,"bad"); }
+        };
+        loadBtn.after(assign);
+      }
       const tuneBtn = $("btnTuneSelected");
       if (tuneBtn) {
         tuneBtn.onclick = () => openSettings("tuning", m.id);
@@ -4164,13 +4280,115 @@
       };
     }
 
+    let poolSample = null, monitorName = "", lastPoolMode = false;
+    const poolStateLabel = s => ({running:"Loaded", starting:"Loading…", ram:"Parked", cold:"On demand", error:"Failed"}[s] || s);
+    const poolSize = bytes => bytes ? (bytes / 2**30).toFixed(2) + " GiB" : "—";
+    const ctxLabel = n => !n ? "Auto" : n % 1024 ? fmtTok(n) : fmtCtx(n);
+    const slotDefaults = getModelEffectiveSettings;
+    function slotSummary(route) {
+      const base = slotDefaults(route.model), t = route.tuning || {};
+      return ctxLabel(t.context_size ?? base.context_size) + " · " + (t.slots ?? base.slots ?? 1) + "×";
+    }
+    function poolMonitorData(d) {
+      if (!d.pool_running) return d;
+      const sample = poolSample?.telemetry;
+      if (!sample || sample.name !== monitorName) return null;
+      const s = poolSample.status.models[sample.name];
+      const gpu = d.all_gpus.find(g => g.vendor === "nvidia" && g.index === s.gpus[0]);
+      const server = {...sample.server, state:s.state, model_id:s.model, api_model_id:sample.name};
+      return {...d, server, gpu, gpu_selection:{backend:"cuda"}, active_model_id:s.model,
+        active_model:{short:sample.name}, api_url:poolURL(d.pool_port),
+        metrics:sample.metrics || {sampled_at:Date.now()/1000, history:[]}};
+    }
+
+    function poolKpi(label, value, note, pct) {
+      return `<div class="panel"><div class="pool-note">${esc(label)}</div><strong>${esc(value)}</strong>
+        ${pct == null ? "" : `<div class="vram-bar"><div class="vram-seg-model" style="width:${Math.min(100,pct)}%"></div></div>`}
+        <div class="pool-note">${esc(note)}</div></div>`;
+    }
+    function poolPanelContent(id, html) {
+      const el = $(id);
+      if (el.dataset.render !== html) { el.innerHTML = html; el.dataset.render = html; }
+    }
+    function renderPoolMonitor(d) {
+      const {status,settings,telemetry} = poolSample;
+      const rows = Object.entries(status.models), chosen = status.models[monitorName];
+      const selector = $("monitorSlot");
+      const labels = rows.map(([name,s]) => [name, name+" · "+poolStateLabel(s.state)+" · "+s.gpus.map(poolGPU).join(" + ")]);
+      if (selector.dataset.labels !== JSON.stringify(labels)) {
+        selector.replaceChildren(...labels.map(([name,label]) => new Option(label,name)));
+        selector.dataset.labels = JSON.stringify(labels);
+      }
+      selector.value = monitorName;
+      const loaded = rows.filter(([,s]) => s.state === "running").length;
+      const parked = rows.filter(([,s]) => s.state === "ram").length;
+      const sum = key => rows.reduce((v,[,s]) => v+s[key],0);
+      $("monitorSlotInfo").textContent = chosen.context ? fmtTok(chosen.context)+" tokens · "+chosen.slots+" parallel" :
+        telemetry.server ? "Last session · "+poolStateLabel(chosen.state) : "No samples yet · "+poolStateLabel(chosen.state);
+      $("monitorTune").disabled = !!(state.frozen || chosen.active || chosen.waiting || chosen.state === "starting");
+      poolPanelContent("poolTotals",
+        poolKpi("GPU resident",loaded+" / "+rows.length,"Model slots") +
+        poolKpi("Parked in RAM",parked,status.ram_bytes ? poolSize(status.ram_bytes)+" locked" : "No locked weights") +
+        poolKpi("Active requests",sum("active"),sum("waiting")+" waiting for a GPU") +
+        poolKpi("Requests routed",sum("requests"),"Since pool start or reset"));
+      poolPanelContent("poolTable", rows.map(([name,s]) => {
+        const route = settings.profile.models[name], title = poolOptions.find(o => o.id === s.model)?.title || s.model;
+        const actual = s.context ? ctxLabel(s.context)+" · "+s.slots+"×" : slotSummary(route);
+        return `<tr class="${name===monitorName ? "selected" : ""}"><td>
+          <button class="btn sm" data-inspect="${esc(name)}">${esc(name)}</button><div class="pool-note">${esc(title)}</div></td>
+          <td><span class="pill ${s.state==="running" ? "good" : "accent"}">${esc(poolStateLabel(s.state))}</span>
+          ${s.warning ? `<div style="color:var(--warn);white-space:normal">${esc(s.warning)}</div>` : ""}</td>
+          <td>${esc(s.gpus.map(poolGPU).join(" + "))}</td>
+          <td>${actual}<div class="pool-note">${s.context ? (actual === slotSummary(route) ? "Effective" : "Target "+slotSummary(route)) : "Target"}</div></td>
+          <td>${s.requests}<div class="pool-note">${s.active} active · ${s.waiting} waiting</div></td>
+          <td>${s.load_seconds == null ? "—" : fmtSec(s.load_seconds)}</td>
+          <td><div class="actions">${poolButtons(name,s,route)}</div></td></tr>`;
+      }).join(""));
+      poolPanelContent("poolTimeline", telemetry.events.map(e => `<div><time class="pool-note">${clockText(e.time)}</time>
+        <b>${esc(e.name)}</b><span>${esc(e.message)}</span></div>`).join("") || "Waiting for a model to load.");
+      poolPanelContent("poolDevices", d.all_gpus.filter(g=>g.vendor==="nvidia").map(g=>{
+        const owners = rows.filter(([,s])=>["running","starting"].includes(s.state) && s.gpus.includes(g.index)).map(([n])=>n);
+        return poolKpi(g.short_name || g.name, g.mem_free == null ? "Unavailable" : (g.mem_free/1024).toFixed(1)+" GiB free",
+          (owners.join(", ") || "No pool model")+" · "+(g.util ?? "—")+"% GPU", g.mem_total ? 100*g.mem_used/g.mem_total : null);
+      }).join("") + poolKpi("Parked weights",status.ram_limit ? (status.ram_bytes/2**30).toFixed(2)+" / "+status.ram_limit/2**30+" GiB" : "Off",
+        (d.host?.ram_avail_gib ?? "—")+" GiB host RAM available",status.ram_limit ? 100*status.ram_bytes/status.ram_limit : null));
+      poolPanelContent("poolMemoryRows",rows.map(([name,s])=>`<tr><td>${esc(name)}</td>
+        <td>${esc(s.gpus.map(poolGPU).join(" + "))}</td><td>${s.planned_gib ? s.planned_gib+" GiB" : "—"}</td>
+        <td>${poolSize(s.locked_bytes)}</td><td>${settings.profile.models[name].ram ? "Yes" : "No"}</td></tr>`).join(""));
+    }
+
+    function inspectSlot(name) {
+      monitorName = name;
+      $("monitorSlot").disabled = true;
+      $("monitorSlot").value = name;
+      $("monitorSlotInfo").textContent = "Loading slot…";
+      $("monitorTune").disabled = true;
+      $("viewTelemetry").classList.add("slot-loading");
+      ++poolEpoch;
+      updatePool(state.data);
+    }
+    $("monitorSlot").onchange = e => inspectSlot(e.target.value);
+    $("monitorManage").onclick = () => openPool();
+    $("monitorTune").onclick = () => tunePoolSlot(monitorName);
+    $("poolMonitor").onclick = () => setView("telemetry");
     function updateMonitor() {
       if (state.view !== "telemetry" || !state.data) return;
-      renderTelemetry(state.frozen || state.data);
+      const base = state.frozen || state.data;
+      const d = poolMonitorData(base);
+      if (!d) return;
+      if (base.pool_running) {
+        renderPoolMonitor(base);
+        if ($("viewTelemetry").classList.contains("pool-global")) {
+          $("dataAge").textContent = state.frozen ? "Paused" : "Pool live";
+          return;
+        }
+      }
+      renderTelemetry(d);
     }
     new ResizeObserver(() => updateMonitor()).observe($("tpsChart"));
     $("freeze").onclick = () => {
       state.frozen = state.frozen ? null : state.data;
+      $("monitorSlot").disabled = !!state.frozen;
       $("freeze").textContent = state.frozen ? "Resume" : "Pause";
       $("freeze").setAttribute("aria-pressed", String(!!state.frozen));
       updateMonitor();
@@ -4214,6 +4432,115 @@
       if (!poolBusy) $("poolNotice").textContent = state.data?.mock ? "Preview only" : poolURL($("poolPort").value);
     }
 
+    let livePool = null, slotEdit = null;
+    function fillPlacements(gpu, model, preferred) {
+      const cards = poolCards(), target = String(preferred ?? "");
+      gpu.replaceChildren(...cards.map(g => new Option(poolGPU(g.index),g.index)));
+      if (poolOptions.find(o => o.id === model)?.split) {
+        for (const a of cards) for (const b of cards) if (a.index !== b.index)
+          gpu.add(new Option("Split · "+poolGPU(a.index)+" + "+poolGPU(b.index),a.index+","+b.index));
+      }
+      gpu.value = target;
+      if (!gpu.value) {
+        gpu.add(new Option("Choose a GPU",""),0);
+        gpu.value = "";
+      }
+    }
+
+    function poolButtons(name, s, route) {
+      const disabled = s.active || s.waiting || s.state === "starting" || (state.frozen && state.view === "telemetry");
+      const button = (action, label) => '<button class="btn sm" data-name="'+esc(name)+'" data-pool="'+action+'"'+
+        (disabled ? " disabled" : "")+'>'+label+'</button>';
+      return button("tune","Tune") + (s.state === "running" ? button("unload",route.ram ? "Park" : "Unload") :
+        button("load","Load")) + (s.locked_bytes ? button("release","Free RAM") : "");
+    }
+
+    const slotModel = $("slotModel"), slotGpu = $("slotGpu"), slotCtx = $("slotContext"), slotParallel = $("slotParallel");
+    function slotFields(tuning, gpus) {
+      const base = slotDefaults(slotModel.value), limit = poolOptions.find(o => o.id === slotModel.value)?.max_slots || 1;
+      fillPlacements(slotGpu,slotModel.value,gpus);
+      const levels = [0,8192,16384,32768,65536,131072,262144,524288,1048576];
+      slotCtx.replaceChildren(new Option("Profile ("+ctxLabel(base.context_size)+")",""),
+        ...levels.map(n => new Option(ctxLabel(n),n)),new Option("Custom…","custom"));
+      const n = tuning.context_size;
+      slotCtx.value = n == null ? "" : levels.includes(n) ? String(n) : "custom";
+      $("slotTokens").value = n || 32768;
+      slotParallel.replaceChildren(new Option("Profile ("+Math.min(limit,base.slots || 1)+")",""),
+        ...Array.from({length:limit},(_,i) => new Option(i+1,i+1)));
+      slotParallel.value = tuning.slots ?? "";
+      $("slotProfile").textContent = "Profile follows the model’s saved tuning. Other choices override it for this slot.";
+      $("slotDefault").checked = false;
+      refreshSlotFields();
+    }
+    function refreshSlotFields() {
+      $("customPoolContext").classList.toggle("hidden",slotCtx.value !== "custom");
+      $("slotDefault").disabled = !slotCtx.value && !slotParallel.value;
+      if ($("slotDefault").disabled) $("slotDefault").checked = false;
+    }
+    slotCtx.onchange = slotParallel.onchange = refreshSlotFields;
+    slotModel.onchange = () => slotFields({},slotGpu.value.split(",")[0]);
+    function tunePoolSlot(name, row = null) {
+      if (poolBusy) return;
+      const [model, gpu] = row ? row.querySelectorAll("select") : [];
+      const route = row ? {model:model.value,gpus:gpu.value,tuning:row.tuning} : livePool?.settings.profile.models[name];
+      if (!route) return;
+      slotEdit = {row,name,route};
+      $("slotTargetField").classList.add("hidden");
+      $("slotRamField").classList.toggle("hidden",!!row || !livePool?.settings.profile.ram_gib);
+      $("slotRam").checked = !!route.ram;
+      $("saveSlot").disabled = false;
+      $("slotTitle").textContent = "Tune " + (name || "slot");
+      slotModel.replaceChildren(...poolOptions.map(o => new Option(o.title+(o.ready ? "" : " · Setup needed"),o.id)));
+      slotModel.value = route.model || name;
+      slotFields(route.tuning || {},route.gpus);
+      $("slotDefault").checked = !!row?.share;
+      $("slotEffect").textContent = row ? "Changes apply when you save or start the pool." :
+        "Changing a loaded slot unloads it. The next request loads the new settings. Other workers stay online.";
+      $("slotError").textContent = "";
+      $("slotDialog").showModal();
+    }
+    async function shareTuning(model, tuning) {
+      await api("/api/settings",{method:"POST",headers:{"Content-Type":"application/json"},
+        body:JSON.stringify({target_model:model,restart:false,...tuning})});
+    }
+    $("cancelSlot").onclick = () => $("slotDialog").close();
+    $("saveSlot").onclick = async () => {
+      const {row,name,route} = slotEdit, model = slotModel.value, share = $("slotDefault").checked;
+      const tuning = {};
+      if (!model || !slotGpu.value) { $("slotError").textContent = "Choose a model and GPU."; return; }
+      if (slotCtx.value === "custom" && (!$("slotTokens").value || !$("slotTokens").validity.valid)) {
+        $("slotError").textContent = "Enter 8192–1048576 tokens."; return;
+      }
+      if (slotCtx.value) tuning.context_size = +(slotCtx.value === "custom" ? $("slotTokens").value : slotCtx.value);
+      if (slotParallel.value) tuning.slots = +slotParallel.value;
+      if (row) {
+        if (share && poolRows().some(r => r !== row && r.share && r.querySelector("select").value === model)) {
+          $("slotError").textContent = "Another slot already saves this model’s profile. Choose one slot to update it."; return;
+        }
+        row.querySelector("select").value = model;
+        row.tuning = tuning;
+        row.share = share;
+        row.placements(slotGpu.value);
+        $("slotDialog").close();
+        return;
+      }
+      poolBusy = true;
+      ++poolEpoch;
+      $("saveSlot").disabled = true;
+      try {
+        const updated = {...route,model,ram:$("slotRam").checked,gpus:slotGpu.value.split(",").map(Number),tuning};
+        const data = await api("/api/pool",{method:"POST",headers:{"Content-Type":"application/json"},
+          body:JSON.stringify({action:"tune",name,route:updated})});
+        renderPoolLive(data);
+        if (share) {
+          try { await shareTuning(model,tuning); }
+          catch (e) { throw Error("Slot saved. Could not update the model profile. "+e.message); }
+        }
+        $("slotDialog").close();
+        toast("Saved "+name+(share ? " and model profile" : ""),"good");
+      } catch (e) { $("slotError").textContent = e.message; }
+      finally { poolBusy = false; $("saveSlot").disabled = false; await pollState(); }
+    };
     function addPoolRow(name, route) {
       const row = document.createElement("div");
       row.className = "pool-edit-row";
@@ -4224,6 +4551,13 @@
         <button type="button" class="btn ghost sm">Remove</button>`;
       const [alias, ram] = row.querySelectorAll("input");
       const [model, gpu] = row.querySelectorAll("select");
+      const tune = document.createElement("div");
+      tune.className = "field";
+      tune.innerHTML = '<span class="pool-note tune-head">Context · slots</span><button class="btn sm tune-slot" type="button"></button>';
+      row.insertBefore(tune,ram.parentElement);
+      row.tuning = route?.tuning || {};
+      const tuneButton = tune.querySelector("button");
+      tuneButton.onclick = () => tunePoolSlot(alias.value, row);
       const cards = poolCards(), count = poolRows().length;
       const usedNames = poolRows().map(r => r.querySelector("input").value);
       let next = count + 1;
@@ -4237,26 +4571,17 @@
         if (!poolOptions.some(o => o.id === selected)) model.add(new Option(selected + " · Unavailable", selected));
         model.value = selected;
       }
-      function placements(preferred) {
-        const option = poolOptions.find(o => o.id === model.value);
-        gpu.replaceChildren();
-        for (const g of cards) gpu.add(new Option(poolGPU(g.index), g.index));
-        if (option?.split) {
-          for (const a of cards) for (const b of cards) if (a.index !== b.index)
-            gpu.add(new Option(`Split · ${poolGPU(a.index).replace(/^RTX /,"")} + ${poolGPU(b.index).replace(/^RTX /,"")}`, [a.index,b.index].join(",")));
-        }
-        if (preferred != null) {
-          const key = String(preferred);
-          if (!Array.from(gpu.options).some(o => o.value === key)) gpu.add(new Option("Choose a GPU", ""));
-          gpu.value = key;
-        }
+      row.placements = preferred => {
+        fillPlacements(gpu, model.value, preferred);
+        tuneButton.textContent = slotSummary({model:model.value,tuning:row.tuning});
+        tuneButton.title = "Tune context and parallel requests";
         gpu.title = gpu.selectedOptions[0]?.text || "Choose a GPU";
         model.title = model.selectedOptions[0]?.text || "";
       }
-      placements(route?.gpus || cards[count % cards.length]?.index);
-      model.onchange = () => placements(gpu.value.split(",")[0]);
+      row.placements(route?.gpus || cards[count % cards.length]?.index);
+      model.onchange = () => { row.tuning = {}; row.share = false; row.placements(gpu.value.split(",")[0]); };
       gpu.onchange = () => { gpu.title = gpu.selectedOptions[0].text; };
-      row.querySelector("button").onclick = () => { row.remove(); syncPoolEditor(); $("poolAdd").focus(); };
+      row.lastElementChild.onclick = () => { row.remove(); syncPoolEditor(); $("poolAdd").focus(); };
       $("poolRows").append(row);
       if (!route) { alias.focus(); alias.select(); }
       syncPoolEditor();
@@ -4270,7 +4595,7 @@
         const name = alias.value.trim();
         if (!name || models[name]) { alias.focus(); throw Error("Give each model a unique API name."); }
         if (!gpu.value) { gpu.focus(); throw Error("Choose an available GPU for " + name + "."); }
-        models[name] = {model:model.value, gpus:gpu.value.split(",").map(Number), ram:ram.checked};
+        models[name] = {model:model.value, gpus:gpu.value.split(",").map(Number), ram:ram.checked, tuning:row.tuning};
       }
       for (const id of ["poolRam","poolPort","poolReserve"]) {
         const input = $(id);
@@ -4287,6 +4612,7 @@
     }
 
     function renderPoolLive(data) {
+      livePool = data;
       const stats = data.status;
       if (!stats) return;
       $("poolHomeUrl").textContent = $("poolUrl").textContent = poolURL(data.settings.port);
@@ -4296,14 +4622,10 @@
       const html = Object.entries(stats.models).map(([name,s]) => {
         const route = data.settings.profile.models[name];
         const title = poolOptions.find(o => o.id === s.model)?.title || s.model;
-        const action = s.state === "running" ? "unload" : "load";
-        const label = action === "load" ? "Load" : route.ram ? "Park in RAM" : "Unload";
-        const disabled = s.active || s.state === "starting" || poolBusy ? "disabled" : "";
         return `<div class="pool-live-row"><div><strong>${esc(name)}</strong>
-          <div class="pool-note">${esc(title)} · ${esc(s.gpus.map(poolGPU).join(" + "))}</div></div>
+          <div class="pool-note">${esc(title)} · ${esc(s.gpus.map(poolGPU).join(" + "))} · ${s.context ? ctxLabel(s.context)+" · "+s.slots+"×" : slotSummary(route)}</div></div>
           <span class="pill ${s.state === "running" ? "good" : "accent"}">${esc(names[s.state] || s.state)}${s.active ? " · "+s.active+" active" : ""}</span>
-          <div class="actions"><button class="btn sm" data-pool="${action}" data-name="${esc(name)}" ${disabled}>${label}</button>
-          ${s.state === "ram" ? `<button class="btn sm" data-pool="release" data-name="${esc(name)}" ${disabled}>Free RAM</button>` : ""}</div>
+          <div class="actions">${poolButtons(name,s,route)}</div>
           ${s.warning ? `<small>${esc(s.warning)}</small>` : ""}</div>`;
       }).join("");
       for (const id of ["poolLiveRows","poolHomeRows"]) {
@@ -4343,7 +4665,7 @@
       if (!poolDialog.open) poolDialog.showModal();
       try {
         const data = await api("/api/pool?options=1");
-        if (epoch === poolEpoch) showPool(data);
+        if (epoch === poolEpoch) { showPool(data); return data; }
       } catch(e) { poolMessage(e.message); }
     }
 
@@ -4360,9 +4682,15 @@
         $("poolEditor").inert = true;
         const data = await api("/api/pool", {method:"POST", headers:{"Content-Type":"application/json"},
           body:JSON.stringify({action,settings,name})});
+        const failures = [];
+        if (settings) for (const row of poolRows().filter(r => r.share)) {
+          try { await shareTuning(row.querySelector("select").value,row.tuning); }
+          catch (e) { failures.push(row.querySelector("input").value+" · "+e.message); }
+        }
         poolBusy = false;
         showPool(data);
-        if (action === "save") { poolDialog.close(); toast("Model pool saved", "good"); }
+        if (failures.length) poolMessage("Pool saved. Could not update model profiles for "+failures.join(", "));
+        else if (action === "save") { poolDialog.close(); toast("Model pool saved", "good"); }
         if (action === "stop") toast("Pool stopped. Single-model mode is available.", "good");
         await pollState();
       } catch(e) {
@@ -4381,14 +4709,42 @@
       $("poolHome").classList.toggle("hidden", !d.pool_running);
       $("btnPool").textContent = d.pool_running ? "Manage pool" : d.pool_error ? "Model pool · Check settings" : "Model pool";
       if (poolDialog.open && !d.pool_running && !poolBusy) syncPoolEditor();
-      if (!d.pool_running || poolPolling || (state.view !== "home" && !poolDialog.open)) return;
+      if (lastPoolMode !== d.pool_running) {
+        lastPoolMode = d.pool_running;
+        if ($("assignPool")) $("assignPool").textContent = d.pool_running ? "Assign to slot…" : "Add to pool…";
+        document.querySelector('[data-panel="logs"]').textContent = d.pool_running ? "Logs" : "Logs & agents";
+        $("viewTelemetry").classList.remove("slot-loading");
+        poolSample = null;
+        monitorName = "";
+        ++poolEpoch;
+        $("poolScope").classList.toggle("hidden", !d.pool_running);
+        for (const id of ["poolInventory","poolMemoryPanel"]) document.querySelector('[data-panel="'+id+'"]').classList.toggle("hidden", !d.pool_running);
+        document.querySelector(d.pool_running ? '[data-panel="poolInventory"]' : '[data-panel="performance"]').click();
+      }
+      const monitoring = state.view === "telemetry" && !state.frozen;
+      if (!d.pool_running || poolPolling || (!monitoring && state.view !== "home" && !poolDialog.open)) return;
       poolPolling = true;
       const epoch = poolEpoch;
       try {
-        const data = await api(poolOptions.length ? "/api/pool" : "/api/pool?options=1");
+        const query = new URLSearchParams();
+        if (!poolOptions.length) query.set("options","1");
+        if (monitoring) query.set("telemetry",monitorName);
+        const data = await api("/api/pool?" + query);
         if (data.options) poolOptions = data.options;
-        if (epoch === poolEpoch && data.running) renderPoolLive(data);
-      } catch(e) { if (poolDialog.open) poolMessage(e.message); }
+        if (epoch === poolEpoch && data.running) {
+          renderPoolLive(data);
+          if (data.telemetry && !state.frozen) {
+            poolSample = data;
+            monitorName = data.telemetry.name;
+            $("viewTelemetry").classList.remove("slot-loading");
+            $("monitorSlot").disabled = false;
+            updateMonitor();
+          }
+        }
+      } catch(e) {
+        if (poolDialog.open) poolMessage(e.message);
+        if (monitoring) $("dataAge").textContent = "Pool telemetry unavailable";
+      }
       finally { poolPolling = false; }
     }
 
@@ -4410,8 +4766,15 @@
       try { await navigator.clipboard.writeText($("poolUrl").textContent); toast("Pool URL copied", "good"); }
       catch { toast($("poolUrl").textContent); }
     };
-    $("poolLiveRows").onclick = $("poolHomeRows").onclick = e => {
+    $("poolTable").onclick = $("poolLiveRows").onclick = $("poolHomeRows").onclick = e => {
+      const inspect = e.target.closest("[data-inspect]");
+      if (inspect && !state.frozen) {
+        inspectSlot(inspect.dataset.inspect);
+        document.querySelector('[data-panel="performance"]').click();
+        return;
+      }
       const b = e.target.closest("[data-pool]");
+      if (b?.dataset.pool === "tune") return tunePoolSlot(b.dataset.name);
       if (b) poolAction(b.dataset.pool, b.dataset.name);
     };
     const cmdDialog = $("cmdDialog");
@@ -4535,7 +4898,7 @@
 
     document.addEventListener("keydown", (e) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
-        if (settingsModal.open || poolDialog.open) return;
+        if (settingsModal.open || poolDialog.open || $("slotDialog").open) return;
         e.preventDefault();
         if (cmdDialog.open) cmdDialog.close();
         else openCmdPalette();
@@ -4728,6 +5091,7 @@
     }
     const panels = document.querySelectorAll("[data-panel]");
     panels.forEach(btn => btn.onclick = () => {
+      $("viewTelemetry").classList.toggle("pool-global", ["poolInventory","poolMemoryPanel"].includes(btn.dataset.panel));
       panels.forEach(b => {
         $(b.dataset.panel).classList.toggle("hidden", b !== btn);
         b.classList.toggle("active", b === btn);
@@ -4738,7 +5102,7 @@
     $("logFilter").oninput = updateMonitor;
     $("btnResetStats").onclick = async () => {
       try {
-        await api("/api/metrics/reset", { method: "POST" });
+        await api("/api/metrics/reset", { method: "POST", body:JSON.stringify({name:monitorName}) });
         if (state.frozen) $("freeze").click();
         toast("Session statistics reset");
         pollState();
@@ -4747,13 +5111,15 @@
 
     $("btnCopyApi").onclick = () => {
       if (!state.data) return;
-      navigator.clipboard?.writeText(state.data.api_url);
-      toast("Copied API URL: " + state.data.api_url, "good");
+      const url = state.data.pool_running ? poolURL(state.data.pool_port) : state.data.api_url;
+      navigator.clipboard?.writeText(url);
+      toast("Copied API URL: " + url, "good");
     };
     $("btnCopyCurl").onclick = () => {
       if (!state.data) return;
-      const model = (state.data.active_model && state.data.active_model.api_model_id) || "ai-station";
-      const snippet = `curl ${state.data.api_url}/chat/completions -H "Content-Type: application/json" -d '{"model":"${model}","messages":[{"role":"user","content":"Hello!"}]}'`;
+      const model = state.data.pool_running ? monitorName : state.data.active_model?.api_model_id || "ai-station";
+      const url = state.data.pool_running ? poolURL(state.data.pool_port) : state.data.api_url;
+      const snippet = `curl ${url}/chat/completions -H "Content-Type: application/json" -d '${JSON.stringify({model,messages:[{role:"user",content:"Hello!"}]}).replaceAll("'","'\\''")}'`;
       navigator.clipboard?.writeText(snippet);
       toast("Copied curl snippet", "good");
     };

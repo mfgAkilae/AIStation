@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import tempfile
 import threading
@@ -50,10 +51,46 @@ class DesktopPool:
                 or not all(isinstance(row, dict) for row in profile["models"].values())):
             raise ValueError("Invalid model list")
 
-    def snapshot(self) -> dict:
+    def snapshot(self, selected: str | None = None) -> dict:
         pool = self.pool
-        return {"settings": self.settings, "running": pool is not None, "error": self.error,
-                "status": pool.status() if pool else None}
+        if not pool:
+            return {"settings": self.settings, "running": False, "error": self.error, "status": None}
+        with pool.changed:
+            data = {"settings": self.settings, "running": True, "error": self.error, "status": pool.status()}
+            if selected is not None:
+                data["telemetry"] = pool.telemetry(selected)
+            return data
+
+    def tune(self, name: str, row: dict, cards: list[dict]) -> None:
+        """Only release the affected idle worker. Concurrent projects keep their leases."""
+        pool = self.pool
+        if not pool or not isinstance(name, str) or name not in pool.routes or not isinstance(row, dict):
+            raise ValueError("Choose a slot in the running pool")
+        data = copy.deepcopy(self.settings)
+        data["profile"]["models"][name] = row
+        routes, _, _ = model_pool.parse_profile(data["profile"], pool.library)
+        new = routes[name]
+        if not set(new.gpus) <= {c["index"] for c in cards if c.get("vendor") == "nvidia"}:
+            raise ValueError("Choose an available NVIDIA GPU")
+        with pool.changed:
+            old = pool.routes[name]
+            if pool.starting or pool.waiting[name] or (name in pool.live and pool.live[name].active):
+                raise RuntimeError("Wait for active requests and loads before changing this slot")
+            if new == old:
+                return
+            if name in pool.live:
+                pool.unload(name, cold=not new.ram or old.model != new.model)
+            if not new.ram or old.model != new.model:
+                pool.cache.drop(name)
+            if not self.config.mock:
+                _atomic_write_json(self.path, data)
+            if old.model != new.model:
+                pool.reset_stats(name)
+                pool.load_times.pop(name, None)
+            pool.warnings.pop(name, None)
+            pool.routes[name] = new
+            self.settings = data
+            pool._event(name, "Slot settings saved")
 
     def configure(self, data: dict, library, cards: list[dict], *, start: bool, persist: bool = True) -> None:
         if self.pool:
