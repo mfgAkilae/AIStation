@@ -61,13 +61,24 @@ class WeightCache:
         while self.entries:
             self.drop(next(iter(self.entries)))
 
-    def park(self, name: str, paths: tuple[Path, ...]) -> None:
+    def trim(self, incoming: int = 0) -> list[str]:
+        """Release oldest locks until the host has room for incoming weights."""
+        released = []
+        while self.entries and hardware.host_memory_gib()[1] * GIB < incoming + 8 * GIB:
+            name = next(iter(self.entries))
+            self.drop(name)
+            released.append(name)
+        return released
+
+    def park(self, name: str, paths: tuple[Path, ...], *, dynamic: bool = False) -> None:
         self.drop(name)
         size = sum(p.stat().st_size for p in paths)
         if not size or size > self.budget:
             raise OSError("Weights exceed the pool RAM budget or are unavailable")
         while self.entries and self.used + size > self.budget:
             self.drop(next(iter(self.entries)))
+        if dynamic:
+            self.trim(size)
         if hardware.host_memory_gib()[1] * GIB < size + 8 * GIB:
             raise OSError("Insufficient available RAM to retain weights and 8 GiB headroom")
         if os.name == "nt":

@@ -61,6 +61,15 @@ class PlacementTests(unittest.TestCase):
         self.assertNotIn("nvfp4", (plan["kv_k"], plan["kv_v"]))
         self.assertFalse(vram.plan_fit(cfg, GEMMA, CARDS[0], second_card=CARDS[1])["split"])
 
+    def test_dynamic_profile(self):
+        profile = {"models": {"a": {"model": MAIN, "gpus": [0]}}, "dynamic": True}
+        with patch.object(hardware, "host_memory_gib", return_value=(65, 50)):
+            self.assertEqual(mp.parse_profile(profile, None)[1], 32)
+            self.assertEqual(mp.parse_profile(dict(profile, ram_gib=10), None)[1], 10)
+        for override in (dict(dynamic=1), dict(idle_minutes=True), dict(idle_minutes=-1),
+                         dict(idle_minutes=1441), dict(dynamic=False, idle_minutes=1)):
+            self.assertRaises(ValueError, mp.parse_profile, dict(profile, **override), None)
+
     def test_profile_validation(self):
         for row in ({"gpus": []}, {"gpus": [True]}, {"gpus": [0, 0]}, {"gpus": [0, 1]},
                     {"gpus": [0], "ram": True}, {"gpus": [1], "model": "missing"},
@@ -130,10 +139,11 @@ class PoolTests(unittest.TestCase):
         self.pool = mp.Pool(cfg, profile, root)
         self.addCleanup(self.pool.close)
         for obj, attr, result in [
-            (mp, "placement", CARDS), (mp, "prepare", {"assets": {"target_path": str(self.file)}}),
+            (mp, "prepare", {"assets": {"target_path": str(self.file)}}),
             (hardware, "host_memory_gib", (64, 32)),
         ]:
             self.patch(obj, attr, return_value=result)
+        self.patch(hardware, "_query_nvidia", return_value=CARDS)
         self.patch(mp.supervisor, "Supervisor", side_effect=self.worker)
         self.pin = self.patch(weight_cache, "_pin")
 
@@ -147,6 +157,113 @@ class PoolTests(unittest.TestCase):
         worker = Mock(config=cfg, state="running", api_model_id="backend-id")
         worker.start.return_value = worker.stop.return_value = (True, "")
         return worker
+
+    def dynamic_pool(self, capacity=1, dual=False):
+        models = {n: {"model": GEMMA, "gpus": [0]} for n in ("a", "b", "c")}
+        if dual:
+            models.update(helper={"model": GEMMA, "gpus": [1]}, both={"model": GEMMA, "gpus": [0, 1]})
+        pool = mp.Pool(self.pool.config, {"dynamic": True, "models": models, "idle_minutes": 1}, self.file.parent)
+        self.addCleanup(pool.close)
+        def placement(route, reserve, rows):
+            cards = []
+            for i in route.gpus:
+                count = sum(i in slot.gpus for slot in pool.live.values())
+                if count >= capacity and rows[i]["mem_free"] != rows[i]["mem_total"]:
+                    raise RuntimeError("Not enough VRAM")
+                cards.append(rows[i])
+            return cards
+        self.patch(mp, "placement", side_effect=placement)
+        return pool
+
+    def test_dynamic_keeps_fitting_workers_then_reclaims_lru_and_restores(self):
+        pool = self.dynamic_pool(capacity=2)
+        with pool.lease("a") as first, pool.lease("b") as second:
+            self.assertEqual(len(pool.live), 2)
+        with pool.lease("a"):
+            pass
+        with pool.lease("c"):
+            first.stop.assert_not_called()
+            second.stop.assert_called_once()
+            self.assertEqual(pool.status()["models"]["b"]["state"], "ram")
+        pool.cache.budget = 7
+        with pool.lease("b") as restored:
+            self.assertIsNot(restored, second)
+            self.assertEqual(list(pool.cache.entries), ["a"])
+            self.assertTrue(any(e["message"] == "Loading parked weights" for e in pool.events))
+
+    def test_dynamic_uses_idle_peer_and_reports_actual_device(self):
+        pool = self.dynamic_pool(dual=True)
+        with pool.lease("a") as first:
+            state, done, errors = pool.start_async("b")
+            self.assertEqual(state, "loading")
+            self.assertTrue(done.wait(2))
+            self.assertFalse(errors)
+            self.assertEqual(pool.status()["models"]["b"]["gpus"], (1,))
+            self.assertEqual(pool.poll_targets()[1][0], 1)
+            self.assertEqual(pool.unload_many(gpus={1})[:2], (["b"], ["b"]))
+            first.stop.assert_not_called()
+        with pool.lease("both"):
+            self.assertEqual(pool.status()["models"]["both"]["gpus"], (0, 1))
+
+    def test_dynamic_never_evicts_active_and_waits_for_release(self):
+        pool = self.dynamic_pool()
+        with ThreadPoolExecutor() as executor:
+            with pool.lease("a") as worker:
+                with self.assertRaises(mp.PoolConflictError):
+                    with pool.lease("b", timeout=0):
+                        self.fail()
+                def dispatch():
+                    with pool.lease("b", timeout=3):
+                        return True
+                future = executor.submit(dispatch)
+                with pool.changed:
+                    self.assertTrue(pool.changed.wait_for(lambda: pool.waiting["b"], 1))
+                worker.stop.assert_not_called()
+            self.assertTrue(future.result(timeout=3))
+        self.assertEqual(pool.status()["models"]["a"]["state"], "ram")
+
+    def test_dynamic_does_not_evict_for_impossible_plan(self):
+        pool = self.dynamic_pool()
+        with pool.lease("a") as first:
+            pass
+        mp.prepare.side_effect = RuntimeError("Model too large")
+        with self.assertRaises(RuntimeError):
+            with pool.lease("b"):
+                self.fail()
+        first.stop.assert_not_called()
+
+    def test_dynamic_retries_underestimated_gpu_allocation_only_after_reclaim(self):
+        pool = self.dynamic_pool(capacity=2)
+        with pool.lease("a") as first:
+            pass
+        def fail_once(cfg, on_log_line=None):
+            worker = self.worker(cfg)
+            worker.state = "error"
+            worker.error = "Server exited"
+            worker.hint = "GPU ran out of VRAM. Lower Context Size"
+            mp.supervisor.Supervisor.side_effect = self.worker
+            return worker
+        mp.supervisor.Supervisor.side_effect = fail_once
+        with pool.lease("b"):
+            first.stop.assert_called_once()
+            self.assertEqual(pool.status()["models"]["a"]["state"], "ram")
+
+    def test_dynamic_idle_parking_and_pressure(self):
+        pool = self.dynamic_pool()
+        with pool.lease("a") as worker:
+            with pool.changed:
+                pool.live["a"].last_used -= 61
+                pool._reclaim_idle()
+                worker.stop.assert_not_called()
+        with pool.changed:
+            pool._reclaim_idle()
+            worker.stop.assert_not_called()
+            pool.live["a"].last_used -= 61
+            pool._reclaim_idle()
+            self.assertEqual(pool.status()["models"]["a"]["state"], "ram")
+            hardware.host_memory_gib.return_value = (64, 7)
+            pool._reclaim_idle()
+            self.assertEqual(pool.status()["models"]["a"]["state"], "cold")
 
     def test_live_tuning_protects_active_workers_and_keeps_other_devices(self):
         control = pool_control.DesktopPool(Config(mock=True))

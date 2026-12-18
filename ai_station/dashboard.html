@@ -1687,7 +1687,15 @@
     </div>
     <div class="dlg-body">
       <div id="poolEditor" class="hidden">
-        <p class="pool-note">Use one local API for several projects. Each project requests a model by its API name. Models on separate GPUs can run together. Models sharing a GPU take turns.</p>
+        <p class="pool-note">Use one local API for several projects. Each project requests a model by its API name. By default, models sharing a GPU take turns.</p>
+        <div class="s-card">
+          <label><input type="checkbox" id="poolDynamic"> Dynamic VRAM and RAM parking</label>
+          <p class="pool-note">Use spare VRAM across the GPUs in this pool. Single GPU choices become preferences. Splits stay fixed. Idle models park automatically when space is needed.</p>
+          <div class="field hidden" id="poolIdleField">
+            <label for="poolIdle">Park after idle minutes (0 = only on demand)</label>
+            <input id="poolIdle" type="number" min="0" max="1440" step="1" value="0" style="width:92px">
+          </div>
+        </div>
         <div id="poolRows"></div>
         <div class="actions">
           <button type="button" class="btn" id="poolAdd">+ Add model</button>
@@ -1696,7 +1704,7 @@
         <div id="poolSettings">
           <div class="s-card hidden" id="poolMemory">
             <div class="actions">
-              <label for="poolRam">RAM limit for parked models (GiB)</label>
+              <label for="poolRam">RAM limit for parked models (GiB)<span id="poolAutoLimit" class="hidden"> · 0 = half of system RAM</span></label>
               <div class="field"><input type="number" id="poolRam" min="1" step="1" style="width:92px"></div>
               <span class="pool-note" id="poolAvailable"></span>
             </div>
@@ -4342,7 +4350,7 @@
           <td>${actual}<div class="pool-note">${s.context ? (actual === slotSummary(route) ? "Effective" : "Target "+slotSummary(route)) : "Target"}</div></td>
           <td>${s.requests}<div class="pool-note">${s.active} active · ${s.waiting} waiting</div></td>
           <td>${s.load_seconds == null ? "—" : fmtSec(s.load_seconds)}</td>
-          <td><div class="actions">${poolButtons(name,s,route)}</div></td></tr>`;
+          <td><div class="actions">${poolButtons(name,s)}</div></td></tr>`;
       }).join(""));
       poolPanelContent("poolTimeline", telemetry.events.map(e => `<div><time class="pool-note">${clockText(e.time)}</time>
         <b>${esc(e.name)}</b><span>${esc(e.message)}</span></div>`).join("") || "Waiting for a model to load.");
@@ -4354,7 +4362,7 @@
         (d.host?.ram_avail_gib ?? "—")+" GiB host RAM available",status.ram_limit ? 100*status.ram_bytes/status.ram_limit : null));
       poolPanelContent("poolMemoryRows",rows.map(([name,s])=>`<tr><td>${esc(name)}</td>
         <td>${esc(s.gpus.map(poolGPU).join(" + "))}</td><td>${s.planned_gib ? s.planned_gib+" GiB" : "—"}</td>
-        <td>${poolSize(s.locked_bytes)}</td><td>${settings.profile.models[name].ram ? "Yes" : "No"}</td></tr>`).join(""));
+        <td>${poolSize(s.locked_bytes)}</td><td>${status.dynamic ? "Auto" : s.ram ? "Yes" : "No"}</td></tr>`).join(""));
     }
 
     function inspectSlot(name) {
@@ -4432,7 +4440,16 @@
       const single = !["stopped", "error"].includes(state.data?.server?.state);
       const ram = rows.some(row => row.querySelector("input[type=checkbox]").checked);
       $("poolSingle").classList.toggle("hidden", !single);
-      $("poolMemory").classList.toggle("hidden", !ram);
+      const dynamic = $("poolDynamic").checked;
+      $("poolIdleField").classList.toggle("hidden", !dynamic);
+      $("poolAutoLimit").classList.toggle("hidden", !dynamic);
+      $("poolRam").min = dynamic ? 0 : 1;
+      for (const row of rows) {
+        const input = row.querySelector("input[type=checkbox]");
+        input.disabled = dynamic;
+        input.parentElement.classList.toggle("hidden", dynamic);
+      }
+      $("poolMemory").classList.toggle("hidden", !dynamic && !ram);
       $("poolHint").textContent = !cards.length ? "No NVIDIA GPU detected." :
         !rows.length ? "Choose an installed model to get started." : "Use installed models. Set up missing models in the library first.";
       $("poolStart").disabled = poolBusy || single || !rows.length || !cards.length || state.data?.mock;
@@ -4456,11 +4473,11 @@
       }
     }
 
-    function poolButtons(name, s, route) {
+    function poolButtons(name, s) {
       const disabled = s.active || s.waiting || s.state === "starting" || (state.frozen && state.view === "telemetry");
       const button = (action, label) => '<button class="btn sm" data-name="'+esc(name)+'" data-pool="'+action+'"'+
         (disabled ? " disabled" : "")+'>'+label+'</button>';
-      return button("tune","Tune") + (s.state === "running" ? button("unload",route.ram ? "Park" : "Unload") :
+      return button("tune","Tune") + (s.state === "running" ? button("unload",s.ram ? "Park" : "Unload") :
         button("load","Load")) + (s.locked_bytes ? button("release","Free RAM") : "");
     }
 
@@ -4495,7 +4512,7 @@
       if (!route) return;
       slotEdit = {row,name,route};
       $("slotTargetField").classList.add("hidden");
-      $("slotRamField").classList.toggle("hidden",!!row || !livePool?.settings.profile.ram_gib);
+      $("slotRamField").classList.toggle("hidden",!!row || livePool?.settings.profile.dynamic || !livePool?.settings.profile.ram_gib);
       $("slotRam").checked = !!route.ram;
       $("saveSlot").disabled = false;
       $("slotTitle").textContent = "Tune " + (name || "slot");
@@ -4606,6 +4623,10 @@
         if (!gpu.value) { gpu.focus(); throw Error("Choose an available GPU for " + name + "."); }
         models[name] = {model:model.value, gpus:gpu.value.split(",").map(Number), ram:ram.checked, tuning:row.tuning};
       }
+      const dynamic = $("poolDynamic").checked;
+      if (dynamic && (!$("poolIdle").value || !$("poolIdle").validity.valid)) {
+        $("poolIdle").focus(); throw Error("Choose 0 to 1440 idle minutes.");
+      }
       for (const id of ["poolRam","poolPort","poolReserve"]) {
         const input = $(id);
         if (id === "poolRam" && $("poolMemory").classList.contains("hidden")) continue;
@@ -4616,7 +4637,7 @@
         }
       }
       return {port:+$("poolPort").value, autostart:$("poolAuto").checked,
-        profile:{models, ram_gib:$("poolMemory").classList.contains("hidden") ? 0 : +$("poolRam").value,
+        profile:{models, dynamic, idle_minutes:dynamic ? +$("poolIdle").value : 0, ram_gib:$("poolMemory").classList.contains("hidden") ? 0 : +$("poolRam").value,
           reserve_mib:+$("poolReserve").value}};
     }
 
@@ -4627,6 +4648,7 @@
       $("poolHomeUrl").textContent = $("poolUrl").textContent = poolURL(data.settings.port, Boolean(data.shared));
       $("poolUsed").textContent = stats.ram_limit ? `${(stats.ram_bytes/2**30).toFixed(1)} / ${stats.ram_limit/2**30} GiB parked` : "RAM parking off";
       const names = {running:"Loaded", starting:"Loading…", ram:"In RAM", cold:"On demand", error:"Failed"};
+      if (stats.dynamic) $("poolUsed").textContent = "Dynamic · " + $("poolUsed").textContent;
       $("poolHomeUsed").textContent = $("poolUsed").textContent;
       const html = Object.entries(stats.models).map(([name,s]) => {
         const route = data.settings.profile.models[name];
@@ -4634,7 +4656,7 @@
         return `<div class="pool-live-row"><div><strong>${esc(name)}</strong>
           <div class="pool-note">${esc(title)} · ${esc(s.gpus.map(poolGPU).join(" + "))} · ${s.context ? ctxLabel(s.context)+" · "+s.slots+"×" : slotSummary(route)}</div></div>
           <span class="pill ${s.state === "running" ? "good" : "accent"}">${esc(names[s.state] || s.state)}${s.active ? " · "+s.active+" active" : ""}</span>
-          <div class="actions">${poolButtons(name,s,route)}</div>
+          <div class="actions">${poolButtons(name,s)}</div>
           ${s.warning ? `<small>${esc(s.warning)}</small>` : ""}</div>`;
       }).join("");
       for (const id of ["poolLiveRows","poolHomeRows"]) {
@@ -4658,7 +4680,9 @@
       }
       const avail = state.data?.host?.ram_avail_gib || 0;
       $("poolAvailable").textContent = avail ? `${Math.floor(avail)} GiB available now` : "";
-      $("poolRam").value = p.ram_gib || Math.max(1, Math.min(96, Math.floor(avail / 2)));
+      $("poolDynamic").checked = !!p.dynamic;
+      $("poolIdle").value = p.idle_minutes ?? 0;
+      $("poolRam").value = p.ram_gib || (p.dynamic ? 0 : Math.max(1, Math.min(96, Math.floor(avail / 2))));
       $("poolReserve").value = p.reserve_mib ?? 512;
       $("poolAuto").checked = settings.autostart;
       $("poolPort").value = settings.port;
