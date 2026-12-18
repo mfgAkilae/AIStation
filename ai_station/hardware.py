@@ -255,7 +255,11 @@ def recommend_for_hardware(
             )
         family_picks = {
             "qwen4": "qwen4-basalt" if (host_ram_gib <= 0 or host_ram_gib >= 32.0) else "qwen4-ista-iq3xxs",
-            "glm5": "glm-steam-320b-nvfp4" if (host_ram_gib <= 0 or host_ram_gib >= 180.0) else None,
+            "glm5": (
+                "glm-steam-320b-nvfp4"
+                if (host_ram_gib <= 0 or host_ram_gib >= 180.0)
+                else ("glm-steam-320b-exl3" if host_ram_gib >= 120.0 else None)
+            ),
             "qwen38": "qwen38-gittensor",
             "inkling": "nvfp4-dflash2-32g",
             "gemma4": gemma_32g_pick,

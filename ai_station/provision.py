@@ -239,7 +239,7 @@ def resolve_model_assets(
     # ---- Basalt (Qwen4 NVFP4, MXFP8 & ISTA GSQ-RCO) ----
     if engine == "basalt":
         need_loop = basalt_engine.needs_loop_build(config, mid)
-        rt = basalt_engine.find_runtime(own_work, need_loop=need_loop)
+        rt = basalt_engine.find_runtime(own_work, need_loop=need_loop, model_id=mid)
         rt_src = _track_reuse(rt)
         py_env = basalt_engine.find_py_env(own_work, rt)
         spec_pack = basalt_engine.pack_spec(mid)

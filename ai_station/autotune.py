@@ -181,31 +181,40 @@ def compute_autotune(
         patch["slots"] = 1
         patch["main_first"] = False
         if is_glm5_b:
+            is_glm5_exl3_b = basalt_engine.is_glm5_exl3(mid)
+            q_lbl = "EXL3 3.14bpw" if is_glm5_exl3_b else "NVFP4"
+            exp_gib = "107.6" if is_glm5_exl3_b else "159.5"
             patch["basalt_kv"] = "auto"
             patch["basalt_route_tail_skip"] = 0
+            patch["basalt_route_prior"] = 0.0
             patch["second_gpu"] = False
             if sec is not None and str(sec.get("vendor") or "").lower() == "nvidia":
-                reasons.append(
-                    f"Keeping GLM-Steam 320B on Solo {hardware.short_name(card)} (2nd GPU {hardware.short_name(sec)} left opt-in): "
-                    "on Windows/WDDM, multi-GPU shared mapping halves CUDA host-VMM pinning (185 → 90 GiB) and slows decode."
-                )
+                if is_glm5_exl3_b:
+                    reasons.append(
+                        f"Keeping GLM-Steam 320B EXL3 on Solo {hardware.short_name(card)}: Basalt does not support EXL3 experts in multi-GPU peer mode."
+                    )
+                else:
+                    reasons.append(
+                        f"Keeping GLM-Steam 320B on Solo {hardware.short_name(card)} (2nd GPU {hardware.short_name(sec)} left opt-in): "
+                        "on Windows/WDDM, multi-GPU shared mapping halves CUDA host-VMM pinning (185 → 90 GiB) and slows decode."
+                    )
             if eff_mode == "max_speed":
                 patch["context_size"] = 32_768
                 reasons.append(
-                    "Max Speed on Basalt 0.8.0 GLM-Steam 320B NVFP4: 32K FP16 KDA/MLA context + Q5_K/Q6_K dense (~6.0 GiB) + "
-                    "pinned blk.45 MTP (--spec 3) for ~19.2–20.8 tok/s exact Top-8 NVFP4 decode (opt-in --route-tail-skip 7 in GLM-5 settings)."
+                    f"Max Speed on Basalt GLM-Steam 320B {q_lbl}: 32K KDA/MLA context (FP32 internal) + Q5_K/Q6_K dense (~6.0 GiB) + "
+                    f"pinned blk.45 MTP (--spec 3) for exact Top-8 {q_lbl} decode (opt-in --route-tail-skip 7 / --route-prior in GLM-5 settings)."
                 )
             elif eff_mode == "max_context":
                 patch["context_size"] = 262_144
                 reasons.append(
-                    "Max Context on Basalt 0.8.0 GLM-Steam 320B NVFP4: 256K FP16 KDA/MLA context with ~6.0 GiB Q5_K/Q6_K dense + "
-                    "pinned blk.45 MTP (--spec 3) in VRAM and 159.5 GiB routed experts in host RAM."
+                    f"Max Context on Basalt GLM-Steam 320B {q_lbl}: 256K KDA/MLA context with ~6.0 GiB Q5_K/Q6_K dense + "
+                    f"pinned blk.45 MTP (--spec 3) in VRAM and {exp_gib} GiB routed experts in host RAM."
                 )
             else:
                 patch["context_size"] = 65_536
                 reasons.append(
-                    f"Balanced on Basalt 0.8.0 GLM-Steam 320B NVFP4: 64K FP16 KDA/MLA context, ~6.0 GiB Q5_K/Q6_K dense + "
-                    f"copies-only NVFP4 VRAM cache + pinned blk.45 MTP (--spec 3), 159.5 GiB routed experts in host RAM ({host_ram_gib:.0f} GiB RAM), 1 slot."
+                    f"Balanced on Basalt GLM-Steam 320B {q_lbl}: 64K KDA/MLA context, ~6.0 GiB Q5_K/Q6_K dense + "
+                    f"copies-only {q_lbl} VRAM cache + pinned blk.45 MTP (--spec 3), {exp_gib} GiB routed experts in host RAM ({host_ram_gib:.0f} GiB RAM), 1 slot."
                 )
         elif is_mxfp8:
             if eff_mode == "max_speed":
@@ -541,6 +550,8 @@ def _profile_plan_line(engine: str, plan: dict) -> str:
                 bits.append("MTP")
             if int(plan.get("slots") or 1) > 1:
                 bits.append(f"{plan['slots']} slots")
+            elif basalt_engine.is_glm5_exl3(plan.get("model_id")):
+                bits.append("320B EXL3")
             elif basalt_engine.is_glm5(plan.get("model_id")):
                 bits.append("320B NVFP4")
             elif basalt_engine.is_mxfp8(plan.get("model_id")):
