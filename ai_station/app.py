@@ -148,11 +148,14 @@ class _LocalHttpPool:
         with self._lock:
             for attempt in range(2):
                 conn = self._conns.get(key)
+                reused = conn is not None
                 if conn is None:
                     conn = http.client.HTTPConnection(host, port, timeout=timeout)
                     self._conns[key] = conn
                 else:
                     conn.timeout = timeout
+                    if conn.sock is not None:
+                        conn.sock.settimeout(timeout)
                 try:
                     conn.request("GET", target, headers=req_headers)
                     resp = conn.getresponse()
@@ -164,13 +167,13 @@ class _LocalHttpPool:
                     if status == 200:
                         return body.decode("utf-8", errors="replace")
                     return None
-                except (http.client.HTTPException, OSError):
+                except (http.client.HTTPException, OSError) as exc:
                     try:
                         conn.close()
                     except OSError:
                         pass
                     self._conns.pop(key, None)
-                    if attempt == 1:
+                    if attempt == 1 or not reused or isinstance(exc, TimeoutError):
                         return None
         return None
 
@@ -991,6 +994,7 @@ class Station:
         """Poll engine + GPU telemetry (1s when dashboard is active, 4s when headless/idle)."""
         failures = 0
         while not self._stop.is_set():
+            started = time.monotonic()
             try:
                 if not self.config.mock:
                     self._poll_metrics_once()
@@ -1010,7 +1014,8 @@ class Station:
                 act = getattr(tracker, "activity", "idle") if tracker is not None else "idle"
                 if act in ("idle", "stopped", ""):
                     interval = 4.0
-            self._stop.wait(interval)
+            elapsed = max(0.0, time.monotonic() - started)
+            self._stop.wait(max(0.05, interval - elapsed))
 
     def _poll_metrics_once(self) -> None:
         gpu = self.gpu_monitor.latest

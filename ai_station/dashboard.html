@@ -2467,7 +2467,7 @@
       const running = srv.state === "running";
       const live = running && freshEngine(m);
       const latest = m.history?.at(-1);
-      const gpu = running && latest && m.sampled_at - latest.t < 5 ? latest : d.gpu;
+      const gpu = running && latest && m.sampled_at - latest.t < TELEMETRY_GAP_SECONDS ? latest : d.gpu;
       const used = gpu?.mem_used;
       $("sessionName").textContent = running ? sessionModel(d) : "Server " + srv.state;
       $("sessionDot").className = "dot " + srv.state;
@@ -2492,9 +2492,12 @@
       }).join("");
     }
 
+    // Headless/background idle polling runs on a 4s cadence; allow margin for jitter / slow polls.
+    const TELEMETRY_GAP_SECONDS = 10;
+
     function freshEngine(m) {
       const last = m.history?.at(-1);
-      return Boolean(last && !last.hardware_only && m.sampled_at - last.t < 5);
+      return Boolean(last && !last.hardware_only && m.sampled_at - last.t < TELEMETRY_GAP_SECONDS);
     }
 
     $("btnTheme").onclick = () => {
@@ -3857,7 +3860,7 @@
       for (const p of points) {
         const value = read(p);
         if (!Number.isFinite(value)) { last = null; continue; }
-        path += (last == null || p.t - last > 4 ? "M" : "L") + x(p.t).toFixed(1) + "," + y(value).toFixed(1);
+        path += (last == null || p.t - last > TELEMETRY_GAP_SECONDS ? "M" : "L") + x(p.t).toFixed(1) + "," + y(value).toFixed(1);
         last = p.t;
       }
       return path;

@@ -592,16 +592,18 @@ class PollerResilienceTests(unittest.TestCase):
         stop.is_set.side_effect = [False, True]
         stop.wait.side_effect = lambda sec: waits.append(sec)
 
-        # Headless idle -> 4.0s
+        # Headless idle -> 4.0s minus elapsed tick duration (keeps cadence drift-free)
         st_idle = types.SimpleNamespace(
             _stop=stop, config=types.SimpleNamespace(mock=True), _poll_metrics_once=lambda: None,
             updates=types.SimpleNamespace(maybe_check_periodic=lambda: None),
             last_poll=0.0, tracker=types.SimpleNamespace(activity="idle"),
         )
-        app.Station._poll_metrics_loop(st_idle)
-        self.assertEqual(waits, [4.0])
+        with mock.patch("ai_station.app.time.monotonic", side_effect=[100.0, 100.25]):
+            app.Station._poll_metrics_loop(st_idle)
+        self.assertEqual(len(waits), 1)
+        self.assertAlmostEqual(waits[0], 3.75, places=3)
 
-        # Active local dashboard -> 1.0s
+        # Active local dashboard -> 1.0s minus elapsed tick duration
         waits.clear()
         stop.is_set.side_effect = [False, True]
         st_ui = types.SimpleNamespace(
@@ -609,8 +611,57 @@ class PollerResilienceTests(unittest.TestCase):
             updates=types.SimpleNamespace(maybe_check_periodic=lambda: None),
             last_poll=time.time(), tracker=types.SimpleNamespace(activity="idle"),
         )
-        app.Station._poll_metrics_loop(st_ui)
-        self.assertEqual(waits, [1.0])
+        with mock.patch("ai_station.app.time.monotonic", side_effect=[200.0, 200.1]):
+            app.Station._poll_metrics_loop(st_ui)
+        self.assertEqual(len(waits), 1)
+        self.assertAlmostEqual(waits[0], 0.9, places=3)
+
+        # Slow tick clamps wait to 0.05s floor instead of sleeping negatively
+        waits.clear()
+        stop.is_set.side_effect = [False, True]
+        with mock.patch("ai_station.app.time.monotonic", side_effect=[300.0, 302.5]):
+            app.Station._poll_metrics_loop(st_ui)
+        self.assertEqual(len(waits), 1)
+        self.assertAlmostEqual(waits[0], 0.05, places=3)
+
+    def test_local_http_pool_retries_stale_keepalive_but_not_timeouts(self) -> None:
+        pool = app._LocalHttpPool()
+
+        # Timeout on a reused connection must not retry and double-stall the poller.
+        stale_timeout = mock.Mock()
+        stale_timeout.sock = mock.Mock()
+        stale_timeout.request.side_effect = TimeoutError("timed out")
+        pool._conns[("127.0.0.1", 8003)] = stale_timeout
+        with mock.patch("ai_station.app.http.client.HTTPConnection") as ctor:
+            res = pool.get_text("http://127.0.0.1:8003/metrics", headers={}, timeout=1.5)
+        self.assertIsNone(res)
+        ctor.assert_not_called()
+        stale_timeout.sock.settimeout.assert_called_once_with(1.5)
+
+        # Stale keep-alive disconnect on a reused connection retries once on a fresh socket.
+        stale_closed = mock.Mock()
+        stale_closed.sock = mock.Mock()
+        stale_closed.request.side_effect = ConnectionResetError("peer closed")
+        fresh_conn = mock.Mock()
+        fresh_resp = mock.Mock(status=200, will_close=False)
+        fresh_resp.read.return_value = b'{"ok":true}'
+        fresh_conn.getresponse.return_value = fresh_resp
+        pool._conns[("127.0.0.1", 8003)] = stale_closed
+        with mock.patch("ai_station.app.http.client.HTTPConnection", return_value=fresh_conn) as ctor:
+            res = pool.get_text("http://127.0.0.1:8003/metrics", headers={}, timeout=1.5)
+        self.assertEqual(res, '{"ok":true}')
+        ctor.assert_called_once()
+
+    def test_dashboard_telemetry_gap_and_freshness_tolerate_idle_4s_cadence(self) -> None:
+        import re
+        html = (Path(__file__).resolve().parents[1] / "ai_station" / "dashboard.html").read_text(encoding="utf-8")
+        m_gap = re.search(r"const TELEMETRY_GAP_SECONDS\s*=\s*(\d+)\s*;", html)
+        self.assertIsNotNone(m_gap, "TELEMETRY_GAP_SECONDS constant missing from dashboard.html")
+        gap_s = int(m_gap.group(1))
+        self.assertGreaterEqual(gap_s, 8)
+        self.assertIn("p.t - last > TELEMETRY_GAP_SECONDS", html)
+        self.assertIn("m.sampled_at - last.t < TELEMETRY_GAP_SECONDS", html)
+        self.assertIn("m.sampled_at - latest.t < TELEMETRY_GAP_SECONDS", html)
 
     def test_basalt_headless_idle_skips_redundant_slots_poll(self) -> None:
         seen_urls: list[str] = []
