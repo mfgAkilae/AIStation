@@ -355,6 +355,150 @@ class Glm5BasaltTest(unittest.TestCase):
         self.assertEqual(snap["live"]["accept_pct"], 79.0)
         self.assertEqual(snap["live"]["mean_accept"], 1.79)
 
+    def test_exl3_catalog_planner_and_model_pool(self) -> None:
+        from ai_station import model_pool
+
+        for alias in ("glm-steam-exl3", "glm5-exl3", "glm-steam-320b-3bpw", "glm-steam-320b-exl3"):
+            self.assertEqual(catalog.resolve_model_id(alias), "glm-steam-320b-exl3")
+        self.assertTrue(basalt_engine.is_glm5("glm-steam-320b-exl3"))
+        self.assertTrue(basalt_engine.is_glm5_exl3("glm-steam-320b-exl3"))
+        self.assertFalse(basalt_engine.is_glm5_exl3("glm-steam-320b-nvfp4"))
+        self.assertFalse(model_pool.supports_split("glm-steam-320b-exl3", "basalt"))
+        self.assertTrue(model_pool.supports_split("glm-steam-320b-nvfp4", "basalt"))
+
+        rec_128 = hardware.recommend_for_hardware(RTX_5090, host_ram_gib=128.0)
+        self.assertEqual(rec_128["family_picks"].get("glm5"), "glm-steam-320b-exl3")
+
+        cfg = cfg_mod.Config(model="glm-steam-320b-exl3", second_gpu=True)
+        plan = vram.plan_fit(
+            cfg, "glm-steam-320b-exl3", RTX_5090,
+            second_card=RTX_3080_TI, host_ram_gib=128.0, avail_ram_gib=120.0,
+        )
+        self.assertTrue(plan["ok"])
+        self.assertFalse(plan["split"])
+        self.assertIsNone(plan["second_gpu"])
+        self.assertTrue(any("peer mode is disabled" in w for w in plan["warnings"]))
+
+        plan_low = vram.plan_fit(cfg_mod.Config(model="glm-steam-320b-exl3"), "glm-steam-320b-exl3", RTX_5090, host_ram_gib=96.0, avail_ram_gib=80.0)
+        self.assertTrue(any("EXL3 3.14bpw" in w for w in plan_low["warnings"]))
+
+        plan_128k = vram.plan_fit(
+            cfg_mod.Config(model="glm-steam-320b-nvfp4", context_size=131_072),
+            "glm-steam-320b-nvfp4", RTX_5090, host_ram_gib=248.0, avail_ram_gib=200.0,
+        )
+        self.assertTrue(any("exceeds 64K" in w for w in plan_128k["warnings"]))
+
+    def test_flags_toml_model_gating_route_prior_and_exl3_profile(self) -> None:
+        with self.assertRaises(ValueError):
+            cfg_mod.Config(basalt_route_prior=-0.1).validate()
+        with self.assertRaises(ValueError):
+            cfg_mod.Config(basalt_route_prior=16.5).validate()
+        with self.assertRaises(ValueError):
+            cfg_mod.Config(basalt_route_prior=float("nan")).validate()
+        with self.assertRaises(ValueError):
+            cfg_mod.Config(basalt_route_prior=True).validate()  # type: ignore[arg-type]
+
+        with tempfile.TemporaryDirectory() as td:
+            root_stock = Path(td) / "0.8.0-2a44e5a362d2"
+            (root_stock / "bin").mkdir(parents=True)
+            (root_stock / "python").mkdir(parents=True)
+            (root_stock / "data").mkdir(parents=True)
+            (root_stock / "data" / "flags.toml").write_text(
+                '[engine]\n'
+                'spec.flag = {value = "N", models = ["qwen4exp", "glm5next"]}\n'
+                'route-tail-skip.flag = {value = "[R]", models = ["qwen4exp", "ernie55"]}\n'
+                'route-prior.flag = {value = "[LAMBDA]", models = ["qwen4exp", "ernie55"]}\n'
+                '[server]\n'
+                'spec.flag = {value = "N", forward = true, section = "engine"}\n',
+                encoding="utf-8",
+            )
+            self.assertTrue(basalt_engine.runtime_supports_flag_for_model(root_stock, "spec", "glm5next"))
+            self.assertFalse(basalt_engine.runtime_supports_flag_for_model(root_stock, "spec", "unknown"))
+            self.assertFalse(basalt_engine.runtime_supports_flag_for_model(root_stock, "route-tail-skip", "glm5next"))
+            self.assertFalse(basalt_engine.runtime_supports_flag_for_model(root_stock, "route-prior", "glm5next"))
+            self.assertTrue(basalt_engine.runtime_supports_flag_for_model(root_stock, "route-tail-skip", "qwen4exp"))
+
+            root_090 = Path(td) / "basalt-0.9.0-loop1"
+            (root_090 / "bin").mkdir(parents=True)
+            (root_090 / "python").mkdir(parents=True)
+            (root_090 / "data").mkdir(parents=True)
+            (root_090 / "data" / "flags.toml").write_text(
+                '[engine]\n'
+                'spec.flag = {value = "N", models = ["qwen4exp", "glm5next"]}\n'
+                'route-tail-skip.flag = {value = "[R]", models = ["qwen4exp", "glm5next"]}\n'
+                'route-prior.flag = {value = "[LAMBDA]", models = ["qwen4exp", "glm5next"]}\n',
+                encoding="utf-8",
+            )
+
+            mdir = Path(td) / "TheDrummer"
+            mdir.mkdir()
+            pack_exl3 = mdir / basalt_engine.GLM_STEAM_EXL3_PACK
+            pack_exl3.write_bytes(b"BASALT\x00\x00")
+            nvfp4_prof = mdir / "GLM-Steam-320B-A18B-v2-NVFP4.prof"
+            nvfp4_prof.write_bytes(b"\x01" * 64)
+            boot = Path(td) / "basalt_runner.py"
+            boot.write_text("", encoding="utf-8")
+
+            cfg = cfg_mod.Config(
+                model="glm-steam-320b-exl3",
+                basalt_route_tail_skip=7,
+                basalt_route_prior=0.05,
+                second_gpu=True,
+            )
+            cmd_stock, _ = basalt_engine.build_command(
+                cfg, root_stock, mdir, boot,
+                model_id="glm-steam-320b-a18b-v2-exl3",
+                model_key="glm-steam-320b-exl3",
+                pack_path=pack_exl3,
+                gpu_index=0,
+                second_gpu_index=1,
+            )
+            self.assertNotIn("--route-tail-skip", cmd_stock)
+            self.assertNotIn("--route-prior", cmd_stock)
+            self.assertNotIn("--gpu-mode", cmd_stock)
+            self.assertEqual(cmd_stock[cmd_stock.index("--gpu") + 1], "0")
+
+            cmd_090, _ = basalt_engine.build_command(
+                cfg, root_090, mdir, boot,
+                model_id="glm-steam-320b-a18b-v2-exl3",
+                model_key="glm-steam-320b-exl3",
+                pack_path=pack_exl3,
+                gpu_index=0,
+                second_gpu_index=1,
+            )
+            self.assertEqual(cmd_090[cmd_090.index("--route-tail-skip") + 1], "7")
+            self.assertEqual(cmd_090[cmd_090.index("--route-prior") + 1], "0.05")
+            self.assertEqual(Path(cmd_090[cmd_090.index("--expert-profile") + 1]), nvfp4_prof.resolve())
+
+    def test_find_runtime_prefers_local_090_loop_over_managed_080(self) -> None:
+        from unittest import mock
+        from ai_station.engines import runtime_store
+
+        def _make_rt(path: Path) -> None:
+            for rel in ("bin/" + basalt_engine.binary(path).name, "serve/server.py", "vendor/numpy/__init__.py", "python/python.exe"):
+                f = path / rel
+                f.parent.mkdir(parents=True, exist_ok=True)
+                f.touch()
+
+        with tempfile.TemporaryDirectory() as td:
+            own = Path(td)
+            managed_080 = runtime_store.directory(own, "basalt") / "0.8.0-2a44e5a362d2"
+            _make_rt(managed_080)
+            runtime_store.save(own, "basalt", {"active": managed_080.name})
+            local_090 = own / "engine" / "basalt-0.9.0-loop1"
+            _make_rt(local_090)
+
+            empty_sibs = {"qwen_prefixes": [], "llama_bin_roots": [], "model_dirs": []}
+            with mock.patch.object(basalt_engine, "discover_sibling_assets", return_value=empty_sibs):
+                self.assertEqual(basalt_engine.find_runtime(own), local_090)
+                self.assertEqual(basalt_engine.find_runtime(own, model_id="glm-steam-320b-nvfp4"), local_090)
+
+                managed_090 = runtime_store.directory(own, "basalt") / "0.9.0-abcdef123456"
+                _make_rt(managed_090)
+                runtime_store.save(own, "basalt", {"active": managed_090.name})
+                self.assertEqual(basalt_engine.find_runtime(own, model_id="glm-steam-320b-nvfp4"), local_090)
+                self.assertEqual(basalt_engine.find_runtime(own), managed_090)
+
 
 if __name__ == "__main__":
     unittest.main()

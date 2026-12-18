@@ -2043,6 +2043,11 @@
                     </select>
                     <span class="help">Opt-in decode boost for RAM-offloaded MoE layers (exact Top-8 + pinned blk.45 MTP is default). On Windows, Solo RTX 5090 is fastest because WDDM multi-GPU halves CUDA host-VMM pinning.</span>
                   </div>
+                  <div class="field">
+                    <label for="s_basalt_route_prior">MoE GPU-Resident Prior (--route-prior)</label>
+                    <input id="s_basalt_route_prior" type="number" min="0" max="16" step="0.01" placeholder="0 (off, e.g. 0.05)" />
+                    <span class="help">Opt-in router logit bonus toward GPU-held experts (0 = exact default; 0.05–0.1 recommended for GLM-5.3-Flash; requires Basalt 0.9.0-loop1+ / 0.7.3-loop2).</span>
+                  </div>
                 </div>
               </div>
             </div>
@@ -5317,7 +5322,7 @@
       for (const id of [
         "backend", "autotune_mode", "context_size", "kv_cache", "slots", "subagent_context", "idle_unload_minutes", "ram_cache_gib",
         "strata_kv", "strata_ple", "strata_ple_io", "strata_loop", "strata_drafting", "strata_vram_reserve_mib",
-        "basalt_memory", "basalt_loop", "basalt_kv", "basalt_drafter", "basalt_conversation_cache_gib", "basalt_route_tail_skip", "qwen4_profile", "q27_spec", "q27_kv",
+        "basalt_memory", "basalt_loop", "basalt_kv", "basalt_drafter", "basalt_conversation_cache_gib", "basalt_route_tail_skip", "basalt_route_prior", "qwen4_profile", "q27_spec", "q27_kv",
         "tuning_profile", "reasoning_mode", "chat_template_mode", "reasoning_effort", "draft_tokens", "draft_sampling",
         "storage_dir", "models_dir", "api_host", "api_port", "station_port", "api_key", "close_action",
         "llama_server_bin", "extra_args", "extra_env",
@@ -5574,6 +5579,7 @@
         basalt_drafter: $("s_basalt_drafter").value,
         basalt_conversation_cache_gib: Number($("s_basalt_conversation_cache_gib").value),
         basalt_route_tail_skip: Number($("s_basalt_route_tail_skip").value) || 0,
+        basalt_route_prior: Number($("s_basalt_route_prior").value) || 0,
         qwen4_profile: $("s_qwen4_profile").value,
         q27_spec: $("s_q27_spec").value,
         q27_kv: $("s_q27_kv").value,

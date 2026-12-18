@@ -804,6 +804,7 @@ def plan_fit(
         is_mxfp8 = basalt_engine.is_mxfp8(mid)
         is_ista = basalt_engine.is_ista_basalt(mid)
         is_glm5 = basalt_engine.is_glm5(mid)
+        is_glm5_exl3 = basalt_engine.is_glm5_exl3(mid)
         spec_pack = basalt_engine.pack_spec(mid)
         blackwell = is_blackwell(card)
         if card and not blackwell:
@@ -812,13 +813,17 @@ def plan_fit(
         ram_thresh = float(spec_pack.get("ram_thresh_gib", 56.0 if is_mxfp8 else 48.0))
         if is_glm5:
             effective_mem = "ram"
-            if host_ram_gib > 0 and host_ram_gib < 180.0:
+            need_total = 120.0 if is_glm5_exl3 else 180.0
+            need_free = 112.0 if is_glm5_exl3 else 165.0
+            need_lbl = "116" if is_glm5_exl3 else "168"
+            variant_lbl = "EXL3 3.14bpw" if is_glm5_exl3 else "NVFP4"
+            if host_ram_gib > 0 and host_ram_gib < need_total:
                 warnings.append(
-                    f"GLM-Steam 320B NVFP4 needs ~168 GiB host RAM for routed experts (detected {host_ram_gib:.0f} GiB total)."
+                    f"GLM-Steam 320B {variant_lbl} needs ~{need_lbl} GiB host RAM for routed experts (detected {host_ram_gib:.0f} GiB total)."
                 )
-            elif avail_ram_gib > 0 and avail_ram_gib < 165.0:
+            elif avail_ram_gib > 0 and avail_ram_gib < need_free:
                 warnings.append(
-                    f"Only {avail_ram_gib:.0f} GiB host RAM currently free (~168 GiB needed for 100% RAM-resident routed experts; close heavy apps/WSL if loading spills)."
+                    f"Only {avail_ram_gib:.0f} GiB host RAM currently free (~{need_lbl} GiB needed for 100% RAM-resident routed experts; close heavy apps/WSL if loading spills)."
                 )
         elif mem_mode == "auto":
             effective_mem = "ram" if host_ram_gib >= ram_thresh else "ssd"
@@ -844,7 +849,7 @@ def plan_fit(
         batched = (not is_glm5) and slots > 1
         kv_note = ("FP16 KDA/MLA" if is_glm5 else f"{kv_mode.upper()} elastic" + (" batched" if batched else ""))
         if is_glm5:
-            pack_label = "GLM5-Next NVFP4"
+            pack_label = "GLM5-Next EXL3 3.14bpw" if is_glm5_exl3 else "GLM5-Next NVFP4"
         elif is_mxfp8:
             pack_label = "MXFP8 8-bit"
         elif basalt_engine.is_nvidia_nvfp4(mid):
@@ -858,10 +863,17 @@ def plan_fit(
         eng_ver = "Basalt 0.8.0 Loop" if loop_mode != "off" else "Basalt 0.8.0"
         notes.append(f"{eng_ver} {pack_label} · placement: {effective_mem.upper()} · {slots} slot(s) · {kv_note} KV")
         if is_glm5:
-            notes.append("320B A18B MoE: ~6.0 GiB Q5_K/Q6_K dense + hot NVFP4 experts cached in VRAM, 159.5 GiB routed experts in host RAM")
+            if is_glm5_exl3:
+                notes.append("320B A18B MoE: ~6.6 GiB Q5_K/Q6_K dense + hot EXL3 experts cached in VRAM, 107.6 GiB routed experts in host RAM (fits under Windows 50% pin cap on 256 GB RAM; AVX-512 CPU path)")
+            else:
+                notes.append("320B A18B MoE: ~6.0 GiB Q5_K/Q6_K dense + hot NVFP4 experts cached in VRAM, 159.5 GiB routed experts in host RAM")
+            notes.append("GLM5-Next allocates internal KDA/MLA caches in FP32; keep --max-context at 32K–64K on 32 GB GPUs to maximize VRAM expert residency.")
             ts = int(getattr(config, "basalt_route_tail_skip", 0) or 0)
             if ts in (6, 7):
                 notes.append(f"MoE speed boost active: --route-tail-skip {ts} (opt-in; skips cold tail misses)")
+            rp = float(getattr(config, "basalt_route_prior", 0.0) or 0.0)
+            if rp > 0.0:
+                notes.append(f"MoE routing prior active: --route-prior {rp:g} (opt-in; biases router toward GPU-held experts)")
         elif is_mxfp8:
             notes.append("8-bit MXFP8 experts (~86% GPU + adaptive RAM cache) + Q8_0 dense/PLE (KLD 0.039 · 95.4% Top-1)")
         elif basalt_engine.is_nvidia_nvfp4(mid):
@@ -890,14 +902,21 @@ def plan_fit(
             notes.append("Conversation cache: off (host RAM unknown)" if host_ram_gib <= 0
                          else "Conversation cache: off (not enough RAM beside the model)")
         basalt_ctx = basalt_engine.effective_context(config, model_id=mid)
+        if is_glm5 and basalt_ctx > 65_536:
+            warnings.append(
+                f"GLM5-Next --max-context {basalt_ctx:,} exceeds 64K: larger FP32 KDA/MLA cache & indexer scratch reduce VRAM expert cache and prefill speed (64K recommended on 32 GB GPUs)."
+            )
         basalt_spec = basalt_engine.effective_drafter(config, model_id=mid, is_v073=is_v073)
         use_peer = bool(
             (is_glm5 or is_mxfp8)
+            and not is_glm5_exl3
             and config.second_gpu
             and second_card
             and (second_card.get("mem_free") or 0) >= MIN_BASALT_PEER_FREE_MIB
             and (not card or second_card.get("index") != card.get("index"))
         )
+        if is_glm5_exl3 and config.second_gpu and second_card:
+            warnings.append("2nd GPU peer mode is disabled for GLM-Steam EXL3 (Basalt does not support EXL3 experts in peer mode).")
         if use_peer:
             notes.append(
                 f"2nd GPU peer active: {second_card.get('name', 'GPU 1')} "

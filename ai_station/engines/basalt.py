@@ -30,6 +30,7 @@ KEY_ISTA_CYBER_REZRAF = "qwen4-basalt-ista-cyber-rezraf"
 KEY_ISTA_CYBER_SERGIOGMN = "qwen4-basalt-ista-cyber-sergiogmn"
 KEY_ISTA_CYBER_RUMIII = "qwen4-basalt-ista-cyber-rumiii"
 KEY_GLM_STEAM_NVFP4 = "glm-steam-320b-nvfp4"
+KEY_GLM_STEAM_EXL3 = "glm-steam-320b-exl3"
 ISTA_KEYS = (
     KEY_ISTA_IQ3,
     KEY_ISTA_IQ2,
@@ -46,7 +47,8 @@ CYBER_KEYS = (
     KEY_ISTA_CYBER_SERGIOGMN,
     KEY_ISTA_CYBER_RUMIII,
 )
-GLM5_KEYS = (KEY_GLM_STEAM_NVFP4,)
+GLM5_KEYS = (KEY_GLM_STEAM_NVFP4, KEY_GLM_STEAM_EXL3)
+GLM5_EXL3_KEYS = (KEY_GLM_STEAM_EXL3,)
 KEYS = (
     KEY,
     KEY_NVIDIA_NVFP4,
@@ -54,11 +56,12 @@ KEYS = (
     KEY_ISTA_IQ3,
     KEY_ISTA_IQ2,
     *CYBER_KEYS,
-    KEY_GLM_STEAM_NVFP4,
+    *GLM5_KEYS,
 )
 
 ENGINE = "Basalt 0.8.0"
 BUILD = "basalt-0.8.0-loop1"
+LOCAL_PREFERRED_BUILDS: tuple[str, ...] = ("basalt-0.9.0-loop1",)
 RELEASE = "https://github.com/mfgAkilae/AIStation/releases/download/runtime-basalt-0.8.0-loop1"
 ARCHIVE_NAMES = {
     "windows": "basalt-0.8.0-loop1-windows-x64.zip",
@@ -202,6 +205,8 @@ CYBER_RUMIII_BF16_FILES: dict[str, tuple[str, int, str]] = {
 GLM_STEAM_PACK = "GLM-Steam-320B-A18B-v2-NVFP4.basalt"
 GLM_STEAM_DIR = "TheDrummer"
 GLM_STEAM_EST_SIZE = 182_439_000_000
+GLM_STEAM_EXL3_PACK = "GLM-Steam-320B-A18B-v2-EXL3-3.14bpw.basalt"
+GLM_STEAM_EXL3_EST_SIZE = 127_000_000_000
 
 PACKS: dict[str, dict] = {
     KEY: {
@@ -469,6 +474,27 @@ PACKS: dict[str, dict] = {
         "est_vram_gib": 28.0,
         "ram_thresh_gib": 192.0,
     },
+    KEY_GLM_STEAM_EXL3: {
+        "file": GLM_STEAM_EXL3_PACK,
+        "size": GLM_STEAM_EXL3_EST_SIZE,
+        "sha256": "",
+        "repo": "MikeRoz/GLM-Steam-320B-A18B-v2-3.14bpw-h6-sc-exl3",
+        "rev": "",
+        "dir": GLM_STEAM_DIR,
+        "legacy_sizes": (),
+        "legacy_dirs": ("GLM-Steam-320B-A18B-v2",),
+        "ram_min_gib": 116.0,
+        "legacy_ram_min_gib": 116.0,
+        "placement_ram_gib": {"ram": 116.0, "ssd": 116.0},
+        "vram_reserve_mib": 1920,
+        "default_kv": "fp16",
+        "default_context": 65_536,
+        "default_drafter": "mtp",
+        "min_total_mib": 28_000,
+        "min_free_mib": 12_000,
+        "est_vram_gib": 28.0,
+        "ram_thresh_gib": 128.0,
+    },
 }
 
 MEMORY_MODES = ("auto", "ram", "ssd")
@@ -537,6 +563,10 @@ def is_glm5(model_id: str | None) -> bool:
     return str(model_id or "").strip().lower() in GLM5_KEYS
 
 
+def is_glm5_exl3(model_id: str | None) -> bool:
+    return str(model_id or "").strip().lower() in GLM5_EXL3_KEYS
+
+
 def ista_source_key(model_id: str | None) -> str:
     mid = str(model_id or "").strip().lower()
     return str(PACKS.get(mid, {}).get("source_ista_key") or "")
@@ -583,7 +613,70 @@ def is_loop2_v073_runtime(root: Path | None) -> bool:
 
 
 _FLAGS_TOML_SECTION_RE = re.compile(r"^\[([a-z0-9_.-]+)\]\s*$")
-_FLAGS_TOML_ENTRY_RE = re.compile(r"^([a-z0-9][a-z0-9-]*)\.(?:flag|help)\b")
+_FLAGS_TOML_ENTRY_RE = re.compile(r"^([a-z0-9][a-z0-9-]*)\.(flag|help)\b")
+_FLAGS_TOML_MODELS_RE = re.compile(r"\bmodels\s*=\s*\[([^\]]*)\]")
+_FLAGS_TOML_FORWARD_RE = re.compile(r"\bforward\s*=\s*true\b")
+_FLAGS_TOML_STR_RE = re.compile(r"""['"]([^'"]+)['"]""")
+
+
+def runtime_flag_models(root: Path | None) -> dict[str, frozenset[str] | None]:
+    """Return `{flag: frozenset(models) | None}` declared in `data/flags.toml`.
+
+    `None` means the flag applies to all models; a `frozenset` restricts it to the listed
+    Basalt model architecture keys (e.g. `"glm5next"`). Server forwarding entries
+    (`forward = true`) never overwrite the engine table's model restriction.
+    """
+    if root is None:
+        return {}
+    ftoml = root / "data" / "flags.toml"
+    try:
+        if not ftoml.is_file():
+            return {}
+        text = ftoml.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return {}
+    result: dict[str, frozenset[str] | None] = {}
+    section_kind = ""
+    legacy_flag = ""
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        sec = _FLAGS_TOML_SECTION_RE.match(line)
+        if sec:
+            name = sec.group(1)
+            legacy_flag = ""
+            if name.startswith(("engine.", "server.")):
+                section_kind, flag = name.split(".", 1)
+                if re.fullmatch(r"[a-z0-9][a-z0-9-]*", flag):
+                    legacy_flag = flag
+                    if section_kind == "engine" or flag not in result:
+                        result.setdefault(flag, None)
+            elif name in ("engine", "server"):
+                section_kind = name
+            else:
+                section_kind = ""
+            continue
+        if legacy_flag:
+            mm = _FLAGS_TOML_MODELS_RE.search(line)
+            if mm and (section_kind == "engine" or result.get(legacy_flag) is None):
+                result[legacy_flag] = frozenset(_FLAGS_TOML_STR_RE.findall(mm.group(1)))
+            continue
+        if section_kind in ("engine", "server"):
+            ent = _FLAGS_TOML_ENTRY_RE.match(line)
+            if not ent:
+                continue
+            flag, kind = ent.group(1), ent.group(2)
+            if kind == "flag":
+                if section_kind == "server" and _FLAGS_TOML_FORWARD_RE.search(line) and flag in result:
+                    continue
+                mm = _FLAGS_TOML_MODELS_RE.search(line)
+                models = frozenset(_FLAGS_TOML_STR_RE.findall(mm.group(1))) if mm else None
+                if section_kind == "engine" or flag not in result or models is not None:
+                    result[flag] = models
+            else:
+                result.setdefault(flag, None)
+    return result
 
 
 def runtime_flags(root: Path | None) -> frozenset[str]:
@@ -592,37 +685,7 @@ def runtime_flags(root: Path | None) -> frozenset[str]:
     Supports both legacy `[engine.<flag>]` / `[server.<flag>]` tables and Basalt 0.8.0+'s
     flat `[engine]` / `[server]` tables with `<flag>.flag = ...` / `<flag>.help = ...` entries.
     """
-    if root is None:
-        return frozenset()
-    ftoml = root / "data" / "flags.toml"
-    try:
-        if not ftoml.is_file():
-            return frozenset()
-        text = ftoml.read_text(encoding="utf-8", errors="ignore")
-    except OSError:
-        return frozenset()
-    flags: set[str] = set()
-    in_program_section = False
-    for raw_line in text.splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("#"):
-            continue
-        sec = _FLAGS_TOML_SECTION_RE.match(line)
-        if sec:
-            name = sec.group(1)
-            if name.startswith(("engine.", "server.")):
-                flag = name.split(".", 1)[1]
-                if re.fullmatch(r"[a-z0-9][a-z0-9-]*", flag):
-                    flags.add(flag)
-                in_program_section = False
-            else:
-                in_program_section = name in ("engine", "server")
-            continue
-        if in_program_section:
-            ent = _FLAGS_TOML_ENTRY_RE.match(line)
-            if ent:
-                flags.add(ent.group(1))
-    return frozenset(flags)
+    return frozenset(runtime_flag_models(root))
 
 
 def runtime_supports_flag(root: Path | None, flag: str) -> bool:
@@ -634,12 +697,25 @@ def runtime_supports_flag(root: Path | None, flag: str) -> bool:
     return is_loop2_v073_runtime(root)
 
 
+def runtime_supports_flag_for_model(root: Path | None, flag: str, model: str) -> bool:
+    """True when `root` supports `--<flag>` for Basalt architecture `model` (e.g. `"glm5next"`)."""
+    key = flag.lstrip("-")
+    declared = runtime_flag_models(root)
+    if declared:
+        if key not in declared:
+            return False
+        models = declared[key]
+        return models is None or model in models
+    return is_loop2_v073_runtime(root)
+
+
 def find_expert_profile(pack_path: Path, runtime_root: Path | None = None) -> Path | None:
     """Locate a calibrated `.prof` expert placement profile beside the pack or in Basalt's profiles dir."""
     candidates = [
         pack_path.with_suffix(".prof"),
         pack_path.parent / (pack_path.stem.removesuffix("-opt") + ".prof"),
         pack_path.parent / "GLM-Steam-320B-A18B-v2.prof",
+        pack_path.parent / "GLM-Steam-320B-A18B-v2-NVFP4.prof",
     ]
     if runtime_root is not None:
         candidates.append(runtime_root / "data" / "profiles" / "glm-steam-320b-45x288.prof")
@@ -699,7 +775,7 @@ def effective_context(config, *, model_id: str | None = None) -> int:
             return 32_768
         if mode == "max_context":
             return 262_144
-        return int(PACKS[KEY_GLM_STEAM_NVFP4].get("default_context", 65_536))
+        return int(pack_spec(mid).get("default_context", 65_536))
     if is_mxfp8(mid) and str(getattr(config, "autotune_mode", "balanced") or "balanced").lower() != "max_context":
         return int(PACKS[KEY_MXFP8].get("default_context", 262_144))
     return 1_048_576
@@ -824,40 +900,74 @@ def find_py_env(own_prefix: Path, runtime_root: Path | None = None) -> Path | No
     return None
 
 
-def find_runtime(own_prefix: Path, *, need_loop: bool = False) -> Path | None:
+def _runtime_version(root: Path) -> tuple[int, int, int, int]:
+    name = root.name.lower()
+    ver = re.match(r"^(?:basalt-)?(\d+)\.(\d+)(?:\.(\d+))?", name)
+    if ver is None:
+        return (0, 0, 0, 0)
+    loop_m = re.search(r"-loop(\d+)", name)
+    return (int(ver[1]), int(ver[2]), int(ver[3] or 0), int(loop_m[1]) if loop_m else 0)
+
+
+def find_runtime(own_prefix: Path, *, need_loop: bool = False, model_id: str | None = None) -> Path | None:
     """Locate the Basalt 0.8.0+ (or compatible 0.7.3) runtime in AI Station's own prefix or sibling QwenStation prefixes.
 
-    Prefers `BUILD` (`basalt-0.8.0-loop1`) when installed locally, then `basalt-0.7.3-loop2`. When
+    Prefers newer local builds (e.g. `basalt-0.9.0-loop1`) over older managed store entries; for GLM-5
+    models, also prefers a same-version local loop/patched build over stock upstream `basalt`. When
     `need_loop` is False, also reuses stock `basalt-0.8.0`/`0.7.3` zero-copy; when `need_loop` is
     True, requires a loop build.
     """
     roots = [own_prefix, *discover_sibling_assets()["qwen_prefixes"]]
+    managed: Path | None = None
     for key in (("basalt-loop",) if need_loop else ("basalt", "basalt-loop")):
-        managed = runtime_store.selected(own_prefix, key)
-        if managed and _has_core(managed) and find_py_env(own_prefix, managed):
-            return managed
-    for build_name in (BUILD, "basalt-0.7.3-loop2"):
+        cand = runtime_store.selected(own_prefix, key)
+        if cand and _has_core(cand) and find_py_env(own_prefix, cand):
+            managed = cand
+            break
+
+    local: Path | None = None
+    for build_name in (*LOCAL_PREFERRED_BUILDS, BUILD, "basalt-0.7.3-loop2"):
         for root in roots:
             cand = root / "engine" / build_name
             if _has_core(cand) and find_py_env(own_prefix, cand) is not None:
-                return cand
-    for root in roots:
-        eng = root / "engine"
-        if not eng.is_dir():
-            continue
-        for cand in sorted(eng.glob("basalt-*"), reverse=True):
-            if is_loop_v073_runtime(cand) and _has_core(cand) and find_py_env(own_prefix, cand) is not None:
-                return cand
-    if need_loop:
-        return None
-    for root in roots:
-        eng = root / "engine"
-        if not eng.is_dir():
-            continue
-        for cand in sorted(eng.glob("basalt-*"), reverse=True):
-            if is_v073_runtime(cand) and _has_core(cand) and find_py_env(own_prefix, cand) is not None:
-                return cand
-    return None
+                local = cand
+                break
+        if local is not None:
+            break
+    if local is None:
+        loop_cands: list[Path] = []
+        for root in roots:
+            eng = root / "engine"
+            if not eng.is_dir():
+                continue
+            for cand in eng.glob("basalt-*"):
+                if is_loop_v073_runtime(cand) and _has_core(cand) and find_py_env(own_prefix, cand) is not None:
+                    loop_cands.append(cand)
+        if loop_cands:
+            local = max(loop_cands, key=_runtime_version)
+    if local is None and not need_loop:
+        stock_cands: list[Path] = []
+        for root in roots:
+            eng = root / "engine"
+            if not eng.is_dir():
+                continue
+            for cand in eng.glob("basalt-*"):
+                if is_v073_runtime(cand) and _has_core(cand) and find_py_env(own_prefix, cand) is not None:
+                    stock_cands.append(cand)
+        if stock_cands:
+            local = max(stock_cands, key=_runtime_version)
+
+    if managed is None:
+        return local
+    if local is None:
+        return managed
+    m_ver = _runtime_version(managed)
+    l_ver = _runtime_version(local)
+    if l_ver[:3] > m_ver[:3]:
+        return local
+    if is_glm5(model_id) and l_ver[:3] == m_ver[:3] and l_ver[3] > m_ver[3]:
+        return local
+    return managed
 
 
 def ready(own_prefix: Path, *, need_loop: bool = False) -> bool:
@@ -1200,6 +1310,7 @@ def build_command(
     resolved_pack = (pack_path or (model_folder / spec["file"])).resolve()
     ista_pack = is_ista_basalt(model_key)
     glm5_pack = is_glm5(model_key)
+    glm5_exl3 = is_glm5_exl3(model_key)
     loop_mode = "off" if glm5_pack else getattr(config, "basalt_loop", "off")
     loop_profile = LOOP_PROFILES.get(loop_mode) or LOOP_PROFILES["off"]
     adapter = find_loop_adapter_path(config.resolved_models_dir(), loop_mode) if loop_mode != "off" else None
@@ -1207,6 +1318,7 @@ def build_command(
     v073_loop2 = is_loop2_v073_runtime(root)
     use_peer = (
         v073
+        and not glm5_exl3
         and second_gpu_index is not None
         and gpu_index is not None
         and second_gpu_index != gpu_index
@@ -1243,14 +1355,30 @@ def build_command(
     if glm5_pack:
         # Basalt 0.7.3-loop2+ runs the CUDA-pinned blk.45 MTP drafter with copies-only VRAM caching,
         # mtp_cache_latents, and 0.80 cumulative confidence cutoff (--spec 3: 19.2 conv / 20.6 prose tok/s exact Top-8).
-        glm5_spec = "3" if (v073_loop2 and getattr(config, "spec_enabled", True)) else "0"
-        args.extend(["--spec", glm5_spec, "--vision", "off", "--vram-reserve-mib", str(reserve_arg)])
+        can_spec = v073_loop2 and runtime_supports_flag_for_model(root, "spec", "glm5next")
+        glm5_spec = "3" if (can_spec and getattr(config, "spec_enabled", True)) else "0"
+        if "--spec" not in extra_flags:
+            args.extend(["--spec", glm5_spec])
+        args.extend(["--vision", "off", "--vram-reserve-mib", str(reserve_arg)])
         prof = find_expert_profile(resolved_pack, root)
-        if prof is not None:
+        if prof is not None and "--expert-profile" not in extra_flags:
             args.extend(["--expert-profile", str(prof)])
         tail_skip = int(getattr(config, "basalt_route_tail_skip", 0) or 0)
-        if tail_skip in (6, 7) and v073_loop2:
+        if (
+            tail_skip in (6, 7)
+            and v073_loop2
+            and "--route-tail-skip" not in extra_flags
+            and runtime_supports_flag_for_model(root, "route-tail-skip", "glm5next")
+        ):
             args.extend(["--route-tail-skip", str(tail_skip)])
+        route_prior = float(getattr(config, "basalt_route_prior", 0.0) or 0.0)
+        if (
+            route_prior > 0.0
+            and v073_loop2
+            and "--route-prior" not in extra_flags
+            and runtime_supports_flag_for_model(root, "route-prior", "glm5next")
+        ):
+            args.extend(["--route-prior", f"{route_prior:g}"])
     else:
         if not config.spec_enabled:
             args.extend(["--spec", "0"])

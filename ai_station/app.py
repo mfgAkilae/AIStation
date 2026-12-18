@@ -2736,6 +2736,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="RAM for parked Basalt conversations in GiB (-1 auto, 0 off)")
     p.add_argument("--basalt-route-tail-skip", type=int, choices=(0, 7, 6), dest="basalt_route_tail_skip",
                    help="Opt-in GLM-5 MoE routing boost (0 = exact default, 7 = fast, 6 = turbo)")
+    p.add_argument("--basalt-route-prior", type=float, dest="basalt_route_prior", metavar="LAMBDA",
+                   help="Opt-in GLM-5 router logit bias toward GPU-held experts (0 = exact default, e.g. 0.05)")
     p.add_argument("--strata-kv", choices=("auto", "int8", "k8v4", "q4_0", "fp16", "fp8"),
                    help="Strata Qwen4 KV cache dtype (auto steps int8 -> k8v4 -> q4_0; fp8 CUDA-only)")
     p.add_argument("--strata-ple", choices=("auto", "q4", "q8"),
@@ -2908,7 +2910,7 @@ def main(argv: list[str] | None = None) -> int:
         "main_first", "subagent_context", "vision", "second_gpu", "idle_unload_minutes",
         "q27_spec", "reasoning_effort", "draft_tokens", "draft_sampling", "ram_cache_gib",
         "qwen4_profile", "basalt_memory", "basalt_loop", "basalt_kv", "basalt_drafter", "basalt_conversation_cache_gib",
-        "basalt_route_tail_skip",
+        "basalt_route_tail_skip", "basalt_route_prior",
         "strata_kv", "strata_ple", "strata_ple_io", "strata_loop", "strata_drafting", "strata_vram_reserve_mib",
         "storage_dir", "models_dir", "llama_server_bin", "extra_args", "extra_env",
         "lan", "api_host",

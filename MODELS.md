@@ -1,6 +1,6 @@
 # AI Station — Model Catalog
 
-AI Station includes **69 curated models** across **5 model families** plus automatic discovery of arbitrary **Local GGUFs**.
+AI Station includes **70 curated models** across **5 model families** plus automatic discovery of arbitrary **Local GGUFs**.
 
 ## 1. Qwen4 35B A3B (25 models · 1M Context)
 
@@ -34,11 +34,12 @@ AI Station includes **69 curated models** across **5 model families** plus autom
 
 On single-GPU `qwen4-basalt`, Max Speed waits up to 30 seconds for enough free VRAM to fit all 10,240 experts before launch. If memory stays busy, Basalt starts with adaptive GPU/RAM placement. Check **Expert Cache (GPU)** after startup. If the count is low after another workload exits, restart the model when idle to resize the cache.
 
-## 2. GLM-5.3 / Steam 320B (1 model · Basalt 0.8.0 `glm5next` · RTX 5090 + 192–256 GB RAM)
+## 2. GLM-5.3 / Steam 320B (2 models · Basalt 0.8.0 / 0.9.0-loop1 `glm5next` · RTX 5090 + 128–256 GB RAM)
 
 | Model ID | Engine | Quant | Best For |
 | :--- | :--- | :--- | :--- |
-| `glm-steam-320b-nvfp4` | Basalt 0.8.0 (`glm5next`) | Calibrated NVFP4 routed experts (159.5 GiB in RAM + copies-only VRAM cache) + Q5_K/Q6_K dense (~6.0 GiB VRAM) + CUDA-pinned NVFP4 `blk.45` MTP (`--spec 2`, `tools/convert_glm5next_nvfp4.py`) | **RTX 5090 + 192–256 GB RAM** — TheDrummer GLM-Steam-320B-A18B-v2 (320B MoE / 18B active, KDA + Sparse MLA + mHC), ~18.5–19.4+ tok/s exact Top-8 decode, zero-copy reuse from `TheDrummer/GLM-Steam-320B-A18B-v2-NVFP4.basalt` |
+| `glm-steam-320b-nvfp4` | Basalt 0.8.0 / 0.9.0-loop1 (`glm5next`) | Calibrated NVFP4 routed experts (159.5 GiB in RAM + copies-only VRAM cache) + Q5_K/Q6_K dense (~6.6 GiB VRAM) + CUDA-pinned NVFP4 `blk.45` MTP (`--spec 3`, `tools/convert_glm5next_nvfp4.py`) | **RTX 5090 + 192–256 GB RAM** — TheDrummer GLM-Steam-320B-A18B-v2 (320B MoE / 18B active, KDA + Sparse MLA + mHC), ~19.2–20.8 tok/s exact Top-8 decode, zero-copy reuse from `TheDrummer/GLM-Steam-320B-A18B-v2-NVFP4.basalt` |
+| `glm-steam-320b-exl3` | Basalt 0.9.0-loop1+ (`glm5next`) | EXL3 3.14bpw routed experts (107.6 GiB in RAM — fits under Windows WDDM 50% pin cap on 256 GB RAM; AVX-512 CPU path) + Q5_K/Q6_K dense (~6.6 GiB) + blk.45 MTP (`--spec 3`) | **RTX 5090 + 128–256 GB RAM (solo GPU only)** — MikeRoz `3.14bpw-h6-sc-exl3` spliced onto the NVFP4 base pack (`TheDrummer/GLM-Steam-320B-A18B-v2-EXL3-3.14bpw.basalt`); ~33% smaller experts for faster RAM-bound decode |
 
 ## 3. Qwen3.8 27B (6 models · 500+ tok/s · q27 0.12.0)
 

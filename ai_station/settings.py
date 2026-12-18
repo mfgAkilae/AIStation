@@ -50,7 +50,7 @@ MODEL_KEYS: frozenset[str] = frozenset({
     "vision", "fit_context", "spec_enabled", "ram_cache_gib", "ctx_checkpoints",
     "checkpoint_min_step", "idle_unload_minutes", "second_gpu",
     "qwen4_profile", "basalt_memory", "basalt_loop", "basalt_kv", "basalt_drafter", "basalt_conversation_cache_gib",
-    "basalt_route_tail_skip",
+    "basalt_route_tail_skip", "basalt_route_prior",
     "strata_kv", "strata_ple", "strata_ple_io", "strata_loop", "strata_drafting", "strata_vram_reserve_mib",
     "q27_spec", "q27_kv",
     "tuning_profile", "reasoning_mode", "reasoning_budget", "chat_template_mode",
@@ -79,6 +79,7 @@ _INT_FIELDS = frozenset({
 })
 _FLOAT_FIELDS = frozenset({
     "temp", "top_p", "min_p", "repeat_penalty", "presence_penalty", "dry_multiplier",
+    "basalt_route_prior",
 })
 _BOOL_FIELDS = frozenset({
     "lan", "autostart", "open_window", "check_updates", "register_clients",

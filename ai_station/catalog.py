@@ -1588,6 +1588,39 @@ def _glm5_models() -> dict[str, dict]:
             "best_for": "RTX 5090 workstations with 192–256 GB host RAM wanting flagship 320B Steam prose, reasoning, and coding locally.",
             "tradeoff": "Requires ~170 GiB disk + ~168 GiB free host RAM for routed experts; 1 slot only (KDA recurrent state).",
         },
+        "glm-steam-320b-exl3": {
+            "family": "glm5",
+            "engine": "basalt",
+            "category": "finetune",
+            "tone": "good",
+            "short": "GLM-Steam 320B EXL3 3.14bpw",
+            "title": "GLM-Steam 320B A18B v2 · Basalt EXL3 3.14bpw",
+            "quant_badge": "BASALT EXL3",
+            "badge": "320B MoE · RTX 5090 + 128 GB RAM",
+            "label": "[32 GB Blackwell + 128+ GB RAM] GLM-Steam 320B A18B v2 Basalt EXL3 3.14bpw (107.6 GiB experts, Q5_K/Q6_K dense + MTP)",
+            "tier": "32gb",
+            "min_vram_gib": 28,
+            "blackwell_required": True,
+            "recommended_ram_gib": 128,
+            "api_model_id": "glm-steam-320b-a18b-v2-exl3",
+            "context": 1_048_576,
+            "max_slots": 1,
+            "bytes": basalt_engine.GLM_STEAM_EXL3_EST_SIZE,
+            "vram_gib": 28.0,
+            "variant": "MikeRoz GLM-Steam-320B-A18B-v2 EXL3 3.14bpw-h6-sc",
+            "quality_label": "EXL3 3.14bpw routed experts (2/3/4 bpw per-layer) + Q5_K/Q6_K dense + blk.45 MTP · Basalt 0.9.0",
+            "tagline": (
+                "TheDrummer's GLM-Steam-320B-A18B-v2 spliced with EXL3 3.14bpw routed experts (107.6 GiB total — fits under "
+                "Windows WDDM's 50% pin cap on 256 GB RAM), plus ~6.6 GiB Q5_K/Q6_K dense/KDA/MLA layers and blk.45 MTP (--spec 3). "
+                "Uses AVX-512 CPU EXL3 kernels on Zen 5 / AVX-512 hosts."
+            ),
+            "why_choose": (
+                "~33% smaller expert footprint than NVFP4 (107.6 vs 159.5 GiB) for noticeably faster RAM-bound decode and "
+                "full host-VMM pinning on 256 GB Windows systems, while keeping Q5_K/Q6_K dense layers and NVFP4 MTP intact."
+            ),
+            "best_for": "RTX 5090 workstations with 128–256 GB RAM prioritizing decode throughput or staying under Windows' pin cap.",
+            "tradeoff": "Requires Basalt 0.9.0-loop1+ (PR #2297 EXL3 support), solo GPU only (no peer mode for EXL3), slightly lower quant precision than NVFP4, 1 slot only.",
+        },
     }
 
 
@@ -1652,6 +1685,9 @@ MODEL_ALIASES: dict[str, str] = {
     "glm5": "glm-steam-320b-nvfp4",
     "glm-5.3": "glm-steam-320b-nvfp4",
     "steam": "glm-steam-320b-nvfp4",
+    "glm-steam-exl3": "glm-steam-320b-exl3",
+    "glm5-exl3": "glm-steam-320b-exl3",
+    "glm-steam-320b-3bpw": "glm-steam-320b-exl3",
     "gittensor": "qwen38-gittensor",
     "gdnfp4": "qwen38-gdnfp4",
     "whitehat": "qwen38-whitehat",
