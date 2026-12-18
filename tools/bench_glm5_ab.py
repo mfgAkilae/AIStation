@@ -25,10 +25,12 @@ from pathlib import Path
 DEFAULT_RUNTIMES = {
     "0.7.3-loop2": Path(r"E:\AIStation\engine\basalt-0.7.3-loop2"),
     "0.9.0-loop1": Path(r"E:\AIStation\engine\basalt-0.9.0-loop1"),
+    "0.9.0-loop2": Path(r"E:\AIStation\engine\basalt-0.9.0-loop2"),
 }
 DEFAULT_PACKS = {
     "nvfp4": Path(r"E:\AI\llm\TheDrummer\GLM-Steam-320B-A18B-v2-NVFP4.basalt"),
     "exl3": Path(r"E:\AI\llm\TheDrummer\GLM-Steam-320B-A18B-v2-EXL3-3.14bpw.basalt"),
+    "exl3-hybrid": Path(r"E:\AI\llm\TheDrummer\GLM-Steam-320B-A18B-v2-EXL3-hybrid-3.14-2.0.basalt"),
 }
 DEFAULT_PROFILE = Path(r"E:\AI\llm\TheDrummer\GLM-Steam-320B-A18B-v2-NVFP4.prof")
 
@@ -55,6 +57,8 @@ def build_matrix(preset: str) -> list[Case]:
             Case("090_nvfp4_exact_s3", "0.9.0-loop1", "nvfp4", spec=3, prefill="4096,16384", decode="conv,prose"),
             Case("090_nvfp4_ts7_s3", "0.9.0-loop1", "nvfp4", spec=3, tail_skip=7, prefill="16384", decode="conv,prose"),
             Case("090_exl3_exact_s3", "0.9.0-loop1", "exl3", spec=3, prefill="4096,16384", decode="conv,prose"),
+            Case("090l2_exl3_exact_s3", "0.9.0-loop2", "exl3", spec=3, prefill="4096,16384", decode="conv,prose"),
+            Case("090l2_exl3_hybrid_s3", "0.9.0-loop2", "exl3-hybrid", spec=3, prefill="4096,16384", decode="conv,prose"),
         ]
     return [
         Case("073_nvfp4_exact_s0", "0.7.3-loop2", "nvfp4", spec=0, prefill="4096,8192,16384,32768", decode="conv,struct,prose"),
@@ -74,6 +78,10 @@ def build_matrix(preset: str) -> list[Case]:
         Case("090_exl3_exact_s3", "0.9.0-loop1", "exl3", spec=3, prefill="4096,8192,16384,32768", decode="conv,struct,prose"),
         Case("090_exl3_ts7_s3", "0.9.0-loop1", "exl3", spec=3, tail_skip=7, prefill="16384", decode="conv,struct,prose"),
         Case("090_exl3_rp005_s3", "0.9.0-loop1", "exl3", spec=3, route_prior=0.05, prefill="16384", decode="conv,struct,prose"),
+        Case("090l2_exl3_exact_s0", "0.9.0-loop2", "exl3", spec=0, prefill="4096,16384", decode="conv,struct,prose"),
+        Case("090l2_exl3_exact_s3", "0.9.0-loop2", "exl3", spec=3, prefill="4096,16384", decode="conv,struct,prose"),
+        Case("090l2_exl3_hybrid_s0", "0.9.0-loop2", "exl3-hybrid", spec=0, prefill="4096,16384", decode="conv,struct,prose"),
+        Case("090l2_exl3_hybrid_s3", "0.9.0-loop2", "exl3-hybrid", spec=3, prefill="4096,16384", decode="conv,struct,prose"),
     ]
 
 
@@ -189,17 +197,19 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--dry-run", action="store_true", help="Print commands without executing")
     ap.add_argument("--seed", type=int, default=1, help="Sampling seed for basalt-bench")
     ap.add_argument("--reps", type=int, default=1, help="Repetitions (-r)")
-    ap.add_argument("--vram-reserve-mib", type=int, default=1920)
+    ap.add_argument("--vram-reserve-mib", type=int, default=None, help="Override --vram-reserve-mib (default: 512 for 0.9.0-loop2, 1920 otherwise)")
     ap.add_argument("--rt-073", type=Path, default=DEFAULT_RUNTIMES["0.7.3-loop2"])
     ap.add_argument("--rt-090", type=Path, default=DEFAULT_RUNTIMES["0.9.0-loop1"])
+    ap.add_argument("--rt-090-loop2", type=Path, default=DEFAULT_RUNTIMES["0.9.0-loop2"])
     ap.add_argument("--pack-nvfp4", type=Path, default=DEFAULT_PACKS["nvfp4"])
     ap.add_argument("--pack-exl3", type=Path, default=DEFAULT_PACKS["exl3"])
+    ap.add_argument("--pack-exl3-hybrid", type=Path, default=DEFAULT_PACKS["exl3-hybrid"])
     ap.add_argument("--profile", type=Path, default=None)
     ap.add_argument("--out-dir", type=Path, default=Path(r"E:\dev\basalt-patches\bench-results"))
     args = ap.parse_args(argv)
 
-    runtimes = {"0.7.3-loop2": args.rt_073, "0.9.0-loop1": args.rt_090}
-    packs = {"nvfp4": args.pack_nvfp4, "exl3": args.pack_exl3}
+    runtimes = {"0.7.3-loop2": args.rt_073, "0.9.0-loop1": args.rt_090, "0.9.0-loop2": args.rt_090_loop2}
+    packs = {"nvfp4": args.pack_nvfp4, "exl3": args.pack_exl3, "exl3-hybrid": args.pack_exl3_hybrid}
     cases = build_matrix(args.preset)
     if args.only:
         rx = re.compile(args.only)
@@ -242,10 +252,11 @@ def main(argv: list[str] | None = None) -> int:
             rows.append({"case": dataclasses.asdict(c), "status": msg, "metrics": {}})
             continue
 
+        reserve_mib = args.vram_reserve_mib if args.vram_reserve_mib is not None else (512 if c.runtime == "0.9.0-loop2" else 1920)
         engine_args = [
             "--max-context", str(c.max_context),
             "--spec", str(c.spec),
-            "--vram-reserve-mib", str(args.vram_reserve_mib),
+            "--vram-reserve-mib", str(reserve_mib),
         ]
         prof = resolve_profile(pack, rt, args.profile)
         if prof is not None:

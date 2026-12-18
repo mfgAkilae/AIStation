@@ -363,7 +363,7 @@ class Glm5BasaltTest(unittest.TestCase):
         self.assertTrue(basalt_engine.is_glm5("glm-steam-320b-exl3"))
         self.assertTrue(basalt_engine.is_glm5_exl3("glm-steam-320b-exl3"))
         self.assertFalse(basalt_engine.is_glm5_exl3("glm-steam-320b-nvfp4"))
-        self.assertFalse(model_pool.supports_split("glm-steam-320b-exl3", "basalt"))
+        self.assertTrue(model_pool.supports_split("glm-steam-320b-exl3", "basalt"))
         self.assertTrue(model_pool.supports_split("glm-steam-320b-nvfp4", "basalt"))
 
         rec_128 = hardware.recommend_for_hardware(RTX_5090, host_ram_gib=128.0)
@@ -375,9 +375,9 @@ class Glm5BasaltTest(unittest.TestCase):
             second_card=RTX_3080_TI, host_ram_gib=128.0, avail_ram_gib=120.0,
         )
         self.assertTrue(plan["ok"])
-        self.assertFalse(plan["split"])
-        self.assertIsNone(plan["second_gpu"])
-        self.assertTrue(any("peer mode is disabled" in w for w in plan["warnings"]))
+        self.assertTrue(plan["split"])
+        self.assertEqual(plan["second_gpu"], RTX_3080_TI)
+        self.assertTrue(any("0.9.0-loop2+" in n for n in plan["notes"]))
 
         plan_low = vram.plan_fit(cfg_mod.Config(model="glm-steam-320b-exl3"), "glm-steam-320b-exl3", RTX_5090, host_ram_gib=96.0, avail_ram_gib=80.0)
         self.assertTrue(any("EXL3 3.14bpw" in w for w in plan_low["warnings"]))
@@ -469,6 +469,29 @@ class Glm5BasaltTest(unittest.TestCase):
             self.assertEqual(cmd_090[cmd_090.index("--route-tail-skip") + 1], "7")
             self.assertEqual(cmd_090[cmd_090.index("--route-prior") + 1], "0.05")
             self.assertEqual(Path(cmd_090[cmd_090.index("--expert-profile") + 1]), nvfp4_prof.resolve())
+            self.assertNotIn("--gpu-mode", cmd_090)
+            self.assertEqual(cmd_090[cmd_090.index("--gpu") + 1], "0")
+            self.assertEqual(cmd_090[cmd_090.index("--vram-reserve-mib") + 1], "1920")
+
+            root_090_l2 = Path(td) / "basalt-0.9.0-loop2"
+            (root_090_l2 / "bin").mkdir(parents=True)
+            (root_090_l2 / "python").mkdir(parents=True)
+            (root_090_l2 / "data").mkdir(parents=True)
+            (root_090_l2 / "data" / "flags.toml").write_text(
+                (root_090 / "data" / "flags.toml").read_text(encoding="utf-8"),
+                encoding="utf-8",
+            )
+            cmd_l2, _ = basalt_engine.build_command(
+                cfg, root_090_l2, mdir, boot,
+                model_id="glm-steam-320b-a18b-v2-exl3",
+                model_key="glm-steam-320b-exl3",
+                pack_path=pack_exl3,
+                gpu_index=0,
+                second_gpu_index=1,
+            )
+            self.assertEqual(cmd_l2[cmd_l2.index("--gpu") + 1], "0,1")
+            self.assertEqual(cmd_l2[cmd_l2.index("--gpu-mode") + 1], "peer")
+            self.assertEqual(cmd_l2[cmd_l2.index("--vram-reserve-mib") + 1], "512")
 
     def test_find_runtime_prefers_local_090_loop_over_managed_080(self) -> None:
         from unittest import mock
@@ -498,6 +521,10 @@ class Glm5BasaltTest(unittest.TestCase):
                 runtime_store.save(own, "basalt", {"active": managed_090.name})
                 self.assertEqual(basalt_engine.find_runtime(own, model_id="glm-steam-320b-nvfp4"), local_090)
                 self.assertEqual(basalt_engine.find_runtime(own), managed_090)
+
+                local_090_l2 = own / "engine" / "basalt-0.9.0-loop2"
+                _make_rt(local_090_l2)
+                self.assertEqual(basalt_engine.find_runtime(own, model_id="glm-steam-320b-nvfp4"), local_090_l2)
 
 
 if __name__ == "__main__":

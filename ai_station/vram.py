@@ -864,7 +864,7 @@ def plan_fit(
         notes.append(f"{eng_ver} {pack_label} · placement: {effective_mem.upper()} · {slots} slot(s) · {kv_note} KV")
         if is_glm5:
             if is_glm5_exl3:
-                notes.append("320B A18B MoE: ~6.6 GiB Q5_K/Q6_K dense + hot EXL3 experts cached in VRAM, 107.6 GiB routed experts in host RAM (fits under Windows 50% pin cap on 256 GB RAM; AVX-512 CPU path)")
+                notes.append("320B A18B MoE: ~6.6 GiB Q5_K/Q6_K dense + hot EXL3 experts cached in VRAM, 107.6 GiB routed experts in host RAM (fits under Windows 50% pin cap on 256 GB RAM; AVX2 CPU path)")
             else:
                 notes.append("320B A18B MoE: ~6.0 GiB Q5_K/Q6_K dense + hot NVFP4 experts cached in VRAM, 159.5 GiB routed experts in host RAM")
             notes.append("GLM5-Next allocates internal KDA/MLA caches in FP32; keep --max-context at 32K–64K on 32 GB GPUs to maximize VRAM expert residency.")
@@ -909,19 +909,18 @@ def plan_fit(
         basalt_spec = basalt_engine.effective_drafter(config, model_id=mid, is_v073=is_v073)
         use_peer = bool(
             (is_glm5 or is_mxfp8)
-            and not is_glm5_exl3
             and config.second_gpu
             and second_card
             and (second_card.get("mem_free") or 0) >= MIN_BASALT_PEER_FREE_MIB
             and (not card or second_card.get("index") != card.get("index"))
         )
-        if is_glm5_exl3 and config.second_gpu and second_card:
-            warnings.append("2nd GPU peer mode is disabled for GLM-Steam EXL3 (Basalt does not support EXL3 experts in peer mode).")
         if use_peer:
             notes.append(
                 f"2nd GPU peer active: {second_card.get('name', 'GPU 1')} "
                 f"(~{float(second_card.get('mem_free') or 0) / 1024.0:.1f} GiB free VRAM for hot experts + dual PCIe bus)"
             )
+            if is_glm5_exl3:
+                notes.append("EXL3 peer mode requires Basalt 0.9.0-loop2+ (older runtimes fall back to solo GPU 0).")
         est_need = float(spec_pack.get("est_vram_gib", 29.0 if is_mxfp8 else 26.5))
         min_gib_lbl = "12 GB" if min_total_req <= 11_000 else ("16 GB" if min_total_req <= 15_000 else "32 GB")
         return {

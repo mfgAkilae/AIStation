@@ -61,7 +61,7 @@ KEYS = (
 
 ENGINE = "Basalt 0.8.0"
 BUILD = "basalt-0.8.0-loop1"
-LOCAL_PREFERRED_BUILDS: tuple[str, ...] = ("basalt-0.9.0-loop1",)
+LOCAL_PREFERRED_BUILDS: tuple[str, ...] = ("basalt-0.9.0-loop2", "basalt-0.9.0-loop1")
 RELEASE = "https://github.com/mfgAkilae/AIStation/releases/download/runtime-basalt-0.8.0-loop1"
 ARCHIVE_NAMES = {
     "windows": "basalt-0.8.0-loop1-windows-x64.zip",
@@ -610,6 +610,14 @@ def is_loop2_v073_runtime(root: Path | None) -> bool:
         return True
     match = re.search(r"-loop(\d+)", name)
     return not name.startswith("basalt-0.6") and match is not None and int(match[1]) >= 2
+
+
+def supports_glm5_exl3_peer(root: Path | None) -> bool:
+    """True for Basalt 0.9.0-loop2+ (and 0.9.1+): EXL3 peer GPU offload and fixed GLM5 VRAM reserve."""
+    if root is None:
+        return False
+    ver = _runtime_version(root)
+    return ver[:3] > (0, 9, 0) or (ver[:3] == (0, 9, 0) and ver[3] >= 2)
 
 
 _FLAGS_TOML_SECTION_RE = re.compile(r"^\[([a-z0-9_.-]+)\]\s*$")
@@ -1316,9 +1324,10 @@ def build_command(
     adapter = find_loop_adapter_path(config.resolved_models_dir(), loop_mode) if loop_mode != "off" else None
     v073 = is_v073_runtime(root)
     v073_loop2 = is_loop2_v073_runtime(root)
+    glm5_loop2 = supports_glm5_exl3_peer(root)
     use_peer = (
         v073
-        and not glm5_exl3
+        and (not glm5_exl3 or glm5_loop2)
         and second_gpu_index is not None
         and gpu_index is not None
         and second_gpu_index != gpu_index
@@ -1328,11 +1337,8 @@ def build_command(
     slots = 1 if glm5_pack else max(1, min(max_slots, int(config.slots)))
     kv_mode = effective_kv(config, slots, model_id=model_key, is_v073=v073)
     max_ctx = effective_context(config, model_id=model_key)
-    reserve_arg = (
-        int(vram_reserve_mib)
-        if vram_reserve_mib is not None
-        else (spec["vram_reserve_mib"] if v073 else 1024)
-    )
+    default_reserve = 512 if (glm5_pack and glm5_loop2) else (spec["vram_reserve_mib"] if v073 else 1024)
+    reserve_arg = int(vram_reserve_mib) if vram_reserve_mib is not None else default_reserve
     pack_secs = basalt_ista.pack_sections(resolved_pack) if (ista_pack and resolved_pack.is_file()) else set()
 
     extra_raw = str(getattr(config, "extra_args", "") or "").strip()

@@ -54,7 +54,7 @@ class PoolHTTPServer(ThreadingHTTPServer):
 
 def supports_split(model: str, engine: str) -> bool:
     return engine in ("llama_gemma", "llama_local") or (
-        engine == "basalt" and (basalt.is_mxfp8(model) or (basalt.is_glm5(model) and not basalt.is_glm5_exl3(model)))
+        engine == "basalt" and (basalt.is_mxfp8(model) or basalt.is_glm5(model))
     )
 
 

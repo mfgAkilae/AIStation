@@ -191,7 +191,8 @@ def compute_autotune(
             if sec is not None and str(sec.get("vendor") or "").lower() == "nvidia":
                 if is_glm5_exl3_b:
                     reasons.append(
-                        f"Keeping GLM-Steam 320B EXL3 on Solo {hardware.short_name(card)}: Basalt does not support EXL3 experts in multi-GPU peer mode."
+                        f"Keeping GLM-Steam 320B EXL3 on Solo {hardware.short_name(card)} (2nd GPU {hardware.short_name(sec)} left opt-in; "
+                        "EXL3 peer mode requires Basalt 0.9.0-loop2+ and enough free VRAM on the peer GPU)."
                     )
                 else:
                     reasons.append(
