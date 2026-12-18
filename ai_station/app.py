@@ -148,11 +148,14 @@ class _LocalHttpPool:
         with self._lock:
             for attempt in range(2):
                 conn = self._conns.get(key)
+                reused = conn is not None
                 if conn is None:
                     conn = http.client.HTTPConnection(host, port, timeout=timeout)
                     self._conns[key] = conn
                 else:
                     conn.timeout = timeout
+                    if conn.sock is not None:
+                        conn.sock.settimeout(timeout)
                 try:
                     conn.request("GET", target, headers=req_headers)
                     resp = conn.getresponse()
@@ -164,13 +167,13 @@ class _LocalHttpPool:
                     if status == 200:
                         return body.decode("utf-8", errors="replace")
                     return None
-                except (http.client.HTTPException, OSError):
+                except (http.client.HTTPException, OSError) as exc:
                     try:
                         conn.close()
                     except OSError:
                         pass
                     self._conns.pop(key, None)
-                    if attempt == 1:
+                    if attempt == 1 or not reused or isinstance(exc, TimeoutError):
                         return None
         return None
 
@@ -991,6 +994,7 @@ class Station:
         """Poll engine + GPU telemetry (1s when dashboard is active, 4s when headless/idle)."""
         failures = 0
         while not self._stop.is_set():
+            started = time.monotonic()
             try:
                 if not self.config.mock:
                     self._poll_metrics_once()
@@ -1010,7 +1014,8 @@ class Station:
                 act = getattr(tracker, "activity", "idle") if tracker is not None else "idle"
                 if act in ("idle", "stopped", ""):
                     interval = 4.0
-            self._stop.wait(interval)
+            elapsed = max(0.0, time.monotonic() - started)
+            self._stop.wait(max(0.05, interval - elapsed))
 
     def _poll_metrics_once(self) -> None:
         gpu = self.gpu_monitor.latest
@@ -2341,8 +2346,12 @@ def build_parser() -> argparse.ArgumentParser:
                    help="Strata Qwen4 KV cache dtype (auto steps int8 -> k8v4 -> q4_0; fp8 CUDA-only)")
     p.add_argument("--strata-ple", choices=("auto", "q4", "q8"),
                    help="Strata Qwen4 per-layer embedding table (auto reuses on-disk table or picks from RAM)")
+    p.add_argument("--strata-ple-io", choices=("auto", "mmap", "ram", "direct"),
+                   help="Strata Qwen4 PLE I/O mode (auto uses mmap on RDNA 4 with ample RAM to avoid SSD fallback)")
     p.add_argument("--strata-loop", choices=("off", "t2"),
                    help="Strata Looped-Qwen4 depth (t2 adds 2nd recurrent pass, disables MTP & caps 1 slot)")
+    p.add_argument("--strata-drafting", choices=("auto", "mtp", "dflash2", "off"),
+                   help="Strata Qwen4 speculative drafter (auto/mtp default; dflash2 opt-in on single-slot main engine)")
     p.add_argument("--strata-vram-reserve-mib", type=int, dest="strata_vram_reserve_mib", metavar="MIB",
                    help="VRAM headroom left free for desktop/OS in MiB (-1 auto, 0-8192)")
     p.add_argument("--storage-dir", "--location", dest="storage_dir", help="Root folder for AI Station engines & models")
@@ -2506,7 +2515,7 @@ def main(argv: list[str] | None = None) -> int:
         "q27_spec", "reasoning_effort", "draft_tokens", "draft_sampling", "ram_cache_gib",
         "qwen4_profile", "basalt_memory", "basalt_loop", "basalt_kv", "basalt_drafter", "basalt_conversation_cache_gib",
         "basalt_route_tail_skip",
-        "strata_kv", "strata_ple", "strata_loop", "strata_vram_reserve_mib",
+        "strata_kv", "strata_ple", "strata_ple_io", "strata_loop", "strata_drafting", "strata_vram_reserve_mib",
         "storage_dir", "models_dir", "llama_server_bin", "extra_args", "extra_env",
         "lan", "api_host",
         "api_port", "station_port", "api_key",

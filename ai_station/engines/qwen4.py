@@ -368,6 +368,10 @@ ISTA_ASSETS: dict[tuple[str, str], dict[str, str]] = {
         f"llama-{ISTA_BUILD}-bin-win-vulkan-x64.zip":
             "3944d9c22ea564b768eff65086dd701686912b9d4c4f88306dff6fe9c35fffc4",
     },
+    ("windows", "rocm"): {
+        llamacpp_engine.LLAMA_CPP_WIN_ROCM_ASSET:
+            llamacpp_engine.ENGINE_SHA256[llamacpp_engine.LLAMA_CPP_WIN_ROCM_ASSET],
+    },
     ("linux", "cuda"): {
         f"llama-{ISTA_BUILD}-bin-ubuntu-cuda-13.5-x64.tar.gz":
             "8755bb668d6e8f8fe3141f01e180444a687abb9b1d3802d75af5d007a723febc",
@@ -378,6 +382,10 @@ ISTA_ASSETS: dict[tuple[str, str], dict[str, str]] = {
         f"llama-{ISTA_BUILD}-bin-ubuntu-vulkan-x64.tar.gz":
             "ee501b9984abf969c13f98bf05b71046f8d15020fcf7049af11bc17769afc2e4",
     },
+    ("linux", "rocm"): {
+        llamacpp_engine.LLAMA_CPP_LINUX_ROCM_ASSET:
+            llamacpp_engine.ENGINE_SHA256[llamacpp_engine.LLAMA_CPP_LINUX_ROCM_ASSET],
+    },
 }
 
 
@@ -386,13 +394,15 @@ def is_ista_profile(key: str | None) -> bool:
 
 
 def effective_runtime_backend(key: str | None, backend: str = "cuda", card: dict | None = None) -> str:
-    """Resolve runtime backend (`'cuda'` or `'vulkan'`) for a Qwen4 llama.cpp profile."""
+    """Resolve runtime backend (`'cuda'`, `'vulkan'`, or `'rocm'`) for a Qwen4 llama.cpp profile."""
     if not is_ista_profile(key):
         return "cuda"
     be = str(backend or "auto").strip().lower()
     if be == "cuda":
         return "cuda"
-    if be in ("vulkan", "rocm"):
+    if be == "rocm":
+        return "rocm"
+    if be == "vulkan":
         return "vulkan"
     if card is not None:
         vendor = str(card.get("vendor") or "").lower()
@@ -406,15 +416,16 @@ def effective_runtime_backend(key: str | None, backend: str = "cuda", card: dict
 def engine_label_for(key: str | None, backend: str = "cuda", card: dict | None = None) -> str:
     if is_ista_profile(key):
         rt = effective_runtime_backend(key, backend, card)
-        return f"llama.cpp {ISTA_BUILD} ({'CUDA 13.5' if rt == 'cuda' else 'Vulkan'})"
+        lbl = {"cuda": "CUDA 13.5", "rocm": f"ROCm {llamacpp_engine.LLAMA_CPP_ROCM_VERSION}"}.get(rt, "Vulkan")
+        return f"llama.cpp {ISTA_BUILD} ({lbl})"
     return ENGINE
 
 
 def find_executable(own_prefix: Path, *, key: str | None = None, backend: str = "cuda") -> Path | None:
-    """Locate llama-server for Qwen4 (`b13435` CUDA/Vulkan for ISTA, `b13435-nvfp4kv` for legacy profiles)."""
+    """Locate llama-server for Qwen4 (`b13435` CUDA/Vulkan/ROCm for ISTA, `b13435-nvfp4kv` for legacy profiles)."""
     exe = "llama-server.exe" if os.name == "nt" else "llama-server"
     if is_ista_profile(key):
-        rt = "cuda" if backend == "cuda" else "vulkan"
+        rt = backend if backend in ("cuda", "rocm") else "vulkan"
         managed = runtime_store.llama_server(own_prefix, rt)
         if managed:
             return managed
@@ -961,13 +972,14 @@ def plan_ista(
         else ((4 if cpu_layers == 0 else tuning.draft_tokens) if mtp_on else 0)
     )
     kv_label = kv_k.upper() if kv_k == kv_v else f"{kv_k.upper()} K / {kv_v.upper()} V"
-    # On >= 48 GiB RAM machines (with >= 26 GiB free) and 0 CPU layers, keep the 21.8 GB Q8_0 PLE resident in RAM
-    # (--lazy-mode off) to eliminate per-token disk seeks; otherwise --lazy-mode on keeps PLE lazy on SSD while
-    # --load-mode none still repacks CPU-offloaded MoE weights for SIMD (~2x prefill, 3x less working-set RAM).
+    # On >= 48 GiB RAM machines with enough headroom for the 21.8 GB Q8_0 PLE plus any CPU-offloaded
+    # MoE expert layers, keep PLE resident in RAM (--lazy-mode off) to avoid per-token disk seeks;
+    # otherwise --lazy-mode on keeps PLE lazy on SSD while --load-mode none still repacks CPU-offloaded
+    # MoE weights for SIMD (~2x prefill, 3x less working-set RAM).
+    ple_need_gib = 26.0 + (est_ram_experts_gib if cpu_layers > 0 else 0.0)
     ple_in_ram = bool(
-        cpu_layers == 0
-        and host_ram_gib >= 48.0
-        and (avail_ram_gib <= 0.0 or avail_ram_gib >= 26.0)
+        host_ram_gib >= max(48.0, ple_need_gib + 6.0)
+        and (avail_ram_gib <= 0.0 or avail_ram_gib >= ple_need_gib)
     )
     ple_note = "PLE Q8_0 resident in RAM (0 GiB VRAM)" if ple_in_ram else "PLE Q8_0 lazy on SSD (0 GiB VRAM)"
 
@@ -982,6 +994,13 @@ def plan_ista(
         if avail_ram_gib > 0 and avail_ram_gib < est_ram_experts_gib + 2.0:
             warnings.append(
                 f"Low free host RAM ({avail_ram_gib:.1f} GiB free vs ~{est_ram_experts_gib + 2.0:.1f} GiB needed for offloaded experts + token embedding)."
+            )
+    if rt_backend == "rocm" and is_win:
+        missing_blas = llamacpp_engine.rocm_windows_blas_missing()
+        if missing_blas:
+            warnings.append(
+                f"ROCm 10.0 on Windows requires {', '.join(missing_blas)} on PATH/HIP_PATH "
+                "(not bundled in upstream llama.cpp zip)."
             )
     if dflash2_on:
         notes.append(
@@ -1110,7 +1129,7 @@ def build_command(
     if rt_backend == "cuda":
         args += ["--device", "CUDA0"]
     else:
-        vk_dev = llamacpp_engine.resolve_ggml_device(server_bin, card, "vulkan") or ""
+        vk_dev = llamacpp_engine.resolve_ggml_device(server_bin, card, rt_backend) or ""
         if vk_dev:
             args += ["--device", vk_dev]
     args += [
@@ -1242,6 +1261,8 @@ def build_command(
         env.setdefault("GGML_CUDA_PDL", "1")
         env.setdefault("GGML_CUDA_GRAPH_OPT", "1")
         env.setdefault("GGML_CUDA_GRAPH_CHUNK_SIZE", "4096")
+    elif rt_backend == "rocm":
+        llamacpp_engine.apply_rocm_env(env, card)
     elif sys.platform == "win32":
         env.setdefault("VK_LOADER_LAYERS_DISABLE", "~implicit~")
     if is_ista and rt_backend == "vulkan" and bool(getattr(config, "vulkan_flat_vram", False)):
@@ -1278,7 +1299,7 @@ def install_runtime(
     exe = "llama-server.exe" if os.name == "nt" else "llama-server"
     plat = "windows" if os.name == "nt" else "linux"
     if is_ista_profile(key):
-        rt = "cuda" if backend == "cuda" else "vulkan"
+        rt = backend if backend in ("cuda", "rocm") else "vulkan"
         server = prefix / "engine" / f"llama-{ISTA_BUILD}-{rt}" / exe
         asset_map = ISTA_ASSETS[(plat, rt)]
         release_for = lambda _name: ISTA_RELEASE
@@ -1305,6 +1326,13 @@ def install_runtime(
         if not (stage / exe).is_file():
             raise RuntimeError(f"{exe} missing from llama.cpp Qwen4 release")
         replace_dir_with_retry(stage, server.parent, is_complete=lambda p: (p / exe).is_file())
+    if is_ista_profile(key) and backend == "rocm":
+        missing_blas = llamacpp_engine.rocm_windows_blas_missing()
+        if missing_blas:
+            log(
+                f"WARNING: Windows ROCm 10.0 build omits {', '.join(missing_blas)}. "
+                "Ensure AMD ROCm 10.0 bin is on PATH or HIP_PATH."
+            )
     return server
 
 

@@ -69,7 +69,7 @@ class DiscoveryTests(unittest.TestCase):
                 feeds.strata_release(pkg)
         self.assertFalse(updates._newer("strata-cuda-cuda13", "0.2.1-0.1.9", "0.2.0-0.2.0"))
 
-    def test_strata_feed_skips_cuda_q4s_tier_and_picks_highest_semver(self):
+    def test_strata_feed_picks_highest_semver_for_cuda_and_hip(self):
         cuda_pkg = strata.ENGINE_PACKAGES[(feeds.PLATFORM, "cuda", "cuda13")]
         hip_pkg = strata.ENGINE_PACKAGES[(feeds.PLATFORM, "hip", "rx9070")]
         plat = cuda_pkg["platform_tag"]
@@ -98,11 +98,22 @@ class DiscoveryTests(unittest.TestCase):
         with patch.object(feeds, "_latest", return_value=release("v0.2.33", "strata-feed.json")), \
                 patch.object(feeds, "_json", return_value=data):
             cuda_found = feeds.strata_release(cuda_pkg)
-            self.assertEqual(cuda_found.version, "0.1.83-0.1.79")
-            self.assertIn("/v0.2.30/strata-q4-lite-0.1.79-", cuda_found.assets[1].url)
+            self.assertEqual(cuda_found.version, "0.1.83-0.1.83")
+            self.assertIn("/v0.2.33/strata-q4-lite-0.1.83-", cuda_found.assets[1].url)
             hip_found = feeds.strata_release(hip_pkg)
             self.assertEqual(hip_found.version, "0.1.83-0.1.83")
             self.assertIn("/v0.2.33/strata-q4-lite-0.1.83-", hip_found.assets[1].url)
+
+    def test_llama_rocm_release_selects_rocm_10_asset(self):
+        plat = "win" if feeds.WIN else "ubuntu"
+        rocm_name = f"llama-b13440-bin-{plat}-rocm-10.0-x64.{feeds.SUFFIX}"
+        releases = [
+            release("b13435", f"llama-b13435-bin-{plat}-rocm-10.0-x64.{feeds.SUFFIX}"),
+            release("b13440", f"llama-b13440-bin-{plat}-vulkan-x64.{feeds.SUFFIX}", rocm_name),
+        ]
+        found = feeds.llama_release("rocm", releases)
+        self.assertEqual(found.version, "b13440")
+        self.assertEqual([a.name for a in found.assets], [rocm_name])
 
     def test_nvfp4_release_prefers_aistation_and_falls_back_to_qwenstation(self):
         tail = ("win" if feeds.WIN else "linux") + "-x64." + feeds.SUFFIX

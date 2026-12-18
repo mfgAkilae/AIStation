@@ -56,7 +56,9 @@ BASALT_DRAFTER_MODES: tuple[str, ...] = ("auto", "dmtp", "dflash2", "mtp")
 BASALT_TAIL_SKIP_MODES: tuple[int, ...] = (0, 7, 6)
 STRATA_KV_MODES: tuple[str, ...] = ("auto", "int8", "k8v4", "q4_0", "fp16", "fp8")
 STRATA_PLE_MODES: tuple[str, ...] = ("auto", "q4", "q8")
+STRATA_PLE_IO_MODES: tuple[str, ...] = ("auto", "mmap", "ram", "direct")
 STRATA_LOOP_MODES: tuple[str, ...] = ("off", "t2")
+STRATA_DRAFTING_MODES: tuple[str, ...] = ("auto", "mtp", "dflash2", "off")
 AUTOTUNE_MODES: tuple[str, ...] = ("balanced", "max_context", "max_speed", "custom")
 Q27_SPEC_MODES: tuple[str, ...] = ("dspine", "dflash2", "none")
 Q27_KV_TYPES: tuple[str, ...] = ("nvfp4", "fp8")
@@ -143,7 +145,7 @@ PER_MODEL_KEYS: frozenset[str] = frozenset({
     "ram_cache_gib", "ctx_checkpoints", "checkpoint_min_step", "second_gpu",
     "qwen4_profile", "basalt_memory", "basalt_loop", "basalt_kv", "basalt_drafter", "basalt_conversation_cache_gib",
     "basalt_route_tail_skip",
-    "strata_kv", "strata_ple", "strata_loop", "strata_vram_reserve_mib",
+    "strata_kv", "strata_ple", "strata_ple_io", "strata_loop", "strata_drafting", "strata_vram_reserve_mib",
     "q27_spec", "q27_kv",
     "tuning_profile", "reasoning_mode", "reasoning_budget", "chat_template_mode",
     "temp", "top_p", "top_k", "min_p", "repeat_penalty", "presence_penalty", "dry_multiplier",
@@ -475,7 +477,9 @@ class Config:
     basalt_route_tail_skip: int = 0  # 0 = exact routing (default), 7 = fast (drop 1 tail miss), 6 = turbo (drop 2)
     strata_kv: str = "auto"
     strata_ple: str = "auto"
+    strata_ple_io: str = "auto"
     strata_loop: str = "off"
+    strata_drafting: str = "auto"
     strata_vram_reserve_mib: int = -1  # -1 = auto desktop/WDDM reserve
 
     # Qwen3.8 (q27) options
@@ -746,8 +750,12 @@ class Config:
             raise ValueError(f"strata_kv must be one of {STRATA_KV_MODES}")
         if self.strata_ple not in STRATA_PLE_MODES:
             raise ValueError(f"strata_ple must be one of {STRATA_PLE_MODES}")
+        if self.strata_ple_io not in STRATA_PLE_IO_MODES:
+            raise ValueError(f"strata_ple_io must be one of {STRATA_PLE_IO_MODES}")
         if self.strata_loop not in STRATA_LOOP_MODES:
             raise ValueError(f"strata_loop must be one of {STRATA_LOOP_MODES}")
+        if self.strata_drafting not in STRATA_DRAFTING_MODES:
+            raise ValueError(f"strata_drafting must be one of {STRATA_DRAFTING_MODES}")
         if self.autotune_mode not in AUTOTUNE_MODES:
             raise ValueError(f"autotune_mode must be one of {AUTOTUNE_MODES}")
         svram = self.strata_vram_reserve_mib
@@ -855,7 +863,9 @@ _FILE_KEYS: dict[str, type | tuple[type, ...]] = {
     "basalt_route_tail_skip": int,
     "strata_kv": str,
     "strata_ple": str,
+    "strata_ple_io": str,
     "strata_loop": str,
+    "strata_drafting": str,
     "strata_vram_reserve_mib": int,
     "q27_spec": str,
     "q27_kv": str,

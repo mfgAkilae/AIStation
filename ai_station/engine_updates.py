@@ -63,7 +63,11 @@ def install(prefix: Path, key: str, release: feeds.Release, progress, cancelled)
                     basalt._install_py_env_runtime(prefix, None, cancelled, lambda msg: progress(msg, 0, 0))
         if key.startswith("llama-"):
             exe = stage / ("llama-server.exe" if feeds.WIN else "llama-server")
-            if not exe.is_file() or (key != "llama-vulkan" and not llamacpp._cuda_runtime_present(exe)):
+            if (
+                not exe.is_file()
+                or (key in ("llama-cuda", "llama-nvfp4") and not llamacpp._cuda_runtime_present(exe))
+                or (key == "llama-rocm" and not llamacpp._rocm_runtime_present(exe))
+            ):
                 raise ValueError("Incomplete llama.cpp runtime")
             if not feeds.WIN:
                 exe.chmod(0o755)
@@ -240,6 +244,12 @@ class EngineUpdates:
 
         sources["llama-cuda"] = ("llama.cpp · CUDA", lambda: llama("cuda"))
         sources["llama-vulkan"] = ("llama.cpp · Vulkan", lambda: llama("vulkan"))
+        if (
+            (self.pkg and self.pkg.get("backend") == "hip")
+            or self.config.backend == "rocm"
+            or store.llama_server(self.config.resolved_work_dir(), "rocm") is not None
+        ):
+            sources["llama-rocm"] = ("llama.cpp · ROCm 10.0", lambda: llama("rocm"))
         sources["llama-nvfp4"] = ("llama.cpp · Qwen4 NVFP4 KV", lambda: feeds.nvfp4_release(self.account))
         if feeds.WIN and not (os.getenv("AI_STATION_Q27_DIR") or os.getenv("QWEN_STATION_Q27_DIR")):
             sources["q27"] = ("q27", lambda: feeds.q27_release(self.account))

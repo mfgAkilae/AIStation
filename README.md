@@ -4,7 +4,7 @@
 
 One unified desktop app and CLI for **Qwen4 35B A3B**, **GLM-5.3 / Steam 320B**, **Qwen3.8 27B**, **Gemma 4**, **Inkling 2 Mini**, and arbitrary **Local GGUFs** across **Basalt**, **Strata** (AMD HIP / NVIDIA CUDA), **q27**, and **llama.cpp** (CUDA / Vulkan / ROCm) — **no Docker, no WSL, no ROCm toolkit, no Python install, and no admin rights required**.
 
-**[Download AI Station v1.1.31](https://github.com/mfgAkilae/AIStation/releases/latest)** — per-user Windows installer (`.exe`), Linux x86_64 `.AppImage` (Ubuntu & FHS Linux), and native NixOS `flake.nix` (`nix run github:mfgAkilae/AIStation`).
+**[Download AI Station v1.1.32](https://github.com/mfgAkilae/AIStation/releases/latest)** — per-user Windows installer (`.exe`), Linux x86_64 `.AppImage` (Ubuntu & FHS Linux), and native NixOS `flake.nix` (`nix run github:mfgAkilae/AIStation`).
 
 ---
 
@@ -26,7 +26,7 @@ Choose **Start preset** to save tuning for that model and start it. The button s
 
 | Feature | What you get |
 | :--- | :--- |
-| **64 Curated Models + Any Local GGUF** | Switch between **Qwen4 35B A3B** (1M context on Blackwell **Basalt 0.8.0 NVFP4, 8-bit MXFP8, native ISTA GSQ-RCO IQ3_XXS / IQ2_S & Cybersecurity fine-tunes** — `rezraf Cyber v3`, `sergiogmn Cyber`, `Rumiii CyberDefence` in NVFP4 + ISTA — with built-in pure-Python auto-converter/splicer, cross-vendor AMD HIP / CUDA Strata with Q8_0 PLE, or **ISTA GSQ-RCO** on `llama.cpp b13435` CUDA/Vulkan), **GLM-5.3 / Steam 320B A18B v2** (native **Basalt 0.8.0** NVFP4 + Q8_0 dense on RTX 5090 + 192–256 GB RAM), **Qwen3.8 27B** (500+ tok/s), **Gemma 4** (31B / 26B-A4B / 12B / E4B + Artemis v1.2, Sprinkle Vanilla, Heretic), and **Inkling 2 Mini** (Standard, Cybersecurity, Unbound v3.1). Drop in any local `.gguf`: a built-in pure-Python GGUF v3 header parser computes exact VRAM/KV budgets and auto-pairs compatible MTP/DFlash drafters and vision `mmproj` projectors ([MODELS.md](MODELS.md)). |
+| **68 Curated Models + Any Local GGUF** | Switch between **Qwen4 35B A3B** (1M context on Blackwell **Basalt 0.8.0 NVFP4, 8-bit MXFP8, native ISTA GSQ-RCO IQ3_XXS / IQ2_S & Cybersecurity fine-tunes** — `rezraf Cyber v3`, `sergiogmn Cyber`, `Rumiii CyberDefence` in NVFP4 + ISTA — with built-in pure-Python auto-converter/splicer, cross-vendor AMD HIP / CUDA **Strata 0.2.33** `.strata` & GSQ-RCO GGUF tiers with Q8_0 PLE, or **ISTA GSQ-RCO** on `llama.cpp b13435` CUDA/Vulkan/ROCm 10.0), **GLM-5.3 / Steam 320B A18B v2** (native **Basalt 0.8.0** NVFP4 + Q8_0 dense on RTX 5090 + 192–256 GB RAM), **Qwen3.8 27B** (500+ tok/s), **Gemma 4** (31B / 26B-A4B / 12B / E4B + Artemis v1.2, Sprinkle Vanilla, Heretic), and **Inkling 2 Mini** (Standard, Cybersecurity, Unbound v3.1). Drop in any local `.gguf`: a built-in pure-Python GGUF v3 header parser computes exact VRAM/KV budgets and auto-pairs compatible MTP/DFlash drafters and vision `mmproj` projectors ([MODELS.md](MODELS.md)). |
 | **Hardware Auto-Tuning (`Balanced` / `Max Context` / `Max Speed`)** | Inspects your GPU(s) (NVIDIA CUDA & Blackwell `sm_120`, AMD HIP/RDNA2–4, Intel/AMD Vulkan), live free VRAM & desktop VRAM load, Host RAM, and CPU threads to auto-select the ideal model and 1-click tune context (256K–1M), KV cache, desktop VRAM reserve, slots, PLE table, and multi-GPU split for your exact PC. |
 | **Pre-Launch VRAM Planner & Engine Safeguards** | Computes exact weights + KV cache fit before loading, with a live start-plan preview inside Settings. Automatically applies battle-tested engine rules: **Basalt 0.8.0** tensor-core batched NVFP4 KV across solo & multi-slot windows + DFlash-2 (and 8-bit MXFP8 + INT8 KV for RTX 5090 Max Precision), **Gemma 4** auto-KV that never picks FP8 (preserving full MTP acceptance), **Inkling** FP16 draft-KV pinning, and WDDM VRAM protection against shared-memory spill. |
 | **Live telemetry** | Decode, prefill, KV cache, running and queued requests, and draft length alongside GPU and host readings. Includes TTFT, cache hits, speculative decoding, slot residency, engine internals, per-position draft acceptance, session analytics, and a 12-column recent-requests table. |
@@ -99,23 +99,23 @@ No model weights or sibling installations are replaced.
 
 ## Install on Windows
 
-Download **`AI-Station-Setup-1.1.31.exe`** (plus its `.sha256` checksum) from the [latest GitHub Release](https://github.com/mfgAkilae/AIStation/releases/latest) and run it. No Python install or admin rights required — the Inno Setup installer installs cleanly into `%LOCALAPPDATA%\Programs\AI Station` with Start Menu and Desktop shortcuts and supports verified 1-click silent self-updates.
+Download **`AI-Station-Setup-1.1.32.exe`** (plus its `.sha256` checksum) from the [latest GitHub Release](https://github.com/mfgAkilae/AIStation/releases/latest) and run it. No Python install or admin rights required — the Inno Setup installer installs cleanly into `%LOCALAPPDATA%\Programs\AI Station` with Start Menu and Desktop shortcuts and supports verified 1-click silent self-updates.
 
 ## Install on Linux (Ubuntu & NixOS)
 
 ### Ubuntu / Debian / Fedora / Arch (AppImage)
 
-Download **`AI-Station-1.1.31-x86_64.AppImage`** (plus `.sha256`) from the [latest GitHub Release](https://github.com/mfgAkilae/AIStation/releases/latest):
+Download **`AI-Station-1.1.32-x86_64.AppImage`** (plus `.sha256`) from the [latest GitHub Release](https://github.com/mfgAkilae/AIStation/releases/latest):
 
 ```bash
-chmod +x AI-Station-1.1.31-x86_64.AppImage
-./AI-Station-1.1.31-x86_64.AppImage
+chmod +x AI-Station-1.1.32-x86_64.AppImage
+./AI-Station-1.1.32-x86_64.AppImage
 ```
 
 On **Ubuntu 24.04+** (where `libfuse2` is not installed by default), either install `libfuse2t64` or launch once with `--appimage-extract-and-run` (in-app self-updates also extract automatically without FUSE2):
 
 ```bash
-./AI-Station-1.1.31-x86_64.AppImage --appimage-extract-and-run
+./AI-Station-1.1.32-x86_64.AppImage --appimage-extract-and-run
 ```
 
 On first run it self-installs into `~/.local/share/ai-station/app` with a `~/.local/bin/ai-station` launcher and desktop menu entry (so subsequent launches need neither the AppImage nor FUSE2).
@@ -141,7 +141,7 @@ python run-station.py
 # Inspect hardware, ideal recommendation, and reused sibling assets (read-only)
 python run-station.py --check
 
-# List all 64 curated models + local GGUFs ranked for your GPU
+# List all 68 curated models + local GGUFs ranked for your GPU
 python run-station.py --list-models
 
 # Preview exact command & VRAM budget for any model without starting it

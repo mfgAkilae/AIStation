@@ -197,9 +197,11 @@ def build_launch_spec(
     )
     if not inst.get("ready"):
         miss_gb = float(inst.get("missing_gb") or 0.0)
-        needs_convert = any(f.get("key") == "basalt_ista_pack" for f in (inst.get("missing") or []))
-        if needs_convert and miss_gb == 0.0 and inst.get("engine_ready"):
+        miss_keys = {f.get("key") for f in (inst.get("missing") or [])}
+        if "basalt_ista_pack" in miss_keys and miss_gb == 0.0 and inst.get("engine_ready"):
             err_msg = "ISTA -> Basalt pack needs one-time local conversion (~2 min, 0 GB download)."
+        elif (miss_keys & {"strata_main_prep", "strata_gguf_prep"}) and miss_gb == 0.0 and inst.get("engine_ready"):
+            err_msg = "Strata main engine needs one-time local conversion (0 GB download)."
         else:
             err_msg = f"Model/engine files missing ({miss_gb:.1f} GB to download)."
         return {
@@ -242,6 +244,11 @@ def build_launch_spec(
         )
     elif engine == "strata":
         bootstrap = resource_path("engines/strata_runner.py")
+        launch_plan = dict(plan)
+        if assets.get("strata_route"):
+            launch_plan["strata_route"] = str(assets["strata_route"])
+        raw_prep = assets.get("prep_paths") or {}
+        prep_paths = {k: Path(v) for k, v in raw_prep.items() if v} or None
         cmd, env, run_cfg = strata_engine.build_command(
             config,
             model_id=mid,
@@ -253,12 +260,15 @@ def build_launch_spec(
             bootstrap=bootstrap,
             model_path=Path(assets["target_path"]),
             ple_path=Path(assets["ple_path"]),
-            tokenizer_dir=Path(assets["tokenizer_dir"]),
-            plan=plan,
+            tokenizer_dir=Path(assets["tokenizer_dir"]) if assets.get("tokenizer_dir") else None,
+            plan=launch_plan,
             mtp_path=Path(assets["mtp_path"]) if assets.get("mtp_path") else None,
             loop_path=Path(assets["loop_path"]) if assets.get("loop_path") else None,
             vision_path=Path(assets["vision_path"]) if assets.get("vision_path") else None,
             gpu_index=gpu_idx,
+            prep_paths=prep_paths,
+            dflash2_path=Path(assets["dflash2_path"]) if assets.get("dflash2_path") else None,
+            strata_data_root=Path(assets["strata_data_root"]) if assets.get("strata_data_root") else None,
         )
     elif engine == "llama_qwen4":
         fpaths = {k: Path(v) for k, v in (assets.get("file_paths") or {}).items() if v}
@@ -304,6 +314,7 @@ def build_launch_spec(
             gpu_index=gpu_idx,
             device_id=device_id,
             cpu_moe_blocks=tuple(plan.get("cpu_moe_blocks") or ()),
+            card=card,
         )
     else:
         server_bin = Path(assets["engine_path"])
@@ -327,6 +338,7 @@ def build_launch_spec(
             gpu_index=gpu_idx,
             second_gpu_index=sec_idx,
             device_id=device_id,
+            card=card,
         )
 
     out = {
@@ -350,6 +362,9 @@ _ENGINE_CMD_MARKERS = (
     "basalt_runner.py",
     "strata_runner.py",
     "strata-q4-lite",
+    "strata.exe",
+    "/strata",
+    "\\strata",
     "q27_runner.py",
     "llama-server",
     "basalt.exe",

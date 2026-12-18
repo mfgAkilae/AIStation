@@ -39,8 +39,11 @@ _ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 _DEVICE_LINE = re.compile(r"^\s*([A-Za-z0-9_.-]+):\s*(.+?)\s*(?:\([^)]*\))?\s*$")
 
 LLAMA_CPP_TAG = "b13435"
+LLAMA_CPP_ROCM_VERSION = "10.0"
 LLAMA_CPP_WIN_VULKAN_ASSET = f"llama-{LLAMA_CPP_TAG}-bin-win-vulkan-x64.zip"
 LLAMA_CPP_LINUX_VULKAN_ASSET = f"llama-{LLAMA_CPP_TAG}-bin-ubuntu-vulkan-x64.tar.gz"
+LLAMA_CPP_WIN_ROCM_ASSET = f"llama-{LLAMA_CPP_TAG}-bin-win-rocm-{LLAMA_CPP_ROCM_VERSION}-x64.zip"
+LLAMA_CPP_LINUX_ROCM_ASSET = f"llama-{LLAMA_CPP_TAG}-bin-ubuntu-rocm-{LLAMA_CPP_ROCM_VERSION}-x64.tar.gz"
 LLAMA_CPP_WIN_CUDA_ASSET = f"llama-{LLAMA_CPP_TAG}-bin-win-cuda-13.5-x64.zip"
 LLAMA_CPP_WIN_CUDART_ASSET = "cudart-llama-bin-win-cuda-13.5-x64.zip"
 LLAMA_CPP_WIN_CUDA_NVFP4_ASSET = f"llama-{LLAMA_CPP_TAG}-nvfp4kv-win-x64.zip"
@@ -56,10 +59,16 @@ ENGINE_SHA256: dict[str, str] = {
     LLAMA_CPP_WIN_CUDA_ASSET: "87fbc108d57e6aad439463efa6d1753702eae45fecbca133616247e5b6737dde",
     LLAMA_CPP_WIN_CUDART_ASSET: "c2bf4cc202bfbaaa7a0b75f5082457c3811326947bb216059b72839d844e9cba",
     LLAMA_CPP_WIN_VULKAN_ASSET: "3944d9c22ea564b768eff65086dd701686912b9d4c4f88306dff6fe9c35fffc4",
+    LLAMA_CPP_WIN_ROCM_ASSET: "2c557876f4d98ea36015d6e35efa86614afcc374032c5c0ae753240960735199",
     LLAMA_CPP_LINUX_CUDA_ASSET: "8755bb668d6e8f8fe3141f01e180444a687abb9b1d3802d75af5d007a723febc",
     LLAMA_CPP_LINUX_CUDART_ASSET: "77988467ba0ba1c60b68324573c7b355f0cf35bcc47bd3b22989c5a29b612e56",
     LLAMA_CPP_LINUX_VULKAN_ASSET: "ee501b9984abf969c13f98bf05b71046f8d15020fcf7049af11bc17769afc2e4",
+    LLAMA_CPP_LINUX_ROCM_ASSET: "58f13883b83ee92511a780d868c597a36d80d61f05c27cdd76440111f67b23fe",
 }
+
+# Only RDNA 2 mid-range (gfx1031 / gfx1032) needs HSA_OVERRIDE_GFX_VERSION=10.3.0 on Linux ROCm.
+# Applying it globally corrupts RDNA 4 (gfx1200/gfx1201, RX 9060/9070), RDNA 3 (gfx11xx), and gfx1030.
+_ROCM_GFX1030_OVERRIDE_RE = re.compile(r"\b(?:rx\s*6[67][05]0|pro\s*w6600|w6600|gfx103[12])\b", re.I)
 
 STOCK_KV = {"nvfp4": "q4_0", "f8_e4m3": "q8_0"}
 SPLIT_FIT_TARGET_MIB = 768
@@ -82,14 +91,20 @@ def release_assets(backend: str, tag: str = LLAMA_CPP_TAG, *, prefer_nvfp4_kv: b
             if os.name == "nt"
             else [LLAMA_CPP_LINUX_CUDA_ASSET, LLAMA_CPP_LINUX_CUDART_ASSET]
         )
+    elif backend == "rocm":
+        if tag == LLAMA_CPP_TAG:
+            assets = [LLAMA_CPP_WIN_ROCM_ASSET if os.name == "nt" else LLAMA_CPP_LINUX_ROCM_ASSET]
+        else:
+            assets = [
+                f"llama-{tag}-bin-{'win' if os.name == 'nt' else 'ubuntu'}-rocm-{LLAMA_CPP_ROCM_VERSION}-x64."
+                f"{'zip' if os.name == 'nt' else 'tar.gz'}"
+            ]
     else:
         assets = [LLAMA_CPP_WIN_VULKAN_ASSET if os.name == "nt" else LLAMA_CPP_LINUX_VULKAN_ASSET]
     return [(f"{base}/{name}", name) for name in assets]
 
 
 def backend_bin_dir(config: Config, backend: str) -> Path:
-    if backend == "rocm":
-        return config.resolved_bin_dir() / "rocm-gfx1030"
     return config.resolved_bin_dir() / f"{LLAMA_CPP_TAG}-{backend}"
 
 
@@ -97,6 +112,63 @@ def _cuda_runtime_present(server_path: Path) -> bool:
     folder = server_path.parent
     patterns = ("cudart64_*.dll", "cublas64_*.dll") if os.name == "nt" else ("libcudart.so*", "libcublas.so*")
     return any(list(folder.glob(pat)) for pat in patterns)
+
+
+def _rocm_runtime_present(server_path: Path) -> bool:
+    folder = server_path.parent
+    patterns = ("ggml-hip*.dll",) if os.name == "nt" else ("libggml-hip*.so*",)
+    return any(list(folder.glob(pat)) for pat in patterns)
+
+
+def needs_hsa_gfx1030_override(card: dict | None, *, plat: str | None = None) -> bool:
+    """True only on Linux for RDNA 2 gfx1031/gfx1032 cards that historically needed HSA_OVERRIDE_GFX_VERSION=10.3.0."""
+    is_win = (sys.platform == "win32") if plat is None else (plat == "windows")
+    if is_win or not card:
+        return False
+    name = str(card.get("name") or "")
+    return bool(_ROCM_GFX1030_OVERRIDE_RE.search(name))
+
+
+def rocm_windows_blas_missing(*, env: dict[str, str] | None = None) -> list[str]:
+    """Return required ROCm 10.0 BLAS DLLs missing from PATH / HIP_PATH / ROCM_PATH on Windows.
+
+    Upstream `llama-*-bin-win-rocm-10.0-x64.zip` intentionally bundles `amdhip64_7.dll`,
+    `rocm_kpack.dll`, and `amd_comgr.dll` while resolving `rocblas.dll` / `hipblaslt.dll` from PATH.
+    """
+    if os.name != "nt":
+        return []
+    src = os.environ if env is None else env
+    search_dirs: list[Path] = []
+    for var in ("HIP_PATH", "ROCM_PATH"):
+        val = (src.get(var) or "").strip()
+        if val:
+            search_dirs.append(Path(val) / "bin")
+    for entry in (src.get("PATH") or "").split(os.pathsep):
+        if entry.strip():
+            search_dirs.append(Path(entry.strip()))
+    missing: list[str] = []
+    for dll in ("rocblas.dll", "hipblaslt.dll"):
+        if not any((d / dll).is_file() for d in search_dirs):
+            missing.append(dll)
+    return missing
+
+
+def apply_rocm_env(env: dict[str, str], card: dict | None = None) -> None:
+    """Populate ROCm environment variables without forcing GFX 10.3.0 onto newer architectures."""
+    if sys.platform == "win32":
+        extra: list[str] = []
+        existing = {p.strip().lower() for p in (env.get("PATH") or "").split(os.pathsep) if p.strip()}
+        for var in ("HIP_PATH", "ROCM_PATH"):
+            val = (env.get(var) or "").strip()
+            if val:
+                bdir = str(Path(val) / "bin")
+                if Path(bdir).is_dir() and bdir.lower() not in existing:
+                    extra.append(bdir)
+                    existing.add(bdir.lower())
+        if extra:
+            env["PATH"] = os.pathsep.join((*extra, env.get("PATH") or ""))
+    elif needs_hsa_gfx1030_override(card):
+        env.setdefault("HSA_OVERRIDE_GFX_VERSION", "10.3.0")
 
 
 def llama_server_version(server: Path) -> str:
@@ -142,15 +214,20 @@ def find_llama_server(config: Config, backend: str = "vulkan") -> Path | None:
     managed = runtime_store.llama_server(config.resolved_work_dir(), backend)
     if managed:
         return managed
-    sub = "rocm-gfx1030" if backend == "rocm" else f"{LLAMA_CPP_TAG}-{backend}"
+    sub = f"{LLAMA_CPP_TAG}-{backend}"
     own = backend_bin_dir(config, backend)
     folders = [own, *(root / sub for root in discover_sibling_assets()["llama_bin_roots"])]
+    if backend == "rocm":
+        folders.append(config.resolved_bin_dir() / "rocm-gfx1030")
+        folders.extend(root / "rocm-gfx1030" for root in discover_sibling_assets()["llama_bin_roots"])
     for folder in folders:
         if not folder.is_dir():
             continue
         for candidate in [folder / exe, *folder.rglob(exe)]:
             if candidate.is_file():
                 if backend == "cuda" and not _cuda_runtime_present(candidate):
+                    continue
+                if backend == "rocm" and folder.name != "rocm-gfx1030" and not _rocm_runtime_present(candidate):
                     continue
                 if folder != own and not is_pinned_engine(candidate, backend):
                     continue
@@ -265,9 +342,9 @@ def resolve_ggml_device(server_bin: Path, card: dict | None, backend: str) -> st
     env = dict(os.environ)
     if sys.platform != "win32":
         env["LD_LIBRARY_PATH"] = linux_ld_library_path(env.get("LD_LIBRARY_PATH"), server_bin.parent)
-        if backend == "rocm":
-            env.setdefault("HSA_OVERRIDE_GFX_VERSION", "10.3.0")
-    elif backend == "vulkan":
+    if backend == "rocm":
+        apply_rocm_env(env, card)
+    elif sys.platform == "win32" and backend == "vulkan":
         env.setdefault("VK_LOADER_LAYERS_DISABLE", "~implicit~")
     try:
         result = subprocess.run([str(server_bin), "--list-devices"], capture_output=True, text=True, timeout=8, creationflags=NO_WINDOW, env=env)
@@ -300,8 +377,6 @@ def install_llama_cpp(
         if progress:
             progress(f"llama-server ({backend}) already present: {existing}")
         return existing
-    if backend == "rocm":
-        raise RuntimeError("ROCm builds are not downloaded automatically. Set --llama-bin to your ROCm llama-server.")
 
     assets = release_assets(backend, LLAMA_CPP_TAG)
     bin_dir = config.resolved_bin_dir()
@@ -343,7 +418,7 @@ def install_llama_cpp(
         if not found:
             raise RuntimeError("llama-server not found after archive extraction")
         staged_server = found[0]
-        if backend == "cuda":
+        if backend in ("cuda", "rocm"):
             _flatten_libs_next_to_server(staged_server, staging)
         if os.name != "nt":
             staged_server.chmod(staged_server.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
@@ -355,12 +430,27 @@ def install_llama_cpp(
         shutil.rmtree(staging, ignore_errors=True)
 
     server = target_dir / relative
+    if backend == "rocm" and progress:
+        missing_blas = rocm_windows_blas_missing()
+        if missing_blas:
+            progress(
+                f"WARNING: Windows ROCm 10.0 build omits {', '.join(missing_blas)}. "
+                "Install AMD ROCm 10.0 (and add its bin folder to PATH or HIP_PATH) to run llama.cpp on ROCm."
+            )
     if progress:
         progress(f"llama-server ({backend}) ready: {server}")
     return server
 
 
-def _common_env(config: Config, server_bin: Path, backend: str, gpu_index: int | None, second_gpu_index: int | None) -> dict[str, str]:
+def _common_env(
+    config: Config,
+    server_bin: Path,
+    backend: str,
+    gpu_index: int | None,
+    second_gpu_index: int | None,
+    *,
+    card: dict | None = None,
+) -> dict[str, str]:
     split = second_gpu_index is not None and gpu_index is not None
     env = dict(os.environ)
     if backend == "cuda":
@@ -370,10 +460,10 @@ def _common_env(config: Config, server_bin: Path, backend: str, gpu_index: int |
         env.setdefault("GGML_CUDA_PDL", "1")
         env.setdefault("GGML_CUDA_GRAPH_OPT", "1")
         env.setdefault("GGML_CUDA_GRAPH_CHUNK_SIZE", "4096")
+    elif backend == "rocm":
+        apply_rocm_env(env, card)
     elif backend == "vulkan" and sys.platform == "win32":
         env.setdefault("VK_LOADER_LAYERS_DISABLE", "~implicit~")
-    elif backend == "rocm" and sys.platform != "win32":
-        env.setdefault("HSA_OVERRIDE_GFX_VERSION", "10.3.0")
     if sys.platform != "win32":
         env["LD_LIBRARY_PATH"] = linux_ld_library_path(env.get("LD_LIBRARY_PATH"), server_bin.parent)
     if config.extra_env.strip():
@@ -406,6 +496,7 @@ def build_gemma_command(
     gpu_index: int | None = None,
     second_gpu_index: int | None = None,
     device_id: str | None = None,
+    card: dict | None = None,
 ) -> tuple[list[str], dict[str, str]]:
     """Build tuned llama-server command line for Gemma 4 (or generic local GGUFs)."""
     split = second_gpu_index is not None and gpu_index is not None
@@ -514,7 +605,7 @@ def build_gemma_command(
     if config.extra_args.strip():
         cmd += shlex.split(config.extra_args.strip(), posix=os.name != "nt")
 
-    return cmd, _common_env(config, server_bin, backend, gpu_index, second_gpu_index)
+    return cmd, _common_env(config, server_bin, backend, gpu_index, second_gpu_index, card=card)
 
 
 def inkling_cpu_moe_override(blocks: tuple[int, ...] | list[int]) -> str:
@@ -546,6 +637,7 @@ def build_inkling_command(
     gpu_index: int | None = None,
     device_id: str | None = None,
     cpu_moe_blocks: tuple[int, ...] = (),
+    card: dict | None = None,
 ) -> tuple[list[str], dict[str, str]]:
     """Build tuned llama-server command line for Inkling 2 Mini (CUDA 13.5 / Vulkan / ROCm)."""
     slots = max(1, min(4, int(config.slots)))
@@ -620,4 +712,4 @@ def build_inkling_command(
     if config.extra_args.strip():
         cmd += shlex.split(config.extra_args.strip(), posix=os.name != "nt")
 
-    return cmd, _common_env(config, server_bin, backend, gpu_index, None)
+    return cmd, _common_env(config, server_bin, backend, gpu_index, None, card=card)

@@ -810,17 +810,29 @@ def _qwen4_models() -> dict[str, dict]:
         },
     }
     for key, sb in strata_engine.BUILDS.items():
+        if sb.get("top1_pct") is not None and sb.get("kl") is not None:
+            match_short = f"{sb['top1_pct']:.1f}% match, 1M ctx"
+            qual = f"Strata {sb['build']} ({sb['top1_pct']:.1f}% BF16 match · KL {sb['kl']:.3f}) · {strata_engine.ENGINE_LABEL}"
+        elif sb.get("recovery_pct") is not None:
+            match_short = f"{sb['bpw']:.2f}-bit · {sb['recovery_pct']:.1f}% BF16 avg, 1M ctx"
+            qual = f"Strata {sb['build']} ({sb['bpw']:.2f}-bit · {sb['recovery_pct']:.1f}% BF16 avg) · {strata_engine.ENGINE_LABEL}"
+        elif sb.get("kl") is not None:
+            match_short = f"{sb['bpw']:.1f}-bit K-quant · KL {sb['kl']:.3f}, 1M ctx"
+            qual = f"Strata {sb['build']} ({sb['bpw']:.1f}-bit · KL {sb['kl']:.3f}) · {strata_engine.ENGINE_LABEL}"
+        else:
+            match_short = f"{sb['bpw']:.1f}-bit K-quant, 1M ctx"
+            qual = f"Strata {sb['build']} ({sb['bpw']:.1f}-bit K-quant) · {strata_engine.ENGINE_LABEL}"
         out[key] = {
             "family": "qwen4",
             "engine": "strata",
             "strata_build": sb["build"],
             "category": "standard",
-            "tone": "good" if key == "qwen4-strata-compact" else "accent",
+            "tone": "good" if key in ("qwen4-strata-compact", "qwen4-strata-iq2s", "qwen4-strata-iq3xxs") else "accent",
             "short": sb["short"],
             "title": sb["title"],
             "quant_badge": sb["quant_badge"],
             "badge": sb["badge"],
-            "label": f"[AMD/NVIDIA] {sb['title']} ({sb['top1_pct']:.1f}% match, 1M ctx)",
+            "label": f"[AMD/NVIDIA] {sb['title']} ({match_short})",
             "tier": sb["tier"],
             "min_vram_gib": sb["min_vram_gib"],
             "recommended_ram_gib": sb["recommended_ram_gib"],
@@ -830,7 +842,7 @@ def _qwen4_models() -> dict[str, dict]:
             "bytes": sb["bytes"],
             "vram_gib": round(sb["bytes"] / (1024 ** 3), 1),
             "variant": f"Qwen4 35B A3B Strata {sb['build']}",
-            "quality_label": f"Strata {sb['build']} ({sb['top1_pct']:.1f}% BF16 match · KL {sb['kl']:.3f}) · {strata_engine.ENGINE_LABEL}",
+            "quality_label": qual,
             "tagline": sb["tagline"],
             "why_choose": sb["why_choose"],
             "best_for": sb["best_for"],
@@ -1582,6 +1594,12 @@ MODEL_ALIASES: dict[str, str] = {
     "qwen4-compact": "qwen4-strata-compact",
     "qwen4-balanced": "qwen4-strata-balanced",
     "qwen4-ultra": "qwen4-strata-ultra",
+    "strata-iq2s": "qwen4-strata-iq2s",
+    "strata-iq2": "qwen4-strata-iq2s",
+    "strata-iq3xxs": "qwen4-strata-iq3xxs",
+    "strata-iq3": "qwen4-strata-iq3xxs",
+    "strata-q3kxxs": "qwen4-strata-q3kxxs",
+    "strata-q3k": "qwen4-strata-q3k",
     "ista": "qwen4-ista-iq3xxs",
     "qwen4-ista": "qwen4-ista-iq3xxs",
     "qwen4-iq3": "qwen4-ista-iq3xxs",
