@@ -86,10 +86,8 @@ class DesktopPool:
             if new == old:
                 return
             cold = (not pool.dynamic and not new.ram) or old.model != new.model
-            if name in pool.live:
+            if name in pool.live or cold:
                 pool.unload(name, cold=cold)
-            if cold:
-                pool.cache.drop(name)
             if not self.config.mock:
                 _atomic_write_json(self.path, data)
             if old.model != new.model:

@@ -42,6 +42,7 @@ _READY_MARKERS = (
     "ready: http://",
     "Application startup complete.",
     "server is listening on",
+    "listening on http://",
     "starting the main loop",
     "HTTP server listening",
 )
@@ -386,6 +387,7 @@ class _WinJobObject:
 
     def __init__(self) -> None:
         self._handle: int | None = None
+        self._assigned: bool = False
         if not IS_WINDOWS:
             return
         try:
@@ -434,6 +436,8 @@ class _WinJobObject:
             k32.SetInformationJobObject.argtypes = [wt.HANDLE, ctypes.c_int, wt.LPVOID, wt.DWORD]
             k32.AssignProcessToJobObject.restype = wt.BOOL
             k32.AssignProcessToJobObject.argtypes = [wt.HANDLE, wt.HANDLE]
+            k32.TerminateJobObject.restype = wt.BOOL
+            k32.TerminateJobObject.argtypes = [wt.HANDLE, wt.UINT]
             k32.CloseHandle.restype = wt.BOOL
             k32.CloseHandle.argtypes = [wt.HANDLE]
 
@@ -458,7 +462,19 @@ class _WinJobObject:
             proc_handle = getattr(proc, "_handle", None)
             if not proc_handle:
                 return False
-            return bool(self._k32.AssignProcessToJobObject(self._handle, int(proc_handle)))
+            ok = bool(self._k32.AssignProcessToJobObject(self._handle, int(proc_handle)))
+            if ok:
+                self._assigned = True
+            return ok
+        except Exception:
+            return False
+
+    def terminate(self, exit_code: int = 1) -> bool:
+        handle = self._handle
+        if not handle or not self._assigned or not IS_WINDOWS:
+            return False
+        try:
+            return bool(self._k32.TerminateJobObject(handle, exit_code))
         except Exception:
             return False
 
@@ -757,6 +773,7 @@ class Supervisor:
         self._on_log_line = on_log_line
         self._lock = threading.Lock()
         self._start_cancel = threading.Event()
+        self._start_wake = threading.Event()
         self._proc: subprocess.Popen | None = None
         self._adopted_pid: int | None = None
         self._job: _WinJobObject | None = None
@@ -950,12 +967,14 @@ class Supervisor:
         library: LocalLibrary | None = None,
         extra_vram_reserve_mib: int = 0,
         prepared_launch: dict | None = None,
+        skip_port_probe: bool = False,
+        on_state_change=None,
     ) -> tuple[bool, str]:
         stopped_ok, stop_err = self.stop()
         if not stopped_ok:
             return False, stop_err
 
-        if probe_api(self.config, timeout=0.8) is not None:
+        if not skip_port_probe and probe_api(self.config, timeout=0.8) is not None:
             err = f"Port {self.config.api_port} is already occupied by another running server."
             with self._lock:
                 self.state = "error"
@@ -983,8 +1002,10 @@ class Supervisor:
             return False, err
 
         cancel_ev = threading.Event()
+        wake_ev = threading.Event()
         with self._lock:
             self._start_cancel = cancel_ev
+            self._start_wake = wake_ev
             self.state = "starting"
             self.model_id = launch["model_id"]
             self.api_model_id = launch["api_model_id"]
@@ -1004,6 +1025,14 @@ class Supervisor:
 
         def _stale() -> bool:
             return cancel_ev.is_set() or self._start_cancel is not cancel_ev
+
+        def _notify_state() -> None:
+            if on_state_change is None:
+                return
+            try:
+                on_state_change()
+            except Exception:
+                pass
 
         def worker() -> None:
             proc: subprocess.Popen | None = None
@@ -1064,17 +1093,24 @@ class Supervisor:
 
                 def reader() -> None:
                     assert proc is not None and proc.stdout is not None
-                    for raw_line in proc.stdout:
-                        self._append_log(raw_line)
-                        if not ready_ev.is_set() and any(m in raw_line for m in _READY_MARKERS):
-                            ready_ev.set()
+                    try:
+                        for raw_line in proc.stdout:
+                            self._append_log(raw_line)
+                            if not ready_ev.is_set() and any(m in raw_line for m in _READY_MARKERS):
+                                ready_ev.set()
+                                wake_ev.set()
+                    finally:
+                        wake_ev.set()
 
                 t_read = threading.Thread(target=reader, name="engine-stdout", daemon=True)
                 t_read.start()
 
-                # Wait until server reports ready on /health + /v1/models or process exits
+                # Wake immediately on ready stdout markers (or EOF/cancel), with a fallback HTTP probe.
                 deadline = time.time() + 600.0
                 became_ready = False
+                fallback_interval = 1.5 if skip_port_probe else 0.6
+                fallback_timeout = 0.15 if skip_port_probe else 1.5
+                next_fallback_probe = time.monotonic() + fallback_interval if skip_port_probe else 0.0
                 while time.time() < deadline:
                     if _stale():
                         _terminate_process_tree(proc)
@@ -1083,10 +1119,23 @@ class Supervisor:
                         return
                     if proc.poll() is not None:
                         break
-                    if probe_api(self.config, timeout=1.5, require_ready=True) is not None:
-                        became_ready = True
-                        break
-                    time.sleep(0.6)
+                    if ready_ev.is_set():
+                        if probe_api(self.config, timeout=1.5, require_ready=True) is not None:
+                            became_ready = True
+                            break
+                        wake_ev.clear()
+                        if not _stale() and proc.poll() is None:
+                            wake_ev.wait(0.1)
+                    else:
+                        if time.monotonic() >= next_fallback_probe:
+                            if probe_api(self.config, timeout=fallback_timeout, require_ready=True) is not None:
+                                became_ready = True
+                                break
+                            next_fallback_probe = time.monotonic() + fallback_interval
+                        wake_ev.clear()
+                        if not ready_ev.is_set() and not _stale() and proc.poll() is None:
+                            wait_s = max(0.02, min(0.1, next_fallback_probe - time.monotonic()))
+                            wake_ev.wait(wait_s)
 
                 if _stale():
                     _terminate_process_tree(proc)
@@ -1106,6 +1155,7 @@ class Supervisor:
                         self.state = "running"
                         self.ready_at = time.time()
                         self.agent_results = agent_res
+                    _notify_state()
                     self._append_log(f"=== Engine ready on http://{self.config.local_host}:{self.config.api_port}/v1 ===")
                     # Monitor until exit
                     rc = proc.wait()
@@ -1147,6 +1197,7 @@ class Supervisor:
                         if self._proc is proc:
                             self._proc = None
                         self.free_before = {}
+                    _notify_state()
             except Exception as exc:
                 if proc is not None:
                     if proc.poll() is None:
@@ -1171,6 +1222,7 @@ class Supervisor:
                     if proc is None or self._proc is proc:
                         self._proc = None
                     self.free_before = {}
+                _notify_state()
 
         threading.Thread(target=worker, name="supervisor-start", daemon=True).start()
         return True, "Starting"
@@ -1185,6 +1237,7 @@ class Supervisor:
             ):
                 return False, "AI Station adopted an external server and cannot stop it"
             self._start_cancel.set()
+            self._start_wake.set()
             proc = self._proc
             adopted_pid = self._adopted_pid
             job = self._job
@@ -1193,7 +1246,13 @@ class Supervisor:
 
         terminated = True
         if proc is not None:
-            terminated = _terminate_process_tree(proc) and terminated
+            if IS_WINDOWS and job is not None and proc.poll() is None and job.terminate():
+                try:
+                    proc.wait(timeout=5.0)
+                except Exception:
+                    pass
+            if proc.poll() is None:
+                terminated = _terminate_process_tree(proc) and terminated
         if adopted_pid is not None:
             terminated = _terminate_pid_tree(adopted_pid) and terminated
         if job is not None:

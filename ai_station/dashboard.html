@@ -4289,7 +4289,7 @@
     }
 
     let poolSample = null, monitorName = "", lastPoolMode = false;
-    const poolStateLabel = s => ({running:"Loaded", starting:"Loading…", ram:"Parked", cold:"On demand", error:"Failed"}[s] || s);
+    const poolStateLabel = s => ({running:"Loaded", starting:"Loading…", ram:"Parked", parking:"Parking…", cold:"On demand", error:"Failed"}[s] || s);
     const poolSize = bytes => bytes ? (bytes / 2**30).toFixed(2) + " GiB" : "—";
     const ctxLabel = n => !n ? "Auto" : n % 1024 ? fmtTok(n) : fmtCtx(n);
     const slotDefaults = getModelEffectiveSettings;
@@ -4647,7 +4647,7 @@
       if (!stats) return;
       $("poolHomeUrl").textContent = $("poolUrl").textContent = poolURL(data.settings.port, Boolean(data.shared));
       $("poolUsed").textContent = stats.ram_limit ? `${(stats.ram_bytes/2**30).toFixed(1)} / ${stats.ram_limit/2**30} GiB parked` : "RAM parking off";
-      const names = {running:"Loaded", starting:"Loading…", ram:"In RAM", cold:"On demand", error:"Failed"};
+      const names = {running:"Loaded", starting:"Loading…", ram:"In RAM", parking:"Parking…", cold:"On demand", error:"Failed"};
       if (stats.dynamic) $("poolUsed").textContent = "Dynamic · " + $("poolUsed").textContent;
       $("poolHomeUsed").textContent = $("poolUsed").textContent;
       const html = Object.entries(stats.models).map(([name,s]) => {

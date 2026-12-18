@@ -712,6 +712,38 @@ class EngineCommandTests(unittest.TestCase):
             self.assertEqual(len(spawned_pids), 1)
             self.assertFalse(sup_mod._pid_alive(spawned_pids[0]))
 
+    def test_supervisor_skip_port_probe_and_wakes_on_ready_marker(self) -> None:
+        with isolated_env():
+            cfg = Config(api_host="127.0.0.1", api_port=18994, register_clients=False, agents=[])
+            sup = Supervisor(cfg)
+            card = {"index": 0, "name": "NVIDIA GeForce RTX 5090", "vendor": "nvidia", "mem_total": 32607.0, "mem_free": 30000.0}
+            fake_launch = {
+                "ok": True,
+                "model_id": "gemma4-31b-q4xl-32g",
+                "api_model_id": "gemma-4",
+                "engine": "llama_gemma",
+                "engine_label": "llama.cpp b13435",
+                "family": "gemma4",
+                "plan": {"ok": True, "context": 49152, "needed_gib": 20.0},
+                "assets": {},
+                "cmd": [sys.executable, "-c", "import time; print('server_on_li: listening on http://localhost:18994', flush=True); time.sleep(10)"],
+                "env": dict(os.environ),
+            }
+            changed = threading.Event()
+            with mock.patch.object(sup_mod, "probe_api", return_value={"ok": True, "models": ["gemma-4"]}) as probe:
+                ok, _ = sup.start(
+                    "gemma4-31b-q4xl-32g", "cuda", card,
+                    prepared_launch=fake_launch, skip_port_probe=True, on_state_change=changed.set,
+                )
+                self.assertTrue(ok)
+                self.assertTrue(changed.wait(3.0))
+                self.assertEqual(sup.state, "running")
+                # Only the post-marker require_ready probe ran; the pre-spawn probe was skipped.
+                self.assertEqual(probe.call_count, 1)
+                self.assertTrue(probe.call_args.kwargs.get("require_ready"))
+            ok_stop, _ = sup.stop()
+            self.assertTrue(ok_stop)
+
     def test_windows_job_object_kills_on_close_and_releases_for_keep(self) -> None:
         if os.name != "nt":
             self.skipTest("Windows-only Job Object behavior")
