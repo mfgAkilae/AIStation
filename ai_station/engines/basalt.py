@@ -19,6 +19,7 @@ from . import basalt_ista
 from .runtime_download import download_verified, replace_dir_with_retry
 
 KEY = "qwen4-basalt"
+KEY_NVIDIA_NVFP4 = "qwen4-basalt-nvidia-nvfp4"
 KEY_MXFP8 = "qwen4-basalt-mxfp8"
 KEY_ISTA_IQ3 = "qwen4-basalt-ista-iq3xxs"
 KEY_ISTA_IQ2 = "qwen4-basalt-ista-iq2s"
@@ -48,6 +49,7 @@ CYBER_KEYS = (
 GLM5_KEYS = (KEY_GLM_STEAM_NVFP4,)
 KEYS = (
     KEY,
+    KEY_NVIDIA_NVFP4,
     KEY_MXFP8,
     KEY_ISTA_IQ3,
     KEY_ISTA_IQ2,
@@ -91,6 +93,17 @@ PACK_SHA256 = "09bc931b1a7b8e2544fcc2b9d8c567f72e778fd4b4cbad0d7c21f7a74e3d07c0"
 MXFP8_PACK = "Qwen4-35B-A3B-MXFP8.basalt"
 MXFP8_PACK_SIZE = 61_871_688_510
 MXFP8_PACK_SHA256 = "70435cdeaa6df633b8244d4b0ae115926338e8c713f7007f22d8def74e6b73c6"
+
+# NVIDIA Model Optimizer Qwen4-35B-A3B-NVFP4 single-file Basalt pack (ncls-p/Qwen4-35B-NVIDIA-NVFP4-Basalt):
+# original NVIDIA NVFP4 routed experts (exact codes + E4M3 block scales + FP32 matrix scales), BF16 PLE
+# converted directly from NVIDIA's FP8 E4M3 table (0.154% L2 error), INT8 dense/head, FP8 HC, RadixArk DFlash-2,
+# checkpoint MTP, and vision projector.
+NVIDIA_PACK_REPO = "ncls-p/Qwen4-35B-NVIDIA-NVFP4-Basalt"
+NVIDIA_PACK_REV = "895fe24895893b92182c6b278e61447a542bf610"
+NVIDIA_PACK_DIR = "Qwen4-35B-NVIDIA-NVFP4-Basalt"
+NVIDIA_PACK = "Qwen4-35B-NVIDIA-NVFP4-OneCopy-BF16PLE-DFlash2.basalt"
+NVIDIA_PACK_SIZE = 63_826_178_085
+NVIDIA_PACK_SHA256 = "8e0a871c79012857e8c45cff258691f4e40417f4aabde3c1f4dfffe4127211c9"
 
 # Legacy 0.6.2-compatible NVFP4 pack (zero-copy reused if already on disk; also required by Looped-Qwen4).
 LEGACY_PACK_REPO = "kaushikvira/Qwen4-35B-A3B-nvfp4-basalt"
@@ -209,6 +222,25 @@ PACKS: dict[str, dict] = {
         "min_free_mib": 10_000,
         "est_vram_gib": 26.5,
         "ram_thresh_gib": 48.0,
+    },
+    KEY_NVIDIA_NVFP4: {
+        "file": NVIDIA_PACK,
+        "size": NVIDIA_PACK_SIZE,
+        "sha256": NVIDIA_PACK_SHA256,
+        "repo": NVIDIA_PACK_REPO,
+        "rev": NVIDIA_PACK_REV,
+        "dir": NVIDIA_PACK_DIR,
+        "legacy_sizes": (),
+        "legacy_dirs": (PACK_DIR, LEGACY_PACK_DIR),
+        "ram_min_gib": 56.0,
+        "legacy_ram_min_gib": 56.0,
+        "placement_ram_gib": {"ram": 58.0, "ssd": 6.0},
+        "vram_reserve_mib": 700,
+        "default_kv": "nvfp4",
+        "min_total_mib": 28_000,
+        "min_free_mib": 10_000,
+        "est_vram_gib": 26.5,
+        "ram_thresh_gib": 64.0,
     },
     KEY_MXFP8: {
         "file": MXFP8_PACK,
@@ -487,6 +519,10 @@ LOOP_PROFILES = {
 
 def is_mxfp8(model_id: str | None) -> bool:
     return str(model_id or "").strip().lower() == KEY_MXFP8
+
+
+def is_nvidia_nvfp4(model_id: str | None) -> bool:
+    return str(model_id or "").strip().lower() == KEY_NVIDIA_NVFP4
 
 
 def is_ista_basalt(model_id: str | None) -> bool:
@@ -973,7 +1009,7 @@ def find_base_pack_for_graft(own_models_dir: Path, model_id: str | None = None) 
     sibling = CYBER_GRAFT_SIBLING.get(str(model_id or "").strip().lower())
     if sibling:
         candidates.append(sibling)
-    candidates.extend((KEY_MXFP8, KEY_ISTA_IQ3, KEY_ISTA_IQ2, KEY))
+    candidates.extend((KEY_MXFP8, KEY_ISTA_IQ3, KEY_ISTA_IQ2, KEY, KEY_NVIDIA_NVFP4))
     for cand_key in candidates:
         found = find_model_file(own_models_dir, cand_key, need_loop=False)
         if found is not None:

@@ -150,6 +150,18 @@ class EngineCommandTests(unittest.TestCase):
             )
             self.assertNotIn("--drafter", cmd_nv)
 
+            # NVIDIA ModelOpt NVFP4 (BF16 PLE) pack uses pinned filename, 56 GiB RAM PLE threshold, 1M ctx, NVFP4 KV, and auto DFlash-2
+            cmd_nvnv, env_nvnv = basalt_engine.build_command(
+                Config(model="qwen4-basalt-nvidia-nvfp4", slots=1, basalt_kv="auto"), v073_rt, root / "m", root / "boot.py",
+                model_id="qwen4-35b-a3b-nvidia-nvfp4", model_key="qwen4-basalt-nvidia-nvfp4",
+                py_env_root=py_rt, free_mib=30000.0, gpu_index=0,
+            )
+            self.assertTrue(cmd_nvnv[cmd_nvnv.index("--model") + 1].endswith(basalt_engine.NVIDIA_PACK))
+            self.assertEqual(cmd_nvnv[cmd_nvnv.index("--kv") + 1], "nvfp4")
+            self.assertEqual(cmd_nvnv[cmd_nvnv.index("--max-context") + 1], "1048576")
+            self.assertNotIn("--drafter", cmd_nvnv)
+            self.assertEqual(env_nvnv.get("AI_STATION_BASALT_RAM_MIN_GIB"), "56")
+
             # Legacy 0.6.2 runtime (used for Looped-Qwen4) keeps explicit --expert-cache + --diag-fixed-experts and INT8 multi-slot
             cmd_leg, _ = basalt_engine.build_command(
                 Config(model="qwen4-basalt", slots=4, basalt_kv="auto"), py_rt, root / "m", root / "boot.py",

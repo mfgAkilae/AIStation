@@ -1997,11 +1997,17 @@
                   <input id="s_station_port" type="number" min="1024" max="65535" />
                   <span class="help">Applies on next AI Station restart.</span>
                 </div>
-                <div class="field" style="justify-content:flex-end">
-                  <label>Release Check</label>
-                  <button type="button" class="btn sm" id="btnCheckUpdates" style="width:fit-content">Check for Updates Now</button>
-                  <span id="updateCheckNote" style="font-size:12px;color:var(--muted);margin-top:4px"></span>
+              </div>
+              <div class="field">
+                <label>Release Check</label>
+                <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+                  <button type="button" class="btn sm" id="btnCheckUpdates">Check for Updates Now</button>
+                  <button type="button" class="btn sm primary hidden" id="btnSettingsInstallUpdate">Install &amp; Restart</button>
+                  <button type="button" class="btn sm danger hidden" id="btnSettingsCancelUpdate">Cancel</button>
+                  <a class="btn sm hidden" id="settingsUpdateLink" target="_blank" rel="noopener">Release Notes</a>
                 </div>
+                <div class="progress-track hidden" id="settingsUpdateProgressTrack" style="margin-top:4px"><div class="progress-fill" id="settingsUpdateBar" style="width:0%"></div></div>
+                <span id="updateCheckNote" style="font-size:12px;color:var(--muted);margin-top:2px"></span>
               </div>
               <div class="field" id="githubAccount">
                 <label for="githubToken">GitHub Account (optional)</label>
@@ -2614,6 +2620,19 @@
             $("btnInstallUpdate").disabled = true;
             $("btnCancelUpdate").classList.add("hidden");
             $("btnDismissUpdate").classList.add("hidden");
+            const sTrack = $("settingsUpdateProgressTrack");
+            if (sTrack) sTrack.classList.remove("hidden");
+            const sBar = $("settingsUpdateBar");
+            if (sBar) sBar.style.width = "100%";
+            const sInst = $("btnSettingsInstallUpdate");
+            if (sInst) { sInst.disabled = true; sInst.textContent = "Restarting…"; }
+            const sCancel = $("btnSettingsCancelUpdate");
+            if (sCancel) sCancel.classList.add("hidden");
+            const sNote = $("updateCheckNote");
+            if (sNote) {
+              sNote.style.color = "var(--data)";
+              sNote.textContent = `Restarting into ${verTxt} — waiting for updated backend (${elapsedSec}s)…`;
+            }
             $("errorBanner").classList.add("hidden");
             $("statusDot").className = "dot starting";
             $("statusState").textContent = "updating";
@@ -2621,6 +2640,13 @@
           }
           state.updateRestarting = false;
           state.updateRestartSince = 0;
+          const sNote = $("updateCheckNote");
+          if (sNote) {
+            sNote.style.color = "var(--bad)";
+            sNote.textContent = "Update restart timed out. Reopen AI Station or inspect update-handoff.log.";
+          }
+          const sTrack = $("settingsUpdateProgressTrack");
+          if (sTrack) sTrack.classList.add("hidden");
           const err = $("errorBanner");
           err.classList.remove("hidden");
           err.innerHTML = `<strong>Update restart timed out.</strong> Reopen AI Station or inspect <code>update-handoff.log</code>.`;
@@ -2793,15 +2819,68 @@
       const box = $("updateBanner");
       const checkBtn = $("btnCheckUpdates");
       const checkNote = $("updateCheckNote");
+      const sInstallBtn = $("btnSettingsInstallUpdate");
+      const sCancelBtn = $("btnSettingsCancelUpdate");
+      const sLink = $("settingsUpdateLink");
+      const sTrack = $("settingsUpdateProgressTrack");
+      const sBar = $("settingsUpdateBar");
+      const st = u.status || (rel ? "available" : "idle");
+      const busy = ["downloading", "verifying", "restarting"].includes(st);
+      const prog = Array.isArray(u.progress) && u.progress.length === 2 ? u.progress : null;
+      const doneBytes = prog ? Number(prog[0] || 0) : 0;
+      const totalBytes = prog ? Number(prog[1] || 0) : 0;
+      const pct = totalBytes > 0 ? Math.min(100, Math.round((doneBytes * 100) / totalBytes)) : 0;
+
+      let detail = u.error || (rel && rel.summary) || "";
+      if (st === "downloading") {
+        const doneMb = (doneBytes / 1048576).toFixed(1);
+        detail = totalBytes > 0
+          ? `${doneMb} / ${(totalBytes / 1048576).toFixed(1)} MB (${pct}%) — downloading verified installer…`
+          : `${doneMb} MB downloaded…`;
+      } else if (st === "verifying") {
+        detail = "Verifying SHA-256 release checksum…";
+      } else if (st === "restarting") {
+        detail = `Applying v${rel ? rel.version : ""} and restarting AI Station…`;
+      }
+
       if (checkBtn) {
-        checkBtn.disabled = u.status === "checking" || ["downloading", "verifying", "restarting"].includes(u.status);
+        checkBtn.disabled = u.status === "checking" || busy;
         checkBtn.textContent = u.status === "checking" ? "Checking…" : "Check for Updates Now";
+      }
+      if (sInstallBtn) {
+        const showInstall = Boolean(rel && u.can_self_update);
+        sInstallBtn.classList.toggle("hidden", !showInstall);
+        sInstallBtn.disabled = busy;
+        if (st === "downloading") sInstallBtn.textContent = "Downloading…";
+        else if (st === "verifying") sInstallBtn.textContent = "Verifying…";
+        else if (st === "restarting") sInstallBtn.textContent = "Restarting…";
+        else if (st === "error") sInstallBtn.textContent = "Retry Install";
+        else sInstallBtn.textContent = rel ? `Install v${rel.version} & Restart` : "Install & Restart";
+      }
+      if (sCancelBtn) {
+        sCancelBtn.classList.toggle("hidden", !(rel && ["downloading", "verifying"].includes(st)));
+      }
+      if (sLink) {
+        sLink.classList.toggle("hidden", !rel);
+        if (rel) {
+          sLink.href = rel.url || "https://github.com/mfgAkilae/AIStation/releases";
+          sLink.textContent = u.can_self_update ? "Release Notes" : `Download v${rel.version}`;
+        }
+      }
+      if (sTrack && sBar) {
+        sTrack.classList.toggle("hidden", !(rel && busy));
+        if (rel && busy) {
+          sBar.style.width = st === "downloading" ? `${Math.max(3, pct)}%` : "100%";
+        }
       }
       if (checkNote) {
         const checkedStr = u.checked_at ? new Date(u.checked_at * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : "";
         if (u.status === "checking") {
           checkNote.style.color = "var(--muted)";
           checkNote.textContent = "Checking GitHub Releases…";
+        } else if (rel && busy) {
+          checkNote.style.color = "var(--data)";
+          checkNote.textContent = detail;
         } else if (u.status === "error" && u.error) {
           checkNote.style.color = "var(--bad)";
           checkNote.textContent = u.error;
@@ -2822,12 +2901,6 @@
         return;
       }
       box.classList.add("show");
-      const st = u.status || "available";
-      const busy = ["downloading", "verifying", "restarting"].includes(st);
-      const prog = Array.isArray(u.progress) && u.progress.length === 2 ? u.progress : null;
-      const doneBytes = prog ? Number(prog[0] || 0) : 0;
-      const totalBytes = prog ? Number(prog[1] || 0) : 0;
-      const pct = totalBytes > 0 ? Math.min(100, Math.round((doneBytes * 100) / totalBytes)) : 0;
 
       $("updateTitle").textContent = st === "restarting"
         ? `Restarting into AI Station v${rel.version}…`
@@ -2851,17 +2924,6 @@
         pill.textContent = `v${rel.version}`;
       }
 
-      let detail = u.error || rel.summary || "";
-      if (st === "downloading") {
-        const doneMb = (doneBytes / 1048576).toFixed(1);
-        detail = totalBytes > 0
-          ? `${doneMb} / ${(totalBytes / 1048576).toFixed(1)} MB — downloading verified installer…`
-          : `${doneMb} MB downloaded…`;
-      } else if (st === "verifying") {
-        detail = "Verifying SHA-256 release checksum…";
-      } else if (st === "restarting") {
-        detail = `Applying v${rel.version} and restarting AI Station…`;
-      }
       $("updateDetail").textContent = detail;
       $("updateLink").href = rel.url || "https://github.com/mfgAkilae/AIStation/releases";
 
@@ -2885,21 +2947,39 @@
       $("btnDismissUpdate").classList.toggle("hidden", busy);
     }
 
-    $("btnInstallUpdate").onclick = async () => {
+    async function installAppUpdate() {
       try {
         const res = await api("/api/update/install", { method: "POST" });
         if (res && res.version) state.updateRestartTarget = res.version;
         toast("Downloading verified update…");
         pollState();
-      } catch (e) { toast("Update failed: " + e.message, "bad"); }
-    };
-    $("btnCancelUpdate").onclick = async () => {
+      } catch (e) {
+        const checkNote = $("updateCheckNote");
+        if (checkNote) {
+          checkNote.style.color = "var(--bad)";
+          checkNote.textContent = "Update failed: " + e.message;
+        }
+        toast("Update failed: " + e.message, "bad");
+      }
+    }
+    async function cancelAppUpdate() {
       try {
         await api("/api/update/cancel", { method: "POST" });
         toast("Cancelling update download…");
         pollState();
-      } catch (e) { toast("Cancel failed: " + e.message, "bad"); }
-    };
+      } catch (e) {
+        const checkNote = $("updateCheckNote");
+        if (checkNote) {
+          checkNote.style.color = "var(--bad)";
+          checkNote.textContent = "Cancel failed: " + e.message;
+        }
+        toast("Cancel failed: " + e.message, "bad");
+      }
+    }
+    $("btnInstallUpdate").onclick = installAppUpdate;
+    $("btnSettingsInstallUpdate").onclick = installAppUpdate;
+    $("btnCancelUpdate").onclick = cancelAppUpdate;
+    $("btnSettingsCancelUpdate").onclick = cancelAppUpdate;
     $("btnDismissUpdate").onclick = async () => {
       await api("/api/update/dismiss", { method: "POST" });
       pollState();

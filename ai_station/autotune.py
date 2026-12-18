@@ -482,6 +482,8 @@ def _profile_engine_short(engine: str, plan: dict, card: dict | None = None) -> 
         loop_sfx = " Loop" if str(plan.get("basalt_loop") or "off") != "off" else ""
         if basalt_engine.is_mxfp8(mid):
             return f"Basalt 0.8.0 MXFP8{loop_sfx}"
+        if basalt_engine.is_nvidia_nvfp4(mid):
+            return f"Basalt 0.8.0 NVIDIA NVFP4{loop_sfx}"
         if mid == basalt_engine.KEY_ISTA_IQ2:
             return f"Basalt 0.8.0 ISTA IQ2{loop_sfx}"
         if basalt_engine.is_ista_basalt(mid):
@@ -543,6 +545,8 @@ def _profile_plan_line(engine: str, plan: dict) -> str:
                 bits.append("320B NVFP4")
             elif basalt_engine.is_mxfp8(plan.get("model_id")):
                 bits.append("8-Bit")
+            elif basalt_engine.is_nvidia_nvfp4(plan.get("model_id")):
+                bits.append("NVIDIA NVFP4")
             elif basalt_engine.is_ista_basalt(plan.get("model_id")):
                 bits.append("ISTA GSQ-RCO")
             else:
