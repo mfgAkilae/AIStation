@@ -27,8 +27,8 @@ class DesktopPoolTests(unittest.TestCase):
         self.addCleanup(stack.close)
         self.root = stack.enter_context(isolated_env())
         self.cfg = Config(storage_dir=str(self.root), config_path=str(self.root / "station.json"),
-                          station_port=free_port(), check_updates=False, open_window=False)
-        self.data = {"port": free_port(), "autostart": True, "profile": {
+                          api_port=free_port(), station_port=free_port(), check_updates=False, open_window=False)
+        self.data = {"port": self.cfg.api_port, "autostart": True, "profile": {
             "ram_gib": 16, "reserve_mib": 512,
             "models": {"main": {"model": "qwen4-basalt", "gpus": [0], "ram": True}},
         }}
@@ -51,7 +51,7 @@ class DesktopPoolTests(unittest.TestCase):
         control = pool_control.DesktopPool(self.cfg)
         self.assertEqual(control.settings["port"], self.cfg.api_port)
         self.addCleanup(control.stop, shutdown=True)
-        for port in (0, True, 99999, self.cfg.station_port):
+        for port in (0, True, 99999):
             with self.assertRaises(ValueError):
                 control.configure(dict(self.data, port=port), None, self.cards, start=True)
         with self.assertRaisesRegex(ValueError, "NVIDIA"):
@@ -59,10 +59,35 @@ class DesktopPoolTests(unittest.TestCase):
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
             sock.listen()
+            self.cfg.api_port = sock.getsockname()[1]
             with self.assertRaisesRegex(RuntimeError, "port"):
-                control.configure(dict(self.data, port=sock.getsockname()[1]), None, self.cards, start=True)
+                control.configure(self.data, None, self.cards, start=True)
+        self.cfg.api_port = self.cfg.station_port
+        with self.assertRaisesRegex(ValueError, "dashboard"):
+            control.configure(self.data, None, self.cards, start=True)
         self.assertFalse(control.path.exists())
         self.assertIsNone(control.pool)
+
+    def test_legacy_pool_port_follows_station_and_preserves_live_listener(self):
+        path = self.root / "station.pool.json"
+        legacy = dict(self.data, port=8004)
+        path.write_text(json.dumps(legacy), encoding="utf-8")
+        control = pool_control.DesktopPool(self.cfg)
+        self.addCleanup(control.stop, shutdown=True)
+        self.assertEqual(control.settings["port"], self.cfg.api_port)
+        self.assertTrue(control.settings["autostart"])
+        self.assertEqual(control.settings["profile"], legacy["profile"])
+        bound = self.cfg.api_port
+        control.configure(legacy, None, self.cards, start=True)
+        self.assertEqual(json.loads(path.read_text())["port"], bound)
+        self.cfg.api_port = free_port()
+        self.assertEqual(control.port, bound)
+        with urlopen(f"http://127.0.0.1:{bound}/v1/models", timeout=2) as res:
+            self.assertEqual(json.load(res)["data"][0]["id"], "main")
+        control.stop()
+        self.assertEqual(control.snapshot()["settings"]["port"], self.cfg.api_port)
+        control.configure(legacy, None, self.cards, start=True)
+        self.assertEqual(control.port, self.cfg.api_port)
 
     def test_stop_refuses_while_loading_and_closes_listener(self):
         control = pool_control.DesktopPool(self.cfg)

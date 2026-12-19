@@ -5,7 +5,7 @@ Each project uses the same OpenAI base URL and sends a different `model`. The po
 ## Set up the pool in AI Station
 
 1. Install the models in **Models**, then open **Model pool** or find it with Ctrl+K. Choose **Add model** for each additional project. Give each row a unique API name, such as `main` or `helper`.
-2. Select a GPU for each row. Choose **Split** to use two GPUs for a supported model. The first GPU is the primary. Enable **Keep in RAM** on models you switch between frequently. The shared RAM limit appears when needed. **Advanced** contains the port and extra VRAM reserve.
+2. Select a GPU for each row. Choose **Split** to use two GPUs for a supported model. The first GPU is the primary. Enable **Keep in RAM** on models you switch between frequently. The shared RAM limit appears when needed. **Advanced** contains the extra VRAM reserve. The pool uses the same API URL as single-model mode.
 3. **Save** keeps the setup for later. To switch modes now, stop any running single model, then choose **Save & start pool**. Copy the local URL into each project and use the API name from its row. The first request loads the model.
 4. **Overview** shows which models are loaded, parked in RAM or available on demand. Use **Load**, **Park**, **Unload** and **Free RAM** to change residency manually. **Manage pool → Stop pool** returns to the editor and releases the workers and RAM locks. Wait for active requests before stopping.
 
@@ -36,7 +36,7 @@ From an installed model in **Models**, choose **Add to pool** to create a row, o
 
 1. Install the engines and models through AI Station. Use `python run-station.py --list-models` for curated IDs and `python run-station.py --scan` for local GGUF IDs. Check GPU indices with `nvidia-smi -L`.
 2. Copy [model-pool.example.json](../model-pool.example.json) to `pool.json` and edit the routes. Use a RAM budget suitable for your machine. The example assumes a large host with an RTX 5090 at index 0 and a 3080 Ti at index 1.
-3. Run `python run-station.py --model-pool pool.json --api-port 8004` from the checkout. Point clients to `http://127.0.0.1:8004/v1`. To reuse port 8003, first stop the existing inference server. Ctrl+C stops the pool and releases its workers and RAM locks. Restart to apply profile changes.
+3. Run `python run-station.py --model-pool pool.json --api-port 8003` from the checkout. Point clients to `http://127.0.0.1:8003/v1`. To reuse port 8003, first stop the existing inference server. Ctrl+C stops the pool and releases its workers and RAM locks. Restart to apply profile changes.
 
 ```json
 {
@@ -79,7 +79,7 @@ From an installed model in **Models**, choose **Add to pool** to create a row, o
 
 ## Requests
 
-The pool defaults to AI Station's configured API port (8003) because single-model mode and the desktop pool do not run at the same time. Change the port under **Advanced** if you want a separate listener (for example when running a headless pool beside a running single model); only the dashboard/control port (`station_port`, default 8013) is reserved.
+The desktop pool and single-model mode share the API port (default 8003). Older pool profiles with a separate port automatically use the station API port. Change it in **Settings** and restart the active mode to apply it. The dashboard keeps its own port (default 8013). A separate headless process can still use `--api-port` to choose another port.
 
 The pool follows AI Station's LAN setting (`127.0.0.1` by default, or the configured bind address when LAN sharing is enabled) while keeping internal worker engines bound strictly to loopback. It uses the configured Bearer API key if present. Send JSON with Content-Length from an API client. The pool forwards chat, completions, responses and embeddings when supported by the selected engine, including SSE streams. Responses identify the underlying engine model.
 
