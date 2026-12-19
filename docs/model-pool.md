@@ -29,8 +29,8 @@ By default, overrides affect only the selected slot. Two projects can use the sa
 
 From an installed model in **Models**, choose **Add to pool** to create a row, or **Assign to slot** to replace a model in a running pool. Confirm the target GPU before saving. To add or remove slots or change the shared RAM budget, stop the pool first.
 
-- **Telemetry → Model pool** shows placement, load time, active and waiting requests, routed requests, context and recent transitions. Select an API name for that worker’s charts, engine slots, requests and logs. After unloading, the last session stays available until the next launch, model replacement, reset or pool shutdown.
-- **Telemetry → GPUs & RAM** shows usage across all applications, the launch estimate for each loaded model and the actual locked weight bytes for parked models. **Free RAM** releases the lock.
+- **Telemetry** brings all pool sections together on one page. Use the shortcuts at the top to jump between sections. **Model pool** shows placement, load time, active and waiting requests, routed requests, context and recent transitions. Select an API name for that worker’s charts, engine slots, requests and logs. After unloading, the last session stays available until the next launch, model replacement, reset or pool shutdown.
+- **GPUs & RAM** shows usage across all applications, the launch estimate for each loaded model and the actual locked weight bytes for parked models. **Free RAM** releases the lock.
 
 ## Headless alternative
 
