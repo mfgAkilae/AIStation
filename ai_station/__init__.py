@@ -1,3 +1,3 @@
 """AI Station: unified local AI launcher, auto-recommender, and telemetry dashboard."""
 
-__version__ = "1.1.42"
+__version__ = "1.1.43"
