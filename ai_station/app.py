@@ -1386,7 +1386,7 @@ class Station:
             if len(ready_models) >= 64:
                 break
         pool = self.desktop_pool.pool
-        pool_port = self.desktop_pool.settings["port"]
+        pool_port = self.desktop_pool.port
         pool_error = self.desktop_pool.error or None
         if pool is not None:
             with pool.changed:
@@ -1940,7 +1940,7 @@ class Station:
             "app_title": APP_TITLE,
             "api_url": self.config.api_base_url,
             "pool_running": pool_active,
-            "pool_port": self.desktop_pool.settings["port"],
+            "pool_port": self.desktop_pool.port,
             "pool_shared": self.desktop_pool.bound_shared if pool_active else False,
             "pool_error": bool(self.desktop_pool.error),
             "network_url": settings_mod.network_url(self.config),
@@ -2113,7 +2113,7 @@ def make_http_server(station: Station, on_quit=None) -> ThreadingHTTPServer:
                     "api_port": station.config.api_port,
                     "station_port": station.config.station_port,
                     "pool_running": pool_active,
-                    "pool_port": station.desktop_pool.settings["port"],
+                    "pool_port": station.desktop_pool.port,
                     "auth_required": bool(station.config.api_key),
                 })
                 return

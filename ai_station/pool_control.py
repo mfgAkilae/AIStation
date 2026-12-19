@@ -29,7 +29,7 @@ class DesktopPool:
             if not config.mock and self.path.is_file():
                 data = json.loads(self.path.read_text(encoding="utf-8-sig"))
                 self._validate_settings(data)
-                self.settings = data
+                self.settings = dict(data, port=config.api_port)
             elif not config.mock and config.storage_dir:
                 # Seed the editor once from an existing CLI profile. Never rewrite that file.
                 source = config.resolved_work_dir() / "model-pool.json"
@@ -52,11 +52,16 @@ class DesktopPool:
                 or not all(isinstance(row, dict) for row in profile["models"].values())):
             raise ValueError("Invalid model list")
 
+    @property
+    def port(self) -> int:
+        # Keep reporting the actual listener until the running pool stops.
+        return self.settings["port"] if self.pool else self.config.api_port
+
     def snapshot(self, selected: str | None = None) -> dict:
         pool = self.pool
         if not pool:
             return {
-                "settings": self.settings, "running": False, "shared": False,
+                "settings": dict(self.settings, port=self.port), "running": False, "shared": False,
                 "bind_host": None, "error": self.error, "status": None,
             }
         with pool.changed:
@@ -102,6 +107,8 @@ class DesktopPool:
         if self.pool:
             raise RuntimeError("Stop the pool before editing it")
         self._validate_settings(data)
+        # Older dashboards and saved profiles can still supply a separate pool port.
+        data = dict(data, port=self.config.api_port)
         if data["port"] == self.config.station_port:
             raise ValueError("Choose a different port from the station dashboard")
         routes, _, _ = model_pool.parse_profile(data["profile"], library)
@@ -123,7 +130,7 @@ class DesktopPool:
                         (bind_host, data["port"]), model_pool.handler_for(pool)
                     ))
                 except OSError as exc:
-                    raise RuntimeError(f"Cannot use port {data['port']}. Choose another under Advanced.") from exc
+                    raise RuntimeError(f"Cannot use port {data['port']}. Stop the other listener or change the API port in Settings.") from exc
             if persist and not self.config.mock:
                 _atomic_write_json(self.path, data)
             self.settings = data

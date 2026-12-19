@@ -1714,7 +1714,6 @@
           <label><input type="checkbox" id="poolAuto"> Start the pool instead of a single model when AI Station opens</label>
           <details id="poolAdvanced"><summary>Advanced</summary>
             <div class="form-grid">
-              <div class="field"><label for="poolPort">API port (defaults to station API port)</label><input type="number" id="poolPort" min="1" max="65535"></div>
               <div class="field"><label for="poolReserve">Extra VRAM reserve per GPU (MiB)</label><input type="number" id="poolReserve" min="256"></div>
             </div>
           </details>
@@ -4465,7 +4464,7 @@
       $("poolStart").disabled = poolBusy || single || !rows.length || !cards.length || state.data?.mock;
       $("poolSave").disabled = poolBusy || !rows.length || !cards.length;
       $("poolAdd").disabled = poolBusy || !cards.length || !poolOptions.length;
-      if (!poolBusy) $("poolNotice").textContent = state.data?.mock ? "Preview only" : poolURL($("poolPort").value);
+      if (!poolBusy) $("poolNotice").textContent = state.data?.mock ? "Preview only" : poolURL(state.data.api_port);
     }
 
     let livePool = null, slotEdit = null;
@@ -4637,7 +4636,7 @@
       if (dynamic && (!$("poolIdle").value || !$("poolIdle").validity.valid)) {
         $("poolIdle").focus(); throw Error("Choose 0 to 1440 idle minutes.");
       }
-      for (const id of ["poolRam","poolPort","poolReserve"]) {
+      for (const id of ["poolRam","poolReserve"]) {
         const input = $(id);
         if (id === "poolRam" && $("poolMemory").classList.contains("hidden")) continue;
         if (!input.value || !input.validity.valid) {
@@ -4646,7 +4645,7 @@
           throw Error("Check the value for " + input.labels[0].textContent + ".");
         }
       }
-      return {port:+$("poolPort").value, autostart:$("poolAuto").checked,
+      return {port:state.data.api_port, autostart:$("poolAuto").checked,
         profile:{models, dynamic, idle_minutes:dynamic ? +$("poolIdle").value : 0, ram_gib:$("poolMemory").classList.contains("hidden") ? 0 : +$("poolRam").value,
           reserve_mib:+$("poolReserve").value}};
     }
@@ -4695,7 +4694,6 @@
       $("poolRam").value = p.ram_gib || (p.dynamic ? 0 : Math.max(1, Math.min(96, Math.floor(avail / 2))));
       $("poolReserve").value = p.reserve_mib ?? 512;
       $("poolAuto").checked = settings.autostart;
-      $("poolPort").value = settings.port;
       $("poolRows").replaceChildren();
       for (const [name,route] of Object.entries(p.models)) addPoolRow(name,route);
       if (!poolRows().length && poolCards().length && poolOptions.length) addPoolRow();
