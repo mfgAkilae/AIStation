@@ -980,7 +980,9 @@
     .pool-on #logs .panel:has(#agentsList) { display:none; }
     .pool-on #btnLoadSelected, .pool-on #btnLoadIdeal { display:none; }
     .slot-loading :is(.telem-ribbon,#performance,#engine,#requests,#logs,#export) { visibility: hidden; }
-    .pool-global :is(#export,#windowChips,.telem-ribbon) { display: none; }
+    .pool-jumps { gap: 8px; }
+    .pool-on .monitor-nav, body:not(.pool-on) :is(.pool-jumps,#poolInventory,#poolMemoryPanel) { display: none; }
+    #poolMemoryPanel h3 { margin: 0; }
     dialog.pool-dialog[open] { display: flex; flex-direction: column; }
     .pool-dialog .dlg-body { padding: 18px; gap: 14px; }
     .pool-dialog .dlg-head, .pool-dialog .dlg-foot { flex-shrink: 0; }
@@ -1402,6 +1404,32 @@
           <button class="btn" id="export" title="Export chart samples to CSV">Export CSV</button>
         </div>
       </div>
+      <nav class="fam-tabs pool-jumps" aria-label="Jump to pool telemetry">
+        <button class="btn sm" data-jump="poolInventory">Model pool</button>
+        <button class="btn sm" data-jump="poolMemoryPanel">GPUs &amp; RAM</button>
+        <button class="btn sm" data-jump="poolScope">Performance</button>
+        <button class="btn sm" data-jump="engine">Slots &amp; engine</button>
+        <button class="btn sm" data-jump="requests">Requests</button>
+        <button class="btn sm" data-jump="logs">Logs</button>
+      </nav>
+      <section id="poolInventory" class="monitor-section">
+        <div class="pool-summary" id="poolTotals"></div>
+        <div class="panel">
+          <div class="panel-head"><div class="panel-title">Model slots</div><span class="pool-note">Select an API name to inspect its performance.</span></div>
+          <div style="overflow:auto"><table class="tbl"><thead><tr>
+            <th>API name / model</th><th>Status</th><th>GPU</th><th>Context / parallel</th><th>Requests</th><th>Last load</th><th>Actions</th>
+          </tr></thead><tbody id="poolTable"></tbody></table></div>
+        </div>
+        <div class="panel"><div class="panel-head"><div class="panel-title">Pool activity</div></div><div id="poolTimeline"></div></div>
+      </section>
+      <section id="poolMemoryPanel" class="monitor-section">
+        <h3>GPUs &amp; RAM</h3>
+        <div id="poolDevices" class="pool-summary"></div>
+        <div class="panel"><div class="panel-head"><div class="panel-title">Memory by model</div></div>
+          <p class="pool-note">GPU usage includes all applications. The plan estimates VRAM at launch. Parked RAM only counts locked weights.</p>
+          <div style="overflow:auto"><table class="tbl"><thead><tr><th>API name</th><th>Placement</th><th>VRAM plan</th><th>Parked RAM</th><th>Keep in RAM</th></tr></thead><tbody id="poolMemoryRows"></tbody></table></div>
+        </div>
+      </section>
       <div class="pool-scope hidden" id="poolScope">
         <label for="monitorSlot">Model slot</label><select id="monitorSlot"></select>
         <button class="btn sm" id="monitorTune">Tune slot</button>
@@ -1423,30 +1451,11 @@
       </div>
 
       <div class="fam-tabs monitor-nav" role="group" aria-label="Telemetry sections">
-        <button class="fam-tab hidden" data-panel="poolInventory" aria-pressed="false">Model pool</button>
-        <button class="fam-tab hidden" data-panel="poolMemoryPanel" aria-pressed="false">GPUs &amp; RAM</button>
         <button class="fam-tab active" data-panel="performance" aria-pressed="true">Performance</button>
         <button class="fam-tab" data-panel="engine" aria-pressed="false">Slots &amp; engine</button>
         <button class="fam-tab" data-panel="requests" aria-pressed="false">Requests</button>
         <button class="fam-tab" data-panel="logs" aria-pressed="false">Logs &amp; agents</button>
       </div>
-      <section id="poolInventory" class="monitor-section hidden">
-        <div class="pool-summary" id="poolTotals"></div>
-        <div class="panel">
-          <div class="panel-head"><div class="panel-title">Model slots</div><span class="pool-note">Select an API name to inspect its performance.</span></div>
-          <div style="overflow:auto"><table class="tbl"><thead><tr>
-            <th>API name / model</th><th>Status</th><th>GPU</th><th>Context / parallel</th><th>Requests</th><th>Last load</th><th>Actions</th>
-          </tr></thead><tbody id="poolTable"></tbody></table></div>
-        </div>
-        <div class="panel"><div class="panel-head"><div class="panel-title">Pool activity</div></div><div id="poolTimeline"></div></div>
-      </section>
-      <section id="poolMemoryPanel" class="monitor-section hidden">
-        <div id="poolDevices" class="pool-summary"></div>
-        <div class="panel"><div class="panel-head"><div class="panel-title">Memory by model</div></div>
-          <p class="pool-note">GPU usage includes all applications. The plan estimates VRAM at launch. Parked RAM only counts locked weights.</p>
-          <div style="overflow:auto"><table class="tbl"><thead><tr><th>API name</th><th>Placement</th><th>VRAM plan</th><th>Parked RAM</th><th>Keep in RAM</th></tr></thead><tbody id="poolMemoryRows"></tbody></table></div>
-        </div>
-      </section>
       <div id="performance" class="monitor-section">
       <div class="kpi-grid">
         <div class="kpi">
@@ -4393,14 +4402,9 @@
       const base = state.frozen || state.data;
       const d = poolMonitorData(base);
       if (!d) return;
-      if (base.pool_running) {
-        renderPoolMonitor(base);
-        if ($("viewTelemetry").classList.contains("pool-global")) {
-          $("dataAge").textContent = state.frozen ? "Paused" : "Pool live";
-          return;
-        }
-      }
+      if (base.pool_running) renderPoolMonitor(base);
       renderTelemetry(d);
+      if (base.pool_running) $("dataAge").textContent = state.frozen ? "Paused" : "Pool live";
     }
     new ResizeObserver(() => updateMonitor()).observe($("tpsChart"));
     $("freeze").onclick = () => {
@@ -4755,14 +4759,12 @@
       if (lastPoolMode !== d.pool_running) {
         lastPoolMode = d.pool_running;
         if ($("assignPool")) $("assignPool").textContent = d.pool_running ? "Assign to slot…" : "Add to pool…";
-        document.querySelector('[data-panel="logs"]').textContent = d.pool_running ? "Logs" : "Logs & agents";
         $("viewTelemetry").classList.remove("slot-loading");
         poolSample = null;
         monitorName = "";
         ++poolEpoch;
         $("poolScope").classList.toggle("hidden", !d.pool_running);
-        for (const id of ["poolInventory","poolMemoryPanel"]) document.querySelector('[data-panel="'+id+'"]').classList.toggle("hidden", !d.pool_running);
-        document.querySelector(d.pool_running ? '[data-panel="poolInventory"]' : '[data-panel="performance"]').click();
+        showMonitorPanels(d.pool_running ? null : "performance");
       }
       const monitoring = state.view === "telemetry" && !state.frozen;
       if (!d.pool_running || poolPolling || (!monitoring && state.view !== "home" && !poolDialog.open)) return;
@@ -4813,7 +4815,7 @@
       const inspect = e.target.closest("[data-inspect]");
       if (inspect && !state.frozen) {
         inspectSlot(inspect.dataset.inspect);
-        document.querySelector('[data-panel="performance"]').click();
+        jumpToTelemetry("poolScope");
         return;
       }
       const b = e.target.closest("[data-pool]");
@@ -5133,14 +5135,27 @@
       }
     }
     const panels = document.querySelectorAll("[data-panel]");
-    panels.forEach(btn => btn.onclick = () => {
-      $("viewTelemetry").classList.toggle("pool-global", ["poolInventory","poolMemoryPanel"].includes(btn.dataset.panel));
-      panels.forEach(b => {
-        $(b.dataset.panel).classList.toggle("hidden", b !== btn);
-        b.classList.toggle("active", b === btn);
-        b.setAttribute("aria-pressed", String(b === btn));
+    // A null selection keeps all worker sections visible in pool mode.
+    function showMonitorPanels(selected) {
+      panels.forEach(btn => {
+        const active = btn.dataset.panel === selected;
+        $(btn.dataset.panel).classList.toggle("hidden", selected !== null && !active);
+        btn.classList.toggle("active", active);
+        btn.setAttribute("aria-pressed", String(active));
       });
+    }
+    panels.forEach(btn => btn.onclick = () => {
+      showMonitorPanels(btn.dataset.panel);
       updateMonitor();
+    });
+    function jumpToTelemetry(id) {
+      const target = $(id);
+      target.tabIndex = -1;
+      target.focus({preventScroll:true});
+      window.scrollBy(0, target.getBoundingClientRect().top - document.querySelector(".topbar").offsetHeight - 16);
+    }
+    document.querySelectorAll("[data-jump]").forEach(btn => {
+      btn.onclick = () => jumpToTelemetry(btn.dataset.jump);
     });
     $("logFilter").oninput = updateMonitor;
     $("btnResetStats").onclick = async () => {
