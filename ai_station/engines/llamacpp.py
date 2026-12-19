@@ -54,6 +54,21 @@ LLAMA_CPP_WIN_CUDA_NVFP4_COMMIT = "a0b95df"
 LLAMA_CPP_LINUX_CUDA_ASSET = f"llama-{LLAMA_CPP_TAG}-bin-ubuntu-cuda-13.5-x64.tar.gz"
 LLAMA_CPP_LINUX_CUDART_ASSET = f"cudart-llama-{LLAMA_CPP_TAG}-bin-ubuntu-cuda-13.5-x64.tar.gz"
 
+# Mistral 5 Nano (NemoChonk) requires llama.cpp >= b13500 (PR #35028 arch + PR #35052 MTP + PR #35206 rollback).
+NEMOCHONK_MIN_BUILD = 13500
+NEMOCHONK_LLAMA_TAG = "b13525"
+NEMOCHONK_MOE_BLOCKS: tuple[int, ...] = (
+    3, 4, 5, 7, 8, 9, 10, 12, 13, 14, 15, 17, 18, 19,
+    20, 22, 23, 24, 25, 27, 28, 29, 30, 32, 33, 34, 36, 37,
+)
+NEMOCHONK_WIN_CUDA_ASSET = f"llama-{NEMOCHONK_LLAMA_TAG}-bin-win-cuda-13.5-x64.zip"
+NEMOCHONK_WIN_CUDART_ASSET = "cudart-llama-bin-win-cuda-13.5-x64.zip"
+NEMOCHONK_WIN_VULKAN_ASSET = f"llama-{NEMOCHONK_LLAMA_TAG}-bin-win-vulkan-x64.zip"
+NEMOCHONK_WIN_ROCM_ASSET = f"llama-{NEMOCHONK_LLAMA_TAG}-bin-win-rocm-{LLAMA_CPP_ROCM_VERSION}-x64.zip"
+NEMOCHONK_LINUX_CUDA_ASSET = f"llama-{NEMOCHONK_LLAMA_TAG}-bin-ubuntu-cuda-13.5-x64.tar.gz"
+NEMOCHONK_LINUX_CUDART_ASSET = f"cudart-llama-{NEMOCHONK_LLAMA_TAG}-bin-ubuntu-cuda-13.5-x64.tar.gz"
+NEMOCHONK_LINUX_VULKAN_ASSET = f"llama-{NEMOCHONK_LLAMA_TAG}-bin-ubuntu-vulkan-x64.tar.gz"
+
 ENGINE_SHA256: dict[str, str] = {
     LLAMA_CPP_WIN_CUDA_NVFP4_ASSET: "c09605aaf43e6d352b474752d64c8a333b719149c5537b7c1da75a3352ad361e",
     LLAMA_CPP_WIN_CUDA_ASSET: "87fbc108d57e6aad439463efa6d1753702eae45fecbca133616247e5b6737dde",
@@ -64,6 +79,12 @@ ENGINE_SHA256: dict[str, str] = {
     LLAMA_CPP_LINUX_CUDART_ASSET: "77988467ba0ba1c60b68324573c7b355f0cf35bcc47bd3b22989c5a29b612e56",
     LLAMA_CPP_LINUX_VULKAN_ASSET: "ee501b9984abf969c13f98bf05b71046f8d15020fcf7049af11bc17769afc2e4",
     LLAMA_CPP_LINUX_ROCM_ASSET: "58f13883b83ee92511a780d868c597a36d80d61f05c27cdd76440111f67b23fe",
+    NEMOCHONK_WIN_CUDA_ASSET: "4c09291309759bbb05f2f131af825be2f3b3a88515c978bee2a695e7bd078881",
+    NEMOCHONK_WIN_VULKAN_ASSET: "9329b384c20ee3f1ca38d7e7fef63ea0da37105cc6bbf2539d62e9001e9b4750",
+    NEMOCHONK_WIN_ROCM_ASSET: "70dad35e1b457f1bdc364b56716971d7bf35b699638198a55ba5a3d45c10756d",
+    NEMOCHONK_LINUX_CUDA_ASSET: "5f6d5101b12471d14815ac26d481944c0e9cf4776dd344ccc1be73bbb64af8f7",
+    NEMOCHONK_LINUX_CUDART_ASSET: "02417ae3f6763465c9e94598e6a876e913aabd1b32f2a671c79a636a0d7dec4c",
+    NEMOCHONK_LINUX_VULKAN_ASSET: "22f551ed6467ce81367a712d8af7192eb2ab14531d9922e8f850d10b5ab2c68c",
 }
 
 # Only RDNA 2 mid-range (gfx1031 / gfx1032) needs HSA_OVERRIDE_GFX_VERSION=10.3.0 on Linux ROCm.
@@ -87,9 +108,9 @@ def release_assets(backend: str, tag: str = LLAMA_CPP_TAG, *, prefer_nvfp4_kv: b
                 (f"{base}/{LLAMA_CPP_WIN_CUDART_ASSET}", LLAMA_CPP_WIN_CUDART_ASSET),
             ]
         assets = (
-            [LLAMA_CPP_WIN_CUDA_ASSET, LLAMA_CPP_WIN_CUDART_ASSET]
+            [f"llama-{tag}-bin-win-cuda-13.5-x64.zip", LLAMA_CPP_WIN_CUDART_ASSET]
             if os.name == "nt"
-            else [LLAMA_CPP_LINUX_CUDA_ASSET, LLAMA_CPP_LINUX_CUDART_ASSET]
+            else [f"llama-{tag}-bin-ubuntu-cuda-13.5-x64.tar.gz", f"cudart-llama-{tag}-bin-ubuntu-cuda-13.5-x64.tar.gz"]
         )
     elif backend == "rocm":
         if tag == LLAMA_CPP_TAG:
@@ -100,12 +121,128 @@ def release_assets(backend: str, tag: str = LLAMA_CPP_TAG, *, prefer_nvfp4_kv: b
                 f"{'zip' if os.name == 'nt' else 'tar.gz'}"
             ]
     else:
-        assets = [LLAMA_CPP_WIN_VULKAN_ASSET if os.name == "nt" else LLAMA_CPP_LINUX_VULKAN_ASSET]
+        assets = [
+            f"llama-{tag}-bin-{'win' if os.name == 'nt' else 'ubuntu'}-vulkan-x64."
+            f"{'zip' if os.name == 'nt' else 'tar.gz'}"
+        ]
     return [(f"{base}/{name}", name) for name in assets]
 
 
-def backend_bin_dir(config: Config, backend: str) -> Path:
-    return config.resolved_bin_dir() / f"{LLAMA_CPP_TAG}-{backend}"
+def backend_bin_dir(config: Config, backend: str, tag: str = LLAMA_CPP_TAG) -> Path:
+    return config.resolved_bin_dir() / f"{tag}-{backend}"
+
+
+def server_build_number(server: Path | None) -> int:
+    """Extract numeric llama.cpp build number from binary `--version` or its managed/tag parent folder."""
+    if server is None:
+        return 0
+    for part in (server.parent.name, server.parent.parent.name):
+        m = re.match(r"^b(\d+)\b", part, re.I)
+        if m:
+            return int(m.group(1))
+    ver = llama_server_version(server)
+    if ver:
+        m = re.search(r"\bbuild\s+(\d+)\b", ver, re.I) or re.match(r"^b?(\d+)\b", ver, re.I)
+        if m:
+            return int(m.group(1))
+    return 0
+
+
+def server_supports_nemochonk(server: Path | None) -> bool:
+    """True when `server` is llama.cpp >= b13500 (Mistral 5 Nano / NemoChonk architecture & MTP)."""
+    return server_build_number(server) >= NEMOCHONK_MIN_BUILD
+
+
+def find_nemochonk_llama_server(config: Config, backend: str = "vulkan") -> Path | None:
+    """Locate a NemoChonk-capable llama-server (>= b13500): explicit -> managed -> bin/b13525-<be> -> PATH."""
+    exe = "llama-server.exe" if os.name == "nt" else "llama-server"
+    if config.llama_server_bin:
+        p = Path(config.llama_server_bin)
+        return p if p.is_file() else None
+    managed = runtime_store.llama_server(config.resolved_work_dir(), backend)
+    if managed and server_supports_nemochonk(managed):
+        return managed
+    sub = f"{NEMOCHONK_LLAMA_TAG}-{backend}"
+    own = backend_bin_dir(config, backend, tag=NEMOCHONK_LLAMA_TAG)
+    folders = [own, *(root / sub for root in discover_sibling_assets()["llama_bin_roots"])]
+    for folder in folders:
+        if not folder.is_dir():
+            continue
+        for candidate in [folder / exe, *folder.rglob(exe)]:
+            if candidate.is_file():
+                if backend == "cuda" and not _cuda_runtime_present(candidate):
+                    continue
+                if backend == "rocm" and not _rocm_runtime_present(candidate):
+                    continue
+                return candidate
+    fallback = find_llama_server(config, backend=backend)
+    if fallback is not None and server_supports_nemochonk(fallback):
+        return fallback
+    return None
+
+
+def installed_nemochonk_server(config: Config, backend: str) -> Path | None:
+    if config.mock:
+        return None
+    return find_nemochonk_llama_server(config, backend=backend)
+
+
+def install_nemochonk_llama_cpp(
+    config: Config,
+    backend: str = "vulkan",
+    progress: Callable[[str], None] | None = None,
+    on_bytes: Callable[[int, int], None] | None = None,
+    cancel_event: threading.Event | None = None,
+) -> Path:
+    """Install SHA-256 verified llama.cpp b13525+ required for Mistral 5 Nano (NemoChonk) GGUFs."""
+    existing = find_nemochonk_llama_server(config, backend=backend)
+    if existing is not None:
+        if progress:
+            progress(f"llama-server ({NEMOCHONK_LLAMA_TAG}, {backend}) already present: {existing}")
+        return existing
+
+    assets = release_assets(backend, NEMOCHONK_LLAMA_TAG, prefer_nvfp4_kv=False)
+    bin_dir = config.resolved_bin_dir()
+    target_dir = backend_bin_dir(config, backend, tag=NEMOCHONK_LLAMA_TAG)
+    staging = target_dir.with_name(target_dir.name + ".partial")
+    exe = "llama-server.exe" if os.name == "nt" else "llama-server"
+
+    try:
+        shutil.rmtree(staging, ignore_errors=True)
+        for url, asset in assets:
+            archive = bin_dir / asset
+            expected = ENGINE_SHA256.get(asset)
+            if expected and archive.is_file() and file_sha256(archive, cancel_event=cancel_event) != expected:
+                archive.unlink()
+            if progress:
+                progress(f"=== Downloading llama.cpp {NEMOCHONK_LLAMA_TAG} ({asset})")
+            download_file_resumable(
+                url, archive, progress=progress, on_bytes=on_bytes, cancel_event=cancel_event,
+                label=asset, expected_sha256=expected,
+            )
+            if progress:
+                progress(f"--- Extracting {asset} to {target_dir}")
+            extract_archive(archive, staging)
+            archive.unlink(missing_ok=True)
+        found = [p for p in [staging / exe, *staging.rglob(exe)] if p.is_file()]
+        if not found:
+            raise RuntimeError("llama-server not found after archive extraction")
+        staged_server = found[0]
+        if backend in ("cuda", "rocm"):
+            _flatten_libs_next_to_server(staged_server, staging)
+        if os.name != "nt":
+            staged_server.chmod(staged_server.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+        relative = staged_server.relative_to(staging)
+        kept = replace_dir_with_retry(staging, target_dir)
+        if kept is not None and progress:
+            progress(f"--- Moved incomplete {target_dir.name} aside as {kept.name}")
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
+
+    server = target_dir / relative
+    if progress:
+        progress(f"llama-server ({NEMOCHONK_LLAMA_TAG}, {backend}) ready: {server}")
+    return server
 
 
 def _cuda_runtime_present(server_path: Path) -> bool:
@@ -820,6 +957,129 @@ def build_muse_command(
                 "--n-gpu-layers-draft", "99",
                 "--spec-draft-type-k", dk,
                 "--spec-draft-type-v", dv,
+                "--spec-draft-n-max", str(draft_max),
+                "--spec-draft-n-min", "0",
+                "--spec-draft-sampling", config.draft_sampling,
+            ]
+        elif draft_max:
+            cmd += ["--spec-draft-n-max", str(draft_max)]
+
+    if config.extra_args.strip():
+        cmd += shlex.split(config.extra_args.strip(), posix=os.name != "nt")
+
+    return cmd, _common_env(config, server_bin, backend, gpu_index, second_gpu_index, card=card)
+
+
+def mistral5_reasoning_effort(raw_effort: str) -> str:
+    """Normalize AI Station's reasoning_effort into Mistral 5 Nano's native v15 levels (low/high/max)."""
+    eff = str(raw_effort or "high").strip().lower()
+    if eff in ("none", "minimal", "low"):
+        return "low"
+    if eff in ("xhigh", "max"):
+        return "max"
+    return "high"
+
+
+def mistral5_cpu_moe_override(cpu_layers: int) -> str:
+    """Build llama.cpp `-ot` regex offloading exactly `cpu_layers` of the 28 NemoChonk MoE blocks to CPU."""
+    n = max(0, min(len(NEMOCHONK_MOE_BLOCKS), int(cpu_layers)))
+    if n <= 0:
+        return ""
+    alts = "|".join(str(b) for b in NEMOCHONK_MOE_BLOCKS[:n])
+    return rf"blk\.({alts})\.ffn_.*_exps\.=CPU"
+
+
+def build_mistral5_command(
+    config: Config,
+    server_bin: Path,
+    *,
+    target_path: Path,
+    model_id: str,
+    subagent_model_id: str,
+    context: int,
+    kv_k: str,
+    kv_v: str,
+    batch_size: int,
+    ubatch_size: int,
+    backend: str,
+    spec_type: str = "none",
+    drafter_path: Path | None = None,
+    draft_max: int = 3,
+    mmproj_path: Path | None = None,
+    cpu_layers: int = 0,
+    gpu_index: int | None = None,
+    second_gpu_index: int | None = None,
+    device_id: str | None = None,
+    card: dict | None = None,
+) -> tuple[list[str], dict[str, str]]:
+    """Build tuned llama-server command line for Mistral 5 Nano (NemoChonk 95B-A7B, CUDA / Vulkan / ROCm)."""
+    split = second_gpu_index is not None and gpu_index is not None
+    slots = max(1, min(4, int(config.slots)))
+    aliases = f"{model_id},{subagent_model_id}" if (config.main_first and slots > 1) else model_id
+
+    cmd: list[str] = [
+        str(server_bin),
+        "--model", str(target_path),
+        "--alias", aliases,
+        "--host", config.bind_host,
+        "--port", str(config.api_port),
+        "--ctx-size", str(context),
+        "--parallel", str(slots),
+    ]
+    if split:
+        cmd += ["--split-mode", "layer", "--main-gpu", "0", "--fit", "on", "--fit-target", str(SPLIT_FIT_TARGET_MIB)]
+    else:
+        cmd += ["--n-gpu-layers", "99", "--split-mode", "none", "--main-gpu", "0"]
+    if slots > 1:
+        cmd += ["--kv-unified"]
+    ot_override = mistral5_cpu_moe_override(cpu_layers)
+    if ot_override and not split:
+        threads = max(4, min(12, os.cpu_count() or 8))
+        cmd += ["-ot", ot_override, "--threads", str(threads)]
+    if config.api_key:
+        cmd += ["--api-key-file", str(config.key_file_path)]
+    if device_id and not split:
+        cmd += ["--device", device_id]
+
+    eff = mistral5_reasoning_effort(getattr(config, "reasoning_effort", "high"))
+    cmd += [
+        "--flash-attn", "on",
+        "--cache-type-k", kv_k,
+        "--cache-type-v", kv_v,
+        "--batch-size", str(batch_size),
+        "--ubatch-size", str(ubatch_size),
+        "--cache-ram", str(config.effective_cache_ram_mib),
+        "--ctx-checkpoints", str(config.ctx_checkpoints),
+        "--checkpoint-min-step", str(config.checkpoint_min_step),
+        "--jinja",
+        "--reasoning", "on",
+        "--reasoning-effort", eff,
+    ]
+
+    # Official calibrated Mistral 5 Nano sampling (Mistral / Unsloth / LT-01): T=1.0, top_p=1.0, min_p=0.005.
+    cmd += [
+        "--backend-sampling",
+        "--samplers", "min_p;top_p;temperature",
+        "--temp", "1.0",
+        "--top-p", "1.0",
+        "--min-p", "0.005",
+        "--repeat-penalty", "1.0",
+        "--metrics",
+    ]
+    if config.idle_unload_minutes > 0:
+        cmd += ["--sleep-idle-seconds", str(int(config.idle_unload_minutes) * 60)]
+
+    if config.vision and mmproj_path is not None:
+        cmd += ["--mmproj", str(mmproj_path)]
+
+    if config.spec_enabled and spec_type and spec_type != "none":
+        cmd += ["--spec-type", spec_type]
+        if drafter_path is not None and "draft-" in spec_type:
+            cmd += [
+                "--spec-draft-model", str(drafter_path),
+                "--n-gpu-layers-draft", "99",
+                "--spec-draft-type-k", kv_k,
+                "--spec-draft-type-v", kv_v,
                 "--spec-draft-n-max", str(draft_max),
                 "--spec-draft-n-min", "0",
                 "--spec-draft-sampling", config.draft_sampling,

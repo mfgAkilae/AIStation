@@ -1,4 +1,4 @@
-"""Unified model & artifact catalog across Qwen4, Muse Glimmer 1.5, GLM-5, Qwen3.8, Gemma 4, Inkling 2 Mini, and local GGUFs."""
+"""Unified model & artifact catalog across Qwen4, Mistral 5 Nano, Muse Glimmer 1.5, GLM-5, Qwen3.8, Gemma 4, Inkling 2 Mini, and local GGUFs."""
 
 from __future__ import annotations
 
@@ -18,6 +18,14 @@ FAMILIES: dict[str, dict] = {
         "short": "Qwen4",
         "engine_label": "Basalt 0.8.0 / Strata 0.2.33 (HIP & CUDA) / llama.cpp b13435",
         "tagline": "1M context hybrid MoE (35B / 3B active) on Basalt, Strata (AMD/NVIDIA), or llama.cpp (ISTA GSQ-RCO & Q4–Q8).",
+        "tone": "accent",
+    },
+    "mistral5": {
+        "id": "mistral5",
+        "label": "Mistral 5 Nano",
+        "short": "Mistral 5",
+        "engine_label": "Basalt 0.10.0 (Blackwell MXFP4 + MTP) / llama.cpp b13525+",
+        "tagline": "Mistral + NVIDIA Nemotron Coalition 95B-A7B hybrid MoE (1M ctx, Pixtral vision, MTP): Official, Fast, Concise, Uncensored & Cybersecurity.",
         "tone": "accent",
     },
     "muse": {
@@ -69,7 +77,7 @@ FAMILIES: dict[str, dict] = {
         "tone": "accent",
     },
 }
-FAMILY_ORDER: tuple[str, ...] = ("qwen4", "muse", "glm5", "qwen38", "inkling", "gemma4", "local")
+FAMILY_ORDER: tuple[str, ...] = ("qwen4", "mistral5", "muse", "glm5", "qwen38", "inkling", "gemma4", "local")
 
 CATEGORY_LABELS: dict[str, str] = {
     "standard": "Standard",
@@ -146,6 +154,22 @@ MUSE_FABLE_LORA_REPO = "verycoololiver/Muse-Glimmer-1.5-30B-Fable-5.1-Coder-Dist
 MUSE_FABLE_LORA_REV = "fbd537c5d818ee1c4ebd9750cee488c497e315c6"
 MUSE_CYBERDEFEND_REPO = "zapabobouj/Muse-Glimmer-30B-Abliterated-CyberDefend-GGUF"
 MUSE_CYBERDEFEND_REV = "7fc3dfea8fb3879b90e630dd6ef8d82f6d7cd1c7"
+
+# Mistral 5 Nano (NemoChonk-Nano-95B-A7B-Preview, GGUF + MTP + Pixtral Vision + Concise + Uncensored + Cyber Derisked)
+MISTRAL5_GGML_REPO = "ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF"
+MISTRAL5_GGML_REV = "f3fb9c7ea5b4f026692ac12c81666e7692a6ed2b"
+MISTRAL5_UNSLOTH_REPO = "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF"
+MISTRAL5_UNSLOTH_REV = "230bd63684ec5070de38c6feecec8ce2767de429"
+MISTRAL5_XYLOLABS_REPO = "Xylolabs/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF"
+MISTRAL5_XYLOLABS_REV = "86213ed91d5ffa6d5f0968286fbf70b683d6a879"
+MISTRAL5_CONCISE_REPO = "detectivevoke/Mistral-5-Nano-Concise-GGUF"
+MISTRAL5_CONCISE_REV = "818bfdbd400589072e14399a4ad783f265e6fe3f"
+MISTRAL5_ATOMIC_UNC_REPO = "AtomicChat/NemoChonk-Nano-95B-A7B-Uncensored-GGUF"
+MISTRAL5_ATOMIC_UNC_REV = "2d97c7fa3125be8cd9be881d815518bfcdbe8d71"
+MISTRAL5_HERETIC_REPO = "synthetic0x/NemoChonk-Nano-95B-A7B-Heretic-GGUF"
+MISTRAL5_HERETIC_REV = "94088afb2daffec819dabacb361a96c1e4bbcb08"
+MISTRAL5_DERISKED_REPO = "Zapdev-Labs/NemoChonk-Nano-95B-A7B-Preview-Derisked-GGUF"
+MISTRAL5_DERISKED_REV = "4fa3b1f6a47b6fc28325769fc6d5a8e34cf8f221"
 
 # ---- Byte-exact GGUF Artifact Catalog (Gemma 4 + Inkling 2 Mini) ----
 GEMMA_ARTIFACTS: dict[str, dict] = {
@@ -606,7 +630,123 @@ MUSE_ARTIFACTS: dict[str, dict] = {
     },
 }
 
-ALL_ARTIFACTS: dict[str, dict] = {**GEMMA_ARTIFACTS, **INKLING_ARTIFACTS, **MUSE_ARTIFACTS}
+MISTRAL5_ARTIFACTS: dict[str, dict] = {
+    "m5_target_official_mxfp4": {
+        "repo": MISTRAL5_GGML_REPO, "rev": MISTRAL5_GGML_REV,
+        "remote": "NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf",
+        "local": "NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf",
+        "bytes": 53_382_640_032,
+        "sha256": "ddd9c24d20d8d7b0d7c0a0f20a57f547eb09296ad45817645e0c3a2baa1d6347",
+        "role": "target", "geom": "mistral-5-nano", "family": "mistral5",
+    },
+    "m5_target_gsq_iq3": {
+        "repo": MISTRAL5_XYLOLABS_REPO, "rev": MISTRAL5_XYLOLABS_REV,
+        "remote": "NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_XXS.gguf",
+        "local": "NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_XXS.gguf",
+        "bytes": 40_566_768_128,
+        "sha256": "fb97e4e1202f76b8298cafca844b33c932499b0982d97ebcd35f4c67a14236ca",
+        "role": "target", "geom": "mistral-5-nano", "family": "mistral5",
+    },
+    "m5_target_gsq_iq2xs": {
+        "repo": MISTRAL5_XYLOLABS_REPO, "rev": MISTRAL5_XYLOLABS_REV,
+        "remote": "NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ2_XS.gguf",
+        "local": "NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ2_XS.gguf",
+        "bytes": 32_437_297_664,
+        "sha256": "0a1876e508ebd4f14991d022bc9de944501cc90c40d26a7c095d989029e0e0cd",
+        "role": "target", "geom": "mistral-5-nano", "family": "mistral5",
+    },
+    "m5_target_fast_iq2": {
+        "repo": MISTRAL5_UNSLOTH_REPO, "rev": MISTRAL5_UNSLOTH_REV,
+        "remote": "NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf",
+        "local": "NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf",
+        "bytes": 26_760_020_512,
+        "sha256": "72a642e0b534291b6af359d08813d31d674d33cd0c5312ee035c0dc081b55839",
+        "role": "target", "geom": "mistral-5-nano", "family": "mistral5",
+    },
+    "m5_target_concise_q2k": {
+        "repo": MISTRAL5_CONCISE_REPO, "rev": MISTRAL5_CONCISE_REV,
+        "remote": "Q2_K/Mistral-5-Nano-Concise-v2-Q2_K-00001-of-00001.gguf",
+        "local": "Mistral-5-Nano-Concise-v2-Q2_K.gguf",
+        "bytes": 36_207_508_352,
+        "sha256": "4493acae6a62fa00ab59aae884670ac58a38eb55c83dbf8a51b083fdc04917ba",
+        "role": "target", "geom": "mistral-5-nano", "family": "mistral5",
+    },
+    "m5_target_unc_q3km": {
+        "repo": MISTRAL5_ATOMIC_UNC_REPO, "rev": MISTRAL5_ATOMIC_UNC_REV,
+        "remote": "NemoChonk-Nano-95B-A7B-Preview-Uncensored-Q3_K_M/NemoChonk-Nano-95B-A7B-Preview-Uncensored-Q3_K_M.gguf",
+        "local": "NemoChonk-Nano-95B-A7B-Preview-Uncensored-Q3_K_M.gguf",
+        "bytes": 47_567_111_936,
+        "sha256": "944f7dd8e0616d08b72fa7cca6713c8e7872d635db50ed809fb0e8bc8147df49",
+        "role": "target", "geom": "mistral-5-nano", "family": "mistral5",
+    },
+    "m5_target_unc_iq2": {
+        "repo": MISTRAL5_ATOMIC_UNC_REPO, "rev": MISTRAL5_ATOMIC_UNC_REV,
+        "remote": "NemoChonk-Nano-95B-A7B-Preview-Uncensored-IQ2_XXS/NemoChonk-Nano-95B-A7B-Preview-Uncensored-IQ2_XXS.gguf",
+        "local": "NemoChonk-Nano-95B-A7B-Preview-Uncensored-IQ2_XXS.gguf",
+        "bytes": 28_946_523_744,
+        "sha256": "d1bcabf719aac75f2a6b6c5fe3a034ef9d1a925d4415ac73fd12ba594c8dd986",
+        "role": "target", "geom": "mistral-5-nano", "family": "mistral5",
+    },
+    "m5_target_heretic_iq3": {
+        "repo": MISTRAL5_HERETIC_REPO, "rev": MISTRAL5_HERETIC_REV,
+        "remote": "NemoChonk-Nano-95B-A7B-Heretic-IQ3_XXS.gguf",
+        "local": "NemoChonk-Nano-95B-A7B-Heretic-IQ3_XXS.gguf",
+        "bytes": 38_759_071_200,
+        "sha256": "d452d03562f624aa9f477f79e9b08a0da898cb0d9795b37921bed31c471c207c",
+        "role": "target", "geom": "mistral-5-nano", "family": "mistral5",
+    },
+    "m5_target_derisked_iq3": {
+        "repo": MISTRAL5_DERISKED_REPO, "rev": MISTRAL5_DERISKED_REV,
+        "remote": "UD-IQ3_XXS/Nano-95B-A7B-DERISKED-UD-IQ3_XXS.gguf",
+        "local": "Nano-95B-A7B-DERISKED-UD-IQ3_XXS.gguf",
+        "bytes": 39_994_423_488,
+        "sha256": "0d279d070173339c810ec60679c743e0d5296a58ead7fee9c0f85a7a0ccd7bd0",
+        "role": "target", "geom": "mistral-5-nano", "family": "mistral5",
+    },
+    "m5_target_derisked_iq2": {
+        "repo": MISTRAL5_DERISKED_REPO, "rev": MISTRAL5_DERISKED_REV,
+        "remote": "UD-IQ2_XXS/Nano-95B-A7B-DERISKED-UD-IQ2_XXS.gguf",
+        "local": "Nano-95B-A7B-DERISKED-UD-IQ2_XXS.gguf",
+        "bytes": 28_330_064_064,
+        "sha256": "826507b99dd599d1920b35458398bb4c8a44972b3869d22154b8368d94ee488d",
+        "role": "target", "geom": "mistral-5-nano", "family": "mistral5",
+    },
+    # Mistral 5 Nano MTP Drafters & Pixtral Vision Projectors
+    "m5_mtp_mxfp4": {
+        "repo": MISTRAL5_GGML_REPO, "rev": MISTRAL5_GGML_REV,
+        "remote": "mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf",
+        "local": "mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf",
+        "bytes": 3_530_462_432,
+        "sha256": "36ce093d088dd22895b633231b15a126de621ebe18b4b9d68d5d222734b51b19",
+        "role": "drafter", "width": 3072, "spec_type": "draft-mtp", "family": "mistral5",
+    },
+    "m5_mtp_derisked": {
+        "repo": MISTRAL5_DERISKED_REPO, "rev": MISTRAL5_DERISKED_REV,
+        "remote": "MTP/mtp-Nano-95B-A7B-DERISKED-MXFP4-Q8_0.gguf",
+        "local": "mtp-Nano-95B-A7B-DERISKED-MXFP4-Q8_0.gguf",
+        "bytes": 3_530_450_208,
+        "sha256": "7bd6abf88c419ebe9cf149f7153d5e2845345828ec04c4fc4924101c5709ccb9",
+        "role": "drafter", "width": 3072, "spec_type": "draft-mtp", "family": "mistral5",
+    },
+    "m5_mmproj_q8": {
+        "repo": MISTRAL5_GGML_REPO, "rev": MISTRAL5_GGML_REV,
+        "remote": "mmproj-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf",
+        "local": "mmproj-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf",
+        "bytes": 1_827_190_752,
+        "sha256": "8684b6ce25ab0206fb4fdcf61d491ad9ae9d685c5f0282b580aee67778061345",
+        "role": "mmproj", "family": "mistral5",
+    },
+    "m5_mmproj_derisked_bf16": {
+        "repo": MISTRAL5_DERISKED_REPO, "rev": MISTRAL5_DERISKED_REV,
+        "remote": "mmproj-Nano-95B-A7B-DERISKED-BF16.gguf",
+        "local": "mmproj-Nano-95B-A7B-DERISKED-BF16.gguf",
+        "bytes": 3_375_478_048,
+        "sha256": "1e991d73d32a85f90fadd28ece129e5a86eaa9cf0964d9538e2b8d55582eefbf",
+        "role": "mmproj", "family": "mistral5",
+    },
+}
+
+ALL_ARTIFACTS: dict[str, dict] = {**GEMMA_ARTIFACTS, **INKLING_ARTIFACTS, **MUSE_ARTIFACTS, **MISTRAL5_ARTIFACTS}
 
 
 def artifact_filenames(art: dict) -> tuple[str, ...]:
@@ -2091,9 +2231,338 @@ def _muse_models() -> dict[str, dict]:
     return {**basalt_models, **gguf_raw}
 
 
+def _mistral5_models() -> dict[str, dict]:
+    basalt_models: dict[str, dict] = {
+        basalt_engine.KEY_MISTRAL5_OFFICIAL: {
+            "family": "mistral5",
+            "engine": "basalt",
+            "category": "official",
+            "tone": "accent",
+            "short": "Mistral 5 Basalt MXFP4",
+            "title": "Mistral 5 Nano 95B-A7B · Official Basalt MXFP4",
+            "quant_badge": "BASALT MXFP4",
+            "badge": "Official · 1M · MTP",
+            "label": "[12-32 GB Blackwell] Mistral 5 Nano 95B-A7B Official Basalt MXFP4 (MTP, Pixtral Vision, 1M)",
+            "tier": "32gb",
+            "min_vram_gib": 12,
+            "blackwell_required": True,
+            "recommended_ram_gib": 64,
+            "api_model_id": "mistral-5-nano-basalt",
+            "context": 1_048_576,
+            "max_slots": 8,
+            "bytes": basalt_engine.MISTRAL5_OFFICIAL_SIZE,
+            "vram_gib": 28.0,
+            "variant": "Official Mistral 5 Nano MXFP4 + MXFP8 + MTP + Pixtral Vision (jesdga)",
+            "quality_label": "Bit-exact Mistral MXFP4 experts + MXFP8 dense + MTP · Basalt 0.10.0",
+            "tagline": (
+                "Official Mistral + NVIDIA Nemotron Coalition 95B-A7B hybrid MoE (32 DeltaProduct + 8 sparse attn + "
+                "28 MoE layers) on native Basalt 0.10.0: 283 conv / 447 struct tok/s & 11.6K pp16k on RTX 5090, "
+                "1M context in 6.4 GiB FP8/INT8 KV, built-in depth-3 MTP (--spec 4), and dynamic Pixtral vision."
+            ),
+            "why_choose": (
+                "Keeps Mistral's released MXFP4 routed experts bit-exact in RAM with ~270/512 hot experts cached in "
+                "32 GB VRAM (and supports up to 6-GPU --gpu-mode peer). Outperforms Mistral Large 4 1T on general "
+                "intelligence and cyber evals at a fraction of the compute."
+            ),
+            "best_for": "RTX 50-series Blackwell GPUs (16–32 GB, >=64 GB RAM) wanting peak official Mistral 5 Nano speed, 1M context & vision.",
+            "tradeoff": "59.2 GB single-file pack; needs >=64 GB RAM to keep all 46.2 GiB of routed experts off SSD.",
+        },
+        basalt_engine.KEY_MISTRAL5_UNCENSORED: {
+            "family": "mistral5",
+            "engine": "basalt",
+            "category": "uncensored",
+            "tone": "sub",
+            "short": "Mistral 5 Uncensored MXFP4",
+            "title": "Mistral 5 Nano 95B-A7B · OpenUncensored (Basalt MXFP4)",
+            "quant_badge": "UNCENSORED MXFP4",
+            "badge": "Basalt MXFP4 · Ablated",
+            "label": "[12-32 GB Blackwell] Mistral 5 Nano OpenUncensored Basalt MXFP4 (MTP, Vision, 1M)",
+            "tier": "32gb",
+            "min_vram_gib": 12,
+            "blackwell_required": True,
+            "recommended_ram_gib": 64,
+            "api_model_id": "mistral-5-nano-uncensored-basalt",
+            "context": 1_048_576,
+            "max_slots": 8,
+            "bytes": basalt_engine.MISTRAL5_UNCENSORED_SIZE,
+            "vram_gib": 28.0,
+            "variant": "OpenUncensored Directional Ablation MXFP4 + MTP (samurai-hps)",
+            "quality_label": "OpenUncensored directional ablation · Bit-exact MXFP4 + MTP · Basalt 0.10.0",
+            "tagline": (
+                "Pre-built native Basalt MXFP4 pack of OpenUncensored/NemoChonk-Nano-95B-A7B-Uncensored: directional "
+                "refusal ablation preserving Mistral's MXFP4 experts, built-in depth-3 MTP (--spec 4), Pixtral vision, "
+                "and 1M context."
+            ),
+            "why_choose": (
+                "Instant 1-file Basalt download (no local conversion step) delivering full Blackwell MXFP4 speed "
+                "(283–447 tok/s on RTX 5090) without default refusals."
+            ),
+            "best_for": "Blackwell GPUs (>=64 GB RAM) wanting immediate, unrestricted Mistral 5 Nano on native Basalt 0.10.0.",
+            "tradeoff": "59.2 GB standalone pack; needs >=64 GB RAM for full RAM expert caching.",
+        },
+        basalt_engine.KEY_MISTRAL5_HERETIC: {
+            "family": "mistral5",
+            "engine": "basalt",
+            "category": "uncensored",
+            "tone": "sub",
+            "short": "Mistral 5 Heretic MXFP4",
+            "title": "Mistral 5 Nano 95B-A7B · Heretic (Basalt MXFP4)",
+            "quant_badge": "HERETIC MXFP4",
+            "badge": "Basalt 0.10 · GPQA 90.4%",
+            "label": "[12-32 GB Blackwell] Mistral 5 Nano Heretic Basalt MXFP4 (synthetic0x/L3Digital, MTP, 1M)",
+            "tier": "32gb",
+            "min_vram_gib": 12,
+            "blackwell_required": True,
+            "recommended_ram_gib": 64,
+            "api_model_id": "mistral-5-nano-heretic-basalt",
+            "context": 1_048_576,
+            "max_slots": 8,
+            "bytes": basalt_engine.MISTRAL5_HERETIC_SIZE,
+            "vram_gib": 28.0,
+            "variant": "synthetic0x Heretic Abliterated MXFP4 + MTP + Vision (L3Digital)",
+            "quality_label": "Heretic abliterated (GPQA Diamond 90.4%) · Bit-exact MXFP4 · Basalt 0.10.0",
+            "tagline": (
+                "Pre-built native Basalt 0.10.0 MXFP4 pack of synthetic0x/NemoChonk-Nano-95B-A7B-Heretic: refusal-ablated "
+                "Mistral 5 Nano verified at 90.4% on GPQA Diamond with full built-in MTP (--spec 4), Pixtral vision & 1M context."
+            ),
+            "why_choose": (
+                "Tested directly on Basalt 0.10.0 across 16/24/32/96 GB cards with 1-file verified download, high reasoning "
+                "retention (90.4% GPQA Diamond), and zero refusal friction for research & creative work."
+            ),
+            "best_for": "Blackwell GPUs (>=64 GB RAM) wanting benchmark-verified Heretic abliteration on native Basalt 0.10.0.",
+            "tradeoff": "59.2 GB standalone pack; needs >=64 GB RAM to keep experts off SSD.",
+        },
+        basalt_engine.KEY_MISTRAL5_DERISKED: {
+            "family": "mistral5",
+            "engine": "basalt",
+            "category": "cybersecurity",
+            "tone": "warn",
+            "short": "Mistral 5 Cyber Derisked",
+            "title": "Mistral 5 Nano 95B-A7B · Blackfrost Cyber Derisked (Basalt MXFP4)",
+            "quant_badge": "CYBER MXFP4",
+            "badge": "Cyber-10 10/10 · SecEval 94.7%",
+            "label": "[12-32 GB Blackwell] Mistral 5 Nano Blackfrost Cyber Derisked Basalt MXFP4 (MTP, Vision, 1M)",
+            "tier": "32gb",
+            "min_vram_gib": 12,
+            "blackwell_required": True,
+            "recommended_ram_gib": 64,
+            "api_model_id": "mistral-5-nano-cyber-derisked-basalt",
+            "context": 1_048_576,
+            "max_slots": 8,
+            "bytes": basalt_engine.MISTRAL5_DERISKED_EST_SIZE,
+            "vram_gib": 28.0,
+            "variant": "Blackfrost DWM Cyber Derisked (68 weights edited) + MTP + Vision",
+            "quality_label": "Cyber-10 10/10 (0 REF) · SecEval-150 94.67% · STEM-922 93.30% (+1.08 pp)",
+            "tagline": (
+                "Blackfrost Research Surgical Domain Weight Modification (DWM) of Mistral 5 Nano converted locally to a "
+                "native Basalt 0.10.0 MXFP4 pack: edits only 68 weights while keeping all 57,344 MXFP4 experts, L40 MTP, "
+                "and Pixtral vision 100% byte-identical."
+            ),
+            "why_choose": (
+                "Eliminates cybersecurity & red-team refusals completely (Cyber-10 10/10 vs 6/10 stock, R1-443 -68.2 pp) "
+                "while actually improving STEM-922 macro accuracy to 93.30% (+1.08 pp, GPQA 90.4%, SecEval-150 94.67%, "
+                "HumanEval 97.56%) at full Basalt 0.10.0 Blackwell speed."
+            ),
+            "best_for": "Authorized cybersecurity auditing, red-team/blue-team analysis, AppSec & exploit-remediation on Blackwell GPUs.",
+            "tradeoff": "Downloads 63.3 GB safetensors and converts locally via Basalt 0.10.0 (~3–5 min); for instant GGUF download pick Cyber Derisked IQ3/IQ2.",
+        },
+    }
+
+    gguf_raw: dict[str, dict] = {
+        "mistral5-nano-official-mxfp4": {
+            "category": "official", "tone": "accent", "short": "Mistral 5 Official MXFP4",
+            "title": "Mistral 5 Nano 95B-A7B · Official MXFP4 (ggml-org)", "quant_badge": "OFFICIAL MXFP4",
+            "badge": "Reference MXFP4 + Q8_0",
+            "label": "[16-96 GB + 64 GB RAM] Mistral 5 Nano Official MXFP4 GGUF + MTP + Vision (1M ctx)",
+            "tier": "32gb", "min_vram_gib": 12, "recommended_ram_gib": 64,
+            "geom": "mistral-5-nano", "trunk_gib": 5.5,
+            "target": "m5_target_official_mxfp4", "drafter": "m5_mtp_mxfp4", "mmproj": "m5_mmproj_q8",
+            "drafter_label": "Official L40 MTP MXFP4 (3.53 GB · auto-skipped if tight)",
+            "spec_type": "draft-mtp", "draft_n_max": 3,
+            "context": 262_144, "kv_k": "q8_0", "kv_v": "q8_0", "batch_size": 2048, "ubatch_size": 512,
+            "variant": "ggml-org Official MXFP4 Experts + Q8_0 Trunk + MTP",
+            "quality_label": "Official Reference MXFP4 + Q8_0 GGUF (53.4 GB)",
+            "tagline": "Official ggml-org single-file MXFP4 conversion keeping Mistral's native MXFP4 routed experts + Q8_0 dense trunk on llama.cpp b13525+.",
+            "why_choose": "Zero expert re-quantization loss; runs across NVIDIA CUDA, AMD Vulkan/ROCm, and Intel Vulkan with automatic MoE CPU offload, Q8_0 Pixtral vision, and L40 MTP.",
+            "best_for": "Non-Blackwell GPUs (RTX 4090 / 3090 / RX 7900 XTX / R9700 / 48–96 GB workstation cards) wanting official reference fidelity.",
+            "tradeoff": "53.4 GB weights spill MoE layers to RAM on <=32 GB GPUs; on RTX 50-series Blackwell prefer Basalt 0.10.0 MXFP4.",
+        },
+        "mistral5-nano-fast-gsq-iq3": {
+            "category": "standard", "tone": "good", "short": "Mistral 5 GSQ-RCO IQ3",
+            "title": "Mistral 5 Nano 95B-A7B · Fast GSQ-RCO IQ3_XXS", "quant_badge": "GSQ IQ3_XXS",
+            "badge": "3.41 bpw · 92.1% Top-1",
+            "label": "[16-32 GB + 48 GB RAM] Mistral 5 Nano Xylolabs GSQ-RCO IQ3_XXS (40.6 GB, 1M ctx)",
+            "tier": "24gb", "min_vram_gib": 12, "recommended_ram_gib": 48,
+            "geom": "mistral-5-nano", "trunk_gib": 5.3,
+            "target": "m5_target_gsq_iq3", "drafter": "m5_mtp_mxfp4", "mmproj": "m5_mmproj_q8",
+            "drafter_label": "Official L40 MTP MXFP4 (3.53 GB · auto-skipped if tight)",
+            "spec_type": "draft-mtp", "draft_n_max": 3,
+            "context": 262_144, "kv_k": "q8_0", "kv_v": "q8_0", "batch_size": 2048, "ubatch_size": 512,
+            "variant": "Xylolabs GSQ-RCO Mixed-Precision IQ3_XXS (3.41 bpw)",
+            "quality_label": "GSQ-RCO 3.41 bpw · Mean KL 0.054 · 92.06% Top-1 (40.6 GB)",
+            "tagline": "Non-uniform mixed-precision GSQ-RCO 3-bit refinement across all 56 routed MoE expert tensors: 13 GB smaller than MXFP4 with 92.1% BF16 Top-1 agreement.",
+            "why_choose": "Keeps ~70–75% of MoE layers on a 32 GB GPU (~55% on 24 GB) for a major decode speedup over 53 GB MXFP4 with minimal accuracy drop.",
+            "best_for": "24–32 GB non-Blackwell GPUs (RTX 4090 / 3090 / RX 7900 XTX / R9700) wanting the best GGUF speed-vs-accuracy balance.",
+            "tradeoff": "Still spills ~25–30% of MoE layers to RAM on 32 GB GPUs; pick Fast UD-IQ2_XXS for 100% VRAM residency on 32 GB.",
+        },
+        "mistral5-nano-gsq-iq2xs": {
+            "category": "standard", "tone": "good", "short": "Mistral 5 GSQ-RCO IQ2_XS",
+            "title": "Mistral 5 Nano 95B-A7B · Compact GSQ-RCO IQ2_XS", "quant_badge": "GSQ IQ2_XS",
+            "badge": "2.73 bpw · 32.4 GB",
+            "label": "[16-32 GB + 32 GB RAM] Mistral 5 Nano Xylolabs GSQ-RCO IQ2_XS (32.4 GB, 1M ctx)",
+            "tier": "24gb", "min_vram_gib": 12, "recommended_ram_gib": 32,
+            "geom": "mistral-5-nano", "trunk_gib": 5.2,
+            "target": "m5_target_gsq_iq2xs", "drafter": "m5_mtp_mxfp4", "mmproj": "m5_mmproj_q8",
+            "drafter_label": "Official L40 MTP MXFP4 (3.53 GB · auto-skipped if tight)",
+            "spec_type": "draft-mtp", "draft_n_max": 3,
+            "context": 262_144, "kv_k": "q8_0", "kv_v": "q8_0", "batch_size": 2048, "ubatch_size": 512,
+            "variant": "Xylolabs GSQ-RCO Mixed-Precision IQ2_XS (2.73 bpw)",
+            "quality_label": "GSQ-RCO 2.73 bpw · Mean KL 0.118 (32.4 GB)",
+            "tagline": "Precision-allocated 2.73-bit GSQ-RCO build (32.4 GB) fitting ~90%+ on a 32 GB card and running cleanly on 16–24 GB GPUs + 32 GB RAM.",
+            "why_choose": "Stronger reasoning fidelity than uniform 2-bit quants while staying compact enough for 32 GB RAM hosts and near-full 32 GB VRAM residency.",
+            "best_for": "16–32 GB GPUs on 32–48 GB RAM hosts wanting crisp GSQ-RCO compression.",
+            "tradeoff": "Just above 32 GB VRAM; pick Fast UD-IQ2_XXS (26.8 GB) for 100% single-card 32 GB residency.",
+        },
+        "mistral5-nano-fast-iq2": {
+            "category": "standard", "tone": "good", "short": "Mistral 5 Fast IQ2_XXS",
+            "title": "Mistral 5 Nano 95B-A7B · Ultra-Fast UD-IQ2_XXS", "quant_badge": "FAST IQ2_XXS",
+            "badge": "26.8 GB · 32 GB 100% VRAM",
+            "label": "[12-32 GB] Mistral 5 Nano Unsloth Dynamic UD-IQ2_XXS (26.8 GB · 100% VRAM on 32 GB)",
+            "tier": "16gb", "min_vram_gib": 10, "recommended_ram_gib": 32,
+            "geom": "mistral-5-nano", "trunk_gib": 4.9,
+            "target": "m5_target_fast_iq2", "drafter": "m5_mtp_mxfp4", "mmproj": "m5_mmproj_q8",
+            "drafter_label": "L40 MTP MXFP4 (auto-dropped to keep 100% VRAM on 32 GB)",
+            "spec_type": "draft-mtp", "draft_n_max": 3,
+            "context": 262_144, "kv_k": "q8_0", "kv_v": "q4_0", "batch_size": 2048, "ubatch_size": 512,
+            "variant": "Unsloth Dynamic v3.1 UD-IQ2_XXS (26.8 GB)",
+            "quality_label": "Unsloth Dynamic v3.1 2-Bit (26.8 GB · 100% VRAM on 32 GB)",
+            "tagline": "Fastest GGUF build of Mistral 5 Nano (26.8 GB): fits 100% in VRAM on 32 GB GPUs (RTX 5090 / R9700 / RTX 6000 Ada) with zero CPU offload, and flies on 12–24 GB cards + 32 GB RAM.",
+            "why_choose": "Unsloth Dynamic v3.1 protects sensitive attention, DeltaProduct, and router tensors while shrinking routed experts so a 95B MoE fits completely inside a single 32 GB card.",
+            "best_for": "Maximum GGUF speed on 32 GB GPUs (0% CPU offload), 32 GB RAM systems, or 12–24 GB NVIDIA/AMD cards.",
+            "tradeoff": "Aggressive 2-bit expert compression; prefer GSQ-RCO IQ3_XXS or Basalt MXFP4 when 48–64+ GB RAM is available.",
+        },
+        "mistral5-nano-concise-q2k": {
+            "category": "finetune", "tone": "accent", "short": "Mistral 5 Concise v2",
+            "title": "Mistral 5 Nano 95B-A7B · Concise v2 (Anti-Overthink Q2_K)", "quant_badge": "CONCISE Q2_K",
+            "badge": "Anti-Overthink · Faster Replies",
+            "label": "[16-32 GB + 48 GB RAM] Mistral 5 Nano Concise v2 Q2_K (shorter reasoning traces, 36.2 GB)",
+            "tier": "24gb", "min_vram_gib": 12, "recommended_ram_gib": 48,
+            "geom": "mistral-5-nano", "trunk_gib": 5.3,
+            "target": "m5_target_concise_q2k", "drafter": None, "mmproj": "m5_mmproj_q8",
+            "drafter_label": "ngram-mod (zero-VRAM prompt lookup)",
+            "spec_type": "ngram-mod", "draft_n_max": 12,
+            "context": 262_144, "kv_k": "q8_0", "kv_v": "q8_0", "batch_size": 2048, "ubatch_size": 512,
+            "variant": "detectivevoke Mistral-5-Nano-Concise v2 (Q2_K experts + Q8_0 trunk)",
+            "quality_label": "Anti-overthink fine-tune · Q2_K experts + Q8_0 dense (36.2 GB)",
+            "tagline": "Fine-tune of Mistral 5 Nano specifically trained to eliminate excessive chain-of-thought rambling and reach the same answer in far fewer tokens (Q2_K experts + Q8_0 trunk).",
+            "why_choose": "Cuts wall-clock answer latency dramatically on interactive chat and coding tasks by trimming over-thinking while preserving benchmark accuracy and full Q8_0 dense projections.",
+            "best_for": "Users who want noticeably faster, crisper Mistral 5 Nano answers without 3,000-token thinking monologues.",
+            "tradeoff": "Single-file Q2_K quant (36.2 GB) with ngram-mod only; uses slight RAM offload on <=32 GB GPUs.",
+        },
+        "mistral5-nano-uncensored-q3km": {
+            "category": "uncensored", "tone": "sub", "short": "Mistral 5 Uncensored Q3",
+            "title": "Mistral 5 Nano 95B-A7B · AtomicChat Uncensored Q3_K_M", "quant_badge": "UNCENSORED Q3",
+            "badge": "#1 Uncensored GGUF · 47.6 GB",
+            "label": "[16-48 GB + 64 GB RAM] Mistral 5 Nano AtomicChat Uncensored Q3_K_M (47.6 GB)",
+            "tier": "32gb", "min_vram_gib": 12, "recommended_ram_gib": 64,
+            "geom": "mistral-5-nano", "trunk_gib": 5.5,
+            "target": "m5_target_unc_q3km", "drafter": None, "mmproj": "m5_mmproj_q8",
+            "drafter_label": "ngram-mod (zero-VRAM prompt lookup)",
+            "spec_type": "ngram-mod", "draft_n_max": 12,
+            "context": 262_144, "kv_k": "q8_0", "kv_v": "q8_0", "batch_size": 2048, "ubatch_size": 512,
+            "variant": "AtomicChat Uncensored Q3_K_M (150K+ downloads)",
+            "quality_label": "#1 Community Uncensored GGUF · Q3_K_M (47.6 GB)",
+            "tagline": "Most popular uncensored Mistral 5 Nano GGUF (AtomicChat Q3_K_M, 47.6 GB) with directional refusal ablation across all NVIDIA CUDA and AMD Vulkan/ROCm GPUs.",
+            "why_choose": "High-precision 3-bit K-quant balancing fidelity and zero-refusal behavior across coding, research, and creative writing on non-Blackwell rigs.",
+            "best_for": "Non-Blackwell 24–48 GB GPUs (>=64 GB RAM) wanting high-precision uncensored Mistral 5 Nano.",
+            "tradeoff": "On RTX 50-series Blackwell prefer Basalt 0.10.0 Uncensored/Heretic MXFP4; on 32 GB RAM pick Uncensored IQ2_XXS.",
+        },
+        "mistral5-nano-uncensored-iq2": {
+            "category": "uncensored", "tone": "sub", "short": "Mistral 5 Uncensored IQ2",
+            "title": "Mistral 5 Nano 95B-A7B · AtomicChat Uncensored IQ2_XXS", "quant_badge": "UNCENSORED IQ2",
+            "badge": "28.9 GB · Fast Uncensored",
+            "label": "[12-32 GB] Mistral 5 Nano AtomicChat Uncensored IQ2_XXS (28.9 GB · near-100% VRAM on 32 GB)",
+            "tier": "16gb", "min_vram_gib": 10, "recommended_ram_gib": 32,
+            "geom": "mistral-5-nano", "trunk_gib": 5.2,
+            "target": "m5_target_unc_iq2", "drafter": None, "mmproj": "m5_mmproj_q8",
+            "drafter_label": "ngram-mod (zero-VRAM prompt lookup)",
+            "spec_type": "ngram-mod", "draft_n_max": 12,
+            "context": 262_144, "kv_k": "q8_0", "kv_v": "q4_0", "batch_size": 2048, "ubatch_size": 512,
+            "variant": "AtomicChat Uncensored IQ2_XXS (28.9 GB)",
+            "quality_label": "Compact Uncensored IQ2_XXS (28.9 GB)",
+            "tagline": "Compact 28.9 GB uncensored Mistral 5 Nano (AtomicChat IQ2_XXS) fitting almost entirely on a 32 GB GPU or running smoothly on 12–24 GB cards + 32 GB RAM.",
+            "why_choose": "Delivers fast uncensored Mistral 5 Nano without requiring 64 GB RAM, keeping 95–100% of MoE layers on a 32 GB GPU.",
+            "best_for": "32 GB RAM hosts and 12–32 GB non-Blackwell GPUs wanting fast unrestricted Mistral 5 Nano.",
+            "tradeoff": "2-bit expert compression vs Q3_K_M / Basalt MXFP4.",
+        },
+        "mistral5-nano-heretic-iq3": {
+            "category": "uncensored", "tone": "sub", "short": "Mistral 5 Heretic IQ3",
+            "title": "Mistral 5 Nano 95B-A7B · Heretic imatrix IQ3_XXS", "quant_badge": "HERETIC IQ3",
+            "badge": "38.8 GB · imatrix Heretic",
+            "label": "[16-32 GB + 48 GB RAM] Mistral 5 Nano synthetic0x Heretic imatrix IQ3_XXS (38.8 GB)",
+            "tier": "24gb", "min_vram_gib": 12, "recommended_ram_gib": 48,
+            "geom": "mistral-5-nano", "trunk_gib": 5.3,
+            "target": "m5_target_heretic_iq3", "drafter": None, "mmproj": "m5_mmproj_q8",
+            "drafter_label": "ngram-mod (zero-VRAM prompt lookup)",
+            "spec_type": "ngram-mod", "draft_n_max": 12,
+            "context": 262_144, "kv_k": "q8_0", "kv_v": "q8_0", "batch_size": 2048, "ubatch_size": 512,
+            "variant": "synthetic0x Heretic imatrix IQ3_XXS (38.8 GB)",
+            "quality_label": "Heretic Abliterated imatrix IQ3_XXS (38.8 GB)",
+            "tagline": "Importance-matrix calibrated IQ3_XXS GGUF of synthetic0x's Heretic-abliterated Mistral 5 Nano (38.8 GB) — high reasoning retention with zero refusals.",
+            "why_choose": "9 GB smaller than Q3_K_M thanks to imatrix IQ3_XXS while preserving Heretic's strong reasoning and coding accuracy on 24–32 GB cards.",
+            "best_for": "24–32 GB non-Blackwell GPUs (>=48 GB RAM) wanting imatrix Heretic abliteration.",
+            "tradeoff": "On RTX 50-series Blackwell prefer Basalt 0.10.0 Heretic MXFP4.",
+        },
+        "mistral5-nano-cyber-derisked-iq3": {
+            "category": "cybersecurity", "tone": "warn", "short": "Mistral 5 Cyber IQ3",
+            "title": "Mistral 5 Nano 95B-A7B · Cyber Derisked UD-IQ3_XXS", "quant_badge": "CYBER IQ3",
+            "badge": "Cyber-10 10/10 · 68/68 Q8_0",
+            "label": "[16-32 GB + 48 GB RAM] Mistral 5 Nano Blackfrost/Zapdev Cyber Derisked UD-IQ3_XXS + MTP (40.0 GB)",
+            "tier": "24gb", "min_vram_gib": 12, "recommended_ram_gib": 48,
+            "geom": "mistral-5-nano", "trunk_gib": 5.3,
+            "target": "m5_target_derisked_iq3", "drafter": "m5_mtp_derisked", "mmproj": "m5_mmproj_derisked_bf16",
+            "drafter_label": "Derisked L40 MTP MXFP4-Q8_0 (3.53 GB · auto-skipped if tight)",
+            "spec_type": "draft-mtp", "draft_n_max": 3,
+            "context": 262_144, "kv_k": "q8_0", "kv_v": "q8_0", "batch_size": 2048, "ubatch_size": 512,
+            "variant": "Zapdev/Blackfrost Cyber Derisked DWM-Protected UD-IQ3_XXS + MTP",
+            "quality_label": "Cyber-10 0 Refusals · 68/68 DWM Trunk Pinned Q8_0 · SecEval 94.7% (40.0 GB)",
+            "tagline": "Pareto-verified DWM-protected imatrix GGUF of Blackfrost Cyber Derisked Mistral 5 Nano (40.0 GB): all 68 modified refusal-removal weights pinned at Q8_0 so quantization never snaps refusals back.",
+            "why_choose": "Empirically verified 0 refusals on Cyber-10 with dual blind judges, 94.67% SecEval-150, +1.08 pp STEM-922 gain, standalone L40 MTP, and Pixtral vision on any CUDA/Vulkan/ROCm GPU.",
+            "best_for": "Cybersecurity research, vulnerability analysis, AppSec & red-team/blue-team workflows on 24–32 GB non-Blackwell GPUs (or 16 GB + 48 GB RAM).",
+            "tradeoff": "Spills ~25–30% of MoE layers to RAM on 32 GB GPUs; pick Cyber Derisked IQ2_XXS (28.3 GB) for 100% 32 GB VRAM residency.",
+        },
+        "mistral5-nano-cyber-derisked-iq2": {
+            "category": "cybersecurity", "tone": "warn", "short": "Mistral 5 Cyber IQ2",
+            "title": "Mistral 5 Nano 95B-A7B · Fast Cyber Derisked UD-IQ2_XXS", "quant_badge": "CYBER IQ2",
+            "badge": "28.3 GB · Cyber-10 0 REF",
+            "label": "[12-32 GB] Mistral 5 Nano Cyber Derisked UD-IQ2_XXS (28.3 GB · 100% VRAM on 32 GB)",
+            "tier": "16gb", "min_vram_gib": 10, "recommended_ram_gib": 32,
+            "geom": "mistral-5-nano", "trunk_gib": 5.2,
+            "target": "m5_target_derisked_iq2", "drafter": "m5_mtp_derisked", "mmproj": "m5_mmproj_derisked_bf16",
+            "drafter_label": "Derisked L40 MTP MXFP4-Q8_0 (auto-dropped to keep 100% VRAM)",
+            "spec_type": "draft-mtp", "draft_n_max": 3,
+            "context": 131_072, "kv_k": "q4_0", "kv_v": "q4_0", "batch_size": 2048, "ubatch_size": 512,
+            "variant": "Zapdev/Blackfrost Cyber Derisked DWM-Protected UD-IQ2_XXS",
+            "quality_label": "Cyber-10 0 Refusals · 68/68 DWM Trunk Pinned Q8_0 (28.3 GB)",
+            "tagline": "Fastest cybersecurity Mistral 5 Nano GGUF (28.3 GB): pins all 68 DWM trunk matrices at Q8_0 with zero refusal snapback on Cyber-10, fitting 100% in 32 GB VRAM or running cleanly on 12–24 GB GPUs + 32 GB RAM.",
+            "why_choose": "Combines Cyber-10 10/10 zero-refusal verification with 100% VRAM speed on 32 GB GPUs and low 32 GB host RAM requirements.",
+            "best_for": "Fast interactive security/CTF/pentest assistance on 32 GB GPUs (0% CPU offload) or 12–24 GB cards with 32 GB RAM.",
+            "tradeoff": "2-bit expert compression; pick Cyber Derisked IQ3_XXS or Basalt Cyber Derisked MXFP4 on >=48–64 GB RAM for max precision.",
+        },
+    }
+    for entry in gguf_raw.values():
+        entry["family"] = "mistral5"
+        entry["engine"] = "llama_mistral5"
+        entry["api_model_id"] = "mistral-5-nano"
+        entry["max_slots"] = 4
+        entry["bytes"] = MISTRAL5_ARTIFACTS[entry["target"]]["bytes"]
+    return {**basalt_models, **gguf_raw}
+
+
 # ---- Complete Unified Curated Model Dictionary ----
 MODELS: dict[str, dict] = {
     **_qwen4_models(),
+    **_mistral5_models(),
     **_muse_models(),
     **_glm5_models(),
     **_qwen38_models(),
@@ -2200,6 +2669,31 @@ MODEL_ALIASES: dict[str, str] = {
     "muse-heretic": "muse-glimmer-heretic-iq4",
     "muse-cyber": "muse-glimmer-cyberdefend-q4",
     "cyberdefend": "muse-glimmer-cyberdefend-q4",
+    "mistral5": "mistral5-nano-basalt",
+    "mistral-5": "mistral5-nano-basalt",
+    "mistral5-nano": "mistral5-nano-basalt",
+    "mistral-5-nano": "mistral5-nano-basalt",
+    "nemochonk": "mistral5-nano-basalt",
+    "nemochonk-nano": "mistral5-nano-basalt",
+    "mistral5-basalt": "mistral5-nano-basalt",
+    "mistral5-official": "mistral5-nano-official-mxfp4",
+    "mistral5-mxfp4": "mistral5-nano-official-mxfp4",
+    "mistral5-gsq": "mistral5-nano-fast-gsq-iq3",
+    "mistral5-iq3": "mistral5-nano-fast-gsq-iq3",
+    "mistral5-iq2xs": "mistral5-nano-gsq-iq2xs",
+    "mistral5-fast": "mistral5-nano-fast-iq2",
+    "mistral5-iq2": "mistral5-nano-fast-iq2",
+    "mistral5-concise": "mistral5-nano-concise-q2k",
+    "concise": "mistral5-nano-concise-q2k",
+    "mistral5-uncensored": "mistral5-nano-basalt-uncensored",
+    "mistral5-heretic": "mistral5-nano-basalt-heretic",
+    "mistral5-uncensored-q3": "mistral5-nano-uncensored-q3km",
+    "mistral5-uncensored-iq2": "mistral5-nano-uncensored-iq2",
+    "mistral5-heretic-iq3": "mistral5-nano-heretic-iq3",
+    "mistral5-cyber": "mistral5-nano-basalt-derisked",
+    "mistral5-derisked": "mistral5-nano-basalt-derisked",
+    "mistral5-cyber-iq3": "mistral5-nano-cyber-derisked-iq3",
+    "mistral5-cyber-iq2": "mistral5-nano-cyber-derisked-iq2",
 }
 
 SPEC_EXPLAINED: dict[str, str] = {
@@ -2237,17 +2731,21 @@ def get_model(model_id: str, library: LocalLibrary | None = None) -> dict | None
         if lm:
             arch = lm.get("architecture") or ""
             is_muse_arch = arch in ("muse_glimmer", "museglimmer", "muse-glimmer")
+            is_m5_arch = arch == "nemochonk"
             family = (
-                "muse" if is_muse_arch
-                else ("inkling" if arch == "inkling2_loop" else ("gemma4" if arch == "gemma4" else "local"))
+                "mistral5" if is_m5_arch
+                else ("muse" if is_muse_arch
+                else ("inkling" if arch == "inkling2_loop" else ("gemma4" if arch == "gemma4" else "local")))
             )
             engine = (
-                "llama_muse" if is_muse_arch
-                else ("llama_inkling" if arch == "inkling2_loop" else ("llama_gemma" if arch == "gemma4" else "llama_local"))
+                "llama_mistral5" if is_m5_arch
+                else ("llama_muse" if is_muse_arch
+                else ("llama_inkling" if arch == "inkling2_loop" else ("llama_gemma" if arch == "gemma4" else "llama_local")))
             )
             api_id = (
-                "muse-glimmer-1.5" if is_muse_arch
-                else ("inkling-2-mini" if arch == "inkling2_loop" else ("gemma-4" if arch == "gemma4" else lm.get("id", "local-model").replace("local:", "")))
+                "mistral-5-nano" if is_m5_arch
+                else ("muse-glimmer-1.5" if is_muse_arch
+                else ("inkling-2-mini" if arch == "inkling2_loop" else ("gemma-4" if arch == "gemma4" else lm.get("id", "local-model").replace("local:", ""))))
             )
             geom_d = lm.get("geometry") or {}
             return {
@@ -2333,6 +2831,8 @@ def geometry_for_model(model_id: str, local_meta: dict | None = None) -> ModelGe
     if spec:
         if spec.get("geom") and spec["geom"] in KNOWN_GEOMETRIES:
             return KNOWN_GEOMETRIES[spec["geom"]]
+        if spec.get("family") == "mistral5":
+            return KNOWN_GEOMETRIES["mistral-5-nano"]
         if spec.get("family") == "muse":
             return KNOWN_GEOMETRIES["muse-glimmer-1.5"]
         if spec.get("family") == "inkling":

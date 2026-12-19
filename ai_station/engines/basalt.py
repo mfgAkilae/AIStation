@@ -1,4 +1,4 @@
-"""Station-managed Basalt 0.8.0 runtime (NVFP4, MXFP8, ISTA GSQ-RCO, GLM5-Next, and unified Looped-Qwen4 v2.2)."""
+"""Station-managed Basalt 0.8.0–0.10.0 runtime (Qwen4 NVFP4/MXFP8/ISTA, Mistral 5 Nano, Muse Glimmer 1.5, GLM5-Next, and Looped-Qwen4)."""
 
 from __future__ import annotations
 
@@ -39,6 +39,10 @@ KEY_MUSE_OFFICIAL = "muse-glimmer-basalt"
 KEY_MUSE_UNCENSORED = "muse-glimmer-basalt-uncensored"
 KEY_MUSE_OPENUNCENSORED = "muse-glimmer-basalt-openuncensored"
 KEY_MUSE_ABLITERATED = "muse-glimmer-basalt-abliterated"
+KEY_MISTRAL5_OFFICIAL = "mistral5-nano-basalt"
+KEY_MISTRAL5_UNCENSORED = "mistral5-nano-basalt-uncensored"
+KEY_MISTRAL5_HERETIC = "mistral5-nano-basalt-heretic"
+KEY_MISTRAL5_DERISKED = "mistral5-nano-basalt-derisked"
 ISTA_KEYS = (
     KEY_ISTA_IQ3,
     KEY_ISTA_IQ2,
@@ -64,6 +68,12 @@ MUSE_KEYS = (
     KEY_MUSE_OPENUNCENSORED,
     KEY_MUSE_ABLITERATED,
 )
+MISTRAL5_KEYS = (
+    KEY_MISTRAL5_OFFICIAL,
+    KEY_MISTRAL5_UNCENSORED,
+    KEY_MISTRAL5_HERETIC,
+    KEY_MISTRAL5_DERISKED,
+)
 KEYS = (
     KEY,
     KEY_NVIDIA_NVFP4,
@@ -73,10 +83,22 @@ KEYS = (
     *CYBER_KEYS,
     *GLM5_KEYS,
     *MUSE_KEYS,
+    *MISTRAL5_KEYS,
 )
 
 ENGINE = "Basalt 0.8.0"
 BUILD = "basalt-0.8.0-loop1"
+V0100_ENGINE = "Basalt 0.10.0"
+V0100_BUILD = "basalt-0.10.0"
+V0100_RELEASE = "https://github.com/jesdga95/basalt/releases/download/v0.10.0"
+V0100_ARCHIVE_NAMES = {
+    "windows": "basalt-v0.10.0-windows-x64.zip",
+    "linux": "basalt-v0.10.0-linux-x64.tar.gz",
+}
+V0100_ARCHIVE_HASHES = {
+    "windows": "4b73a23ae413702caa71bf60c27fcbc089a5cdb1756b135b4dc9d1ab848a19b6",
+    "linux": "9770620da927d1cb6e6d3e0a5235f04f3cd12d49457ae837060ded0833251392",
+}
 LOCAL_PREFERRED_BUILDS: tuple[str, ...] = (
     "basalt-0.10.0-loop1",
     "basalt-0.10.0",
@@ -379,6 +401,64 @@ MUSE_ABLITERATED_FILES: dict[str, tuple[str, int, str]] = {
     "model-00003-of-00005.safetensors": MUSE_OFFICIAL_FILES["model-00003-of-00005.safetensors"],
     "model-00004-of-00005.safetensors": MUSE_OFFICIAL_FILES["model-00004-of-00005.safetensors"],
     "model-00005-of-00005.safetensors": MUSE_OFFICIAL_FILES["model-00005-of-00005.safetensors"],
+}
+
+# Mistral 5 Nano Preview (NemoChonk-Nano-95B-A7B, Basalt 0.9.0 / 0.10.0+ `mistral5`):
+# 95.2B total / 6.7B active hybrid MoE (72 sublayers: 32 DeltaProduct + 8 sparse attn + 28 MoE + 4 dense MLP,
+# 512 routed experts/layer top-10 in MXFP4 + MXFP8 projections + built-in MTP depth-3 + Pixtral vision tower).
+# Pre-built 55.15 GiB single-file packs (Official, Uncensored, Heretic) + 1-click conversion for Blackfrost Derisked.
+MISTRAL5_DIR = "Mistral-5-Nano-Basalt"
+MISTRAL5_OFFICIAL_REPO = "jesdga/Mistral-5-Nano-Basalt"
+MISTRAL5_OFFICIAL_REV = "3a5683425369909fd2b9cb48fb8793567c6e156b"
+MISTRAL5_OFFICIAL_PACK = "Mistral-5-Nano-Preview-MXFP4.basalt"
+MISTRAL5_OFFICIAL_SIZE = 59_214_119_810
+MISTRAL5_OFFICIAL_SHA256 = "a4112e8130f4ac34979a4e3b41ef93327786e5cb85a8ccc64d8a25a653fcc200"
+
+MISTRAL5_UNCENSORED_REPO = "samurai-hps/NemoChonk-Nano-95B-A7B-Uncensored-MXFP4-Basalt"
+MISTRAL5_UNCENSORED_REV = "9befad292a51a0562b28bf83c6941bfd4b4dc04d"
+MISTRAL5_UNCENSORED_PACK = "NemoChonk-Nano-95B-A7B-Uncensored-MXFP4-MTP.basalt"
+MISTRAL5_UNCENSORED_SIZE = 59_214_119_861
+MISTRAL5_UNCENSORED_SHA256 = "730ca09746d05c22affc0877a7946bef930c34238cb66d5352a9773f0ddea1ed"
+
+MISTRAL5_HERETIC_REPO = "L3Digital/NemoChonk-Nano-95B-A7B-Heretic-Basalt"
+MISTRAL5_HERETIC_REV = "5bf787e6c028b69666dab5816a3e702393366de3"
+MISTRAL5_HERETIC_PACK = "NemoChonk-Nano-95B-A7B-Heretic-MXFP4.basalt"
+MISTRAL5_HERETIC_SIZE = 59_214_119_852
+MISTRAL5_HERETIC_SHA256 = "0db48769d2a3e3c9fe044bca52d565d01890fab4025a6038349cfd82ca057409"
+
+MISTRAL5_DERISKED_REPO = "Blackfrost-Research/NemoChonk-Nano-95B-A7B-Preview-Derisked"
+MISTRAL5_DERISKED_REV = "1871c11f1f0132a62c12be506f7b08cff56868df"
+MISTRAL5_DERISKED_PACK = "NemoChonk-Nano-95B-A7B-Derisked-MXFP4.basalt"
+MISTRAL5_DERISKED_EST_SIZE = MISTRAL5_OFFICIAL_SIZE
+MISTRAL5_DERISKED_FILES: dict[str, tuple[str, int, str]] = {
+    "LICENSE.md": ("LICENSE.md", 3_010, ""),
+    "params.json": ("params.json", 3_908, ""),
+    "consolidated.safetensors.index.json": ("consolidated.safetensors.index.json", 5_169_469, ""),
+    "tekken.json": (
+        "tekken.json",
+        33_528_416,
+        "27aeaa4a09f008272de4fb4636d39e11822ac0fe6b6c7431344a191d8f1bb70c",
+    ),
+    "consolidated-00001-of-00004.safetensors": (
+        "consolidated-00001-of-00004.safetensors",
+        19_998_636_866,
+        "2cdd02a14459a1b427e886fc635aec8c9e69fcd55b5ee6d911cd4db37ec35c06",
+    ),
+    "consolidated-00002-of-00004.safetensors": (
+        "consolidated-00002-of-00004.safetensors",
+        19_978_548_994,
+        "188702b2526cc519b4fde186a3670981a93ac819475f285de4adf925faf52cc4",
+    ),
+    "consolidated-00003-of-00004.safetensors": (
+        "consolidated-00003-of-00004.safetensors",
+        19_998_712_212,
+        "e5730c437df733ee15e025b5a0f4edfa4c066044b5dcb37469dc212f9aa38c34",
+    ),
+    "consolidated-00004-of-00004.safetensors": (
+        "consolidated-00004-of-00004.safetensors",
+        3_314_684_526,
+        "259048d286b6ba23b26c9664336be73976a7d9f296ac975420152c9a26b5bf54",
+    ),
 }
 
 PACKS: dict[str, dict] = {
@@ -806,12 +886,101 @@ PACKS: dict[str, dict] = {
         "ram_thresh_gib": 16.0,
         "local_build_hint": "Converts automatically via Basalt 0.10.0 tools/convert/convert.py (shares 4/5 shards with Official NVFP4).",
     },
+    KEY_MISTRAL5_OFFICIAL: {
+        "file": MISTRAL5_OFFICIAL_PACK,
+        "size": MISTRAL5_OFFICIAL_SIZE,
+        "sha256": MISTRAL5_OFFICIAL_SHA256,
+        "repo": MISTRAL5_OFFICIAL_REPO,
+        "rev": MISTRAL5_OFFICIAL_REV,
+        "dir": MISTRAL5_DIR,
+        "legacy_sizes": (),
+        "legacy_dirs": ("Mistral-5-Nano", "NemoChonk-Nano-95B-A7B-Basalt", "NemoChonk-Nano-95B-A7B"),
+        "ram_min_gib": 48.0,
+        "legacy_ram_min_gib": 48.0,
+        "placement_ram_gib": {"ram": 48.0, "ssd": 10.0},
+        "vram_reserve_mib": 512,
+        "default_kv": "int8",
+        "default_context": 1_048_576,
+        "default_drafter": "mtp",
+        "min_total_mib": 11_500,
+        "min_free_mib": 8_500,
+        "est_vram_gib": 28.0,
+        "ram_thresh_gib": 56.0,
+    },
+    KEY_MISTRAL5_UNCENSORED: {
+        "file": MISTRAL5_UNCENSORED_PACK,
+        "size": MISTRAL5_UNCENSORED_SIZE,
+        "sha256": MISTRAL5_UNCENSORED_SHA256,
+        "repo": MISTRAL5_UNCENSORED_REPO,
+        "rev": MISTRAL5_UNCENSORED_REV,
+        "dir": MISTRAL5_DIR,
+        "legacy_sizes": (),
+        "legacy_dirs": ("NemoChonk-Nano-95B-A7B-Uncensored-Basalt", "Mistral-5-Nano"),
+        "ram_min_gib": 48.0,
+        "legacy_ram_min_gib": 48.0,
+        "placement_ram_gib": {"ram": 48.0, "ssd": 10.0},
+        "vram_reserve_mib": 512,
+        "default_kv": "int8",
+        "default_context": 1_048_576,
+        "default_drafter": "mtp",
+        "min_total_mib": 11_500,
+        "min_free_mib": 8_500,
+        "est_vram_gib": 28.0,
+        "ram_thresh_gib": 56.0,
+    },
+    KEY_MISTRAL5_HERETIC: {
+        "file": MISTRAL5_HERETIC_PACK,
+        "size": MISTRAL5_HERETIC_SIZE,
+        "sha256": MISTRAL5_HERETIC_SHA256,
+        "repo": MISTRAL5_HERETIC_REPO,
+        "rev": MISTRAL5_HERETIC_REV,
+        "dir": MISTRAL5_DIR,
+        "legacy_sizes": (),
+        "legacy_dirs": ("NemoChonk-Nano-95B-A7B-Heretic-Basalt", "Mistral-5-Nano"),
+        "ram_min_gib": 48.0,
+        "legacy_ram_min_gib": 48.0,
+        "placement_ram_gib": {"ram": 48.0, "ssd": 10.0},
+        "vram_reserve_mib": 512,
+        "default_kv": "int8",
+        "default_context": 1_048_576,
+        "default_drafter": "mtp",
+        "min_total_mib": 11_500,
+        "min_free_mib": 8_500,
+        "est_vram_gib": 28.0,
+        "ram_thresh_gib": 56.0,
+    },
+    KEY_MISTRAL5_DERISKED: {
+        "file": MISTRAL5_DERISKED_PACK,
+        "size": MISTRAL5_DERISKED_EST_SIZE,
+        "sha256": "",
+        "repo": MISTRAL5_DERISKED_REPO,
+        "rev": MISTRAL5_DERISKED_REV,
+        "dir": MISTRAL5_DIR,
+        "legacy_sizes": (),
+        "legacy_dirs": ("NemoChonk-Nano-95B-A7B-Preview-Derisked", "Mistral-5-Nano"),
+        "build_mode": "mistral5_checkpoint",
+        "checkpoint_subdir": "checkpoint-blackfrost-derisked",
+        "checkpoint_files": MISTRAL5_DERISKED_FILES,
+        "ram_min_gib": 48.0,
+        "legacy_ram_min_gib": 48.0,
+        "placement_ram_gib": {"ram": 48.0, "ssd": 10.0},
+        "vram_reserve_mib": 512,
+        "default_kv": "int8",
+        "default_context": 1_048_576,
+        "default_drafter": "mtp",
+        "min_total_mib": 11_500,
+        "min_free_mib": 8_500,
+        "est_vram_gib": 28.0,
+        "ram_thresh_gib": 56.0,
+        "local_build_hint": "Converts automatically via Basalt 0.10.0 tools/convert/convert.py --checkpoint DIR --out PACK.",
+    },
 }
 
 MEMORY_MODES = ("auto", "ram", "ssd")
 LOOP_MODES = ("off", "t2", "t3", "t3_cd")
 KV_MODES = ("auto", "int8", "nvfp4", "fp8", "fp16")
 MUSE_KV_MODES = ("fp16", "int8", "fp8")
+MISTRAL5_KV_MODES = ("fp8", "int8")
 DRAFTER_MODES = ("auto", "dmtp", "dflash2", "mtp")
 MAX_SLOTS = 8
 LOOP_REPO = "sliderforthewin/Looped-Qwen4-35B-A3B"
@@ -887,6 +1056,15 @@ def is_museglimmer(model_id: str | None) -> bool:
     return str(model_id or "").strip().lower() in MUSE_KEYS
 
 
+def is_mistral5(model_id: str | None) -> bool:
+    return str(model_id or "").strip().lower() in MISTRAL5_KEYS
+
+
+def is_mistral5_checkpoint_build(model_id: str | None) -> bool:
+    mid = str(model_id or "").strip().lower()
+    return mid in MISTRAL5_KEYS and PACKS.get(mid, {}).get("build_mode") == "mistral5_checkpoint"
+
+
 def supports_museglimmer(root: Path | None) -> bool:
     """True for Basalt 0.10.0+ (or any runtime whose `data/flags.toml` declares `museglimmer`)."""
     if root is None:
@@ -898,6 +1076,19 @@ def supports_museglimmer(root: Path | None) -> bool:
             return True
     ver = _runtime_version(root)
     return ver[:3] >= (0, 10, 0)
+
+
+def supports_mistral5(root: Path | None) -> bool:
+    """True for Basalt 0.9.0 / 0.10.0+ (or any runtime whose `data/flags.toml` declares `mistral5`)."""
+    if root is None:
+        return False
+    declared = runtime_flag_models(root)
+    if declared:
+        kv_models = declared.get("kv")
+        if kv_models is not None and "mistral5" in kv_models:
+            return True
+    ver = _runtime_version(root)
+    return ver[:3] >= (0, 9, 0)
 
 
 def ista_source_key(model_id: str | None) -> str:
@@ -1091,6 +1282,8 @@ def effective_drafter(
         return "none"
     if is_museglimmer(mid):
         return "dflash2"
+    if is_mistral5(mid):
+        return "mtp"
     if is_glm5(mid):
         return "mtp"
     v073 = True if is_v073 is None else bool(is_v073)
@@ -1114,6 +1307,11 @@ def effective_context(config, *, model_id: str | None = None) -> int:
         return max(8192, min(1_048_576, req))
     mid = model_id or getattr(config, "model", KEY)
     if is_museglimmer(mid):
+        return int(pack_spec(mid).get("default_context", 1_048_576))
+    if is_mistral5(mid):
+        mode = str(getattr(config, "autotune_mode", "balanced") or "balanced").lower()
+        if mode == "max_speed":
+            return 65_536
         return int(pack_spec(mid).get("default_context", 1_048_576))
     if is_glm5(mid):
         mode = str(getattr(config, "autotune_mode", "balanced") or "balanced").lower()
@@ -1153,6 +1351,17 @@ def effective_kv(
             return mode
         if mode == "nvfp4":
             return "fp8"
+        at_mode = str(getattr(config, "autotune_mode", "balanced") or "balanced").strip().lower()
+        return "fp8" if at_mode == "max_speed" else "int8"
+    if is_mistral5(mid):
+        # Basalt 0.10.0 `mistral5` supports `fp8` and `int8` (both 6.4 KiB/pos: 528B attn + 132B indexer).
+        # Map `nvfp4` -> `fp8` and `fp16` -> `int8`.
+        if mode in MISTRAL5_KV_MODES:
+            return mode
+        if mode == "nvfp4":
+            return "fp8"
+        if mode == "fp16":
+            return "int8"
         at_mode = str(getattr(config, "autotune_mode", "balanced") or "balanced").strip().lower()
         return "fp8" if at_mode == "max_speed" else "int8"
     if mode in ("int8", "nvfp4"):
@@ -1203,7 +1412,7 @@ def conversation_cache_slots(gib: int) -> int:
 def needs_loop_build(config, model_id: str | None = None) -> bool:
     """Return True when the loop-capable Basalt 0.8.0-loop1 runtime is required."""
     mid = model_id or getattr(config, "model", "")
-    if is_glm5(mid) or is_museglimmer(mid):
+    if is_glm5(mid) or is_museglimmer(mid) or is_mistral5(mid):
         return False
     return getattr(config, "basalt_loop", "off") != "off"
 
@@ -1328,6 +1537,22 @@ def find_runtime(own_prefix: Path, *, need_loop: bool = False, model_id: str | N
         if muse_cands:
             return max(muse_cands, key=_runtime_version)
 
+    if is_mistral5(model_id):
+        # Prefer a Basalt 0.10.0+ (or 0.9.0+) runtime with native `mistral5` support whenever installed.
+        m5_cands: list[Path] = []
+        for cand in (managed, local):
+            if cand is not None and supports_mistral5(cand):
+                m5_cands.append(cand)
+        for root in roots:
+            eng = root / "engine"
+            if not eng.is_dir():
+                continue
+            for cand in eng.glob("basalt-*"):
+                if supports_mistral5(cand) and _has_core(cand) and find_py_env(own_prefix, cand) is not None:
+                    m5_cands.append(cand)
+        if m5_cands:
+            return max(m5_cands, key=_runtime_version)
+
     if managed is None:
         return local
     if local is None:
@@ -1411,6 +1636,29 @@ def find_model_file(
         for folder in dirs:
             pack = folder / pack_name
             if basalt_ista.verify_pack_header(pack, min_bytes=14 * (1024 ** 3), required_sections=muse_req):
+                return pack
+        return None
+    if is_mistral5(model_id):
+        if is_mistral5_checkpoint_build(model_id):
+            m5_req = frozenset({"meta", "gguf", "experts"})
+            for folder in dirs:
+                pack = folder / pack_name
+                if basalt_ista.verify_pack_header(pack, min_bytes=50 * (1024 ** 3), required_sections=m5_req):
+                    return pack
+            return None
+        preferred_sizes = (spec["size"], *spec["legacy_sizes"])
+        for expected_size in preferred_sizes:
+            for folder in dirs:
+                pack = folder / pack_name
+                try:
+                    if pack.is_file() and pack.stat().st_size == expected_size:
+                        return pack
+                except OSError:
+                    continue
+        m5_req = frozenset({"meta", "gguf", "experts"})
+        for folder in dirs:
+            pack = folder / pack_name
+            if basalt_ista.verify_pack_header(pack, min_bytes=50 * (1024 ** 3), required_sections=m5_req):
                 return pack
         return None
     preferred_sizes = (spec["size"], *spec["legacy_sizes"])
@@ -1627,6 +1875,114 @@ def convert_museglimmer_via_basalt_python(
     return out_pack
 
 
+def find_mistral5_checkpoint_file(own_models_dir: Path, model_id: str, fname: str) -> Path | None:
+    """Locate a consolidated safetensors / metadata file for a Mistral 5 Nano Basalt conversion variant."""
+    spec = pack_spec(model_id)
+    files = spec.get("checkpoint_files") or {}
+    if fname not in files:
+        return None
+    expected_size = int(files[fname][1])
+    sub = spec.get("checkpoint_subdir", "checkpoint")
+    for folder in _pack_search_dirs(own_models_dir, model_id):
+        for cand in (folder / sub / fname, folder / fname):
+            try:
+                if cand.is_file() and cand.stat().st_size == expected_size:
+                    return cand
+            except OSError:
+                continue
+    return None
+
+
+def convert_mistral5_via_basalt_python(
+    py_exe: Path,
+    vendor_dir: Path | None,
+    runtime_root: Path,
+    checkpoint_dir: Path,
+    out_pack: Path,
+    *,
+    name: str,
+    workers: int = 0,
+    progress_cb: Callable[[int, int], None] | None = None,
+    cancel_event: threading.Event | None = None,
+    log_cb: Callable[[str], None] | None = None,
+) -> Path:
+    """Run Basalt 0.10.0's `tools/convert/convert.py --checkpoint DIR --out PACK` for Mistral 5 Nano."""
+    conv = runtime_root / "tools" / "convert" / "convert.py"
+    if not conv.is_file():
+        raise RuntimeError(
+            f"Basalt Mistral 5 converter not found at {conv}. "
+            "Install Basalt 0.10.0+ to convert Mistral 5 Nano safetensors checkpoints."
+        )
+    out_pack.parent.mkdir(parents=True, exist_ok=True)
+    tmp_out = out_pack.with_suffix(out_pack.suffix + ".tmp")
+    eff_workers = workers if workers > 0 else max(4, min(16, os.cpu_count() or 8))
+    cmd = [
+        str(py_exe), "-I", "-B", "-u", str(conv),
+        "--checkpoint", str(checkpoint_dir.resolve()),
+        "--out", str(tmp_out.resolve()),
+        "--name", name,
+        "--workers", str(eff_workers),
+        "--force",
+    ]
+    env = dict(os.environ)
+    pp = [str(runtime_root.resolve())]
+    if vendor_dir is not None and vendor_dir.is_dir():
+        pp.append(str(vendor_dir.resolve()))
+    env["PYTHONPATH"] = os.pathsep.join(pp)
+
+    proc = subprocess.Popen(
+        cmd,
+        cwd=str(runtime_root.resolve()),
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    tail: list[str] = []
+    pct = 5
+    if progress_cb:
+        progress_cb(pct, 100)
+    assert proc.stdout is not None
+    try:
+        for line in proc.stdout:
+            if cancel_event and cancel_event.is_set():
+                proc.terminate()
+                raise InterruptedError("Mistral 5 Nano Basalt conversion cancelled")
+            msg = line.strip()
+            if msg:
+                tail.append(msg)
+                if len(tail) > 25:
+                    tail.pop(0)
+                if log_cb:
+                    log_cb(msg)
+                low = msg.lower()
+                if "experts" in low:
+                    pct = max(pct, 35)
+                elif "gguf" in low or "vision" in low:
+                    pct = max(pct, 75)
+                elif "done:" in low or "wrote" in low:
+                    pct = 98
+                if progress_cb:
+                    progress_cb(pct, 100)
+        rc = proc.wait()
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+    if rc != 0:
+        tmp_out.unlink(missing_ok=True)
+        detail = tail[-1] if tail else f"exit code {rc}"
+        raise RuntimeError(f"Basalt Mistral 5 conversion failed: {detail}")
+    if not tmp_out.is_file():
+        raise RuntimeError("Basalt Mistral 5 conversion finished without producing output pack.")
+    os.replace(tmp_out, out_pack)
+    if progress_cb:
+        progress_cb(100, 100)
+    return out_pack
+
+
 CYBER_GRAFT_SIBLING: dict[str, str] = {
     KEY_ISTA_CYBER_SERGIOGMN: KEY_CYBER_SERGIOGMN,
     KEY_ISTA_CYBER_REZRAF: KEY_CYBER_REZRAF,
@@ -1804,6 +2160,41 @@ def install(prefix: Path, progress, cancelled, log, *, need_loop: bool = False) 
     return target
 
 
+def install_v0100(prefix: Path, progress, cancelled, log) -> Path:
+    """Install verified upstream Basalt 0.10.0 (native `mistral5` & `museglimmer` support)."""
+    found = find_runtime(prefix, need_loop=False, model_id=KEY_MISTRAL5_OFFICIAL)
+    if found is not None and supports_mistral5(found):
+        return found
+
+    if find_py_env(prefix) is None:
+        _install_py_env_runtime(prefix, progress, cancelled, log)
+        if cancelled():
+            raise InterruptedError("Cancelled")
+
+    target = prefix / "engine" / V0100_BUILD
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=target.parent) as temp:
+        stage = Path(temp) / "runtime"
+        stage.mkdir()
+        plat = "windows" if os.name == "nt" else "linux"
+        archive_name = V0100_ARCHIVE_NAMES[plat]
+        archive = Path(temp) / archive_name
+        log(f"Downloading {V0100_ENGINE} runtime for {plat}")
+        download_verified(f"{V0100_RELEASE}/{archive_name}", archive, V0100_ARCHIVE_HASHES[plat], progress, cancelled)
+        log(f"Installing verified {V0100_ENGINE} runtime")
+        inner = _extract_archive(archive, stage, cancelled)
+        if not _has_core(inner):
+            raise RuntimeError(f"The {V0100_ENGINE} runtime archive is incomplete.")
+        if os.name != "nt":
+            for tool in (inner / "bin").iterdir():
+                if tool.is_file():
+                    tool.chmod(0o755)
+        if cancelled():
+            raise InterruptedError("Cancelled")
+        replace_dir_with_retry(inner, target, is_complete=_has_core)
+    return target
+
+
 def build_command(
     config,
     runtime_root: Path,
@@ -1838,7 +2229,8 @@ def build_command(
     glm5_pack = is_glm5(model_key)
     glm5_exl3 = is_glm5_exl3(model_key)
     muse_pack = is_museglimmer(model_key)
-    loop_mode = "off" if (glm5_pack or muse_pack) else getattr(config, "basalt_loop", "off")
+    mistral5_pack = is_mistral5(model_key)
+    loop_mode = "off" if (glm5_pack or muse_pack or mistral5_pack) else getattr(config, "basalt_loop", "off")
     loop_profile = LOOP_PROFILES.get(loop_mode) or LOOP_PROFILES["off"]
     adapter = find_loop_adapter_path(config.resolved_models_dir(), loop_mode) if loop_mode != "off" else None
     v073 = is_v073_runtime(root)
@@ -1887,6 +2279,18 @@ def build_command(
         if "--spec" not in extra_flags:
             draft_n = int(getattr(config, "draft_tokens", 0) or 0)
             spec_n = max(2, min(16, draft_n)) if draft_n > 0 else 16
+            args.extend(["--spec", str(spec_n) if getattr(config, "spec_enabled", True) else "0"])
+        args.extend([
+            "--kv", kv_mode,
+            "--vision", "dynamic" if bool(config.vision) else "off",
+            "--vram-reserve-mib", str(reserve_arg),
+        ])
+    elif mistral5_pack:
+        # Basalt 0.10.0 `mistral5`: 95B-A7B MXFP4 MoE + built-in MTP drafter (--spec 4 default, 0 off),
+        # --kv in {fp8, int8} (6.4 KiB/pos), host-staged Pixtral vision (--vision dynamic), 512 MiB reserve.
+        if "--spec" not in extra_flags:
+            draft_n = int(getattr(config, "draft_tokens", 0) or 0)
+            spec_n = max(2, min(4, draft_n)) if draft_n > 0 else 4
             args.extend(["--spec", str(spec_n) if getattr(config, "spec_enabled", True) else "0"])
         args.extend([
             "--kv", kv_mode,
@@ -1968,7 +2372,7 @@ def build_command(
     # 1. Pre-allocate a safe KV pool floor on roomy VRAM cards to eliminate per-request CUDA VMM resize churn.
     # 2. Keep deeper GDN checkpoints on high-RAM hosts so mid-context edits/prunes do not fall back to the root prompt.
     # 3. Skip per-window adaptive expert-swap checks when 100% of ISTA experts sit comfortably in VRAM.
-    if v073_loop2 and not glm5_pack and not muse_pack:
+    if v073_loop2 and not glm5_pack and not muse_pack and not mistral5_pack:
         if (
             "--kv-pool" not in extra_flags
             and kv_mode == "nvfp4"
@@ -2039,7 +2443,7 @@ def build_command(
     if muse_pack:
         env["AI_STATION_BASALT_SKIP_PLE"] = "1"
         env["AI_STATION_BASALT_DENSE"] = "1"
-    elif glm5_pack:
+    elif glm5_pack or mistral5_pack:
         env["AI_STATION_BASALT_SKIP_PLE"] = "1"
         env.pop("AI_STATION_BASALT_DENSE", None)
     else:

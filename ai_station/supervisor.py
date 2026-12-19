@@ -207,10 +207,22 @@ def build_launch_spec(
             err_msg = "ISTA -> Basalt pack needs one-time local conversion (~2 min, 0 GB download)."
         elif "basalt_muse_pack" in miss_keys and miss_gb == 0.0 and inst.get("engine_ready"):
             err_msg = "Muse Glimmer 1.5 -> Basalt pack needs one-time local conversion (~2 min, 0 GB download)."
+        elif "basalt_mistral5_pack" in miss_keys and miss_gb == 0.0 and inst.get("engine_ready"):
+            err_msg = "Mistral 5 Nano -> Basalt pack needs one-time local conversion (~4 min, 0 GB download)."
         elif basalt_engine.is_museglimmer(mid) and not inst.get("engine_ready"):
             err_msg = (
                 "Basalt 0.10.0+ (museglimmer engine) is required for Muse Glimmer 1.5 Basalt packs. "
                 "Install Basalt 0.10.0+ or select a Muse Glimmer 1.5 llama.cpp GGUF variant."
+            )
+        elif basalt_engine.is_mistral5(mid) and not inst.get("engine_ready"):
+            err_msg = (
+                "Basalt 0.10.0+ (mistral5 engine) is required for Mistral 5 Nano Basalt packs. "
+                "Click Setup/Load to install Basalt 0.10.0 automatically, or select a llama.cpp GGUF variant."
+            )
+        elif spec.get("engine") == "llama_mistral5" and not inst.get("engine_ready"):
+            err_msg = (
+                f"llama.cpp {llamacpp_engine.NEMOCHONK_LLAMA_TAG}+ (nemochonk engine) is required for Mistral 5 Nano GGUFs. "
+                "Click Setup/Load to install it automatically."
             )
         elif (miss_keys & {"strata_main_prep", "strata_gguf_prep"}) and miss_gb == 0.0 and inst.get("engine_ready"):
             err_msg = "Strata main engine needs one-time local conversion (0 GB download)."
@@ -242,6 +254,17 @@ def build_launch_spec(
                 "error": (
                     "Basalt 0.10.0+ (museglimmer engine) is required for Muse Glimmer 1.5 Basalt packs. "
                     "Install Basalt 0.10.0+ or select a Muse Glimmer 1.5 llama.cpp GGUF variant."
+                ),
+                "plan": plan,
+                "install": inst,
+            }
+        if basalt_engine.is_mistral5(mid) and not basalt_engine.supports_mistral5(rt_path):
+            return {
+                "ok": False,
+                "needs_setup": True,
+                "error": (
+                    "Basalt 0.10.0+ (mistral5 engine) is required for Mistral 5 Nano Basalt packs. "
+                    "Install Basalt 0.10.0+ or select a Mistral 5 Nano llama.cpp GGUF variant."
                 ),
                 "plan": plan,
                 "install": inst,
@@ -338,6 +361,30 @@ def build_launch_spec(
             gpu_index=gpu_idx,
             device_id=device_id,
             cpu_moe_blocks=tuple(plan.get("cpu_moe_blocks") or ()),
+            card=card,
+        )
+    elif engine == "llama_mistral5":
+        server_bin = Path(assets["engine_path"])
+        device_id = llamacpp_engine.resolve_ggml_device(server_bin, card, backend) if backend != "cuda" else None
+        kv_k, kv_v = llamacpp_engine.sanitize_kv_for_server(server_bin, plan["kv_k"], plan["kv_v"], backend=backend)
+        cmd, env = llamacpp_engine.build_mistral5_command(
+            config, server_bin,
+            target_path=Path(assets["target_path"]),
+            model_id=api_id,
+            subagent_model_id=sub_id,
+            context=int(plan["context"]),
+            kv_k=kv_k, kv_v=kv_v,
+            batch_size=int(plan.get("batch_size") or 2048),
+            ubatch_size=int(plan.get("ubatch_size") or 512),
+            backend=backend,
+            spec_type=str(plan.get("spec_type") or "none"),
+            drafter_path=Path(assets["drafter_path"]) if assets.get("drafter_path") else None,
+            draft_max=int(plan.get("draft_max") or 3),
+            mmproj_path=Path(assets["mmproj_path"]) if assets.get("mmproj_path") else None,
+            cpu_layers=int(plan.get("cpu_layers") or 0),
+            gpu_index=gpu_idx,
+            second_gpu_index=sec_idx,
+            device_id=device_id,
             card=card,
         )
     elif engine == "llama_muse":

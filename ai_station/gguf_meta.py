@@ -216,6 +216,12 @@ KNOWN_GEOMETRIES: dict[str, ModelGeometry] = {
         n_full_kv_layers=9, n_swa_kv_layers=25, full_kv_heads=2, swa_kv_heads=2,
         head_dim_full=128, head_dim_swa=128, sliding_window=2048,
     ),
+    "mistral-5-nano": ModelGeometry(
+        family="95B-A7B Hybrid MoE", embedding_length=3072, block_count=40, context_length=1_048_576,
+        n_full_kv_layers=8, n_swa_kv_layers=0, full_kv_heads=1, swa_kv_heads=0,
+        head_dim_full=256, head_dim_swa=0, sliding_window=0,
+        expert_count=512, expert_used_count=10,
+    ),
 }
 
 
@@ -331,6 +337,27 @@ def geometry_from_meta(meta: dict) -> ModelGeometry:
             family="30B Dense", embedding_length=embd, block_count=block_count, context_length=ctx_len,
             n_full_kv_layers=n_full, n_swa_kv_layers=n_swa, full_kv_heads=kv_heads, swa_kv_heads=kv_heads,
             head_dim_full=head_dim, head_dim_swa=head_dim, sliding_window=swa_window,
+        )
+    if arch == "nemochonk":
+        block_count = int(meta.get("nemochonk.block_count") or 40)
+        embd = int(meta.get("nemochonk.embedding_length") or 3072)
+        ctx_len = int(meta.get("nemochonk.context_length") or 1_048_576)
+        head_dim = int(meta.get("nemochonk.attention.key_length") or 256)
+        kvh = meta.get("nemochonk.attention.head_count_kv")
+        if isinstance(kvh, list) and kvh:
+            nonzero = [int(x) for x in kvh[:block_count] if int(x) > 0]
+            n_full = max(1, len(nonzero))
+            kv_heads = max(nonzero) if nonzero else 1
+        else:
+            n_full = 8
+            kv_heads = int(kvh) if isinstance(kvh, int) and kvh > 0 else 1
+        exp_count = int(meta.get("nemochonk.expert_count") or 512)
+        exp_used = int(meta.get("nemochonk.expert_used_count") or 10)
+        return ModelGeometry(
+            family="95B-A7B Hybrid MoE", embedding_length=embd, block_count=block_count, context_length=ctx_len,
+            n_full_kv_layers=n_full, n_swa_kv_layers=0, full_kv_heads=kv_heads, swa_kv_heads=0,
+            head_dim_full=head_dim, head_dim_swa=0, sliding_window=0,
+            expert_count=exp_count, expert_used_count=exp_used,
         )
 
     def g(suffix: str, default=None):
@@ -586,6 +613,13 @@ def inspect_gguf(path: Path | str, *, include_generic: bool = True) -> dict | No
         elif arch in ("muse_glimmer", "museglimmer", "muse-glimmer"):
             role = "target"
             model_family = "muse"
+        elif arch == "nemochonk":
+            blk_n = int(kv.get("nemochonk.block_count") or 0)
+            if low_name.startswith("mtp-") or (0 < blk_n <= 2):
+                role = "drafter_mtp"
+            else:
+                role = "target"
+            model_family = "mistral5"
         elif arch == "dflash":
             role = "drafter_dflash"
             model_family = (
@@ -598,12 +632,16 @@ def inspect_gguf(path: Path | str, *, include_generic: bool = True) -> dict | No
         elif arch == "clip" or kv.get("clip.projector_type") or low_name.startswith("mmproj"):
             role = "mmproj"
             model_family = (
-                "muse" if ("glimmer" in low_name or "muse" in low_name)
-                else ("gemma4" if "gemma" in low_name else ("inkling" if "inkling" in low_name else "local"))
+                "mistral5" if ("nemochonk" in low_name or "mistral-5" in low_name or "mistral5" in low_name or "nano-95b" in low_name)
+                else ("muse" if ("glimmer" in low_name or "muse" in low_name)
+                else ("gemma4" if "gemma" in low_name else ("inkling" if "inkling" in low_name else "local")))
             )
         elif low_name.startswith(("mtp-", "ple-")) or kv.get("general.type") in ("adapter", "projector"):
             role = "aux"
-            model_family = "qwen4" if "qwen4" in low_name else "local"
+            model_family = (
+                "mistral5" if ("nemochonk" in low_name or "mistral-5" in low_name or "nano-95b" in low_name)
+                else ("qwen4" if "qwen4" in low_name else "local")
+            )
         elif "qwen4" in arch.lower() or "qwen4" in low_name:
             role = "target"
             model_family = "qwen4"
@@ -653,12 +691,20 @@ def inspect_gguf(path: Path | str, *, include_generic: bool = True) -> dict | No
             info["embedding_length"] = geom.embedding_length
             info["context_length"] = geom.context_length
         elif role == "drafter_mtp":
-            emb = int(kv.get("gemma4-assistant.embedding_length") or 0)
-            info["embedding_length_out"] = int(kv.get("gemma4-assistant.embedding_length_out") or emb)
-            info["embedding_length"] = emb
-            info["nextn_predict_layers"] = int(kv.get("gemma4-assistant.nextn_predict_layers") or 4)
-            info["shared_kv_layers"] = int(kv.get("gemma4-assistant.attention.shared_kv_layers") or 4)
-            info["spec_type"] = "draft-mtp"
+            if arch == "nemochonk":
+                emb = int(kv.get("nemochonk.embedding_length") or 3072)
+                info["embedding_length_out"] = emb
+                info["embedding_length"] = emb
+                info["nextn_predict_layers"] = int(kv.get("nemochonk.nextn_predict_layers") or 1)
+                info["shared_kv_layers"] = 1
+                info["spec_type"] = "draft-mtp"
+            else:
+                emb = int(kv.get("gemma4-assistant.embedding_length") or 0)
+                info["embedding_length_out"] = int(kv.get("gemma4-assistant.embedding_length_out") or emb)
+                info["embedding_length"] = emb
+                info["nextn_predict_layers"] = int(kv.get("gemma4-assistant.nextn_predict_layers") or 4)
+                info["shared_kv_layers"] = int(kv.get("gemma4-assistant.attention.shared_kv_layers") or 4)
+                info["spec_type"] = "draft-mtp"
         elif role == "drafter_dflash":
             info["embedding_length_out"] = int(
                 kv.get("dflash.embedding_length_out") or kv.get("dflash.embedding_length") or 0

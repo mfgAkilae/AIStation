@@ -25,7 +25,7 @@ from .engines import basalt
 from .weight_cache import PinCancelled, WeightCache
 
 LOG = logging.getLogger(__name__)
-SUPPORTED_ENGINES = ("llama_local", "llama_gemma", "llama_inkling", "llama_muse", "llama_qwen4", "basalt")
+SUPPORTED_ENGINES = ("llama_local", "llama_gemma", "llama_inkling", "llama_muse", "llama_mistral5", "llama_qwen4", "basalt")
 
 
 class _GpuAllocationError(RuntimeError):
@@ -53,8 +53,10 @@ class PoolHTTPServer(ThreadingHTTPServer):
 
 
 def supports_split(model: str, engine: str) -> bool:
-    return engine in ("llama_gemma", "llama_muse", "llama_local") or (
-        engine == "basalt" and (basalt.is_mxfp8(model) or basalt.is_glm5(model) or basalt.is_museglimmer(model))
+    return engine in ("llama_gemma", "llama_muse", "llama_mistral5", "llama_local") or (
+        engine == "basalt" and (
+            basalt.is_mxfp8(model) or basalt.is_glm5(model) or basalt.is_museglimmer(model) or basalt.is_mistral5(model)
+        )
     )
 
 
@@ -218,7 +220,7 @@ def prepare(cfg: Config, route: Route, library, cards: list[dict], reserve: int)
                 cmd += ["--fit", "off"]
         # On Windows, buffered reads avoid millions of 4 KiB mmap soft faults on load
         # and multi-second PTE teardown when terminating a swapped-out llama-server worker.
-        if (os.name == "nt" and launch["engine"] in ("llama_local", "llama_gemma", "llama_inkling", "llama_muse")
+        if (os.name == "nt" and launch["engine"] in ("llama_local", "llama_gemma", "llama_inkling", "llama_muse", "llama_mistral5")
                 and not _has_flag(cmd, "--load-mode", "-lm")):
             cmd += ["--load-mode", "none"]
     needed = float(plan["needed_gib"]) * 1024

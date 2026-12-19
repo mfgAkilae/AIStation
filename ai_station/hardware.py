@@ -255,6 +255,7 @@ def recommend_for_hardware(
             )
         family_picks = {
             "qwen4": "qwen4-basalt" if (host_ram_gib <= 0 or host_ram_gib >= 32.0) else "qwen4-ista-iq3xxs",
+            "mistral5": "mistral5-nano-basalt" if (host_ram_gib <= 0 or host_ram_gib >= 56.0) else "mistral5-nano-fast-iq2",
             "muse": "muse-glimmer-basalt",
             "glm5": (
                 "glm-steam-320b-nvfp4"
@@ -287,6 +288,7 @@ def recommend_for_hardware(
         headline = f"Ideal for {gpu_name} ({vram_text}, {ram_text})"
         family_picks = {
             "qwen4": model_id,
+            "mistral5": "mistral5-nano-fast-gsq-iq3" if (host_ram_gib <= 0 or host_ram_gib >= 48.0) else "mistral5-nano-fast-iq2",
             "muse": "muse-glimmer-official-q4",
             "qwen38": None,
             "inkling": "q4xl-dflash2-32g",
@@ -310,6 +312,11 @@ def recommend_for_hardware(
         headline = f"Ideal for {gpu_name} ({vram_text}, {ram_text})"
         family_picks = {
             "qwen4": model_id,
+            "mistral5": (
+                "mistral5-nano-basalt"
+                if (blackwell and (host_ram_gib <= 0 or host_ram_gib >= 56.0))
+                else ("mistral5-nano-fast-gsq-iq3" if (host_ram_gib <= 0 or host_ram_gib >= 48.0) else "mistral5-nano-fast-iq2")
+            ),
             "muse": "muse-glimmer-official-q4",
             "qwen38": None,
             "inkling": "iq4xs-dflash2-24g",
@@ -350,6 +357,7 @@ def recommend_for_hardware(
             )
         family_picks = {
             "qwen4": model_id,
+            "mistral5": "mistral5-nano-basalt" if (blackwell and (host_ram_gib <= 0 or host_ram_gib >= 56.0)) else "mistral5-nano-fast-iq2",
             "muse": "muse-glimmer-basalt" if blackwell else "muse-glimmer-fast-iq3",
             "qwen38": None,
             "inkling": "iq3-dflash2",
@@ -381,6 +389,7 @@ def recommend_for_hardware(
                 )
         family_picks = {
             "qwen4": model_id,
+            "mistral5": "mistral5-nano-fast-iq2" if (host_ram_gib <= 0 or host_ram_gib >= 32.0) else None,
             "muse": "muse-glimmer-fast-iq2",
             "qwen38": None,
             "inkling": "q2xl-dflash2-12g",
@@ -404,6 +413,7 @@ def recommend_for_hardware(
             )
         family_picks = {
             "qwen4": "qwen4-ista-iq2s",
+            "mistral5": None,
             "muse": None,
             "qwen38": None,
             "inkling": None,

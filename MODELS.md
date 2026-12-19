@@ -1,6 +1,6 @@
 # AI Station — Model Catalog
 
-AI Station includes **84 curated models** across **6 model families** plus automatic discovery of arbitrary **Local GGUFs**.
+AI Station includes **98 curated models** across **7 model families** plus automatic discovery of arbitrary **Local GGUFs**.
 
 ## 1. Qwen4 35B A3B (25 models · 1M Context)
 
@@ -34,7 +34,28 @@ AI Station includes **84 curated models** across **6 model families** plus autom
 
 On single-GPU `qwen4-basalt`, Max Speed waits up to 30 seconds for enough free VRAM to fit all 10,240 experts before launch. If memory stays busy, Basalt starts with adaptive GPU/RAM placement. Check **Expert Cache (GPU)** after startup. If the count is low after another workload exits, restart the model when idle to resize the cache.
 
-## 2. Muse Glimmer 1.5 (13 curated models · Basalt 0.10.0 NVFP4 & llama.cpp · 1M Context · Vision + Video)
+## 2. Mistral 5 Nano (14 curated models · Basalt 0.10.0 MXFP4 & llama.cpp b13525+ · 1M Context · Vision)
+
+Mistral AI & NVIDIA Nemotron Coalition's 95.2B total / 6.7B active hybrid MoE architecture (`NemoChonk-Nano-95B-A7B-Preview`, 72 sublayers across 40 blocks: 32 DeltaProduct linear-attention + 8 sparse attention + 28 MoE layers of 512 experts top-10 + 4 dense MLPs, 1M context in 6.4 GiB FP8/INT8 KV, native Pixtral Vision & depth-3 MTP). Includes 4 hardware-adapted 1-click presets (**Speed**, **Official · 1M**, **Uncensored**, **Cybersecurity**).
+
+| Model ID | Engine | Category | Quant | Best For |
+| :--- | :--- | :--- | :--- | :--- |
+| `mistral5-nano-basalt` | Basalt 0.10.0+ (`mistral5`) | Official | Official `jesdga` bit-exact MXFP4 experts + MXFP8 dense + built-in MTP + Pixtral Vision (59.2 GB) | **12–32 GB Blackwell (>=64 GB RAM)** — ~283 conv / 447 struct tok/s & 11.6K pp16k on RTX 5090, 1M ctx in 6.4 GiB FP8/INT8 KV, dynamic Pixtral Vision (0 GiB idle), up to 6-GPU `--gpu-mode peer` |
+| `mistral5-nano-basalt-uncensored` | Basalt 0.10.0+ (`mistral5`) | Uncensored | OpenUncensored directional ablation MXFP4 + MTP + Vision (59.2 GB, `samurai-hps`) | **12–32 GB Blackwell (>=64 GB RAM) · Uncensored** — instant 1-file Basalt pack removing default refusals at full Blackwell speed |
+| `mistral5-nano-basalt-heretic` | Basalt 0.10.0+ (`mistral5`) | Uncensored | `synthetic0x` Heretic abliterated MXFP4 + MTP + Vision (59.2 GB, `L3Digital`, GPQA Diamond 90.4%) | **12–32 GB Blackwell (>=64 GB RAM) · Heretic Uncensored** — tested on Basalt 0.10.0 with 90.4% GPQA Diamond & built-in MTP |
+| `mistral5-nano-basalt-derisked` | Basalt 0.10.0+ (`mistral5`) | Cybersecurity | Blackfrost Research DWM Cyber Derisked MXFP4 (68 weights edited, 1-click converted via Basalt 0.10.0) | **12–32 GB Blackwell (>=64 GB RAM) · Cybersecurity** — **Cyber-10 10/10 (0 refusals)**, **SecEval-150 94.67%**, **STEM-922 93.30% (+1.08 pp)** with byte-identical MXFP4 experts, MTP & Vision |
+| `mistral5-nano-official-mxfp4` | llama.cpp b13525+ (CUDA / Vulkan / ROCm) | Official | Official `ggml-org` native MXFP4 experts + Q8_0 trunk (53.4 GB) + L40 MTP + Q8_0 Pixtral Vision | **16–96 GB Non-Blackwell NVIDIA & AMD GPUs (>=64 GB RAM)** — zero expert re-quantization loss with dynamic 28-layer MoE CPU offload |
+| `mistral5-nano-fast-gsq-iq3` | llama.cpp b13525+ (CUDA / Vulkan / ROCm) | Standard | Xylolabs GSQ-RCO mixed-precision `IQ3_XXS` (40.6 GB, 3.41 bpw, 92.06% Top-1 / KL 0.054) | **24–32 GB Non-Blackwell GPUs (>=48 GB RAM)** — best GGUF speed-vs-accuracy balance |
+| `mistral5-nano-gsq-iq2xs` | llama.cpp b13525+ (CUDA / Vulkan / ROCm) | Standard | Xylolabs GSQ-RCO mixed-precision `IQ2_XS` (32.4 GB, 2.73 bpw, KL 0.118) | **16–32 GB GPUs (>=32–48 GB RAM)** — crisp precision-allocated 2.73-bit compression |
+| `mistral5-nano-fast-iq2` | llama.cpp b13525+ (CUDA / Vulkan / ROCm) | Standard | Unsloth Dynamic v3.1 `UD-IQ2_XXS` (26.8 GB) | **12–32 GB GPUs · Fastest GGUF** — fits **100% in VRAM on 32 GB GPUs** (0 CPU offload) and runs smoothly on 12–24 GB cards + 32 GB RAM |
+| `mistral5-nano-concise-q2k` | llama.cpp b13525+ (CUDA / Vulkan / ROCm) | Fine-Tune | `detectivevoke` Concise v2 (`Q2_K` experts + `Q8_0` trunk, 36.2 GB) | **Anti-Overthink Fast Replies** — trained to dramatically cut chain-of-thought verbosity while keeping answer accuracy |
+| `mistral5-nano-uncensored-q3km` | llama.cpp b13525+ (CUDA / Vulkan / ROCm) | Uncensored | AtomicChat Uncensored `Q3_K_M` (47.6 GB) | **24–48 GB Non-Blackwell · #1 Uncensored GGUF** — high-precision 3-bit K-quant |
+| `mistral5-nano-uncensored-iq2` | llama.cpp b13525+ (CUDA / Vulkan / ROCm) | Uncensored | AtomicChat Uncensored `IQ2_XXS` (28.9 GB) | **12–32 GB GPUs · Fast Uncensored GGUF** — near-100% VRAM on 32 GB, low 32 GB RAM requirement |
+| `mistral5-nano-heretic-iq3` | llama.cpp b13525+ (CUDA / Vulkan / ROCm) | Uncensored | `synthetic0x` Heretic imatrix `IQ3_XXS` (38.8 GB) | **24–32 GB Non-Blackwell (>=48 GB RAM) · Heretic imatrix** |
+| `mistral5-nano-cyber-derisked-iq3` | llama.cpp b13525+ (CUDA / Vulkan / ROCm) | Cybersecurity | Zapdev / Blackfrost Cyber Derisked `UD-IQ3_XXS` (40.0 GB, 68/68 DWM trunk pinned Q8_0) + L40 MTP + Vision | **24–32 GB Non-Blackwell · Cybersecurity** — **Cyber-10 0 refusals**, SecEval-150 94.67%, Pareto-verified DWM protection |
+| `mistral5-nano-cyber-derisked-iq2` | llama.cpp b13525+ (CUDA / Vulkan / ROCm) | Cybersecurity | Zapdev / Blackfrost Cyber Derisked `UD-IQ2_XXS` (28.3 GB, 68/68 DWM trunk pinned Q8_0) + L40 MTP + Vision | **12–32 GB GPUs · Fast Cybersecurity GGUF** — **Cyber-10 0 refusals** verified, fits **100% in 32 GB VRAM** |
+
+## 3. Muse Glimmer 1.5 (13 curated models · Basalt 0.10.0 NVFP4 & llama.cpp · 1M Context · Vision + Video)
 
 Meta Superintelligence Labs' 30B dense hybrid-attention architecture (52 layers: 39 SWA w=2048 + 13 global layers, 2 KV heads, 1M context, native vision + video, Meta DFlash-2 speculative drafter). Includes 4 hardware-adapted 1-click presets (**Speed**, **Official · 1M**, **Uncensored**, **Security / Red-Team**).
 
@@ -56,7 +77,7 @@ Meta Superintelligence Labs' 30B dense hybrid-attention architecture (52 layers:
 
 > **Basalt 0.10.0 Prerequisite:** Native Basalt `museglimmer` support is introduced in upstream `jesdga95/basalt` PR #3307 (`release/muse-glimmer`, Basalt 0.10.0) + PR #3363 (16 GB Blackwell offload). Place a Basalt 0.10.0+ build in `engine/basalt-0.10.0` (or update via Settings once released upstream); all llama.cpp GGUF variants work immediately on CUDA, Vulkan, and ROCm.
 
-## 3. GLM-5.3 / Steam 320B (3 models · Basalt 0.8.0 / 0.9.0-loop2 `glm5next` · RTX 5090 + 96–256 GB RAM)
+## 4. GLM-5.3 / Steam 320B (3 models · Basalt 0.8.0 / 0.9.0-loop2 `glm5next` · RTX 5090 + 96–256 GB RAM)
 
 | Model ID | Engine | Quant | Best For |
 | :--- | :--- | :--- | :--- |
@@ -64,7 +85,7 @@ Meta Superintelligence Labs' 30B dense hybrid-attention architecture (52 layers:
 | `glm-steam-320b-exl3` | Basalt 0.9.0-loop1+ (`glm5next`) | EXL3 3.14bpw routed experts (107.6 GiB in RAM — fits under Windows WDDM 50% pin cap on 256 GB RAM; AVX2 CPU path) + Q5_K/Q6_K dense (~6.6 GiB) + blk.45 MTP (`--spec 3`) | **RTX 5090 + 128–256 GB RAM (solo or peer on 0.9.0-loop2+)** — MikeRoz `3.14bpw-h6-sc-exl3` spliced onto the NVFP4 base pack (`TheDrummer/GLM-Steam-320B-A18B-v2-EXL3-3.14bpw.basalt`); ~33% smaller experts for faster RAM-bound decode |
 | `glm-steam-320b-exl3-hybrid` | Basalt 0.9.0-loop2+ (`glm5next`) | EXL3 v8 per-expert hybrid (top 84/288 hottest experts/layer at 3–4 bpw, cold at 2.0 bpw; 81.9 GiB experts, 92.3 GiB total, avg 2.299 bpw; AVX2 CPU path) + Q5_K/Q6_K dense + blk.45 MTP (`--spec 3`) | **RTX 5090 + 96–256 GB RAM (Hybrid Speed / Dual-GPU Peer)** — locally spliced via `tools/convert/splice_glm5_exl3_v8.py` (`TheDrummer/GLM-Steam-320B-A18B-v2-EXL3-hybrid-3.14-2.0.basalt`); 25.7 GiB smaller than 3.14bpw with CUDA graphs, 512 MiB reserve & Ampere/Ada peer offload |
 
-## 4. Qwen3.8 27B (6 models · 500+ tok/s · q27 0.12.0)
+## 5. Qwen3.8 27B (6 models · 500+ tok/s · q27 0.12.0)
 
 | Model ID | Category | Quant | Notes |
 | :--- | :--- | :--- | :--- |
@@ -75,7 +96,7 @@ Meta Superintelligence Labs' 30B dense hybrid-attention architecture (52 layers:
 | `qwen38-fleetml` | Uncensored | NVFP4 | OrcaRouter direct uncensored build |
 | `qwen38-aeon` | Uncensored | NVFP4 + FP8 Mixed | Highest-precision uncensored Qwen3.8 |
 
-## 5. Gemma 4 (16 curated models · llama.cpp b13435 CUDA / Vulkan / ROCm)
+## 6. Gemma 4 (16 curated models · llama.cpp b13435 CUDA / Vulkan / ROCm)
 
 - **Official 31B Dense:** `gemma4-31b-q4xl-32g` (**32 GB non-Blackwell Ideal Default**), `gemma4-31b-q5xl-32g`, `gemma4-31b-qat-24g` (Google QAT + QAT MTP)
 - **Official 26B-A4B MoE:** `gemma4-26b-a4b-q6k-32g`, `gemma4-26b-a4b-q4xl-24g` (**24 GB Ideal Default**), `gemma4-26b-a4b-iq3-16g`
@@ -83,13 +104,13 @@ Meta Superintelligence Labs' 30B dense hybrid-attention architecture (52 layers:
 - **Featured Fine-Tunes:** `artemis-v1.2-q5ks-32g`, `artemis-v1.2-q4km-24g`, `sprinkle-vanilla-q6k-32g`, `sprinkle-vanilla-iq4xs-24g`
 - **Uncensored (Heretic):** `heretic-31b-q5km-32g`, `heretic-31b-q4km-24g`, `heretic-26b-a4b-q6k-32g`
 
-## 6. Inkling 2 Mini (21 curated models · llama.cpp b13435 CUDA / Vulkan / ROCm)
+## 7. Inkling 2 Mini (21 curated models · llama.cpp b13435 CUDA / Vulkan / ROCm)
 
 - **32 GB / 24 GB Standard:** `nvfp4-dflash2-32g`, `q8xl-dflash2-32g`, `q4xl-dflash2-32g`, `q4xl-dspark-32g`, `iq4xs-dflash2-24g`, `iq4nl-dflash2-24g`
 - **16 GB / 12 GB Standard:** `iq3-dflash2` (**16 GB Ideal Default** · **12 GB Max Precision via Prelude/Coda offload, 100% Loop Core GPU**), `iq3-dflash2-q8`, `iq3-dspark`, `q3xl-ngram`, `q2xl-dflash2-12g` (**12 GB Allrounder**), `iq2-128k-dflash2` (**12 GB Speed / 256K Long Context**)
 - **Cybersecurity:** `cyber-iq4nl-32g`, `cyber-iq3-16g`, `cyber-q2xl-12g`
 - **Uncensored / Unbound v3.1 (Prime anti-overthink):** `unbound-q4km-32g`, `uncensored-q4k-32g`, `unbound-q6k-32g`, `uncensored-iq3-16g`, `unbound-iq3m-16g`, `uncensored-iq2-12g`
 
-## 7. Arbitrary Local GGUFs
+## 8. Arbitrary Local GGUFs
 
 Drop any `.gguf` into your models folder, add a folder to `scan_dirs`, or run `python run-station.py --model-file C:\path\to\model.gguf`. AI Station parses the GGUF v3 header directly in Python to compute exact VRAM/KV budgets and automatically pair compatible MTP/DFlash drafters and vision `mmproj` files.

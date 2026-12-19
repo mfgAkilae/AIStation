@@ -172,6 +172,7 @@ def compute_autotune(
         is_ista_b = basalt_engine.is_ista_basalt(mid)
         is_glm5_b = basalt_engine.is_glm5(mid)
         is_muse_b = basalt_engine.is_museglimmer(mid)
+        is_m5_b = basalt_engine.is_mistral5(mid)
         patch["context_size"] = 0
         patch["spec_enabled"] = True
         patch["vision"] = False
@@ -181,7 +182,35 @@ def compute_autotune(
         patch["basalt_drafter"] = "auto"
         patch["slots"] = 1
         patch["main_first"] = False
-        if is_muse_b:
+        if is_m5_b:
+            patch["second_gpu"] = False
+            if eff_mode == "max_speed":
+                patch["context_size"] = 65_536
+                patch["basalt_kv"] = "fp8"
+                patch["vision"] = False
+                patch["slots"] = 1
+                reasons.append(
+                    "Max Speed on Basalt 0.10.0 Mistral 5 Nano MXFP4: 64K FP8 KV (maximizes VRAM hot experts), "
+                    "built-in MTP (--spec 4), 1 slot & Vision off (~283 conv / 447 struct tok/s on RTX 5090)."
+                )
+            elif eff_mode == "max_context":
+                patch["context_size"] = 1_048_576
+                patch["basalt_kv"] = "fp8"
+                patch["vision"] = False
+                patch["slots"] = 1
+                reasons.append(
+                    "Max Context on Basalt 0.10.0 Mistral 5 Nano MXFP4: full 1M context in 6.4 GiB FP8 KV "
+                    "(32 DeltaProduct layers hold fixed state) + built-in MTP (--spec 4)."
+                )
+            else:
+                patch["basalt_kv"] = "int8"
+                patch["vision"] = True
+                patch["slots"] = 2 if total_gib >= 27.5 else 1
+                reasons.append(
+                    "Balanced on Basalt 0.10.0 Mistral 5 Nano MXFP4: INT8 KV (6.4 KiB/pos), built-in MTP (--spec 4), "
+                    "host-staged dynamic Pixtral Vision (0 GiB VRAM idle) & up to 1M context."
+                )
+        elif is_muse_b:
             patch["second_gpu"] = False
             if eff_mode == "max_speed":
                 patch["basalt_kv"] = "fp8"
@@ -438,6 +467,12 @@ def compute_autotune(
                 reasons.append(
                     f"Max Context on Muse Glimmer 1.5 GGUF: {patch['kv_cache']} KV + 1 slot + DFlash-2 to maximize context."
                 )
+            elif engine == "llama_mistral5":
+                patch["kv_cache"] = "q4_0/q4_0"
+                reasons.append(
+                    "Max Context on Mistral 5 Nano GGUF: Q4_0 KV (4.0 KiB/pos across 8 sparse attn layers) + 1 slot "
+                    "+ dynamic 28-layer MoE offload up to 1M context."
+                )
             else:
                 reasons.append(f"Max Context: {patch['kv_cache']} quantized KV (never FP8 on Gemma 4) + 1 slot to stretch context window.")
         elif eff_mode == "max_speed":
@@ -451,6 +486,14 @@ def compute_autotune(
                 patch["vision"] = False
                 reasons.append(
                     f"Max Speed on Muse Glimmer 1.5 GGUF: 1 slot, {patch['kv_cache']} KV, Vision off & DFlash-2 drafting (--spec-draft-n-max 16)."
+                )
+            elif engine == "llama_mistral5":
+                patch["kv_cache"] = "q8_0/q8_0" if total_gib >= 22.0 else "q4_0/q4_0"
+                patch["context_size"] = 65_536
+                patch["vision"] = False
+                reasons.append(
+                    f"Max Speed on Mistral 5 Nano GGUF: 64K {patch['kv_cache']} KV, 1 slot, Vision off & calibrated "
+                    "T=1.0 / min_p=0.005 sampling to maximize GPU-resident MoE layers."
                 )
             else:
                 patch["kv_cache"] = "auto"
@@ -470,6 +513,13 @@ def compute_autotune(
                 reasons.append(
                     f"Balanced on Muse Glimmer 1.5 GGUF: 1 slot, auto-fit context into {free_gib:.1f} GiB free VRAM, "
                     f"DFlash-2 drafting ({patch['ram_cache_gib']} GiB RAM prompt cache)."
+                )
+            elif engine == "llama_mistral5":
+                patch["kv_cache"] = "auto"
+                patch["vision"] = bool(spec.get("mmproj")) and total_gib >= 27.5
+                reasons.append(
+                    f"Balanced on Mistral 5 Nano GGUF: 1 slot, auto-sized MoE offload into {free_gib:.1f} GiB free VRAM "
+                    f"with Q8_0 sparse-attention KV ({patch['ram_cache_gib']} GiB RAM prompt cache)."
                 )
             else:
                 patch["kv_cache"] = "auto"
@@ -535,6 +585,13 @@ MUSE_DEFAULT_PROFILE_IDS: tuple[str, ...] = (
     "muse_cyber",
 )
 
+MISTRAL5_DEFAULT_PROFILE_IDS: tuple[str, ...] = (
+    "mistral5_fast",
+    "mistral5_official",
+    "mistral5_uncensored",
+    "mistral5_cyber",
+)
+
 
 def _fmt_ctx_short(ctx: int) -> str:
     if not ctx:
@@ -547,6 +604,8 @@ def _fmt_ctx_short(ctx: int) -> str:
 def _profile_engine_short(engine: str, plan: dict, card: dict | None = None) -> str:
     if engine == "basalt":
         mid = plan.get("model_id")
+        if basalt_engine.is_mistral5(mid):
+            return "Basalt 0.10.0 Mistral 5"
         if basalt_engine.is_museglimmer(mid):
             return "Basalt 0.10.0 Muse"
         if basalt_engine.is_glm5_exl3_hybrid(mid):
@@ -585,6 +644,10 @@ def _profile_engine_short(engine: str, plan: dict, card: dict | None = None) -> 
         be = resolve_backend("auto", card) if card is not None else "cuda"
         be_lbl = {"cuda": "CUDA", "rocm": "ROCm", "vulkan": "Vulkan"}.get(be, be.upper())
         return f"{be_lbl} {llamacpp_engine.LLAMA_CPP_TAG}"
+    if engine == "llama_mistral5":
+        be = resolve_backend("auto", card) if card is not None else "cuda"
+        be_lbl = {"cuda": "CUDA", "rocm": "ROCm", "vulkan": "Vulkan"}.get(be, be.upper())
+        return f"{be_lbl} {llamacpp_engine.NEMOCHONK_LLAMA_TAG}"
     return engine
 
 
@@ -617,6 +680,18 @@ def _profile_plan_line(engine: str, plan: dict) -> str:
                 bits.append("MTP")
             if int(plan.get("slots") or 1) > 1:
                 bits.append(f"{plan['slots']} slots")
+            elif basalt_engine.is_mistral5(plan.get("model_id")):
+                if spec == "mtp":
+                    bits.append("MTP")
+                elif spec == "none":
+                    bits.append("1-tok")
+                epl = int(plan.get("basalt_experts_per_layer") or 0)
+                if epl > 0:
+                    bits.append(f"~{epl}/512 GPU")
+                if int(plan.get("slots") or 1) > 1:
+                    bits.append(f"{plan['slots']} slots")
+                if plan.get("split") or plan.get("peer"):
+                    bits.append("+ Peer")
             elif basalt_engine.is_museglimmer(plan.get("model_id")):
                 if spec == "none":
                     bits.append("1-tok")
@@ -682,6 +757,23 @@ def _profile_plan_line(engine: str, plan: dict) -> str:
         if int(plan.get("slots") or 1) > 1:
             bits.append(f"{plan['slots']} slots")
         bits.append("2-GPU Split" if plan.get("split") else "100% VRAM")
+    elif engine == "llama_mistral5":
+        spec = str(plan.get("spec_type") or "")
+        if spec and spec != "none":
+            if "mtp" in spec:
+                bits.append("MTP")
+            else:
+                bits.append("n-gram")
+        if int(plan.get("slots") or 1) > 1:
+            bits.append(f"{plan['slots']} slots")
+        cpu_l = int(plan.get("cpu_layers") or 0)
+        pct = int(plan.get("gpu_expert_pct") if plan.get("gpu_expert_pct") is not None else 100)
+        if plan.get("split"):
+            bits.append("2-GPU Split")
+        elif cpu_l <= 0:
+            bits.append("100% VRAM")
+        else:
+            bits.append(f"{pct}% GPU")
     return " · ".join(bits)
 
 
@@ -696,6 +788,10 @@ def _profile_matches_config(config: Config, active_model_id: str, model_id: str,
         return False
     if basalt_engine.is_museglimmer(model_id):
         for key in ("basalt_kv", "vision", "slots", "spec_enabled"):
+            if key in patch and getattr(cfg, key, None) != patch[key]:
+                return False
+    if basalt_engine.is_mistral5(model_id):
+        for key in ("basalt_kv", "vision", "slots", "spec_enabled", "context_size"):
             if key in patch and getattr(cfg, key, None) != patch[key]:
                 return False
     if basalt_engine.is_glm5(model_id):
@@ -2076,6 +2172,283 @@ def get_muse_profile(
     return None
 
 
+def build_mistral5_profiles(
+    config: Config,
+    card: dict | None,
+    *,
+    active_model_id: str = "",
+    host: dict | None = None,
+    all_gpus: list[dict] | None = None,
+    catalog_items: list[dict] | None = None,
+    library: LocalLibrary | None = None,
+    plat: str | None = None,
+) -> list[dict]:
+    """Build 4 hardware-adapted 1-click Mistral 5 Nano presets (Speed, Official · 1M, Uncensored, Cybersecurity)."""
+    h = host or {}
+    host_ram_gib = float(h.get("ram_total_gib") or 0.0)
+    avail_ram_gib = float(h.get("ram_avail_gib") or 0.0)
+    mem_total_mib = float(card.get("mem_total") or 0.0) if card else 0.0
+    total_gib = mem_total_mib / 1024.0
+    blackwell = is_blackwell(card)
+    rows = all_gpus or ([card] if card else [])
+    sec = hardware.second_card(rows, card)
+    ram_ge_56 = host_ram_gib <= 0.0 or host_ram_gib >= 56.0
+    ram_ge_44 = host_ram_gib <= 0.0 or host_ram_gib >= 44.0
+    use_basalt = bool(blackwell and total_gib >= 14.5 and ram_ge_56)
+
+    def _basalt_patch(mode: str, *, kv: str, vision: bool, slots: int, ctx: int = 0) -> dict:
+        return {
+            "autotune_mode": mode,
+            "backend": "auto",
+            "context_size": ctx,
+            "slots": slots,
+            "main_first": False,
+            "vision": vision,
+            "spec_enabled": True,
+            "second_gpu": False,
+            "basalt_memory": "auto",
+            "basalt_conversation_cache_gib": -1,
+            "basalt_loop": "off",
+            "basalt_kv": kv,
+            "basalt_drafter": "auto",
+        }
+
+    def _gguf_patch(mode: str, *, kv: str, vision: bool, ctx: int = 0, second_gpu: bool = False) -> dict:
+        return {
+            "autotune_mode": mode,
+            "backend": "auto",
+            "context_size": ctx,
+            "fit_context": True,
+            "slots": 1,
+            "main_first": False,
+            "vision": vision,
+            "spec_enabled": True,
+            "kv_cache": kv,
+            "second_gpu": second_gpu,
+        }
+
+    if use_basalt:
+        vram_note = (
+            "~270/512 hot experts cached on 32 GB Blackwell"
+            if total_gib >= 27.5
+            else f"hot experts cached on {total_gib:.0f} GB Blackwell + RAM expert tier"
+        )
+        defs = [
+            {
+                "id": "mistral5_fast",
+                "name": "Speed",
+                "badge": "Basalt · FP8 KV",
+                "model_id": basalt_engine.KEY_MISTRAL5_OFFICIAL,
+                "detail": (
+                    f"Peak Mistral 5 Nano MXFP4 speed on Basalt 0.10.0 ({vram_note}): "
+                    "64K FP8 KV (maximizes VRAM experts), built-in MTP (--spec 4), 1 slot & Vision off (~283 conv / 447 struct tok/s on RTX 5090)."
+                ),
+                "patch": _basalt_patch("max_speed", kv="fp8", vision=False, slots=1, ctx=65_536),
+            },
+            {
+                "id": "mistral5_official",
+                "name": "Official · 1M",
+                "badge": "Basalt · INT8 KV",
+                "model_id": basalt_engine.KEY_MISTRAL5_OFFICIAL,
+                "detail": (
+                    f"Official Mistral 5 Nano 95B-A7B MXFP4 on Basalt 0.10.0 ({vram_note}): "
+                    "INT8 KV (6.4 KiB/pos), built-in MTP (--spec 4), dynamic Pixtral Vision (0 GiB VRAM idle) & up to 1M context."
+                ),
+                "patch": _basalt_patch("balanced", kv="int8", vision=True, slots=2 if total_gib >= 27.5 else 1, ctx=0),
+            },
+            {
+                "id": "mistral5_uncensored",
+                "name": "Uncensored",
+                "badge": "Heretic · GPQA 90.4%",
+                "model_id": basalt_engine.KEY_MISTRAL5_HERETIC,
+                "detail": (
+                    "synthetic0x / L3Digital Heretic MXFP4 pre-built Basalt 0.10.0 pack (90.4% GPQA Diamond): "
+                    "refusal-ablated Mistral 5 Nano with built-in MTP (--spec 4), INT8 KV & dynamic Pixtral Vision."
+                ),
+                "patch": _basalt_patch("balanced", kv="int8", vision=True, slots=1, ctx=0),
+            },
+            {
+                "id": "mistral5_cyber",
+                "name": "Cybersecurity",
+                "badge": "Cyber-10 10/10",
+                "model_id": basalt_engine.KEY_MISTRAL5_DERISKED,
+                "detail": (
+                    "Blackfrost DWM Cyber Derisked on Basalt 0.10.0 (Cyber-10 10/10, 0 refusals, SecEval-150 94.67%, STEM-922 93.30%): "
+                    "edits only 68 weights, keeps all MXFP4 experts + MTP + Vision intact. Converts locally (~4 min) or pick Cyber IQ3/IQ2 GGUF."
+                ),
+                "patch": _basalt_patch("balanced", kv="int8", vision=False, slots=1, ctx=0),
+            },
+        ]
+    elif total_gib >= 22.0 and ram_ge_44:
+        use_mxfp4_off = ram_ge_56 and total_gib >= 27.5
+        defs = [
+            {
+                "id": "mistral5_fast",
+                "name": "Speed",
+                "badge": "26.8 GB · 100% VRAM" if total_gib >= 27.5 else "26.8 GB · Fast IQ2",
+                "model_id": "mistral5-nano-fast-iq2",
+                "detail": (
+                    "Fastest Mistral 5 Nano GGUF: Unsloth Dynamic v3.1 UD-IQ2_XXS (26.8 GB) — fits 100% in 32 GB VRAM "
+                    "(0 CPU offload) or minimal RAM spill on 24 GB, 64K Q8_0 KV, Vision off."
+                ),
+                "patch": _gguf_patch("max_speed", kv="q8_0/q8_0", vision=False, ctx=65_536),
+            },
+            {
+                "id": "mistral5_official",
+                "name": "Official" if use_mxfp4_off else "Balanced · GSQ IQ3",
+                "badge": "ggml-org MXFP4" if use_mxfp4_off else "92.1% Top-1",
+                "model_id": "mistral5-nano-official-mxfp4" if use_mxfp4_off else "mistral5-nano-fast-gsq-iq3",
+                "detail": (
+                    "Official ggml-org native MXFP4 experts + Q8_0 trunk (53.4 GB) with dynamic 28-layer MoE offload & Q8_0 Pixtral Vision."
+                    if use_mxfp4_off
+                    else "Xylolabs GSQ-RCO IQ3_XXS (40.6 GB, 3.41 bpw, 92.06% Top-1) with dynamic MoE offload & Q8_0 sparse-attention KV."
+                ),
+                "patch": _gguf_patch("balanced", kv="q8_0/q8_0", vision=total_gib >= 27.5),
+            },
+            {
+                "id": "mistral5_uncensored",
+                "name": "Uncensored",
+                "badge": "AtomicChat Q3" if ram_ge_56 else "Heretic IQ3",
+                "model_id": "mistral5-nano-uncensored-q3km" if ram_ge_56 else "mistral5-nano-heretic-iq3",
+                "detail": (
+                    "AtomicChat #1 Uncensored Q3_K_M (47.6 GB) with baked-in refusal ablation & dynamic MoE offload on llama.cpp b13525+."
+                    if ram_ge_56
+                    else "synthetic0x Heretic imatrix IQ3_XXS (38.8 GB) with refusal ablation & dynamic MoE offload on llama.cpp b13525+."
+                ),
+                "patch": _gguf_patch("balanced", kv="q8_0/q8_0", vision=False),
+            },
+            {
+                "id": "mistral5_cyber",
+                "name": "Cybersecurity",
+                "badge": "Cyber-10 10/10",
+                "model_id": "mistral5-nano-cyber-derisked-iq3",
+                "detail": (
+                    "Zapdev / Blackfrost Cyber Derisked UD-IQ3_XXS (40.0 GB, 68/68 DWM trunk pinned Q8_0): "
+                    "0 refusals on Cyber-10, 94.67% SecEval-150 & +1.08 pp STEM-922 on any CUDA/Vulkan/ROCm GPU."
+                ),
+                "patch": _gguf_patch("balanced", kv="q8_0/q8_0", vision=False),
+            },
+        ]
+    else:
+        has_sec = sec is not None and float(sec.get("mem_free") or 0.0) >= vram.MIN_SECOND_GPU_FREE_MIB
+        use_gsq = ram_ge_44 and total_gib >= 14.5
+        defs = [
+            {
+                "id": "mistral5_fast",
+                "name": "Speed",
+                "badge": "26.8 GB · 100% VRAM" if total_gib >= 27.5 else "26.8 GB · IQ2_XXS",
+                "model_id": "mistral5-nano-fast-iq2",
+                "detail": (
+                    "Compact Unsloth Dynamic v3.1 UD-IQ2_XXS (26.8 GB): 100% VRAM on 32 GB GPUs or fast dynamic MoE offload "
+                    "on 12–24 GB GPUs + 32 GB RAM, 64K compact KV, Vision off."
+                ),
+                "patch": _gguf_patch("max_speed", kv="q8_0/q4_0", vision=False, ctx=65_536),
+            },
+            {
+                "id": "mistral5_official",
+                "name": "Official · Compact",
+                "badge": "GSQ IQ2_XS" if use_gsq else "UD-IQ2_XXS",
+                "model_id": "mistral5-nano-gsq-iq2xs" if use_gsq else "mistral5-nano-fast-iq2",
+                "detail": (
+                    "Xylolabs GSQ-RCO IQ2_XS (32.4 GB, 2.73 bpw) tuned for 16 GB GPUs + 48 GB RAM with dynamic MoE offload."
+                    if use_gsq
+                    else "Unsloth Dynamic v3.1 UD-IQ2_XXS (26.8 GB) — fits 32 GB RAM hosts cleanly with dynamic 28-layer MoE offload."
+                ),
+                "patch": _gguf_patch("balanced", kv="q8_0/q4_0", vision=False, second_gpu=has_sec and total_gib < 14.5),
+            },
+            {
+                "id": "mistral5_uncensored",
+                "name": "Uncensored",
+                "badge": "28.9 GB · IQ2_XXS",
+                "model_id": "mistral5-nano-uncensored-iq2",
+                "detail": (
+                    "AtomicChat Uncensored IQ2_XXS (28.9 GB): compact refusal-ablated Mistral 5 Nano sized for 32 GB VRAM "
+                    "or 12–24 GB GPUs + 32 GB RAM."
+                ),
+                "patch": _gguf_patch("balanced", kv="q8_0/q4_0", vision=False),
+            },
+            {
+                "id": "mistral5_cyber",
+                "name": "Cybersecurity",
+                "badge": "28.3 GB · 0 REF",
+                "model_id": "mistral5-nano-cyber-derisked-iq2",
+                "detail": (
+                    "Zapdev / Blackfrost Cyber Derisked UD-IQ2_XXS (28.3 GB, 68/68 DWM trunk pinned Q8_0): "
+                    "verified 0 refusals on Cyber-10, 100% VRAM on 32 GB or dynamic MoE offload on 12–24 GB + 32 GB RAM."
+                ),
+                "patch": _gguf_patch("balanced", kv="q8_0/q4_0", vision=False),
+            },
+        ]
+
+    cat_by_id = {item["id"]: item for item in (catalog_items or []) if isinstance(item, dict) and item.get("id")}
+    profiles: list[dict] = []
+    for raw in defs:
+        mid = raw["model_id"]
+        spec = catalog.get_model(mid, library) or {}
+        engine = str(spec.get("engine") or "basalt")
+        cand = config.for_model(mid)
+        for k, v in raw["patch"].items():
+            setattr(cand, k, v)
+        cand.model = mid
+        cand.validate()
+        plan_sec = sec if cand.second_gpu else None
+        plan = vram.plan_fit(
+            cand, mid, card,
+            host_ram_gib=host_ram_gib,
+            avail_ram_gib=avail_ram_gib,
+            second_card=plan_sec,
+            library=library,
+        )
+        cat_item = cat_by_id.get(mid)
+        profiles.append({
+            "id": raw["id"],
+            "name": raw["name"],
+            "badge": raw["badge"],
+            "recommended": raw["id"] == "mistral5_official",
+            "active": _profile_matches_config(config, active_model_id, mid, raw["patch"]),
+            "model_id": mid,
+            "model_short": spec.get("short", mid),
+            "model_title": spec.get("title", mid),
+            "engine": engine,
+            "engine_short": _profile_engine_short(engine, plan, card),
+            "summary": _profile_plan_line(engine, plan),
+            "detail": raw["detail"],
+            "ok": bool(plan.get("ok")),
+            "ready": bool(cat_item.get("ready")) if cat_item else None,
+            "missing_gb": float(cat_item.get("missing_gb") or 0.0) if cat_item else None,
+            "patch": dict(raw["patch"]),
+            "plan": plan,
+        })
+    return profiles
+
+
+def get_mistral5_profile(
+    preset_id: str,
+    config: Config,
+    card: dict | None,
+    *,
+    active_model_id: str = "",
+    host: dict | None = None,
+    all_gpus: list[dict] | None = None,
+    catalog_items: list[dict] | None = None,
+    library: LocalLibrary | None = None,
+    plat: str | None = None,
+) -> dict | None:
+    key = str(preset_id or "").strip().lower()
+    for prof in build_mistral5_profiles(
+        config, card,
+        active_model_id=active_model_id,
+        host=host,
+        all_gpus=all_gpus,
+        catalog_items=catalog_items,
+        library=library,
+        plat=plat,
+    ):
+        if prof["id"] == key:
+            return prof
+    return None
+
+
 def get_profile(
     preset_id: str,
     config: Config,
@@ -2088,8 +2461,18 @@ def get_profile(
     library: LocalLibrary | None = None,
     plat: str | None = None,
 ) -> dict | None:
-    """Resolve any 1-click default profile (`qwen4_*`, `muse_*`, `glm5_*`, or `inkling_*`)."""
+    """Resolve any 1-click default profile (`qwen4_*`, `mistral5_*`, `muse_*`, `glm5_*`, or `inkling_*`)."""
     key = str(preset_id or "").strip().lower()
+    if key.startswith("mistral5_"):
+        return get_mistral5_profile(
+            key, config, card,
+            active_model_id=active_model_id,
+            host=host,
+            all_gpus=all_gpus,
+            catalog_items=catalog_items,
+            library=library,
+            plat=plat,
+        )
     if key.startswith("muse_"):
         return get_muse_profile(
             key, config, card,
