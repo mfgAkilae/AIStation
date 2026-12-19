@@ -255,6 +255,7 @@ def recommend_for_hardware(
             )
         family_picks = {
             "qwen4": "qwen4-basalt" if (host_ram_gib <= 0 or host_ram_gib >= 32.0) else "qwen4-ista-iq3xxs",
+            "muse": "muse-glimmer-basalt",
             "glm5": (
                 "glm-steam-320b-nvfp4"
                 if (host_ram_gib <= 0 or host_ram_gib >= 180.0)
@@ -286,6 +287,7 @@ def recommend_for_hardware(
         headline = f"Ideal for {gpu_name} ({vram_text}, {ram_text})"
         family_picks = {
             "qwen4": model_id,
+            "muse": "muse-glimmer-official-q4",
             "qwen38": None,
             "inkling": "q4xl-dflash2-32g",
             "gemma4": gemma_32g_pick,
@@ -308,6 +310,7 @@ def recommend_for_hardware(
         headline = f"Ideal for {gpu_name} ({vram_text}, {ram_text})"
         family_picks = {
             "qwen4": model_id,
+            "muse": "muse-glimmer-official-q4",
             "qwen38": None,
             "inkling": "iq4xs-dflash2-24g",
             "gemma4": "gemma4-26b-a4b-q4xl-24g",
@@ -347,6 +350,7 @@ def recommend_for_hardware(
             )
         family_picks = {
             "qwen4": model_id,
+            "muse": "muse-glimmer-basalt" if blackwell else "muse-glimmer-fast-iq3",
             "qwen38": None,
             "inkling": "iq3-dflash2",
             "gemma4": "gemma4-12b-q8-16g",
@@ -377,6 +381,7 @@ def recommend_for_hardware(
                 )
         family_picks = {
             "qwen4": model_id,
+            "muse": "muse-glimmer-fast-iq2",
             "qwen38": None,
             "inkling": "q2xl-dflash2-12g",
             "gemma4": "gemma4-12b-q4xl-12g",
@@ -399,6 +404,7 @@ def recommend_for_hardware(
             )
         family_picks = {
             "qwen4": "qwen4-ista-iq2s",
+            "muse": None,
             "qwen38": None,
             "inkling": None,
             "gemma4": "gemma4-e4b-q8-12g",

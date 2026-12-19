@@ -1,4 +1,4 @@
-"""Tests for the unified 71-model catalog, aliases, and calibrated VRAM planning invariants."""
+"""Tests for the unified 84-model catalog, aliases, and calibrated VRAM planning invariants."""
 
 from __future__ import annotations
 
@@ -10,17 +10,21 @@ from ai_station.config import Config
 
 class CatalogAndVramTests(unittest.TestCase):
     def test_catalog_completeness_and_uniqueness(self) -> None:
-        self.assertEqual(len(catalog.MODELS), 71)
+        self.assertEqual(len(catalog.MODELS), 84)
         fams = {m["family"] for m in catalog.MODELS.values()}
-        self.assertEqual(fams, {"qwen4", "glm5", "qwen38", "gemma4", "inkling"})
+        self.assertEqual(fams, {"qwen4", "muse", "glm5", "qwen38", "gemma4", "inkling"})
         for mid, spec in catalog.MODELS.items():
             self.assertTrue(spec.get("title"), mid)
             self.assertTrue(spec.get("engine"), mid)
             self.assertTrue(spec.get("api_model_id"), mid)
-            if spec["engine"] in ("llama_gemma", "llama_inkling"):
+            if spec["engine"] in ("llama_gemma", "llama_inkling", "llama_muse"):
                 self.assertIn(spec["target"], catalog.ALL_ARTIFACTS, mid)
                 if spec.get("drafter"):
                     self.assertIn(spec["drafter"], catalog.ALL_ARTIFACTS, mid)
+                if spec.get("mmproj"):
+                    self.assertIn(spec["mmproj"], catalog.ALL_ARTIFACTS, mid)
+                if spec.get("lora"):
+                    self.assertIn(spec["lora"], catalog.ALL_ARTIFACTS, mid)
 
     def test_aliases_resolve_to_valid_models(self) -> None:
         for alias, target in catalog.MODEL_ALIASES.items():

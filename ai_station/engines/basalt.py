@@ -6,11 +6,14 @@ import os
 import re
 import shlex
 import shutil
+import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import zipfile
 from pathlib import Path
+from typing import Callable
 
 from . import runtime_store
 
@@ -32,6 +35,10 @@ KEY_ISTA_CYBER_RUMIII = "qwen4-basalt-ista-cyber-rumiii"
 KEY_GLM_STEAM_NVFP4 = "glm-steam-320b-nvfp4"
 KEY_GLM_STEAM_EXL3 = "glm-steam-320b-exl3"
 KEY_GLM_STEAM_EXL3_HYBRID = "glm-steam-320b-exl3-hybrid"
+KEY_MUSE_OFFICIAL = "muse-glimmer-basalt"
+KEY_MUSE_UNCENSORED = "muse-glimmer-basalt-uncensored"
+KEY_MUSE_OPENUNCENSORED = "muse-glimmer-basalt-openuncensored"
+KEY_MUSE_ABLITERATED = "muse-glimmer-basalt-abliterated"
 ISTA_KEYS = (
     KEY_ISTA_IQ3,
     KEY_ISTA_IQ2,
@@ -51,6 +58,12 @@ CYBER_KEYS = (
 GLM5_KEYS = (KEY_GLM_STEAM_NVFP4, KEY_GLM_STEAM_EXL3, KEY_GLM_STEAM_EXL3_HYBRID)
 GLM5_EXL3_KEYS = (KEY_GLM_STEAM_EXL3, KEY_GLM_STEAM_EXL3_HYBRID)
 GLM5_EXL3_HYBRID_KEYS = (KEY_GLM_STEAM_EXL3_HYBRID,)
+MUSE_KEYS = (
+    KEY_MUSE_OFFICIAL,
+    KEY_MUSE_UNCENSORED,
+    KEY_MUSE_OPENUNCENSORED,
+    KEY_MUSE_ABLITERATED,
+)
 KEYS = (
     KEY,
     KEY_NVIDIA_NVFP4,
@@ -59,11 +72,17 @@ KEYS = (
     KEY_ISTA_IQ2,
     *CYBER_KEYS,
     *GLM5_KEYS,
+    *MUSE_KEYS,
 )
 
 ENGINE = "Basalt 0.8.0"
 BUILD = "basalt-0.8.0-loop1"
-LOCAL_PREFERRED_BUILDS: tuple[str, ...] = ("basalt-0.9.0-loop2", "basalt-0.9.0-loop1")
+LOCAL_PREFERRED_BUILDS: tuple[str, ...] = (
+    "basalt-0.10.0-loop1",
+    "basalt-0.10.0",
+    "basalt-0.9.0-loop2",
+    "basalt-0.9.0-loop1",
+)
 RELEASE = "https://github.com/mfgAkilae/AIStation/releases/download/runtime-basalt-0.8.0-loop1"
 ARCHIVE_NAMES = {
     "windows": "basalt-0.8.0-loop1-windows-x64.zip",
@@ -211,6 +230,156 @@ GLM_STEAM_EXL3_PACK = "GLM-Steam-320B-A18B-v2-EXL3-3.14bpw.basalt"
 GLM_STEAM_EXL3_EST_SIZE = 126_722_253_595
 GLM_STEAM_EXL3_HYBRID_PACK = "GLM-Steam-320B-A18B-v2-EXL3-hybrid-3.14-2.0.basalt"
 GLM_STEAM_EXL3_HYBRID_SIZE = 99_127_928_019
+
+# Muse Glimmer 1.5 30B NVFP4 + Meta DFlash-2 (Basalt 0.10.0+ `museglimmer`):
+# Dense 52-layer (39 SWA + 13 global), 14.6 GiB text + 1.74 GiB DFlash-2 on GPU, 1.7 GiB vision in host RAM.
+# Official release pack (~17.98 GiB) or 1-click lossless local conversion via Basalt's tools/convert/convert.py
+# from Meta / community ModelOpt NVFP4 checkpoints + shared Meta DFlash-2 assistant checkpoint.
+MUSE_DIR = "Muse-Glimmer-1.5-Basalt"
+MUSE_PACK_EST_SIZE = 19_305_000_000
+MUSE_OFFICIAL_PACK = "Muse-Glimmer-1.5-30B-NVFP4.basalt"
+MUSE_UNCENSORED_PACK = "Muse-Glimmer-1.5-30B-NVFP4-Uncensored.basalt"
+MUSE_OPENUNCENSORED_PACK = "Muse-Glimmer-1.5-30B-OpenUncensored-NVFP4.basalt"
+MUSE_ABLITERATED_PACK = "Muse-Glimmer-1.5-30B-NVFP4-Abliterated.basalt"
+
+MUSE_OFFICIAL_REPO = "meta-models/Muse-Glimmer-1.5-30B-NVFP4"
+MUSE_OFFICIAL_REV = "10be8b0abc62ea899ac715f7d9ad29517b203604"
+MUSE_UNCENSORED_REPO = "Bzzimmy/Muse-Glimmer-1.5-30B-NVFP4-Uncensored"
+MUSE_UNCENSORED_REV = "68330ef0ef16e86511b56b780a9f02885960f5d3"
+MUSE_OPENUNCENSORED_REPO = "melkorvp/Muse-Glimmer-1.5-30B-Uncensored-NVFP4"
+MUSE_OPENUNCENSORED_REV = "c72f88fd96f82f6735390f3e859ca3ade585d831"
+MUSE_ABLITERATED_REPO = "satellitedown/Muse-Glimmer-1.5-30B-NVFP4-Abliterated"
+MUSE_ABLITERATED_REV = "8b14cc34a47ec632c454b84cdced3fc8ffe300b9"
+
+MUSE_DRAFTER_REPO = "meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant"
+MUSE_DRAFTER_REV = "29586efd3008f8df8f0c6fd573ec283e3cd85e43"
+MUSE_DRAFTER_SUBDIR = "assistant-dflash2"
+MUSE_DRAFTER_FILES: dict[str, tuple[str, int, str]] = {
+    "config.json": ("config.json", 1_473, ""),
+    "hf_quant_config.json": ("hf_quant_config.json", 333, ""),
+    "model.safetensors.index.json": ("model.safetensors.index.json", 9_831, ""),
+    "model.safetensors": (
+        "model.safetensors",
+        1_870_223_840,
+        "afc273ea55477d3a64e32082ad3b06f4b55004146d4f7e96e4f990eef0a07cfe",
+    ),
+}
+
+_MUSE_COMMON_META_FILES: dict[str, tuple[str, int, str]] = {
+    "LICENSE": ("LICENSE", 11_358, ""),
+    "chat_template.jinja": ("chat_template.jinja", 17_034, ""),
+    "config.json": ("config.json", 93_229, ""),
+    "generation_config.json": ("generation_config.json", 178, ""),
+    "hf_quant_config.json": ("hf_quant_config.json", 88_082, ""),
+    "model.safetensors.index.json": ("model.safetensors.index.json", 269_062, ""),
+    "processor_config.json": ("processor_config.json", 1_119, ""),
+    "tokenizer.json": (
+        "tokenizer.json",
+        28_129_897,
+        "c9dbee66967b58f31a7c27f723c3760da3526ccd0427578e8905b0abb0031c4d",
+    ),
+    "tokenizer_config.json": ("tokenizer_config.json", 79_967, ""),
+}
+
+MUSE_OFFICIAL_FILES: dict[str, tuple[str, int, str]] = {
+    **_MUSE_COMMON_META_FILES,
+    "README.md": ("README.md", 17_607, ""),
+    "model-00001-of-00005.safetensors": (
+        "model-00001-of-00005.safetensors",
+        4_453_729_620,
+        "577b775ce43d7b3d25bc5e4ee0e7d816ec7ad5c0c9228e1381c6c8bb4c426ebc",
+    ),
+    "model-00002-of-00005.safetensors": (
+        "model-00002-of-00005.safetensors",
+        4_486_716_256,
+        "902df414111bb503977d1f9b37543d4bd4e97790344dfe4729e61f0952cb383d",
+    ),
+    "model-00003-of-00005.safetensors": (
+        "model-00003-of-00005.safetensors",
+        4_486_716_240,
+        "e7f1b594a42bf44e5777fd34736b5825ce87b7625dbc70d1577d95623d8dfddd",
+    ),
+    "model-00004-of-00005.safetensors": (
+        "model-00004-of-00005.safetensors",
+        2_243_357_852,
+        "8d18a0b35eaf0d2d4a0cb6d1bc4a5b5642e4659ae7e1e5b275006110d1aa8b4b",
+    ),
+    "model-00005-of-00005.safetensors": (
+        "model-00005-of-00005.safetensors",
+        1_730_909_928,
+        "331a47e37b049a1bc10e1c37bcc30ae8558046618ec048a491d5fac7f3fad32b",
+    ),
+}
+
+MUSE_UNCENSORED_FILES: dict[str, tuple[str, int, str]] = {
+    **_MUSE_COMMON_META_FILES,
+    "README.md": ("README.md", 3_375, ""),
+    "model-00001-of-00005.safetensors": (
+        "model-00001-of-00005.safetensors",
+        4_453_729_652,
+        "7296df0745980fa19f50040b17549a0059c993b38ff17763688c73852bae5364",
+    ),
+    "model-00002-of-00005.safetensors": (
+        "model-00002-of-00005.safetensors",
+        4_486_716_288,
+        "742fc5838d78c98d8c611a01953d7ba59f50a9ab4d40d1677eca1591446fdc96",
+    ),
+    "model-00003-of-00005.safetensors": (
+        "model-00003-of-00005.safetensors",
+        4_486_716_272,
+        "0620f68482b7a86b2f658cf169696093b9e4ece6fe8d0aed25ecb4cbc609bf87",
+    ),
+    "model-00004-of-00005.safetensors": (
+        "model-00004-of-00005.safetensors",
+        2_243_357_884,
+        "053c0ee3bed0668fe8c9d5af0eafebfef4bcfb016bcd6fb3752c0c0868553e8e",
+    ),
+    "model-00005-of-00005.safetensors": MUSE_OFFICIAL_FILES["model-00005-of-00005.safetensors"],
+}
+
+MUSE_OPENUNCENSORED_FILES: dict[str, tuple[str, int, str]] = {
+    **_MUSE_COMMON_META_FILES,
+    "README.md": ("README.md", 4_589, ""),
+    "model-00001-of-00005.safetensors": (
+        "model-00001-of-00005.safetensors",
+        4_453_729_620,
+        "8586de507be26a3e60ffe41cb2767a1307ce52f28b2b6f0bded75605c4397e28",
+    ),
+    "model-00002-of-00005.safetensors": (
+        "model-00002-of-00005.safetensors",
+        4_486_716_256,
+        "389c4f660ae0510fbe6c9da4ee45263810fbf8611aa9bd96e144b17fe6b85ab7",
+    ),
+    "model-00003-of-00005.safetensors": (
+        "model-00003-of-00005.safetensors",
+        4_486_716_240,
+        "d7978380cddbb85239bf7fa9424d19fe4a76f4e7904e4ae87bf29456abdf7068",
+    ),
+    "model-00004-of-00005.safetensors": (
+        "model-00004-of-00005.safetensors",
+        2_243_357_852,
+        "3aa0307046eb5e8e23628d906aaec5ef036c666f46efd98c22d12ead0b9def68",
+    ),
+    "model-00005-of-00005.safetensors": (
+        "model-00005-of-00005.safetensors",
+        1_730_909_872,
+        "7be693217ad7f5be46252e234bde9eb4c9e2b75e7452a1af546b4ed15a9f0c38",
+    ),
+}
+
+MUSE_ABLITERATED_FILES: dict[str, tuple[str, int, str]] = {
+    **_MUSE_COMMON_META_FILES,
+    "README.md": ("README.md", 17_607, ""),
+    "model-00001-of-00005.safetensors": (
+        "model-00001-of-00005.safetensors",
+        4_453_729_652,
+        "4c3636b9be74aef62a149f85f0cc03a4e33f67b24187a513b9a7c1e66a2fcc45",
+    ),
+    "model-00002-of-00005.safetensors": MUSE_OFFICIAL_FILES["model-00002-of-00005.safetensors"],
+    "model-00003-of-00005.safetensors": MUSE_OFFICIAL_FILES["model-00003-of-00005.safetensors"],
+    "model-00004-of-00005.safetensors": MUSE_OFFICIAL_FILES["model-00004-of-00005.safetensors"],
+    "model-00005-of-00005.safetensors": MUSE_OFFICIAL_FILES["model-00005-of-00005.safetensors"],
+}
 
 PACKS: dict[str, dict] = {
     KEY: {
@@ -521,11 +690,128 @@ PACKS: dict[str, dict] = {
         "ram_thresh_gib": 104.0,
         "local_build_hint": "Splice locally with Basalt's tools/convert/splice_glm5_exl3_v8.py (requires Basalt 0.9.0-loop2+).",
     },
+    KEY_MUSE_OFFICIAL: {
+        "file": MUSE_OFFICIAL_PACK,
+        "size": MUSE_PACK_EST_SIZE,
+        "sha256": "",
+        "repo": MUSE_OFFICIAL_REPO,
+        "rev": MUSE_OFFICIAL_REV,
+        "dir": MUSE_DIR,
+        "legacy_sizes": (),
+        "legacy_dirs": ("Muse-Glimmer-1.5-30B-NVFP4", "Muse-Glimmer-1.5"),
+        "build_mode": "museglimmer_checkpoint",
+        "checkpoint_subdir": "checkpoint-official",
+        "checkpoint_files": MUSE_OFFICIAL_FILES,
+        "drafter_repo": MUSE_DRAFTER_REPO,
+        "drafter_rev": MUSE_DRAFTER_REV,
+        "drafter_subdir": MUSE_DRAFTER_SUBDIR,
+        "drafter_files": MUSE_DRAFTER_FILES,
+        "ram_min_gib": 8.0,
+        "legacy_ram_min_gib": 8.0,
+        "placement_ram_gib": {"ram": 4.0, "ssd": 4.0},
+        "vram_reserve_mib": 1024,
+        "default_kv": "int8",
+        "default_context": 1_048_576,
+        "default_drafter": "dflash2",
+        "min_total_mib": 15_000,
+        "min_free_mib": 11_000,
+        "est_vram_gib": 18.0,
+        "ram_thresh_gib": 16.0,
+        "local_build_hint": "Converts automatically via Basalt 0.10.0 tools/convert/convert.py --checkpoint DIR --drafter DIR.",
+    },
+    KEY_MUSE_UNCENSORED: {
+        "file": MUSE_UNCENSORED_PACK,
+        "size": MUSE_PACK_EST_SIZE,
+        "sha256": "",
+        "repo": MUSE_UNCENSORED_REPO,
+        "rev": MUSE_UNCENSORED_REV,
+        "dir": MUSE_DIR,
+        "legacy_sizes": (),
+        "legacy_dirs": ("Muse-Glimmer-1.5-30B-NVFP4-Uncensored", "Muse-Glimmer-1.5"),
+        "build_mode": "museglimmer_checkpoint",
+        "checkpoint_subdir": "checkpoint-bzzimmy-uncensored",
+        "checkpoint_files": MUSE_UNCENSORED_FILES,
+        "drafter_repo": MUSE_DRAFTER_REPO,
+        "drafter_rev": MUSE_DRAFTER_REV,
+        "drafter_subdir": MUSE_DRAFTER_SUBDIR,
+        "drafter_files": MUSE_DRAFTER_FILES,
+        "ram_min_gib": 8.0,
+        "legacy_ram_min_gib": 8.0,
+        "placement_ram_gib": {"ram": 4.0, "ssd": 4.0},
+        "vram_reserve_mib": 1024,
+        "default_kv": "int8",
+        "default_context": 1_048_576,
+        "default_drafter": "dflash2",
+        "min_total_mib": 15_000,
+        "min_free_mib": 11_000,
+        "est_vram_gib": 18.0,
+        "ram_thresh_gib": 16.0,
+        "local_build_hint": "Converts automatically via Basalt 0.10.0 tools/convert/convert.py --checkpoint DIR --drafter DIR.",
+    },
+    KEY_MUSE_OPENUNCENSORED: {
+        "file": MUSE_OPENUNCENSORED_PACK,
+        "size": MUSE_PACK_EST_SIZE,
+        "sha256": "",
+        "repo": MUSE_OPENUNCENSORED_REPO,
+        "rev": MUSE_OPENUNCENSORED_REV,
+        "dir": MUSE_DIR,
+        "legacy_sizes": (),
+        "legacy_dirs": ("Muse-Glimmer-1.5-30B-Uncensored-NVFP4", "Muse-Glimmer-1.5"),
+        "build_mode": "museglimmer_checkpoint",
+        "checkpoint_subdir": "checkpoint-melkorvp-openuncensored",
+        "checkpoint_files": MUSE_OPENUNCENSORED_FILES,
+        "drafter_repo": MUSE_DRAFTER_REPO,
+        "drafter_rev": MUSE_DRAFTER_REV,
+        "drafter_subdir": MUSE_DRAFTER_SUBDIR,
+        "drafter_files": MUSE_DRAFTER_FILES,
+        "ram_min_gib": 8.0,
+        "legacy_ram_min_gib": 8.0,
+        "placement_ram_gib": {"ram": 4.0, "ssd": 4.0},
+        "vram_reserve_mib": 1024,
+        "default_kv": "int8",
+        "default_context": 1_048_576,
+        "default_drafter": "dflash2",
+        "min_total_mib": 15_000,
+        "min_free_mib": 11_000,
+        "est_vram_gib": 18.0,
+        "ram_thresh_gib": 16.0,
+        "local_build_hint": "Converts automatically via Basalt 0.10.0 tools/convert/convert.py --checkpoint DIR --drafter DIR.",
+    },
+    KEY_MUSE_ABLITERATED: {
+        "file": MUSE_ABLITERATED_PACK,
+        "size": MUSE_PACK_EST_SIZE,
+        "sha256": "",
+        "repo": MUSE_ABLITERATED_REPO,
+        "rev": MUSE_ABLITERATED_REV,
+        "dir": MUSE_DIR,
+        "legacy_sizes": (),
+        "legacy_dirs": ("Muse-Glimmer-1.5-30B-NVFP4-Abliterated", "Muse-Glimmer-1.5"),
+        "build_mode": "museglimmer_checkpoint",
+        "checkpoint_subdir": "checkpoint-satellitedown-abliterated",
+        "checkpoint_files": MUSE_ABLITERATED_FILES,
+        "drafter_repo": MUSE_DRAFTER_REPO,
+        "drafter_rev": MUSE_DRAFTER_REV,
+        "drafter_subdir": MUSE_DRAFTER_SUBDIR,
+        "drafter_files": MUSE_DRAFTER_FILES,
+        "ram_min_gib": 8.0,
+        "legacy_ram_min_gib": 8.0,
+        "placement_ram_gib": {"ram": 4.0, "ssd": 4.0},
+        "vram_reserve_mib": 1024,
+        "default_kv": "int8",
+        "default_context": 1_048_576,
+        "default_drafter": "dflash2",
+        "min_total_mib": 15_000,
+        "min_free_mib": 11_000,
+        "est_vram_gib": 18.0,
+        "ram_thresh_gib": 16.0,
+        "local_build_hint": "Converts automatically via Basalt 0.10.0 tools/convert/convert.py (shares 4/5 shards with Official NVFP4).",
+    },
 }
 
 MEMORY_MODES = ("auto", "ram", "ssd")
 LOOP_MODES = ("off", "t2", "t3", "t3_cd")
-KV_MODES = ("auto", "int8", "nvfp4")
+KV_MODES = ("auto", "int8", "nvfp4", "fp8", "fp16")
+MUSE_KV_MODES = ("fp16", "int8", "fp8")
 DRAFTER_MODES = ("auto", "dmtp", "dflash2", "mtp")
 MAX_SLOTS = 8
 LOOP_REPO = "sliderforthewin/Looped-Qwen4-35B-A3B"
@@ -595,6 +881,23 @@ def is_glm5_exl3(model_id: str | None) -> bool:
 
 def is_glm5_exl3_hybrid(model_id: str | None) -> bool:
     return str(model_id or "").strip().lower() in GLM5_EXL3_HYBRID_KEYS
+
+
+def is_museglimmer(model_id: str | None) -> bool:
+    return str(model_id or "").strip().lower() in MUSE_KEYS
+
+
+def supports_museglimmer(root: Path | None) -> bool:
+    """True for Basalt 0.10.0+ (or any runtime whose `data/flags.toml` declares `museglimmer`)."""
+    if root is None:
+        return False
+    declared = runtime_flag_models(root)
+    if declared:
+        kv_models = declared.get("kv")
+        if kv_models is not None and "museglimmer" in kv_models:
+            return True
+    ver = _runtime_version(root)
+    return ver[:3] >= (0, 10, 0)
 
 
 def ista_source_key(model_id: str | None) -> str:
@@ -786,6 +1089,8 @@ def effective_drafter(
     mid = model_id or getattr(config, "model", KEY)
     if not getattr(config, "spec_enabled", True):
         return "none"
+    if is_museglimmer(mid):
+        return "dflash2"
     if is_glm5(mid):
         return "mtp"
     v073 = True if is_v073 is None else bool(is_v073)
@@ -808,6 +1113,8 @@ def effective_context(config, *, model_id: str | None = None) -> int:
     if req > 0:
         return max(8192, min(1_048_576, req))
     mid = model_id or getattr(config, "model", KEY)
+    if is_museglimmer(mid):
+        return int(pack_spec(mid).get("default_context", 1_048_576))
     if is_glm5(mid):
         mode = str(getattr(config, "autotune_mode", "balanced") or "balanced").lower()
         if mode == "max_speed":
@@ -839,6 +1146,15 @@ def effective_kv(
     if is_glm5(mid):
         return "fp16"
     mode = str(getattr(config, "basalt_kv", "auto") or "auto").strip().lower()
+    if is_museglimmer(mid):
+        # Basalt 0.10.0 `museglimmer` supports `fp16` (13 KiB/pos), `int8` (6.9 KiB/pos, near-FP16 KLD),
+        # and `fp8` (6.5 KiB/pos). It rejects `nvfp4`, so map `nvfp4` -> `fp8`.
+        if mode in MUSE_KV_MODES:
+            return mode
+        if mode == "nvfp4":
+            return "fp8"
+        at_mode = str(getattr(config, "autotune_mode", "balanced") or "balanced").strip().lower()
+        return "fp8" if at_mode == "max_speed" else "int8"
     if mode in ("int8", "nvfp4"):
         return mode
     if is_mxfp8(mid):
@@ -887,7 +1203,7 @@ def conversation_cache_slots(gib: int) -> int:
 def needs_loop_build(config, model_id: str | None = None) -> bool:
     """Return True when the loop-capable Basalt 0.8.0-loop1 runtime is required."""
     mid = model_id or getattr(config, "model", "")
-    if is_glm5(mid):
+    if is_glm5(mid) or is_museglimmer(mid):
         return False
     return getattr(config, "basalt_loop", "off") != "off"
 
@@ -996,6 +1312,22 @@ def find_runtime(own_prefix: Path, *, need_loop: bool = False, model_id: str | N
         if stock_cands:
             local = max(stock_cands, key=_runtime_version)
 
+    if is_museglimmer(model_id):
+        # Prefer a Basalt 0.10.0+ runtime with native `museglimmer` support whenever installed.
+        muse_cands: list[Path] = []
+        for cand in (managed, local):
+            if cand is not None and supports_museglimmer(cand):
+                muse_cands.append(cand)
+        for root in roots:
+            eng = root / "engine"
+            if not eng.is_dir():
+                continue
+            for cand in eng.glob("basalt-*"):
+                if supports_museglimmer(cand) and _has_core(cand) and find_py_env(own_prefix, cand) is not None:
+                    muse_cands.append(cand)
+        if muse_cands:
+            return max(muse_cands, key=_runtime_version)
+
     if managed is None:
         return local
     if local is None:
@@ -1074,6 +1406,13 @@ def find_model_file(
             if basalt_ista.verify_pack_header(pack, min_bytes=60 * (1024 ** 3), required_sections=glm5_req):
                 return pack
         return None
+    if is_museglimmer(model_id):
+        muse_req = frozenset({"meta", "gguf", "tokenizer/vocab.json"})
+        for folder in dirs:
+            pack = folder / pack_name
+            if basalt_ista.verify_pack_header(pack, min_bytes=14 * (1024 ** 3), required_sections=muse_req):
+                return pack
+        return None
     preferred_sizes = (spec["size"], *spec["legacy_sizes"])
     for expected_size in preferred_sizes:
         for folder in dirs:
@@ -1138,6 +1477,154 @@ def find_lora_file(own_models_dir: Path, model_id: str, fname: str) -> Path | No
             except OSError:
                 continue
     return None
+
+
+def find_muse_checkpoint_file(own_models_dir: Path, model_id: str, fname: str) -> Path | None:
+    """Locate a ModelOpt NVFP4 checkpoint file for a Muse Glimmer 1.5 Basalt variant.
+
+    Searches the variant's own checkpoint directory first, then reuses byte-identical shards
+    (matching exact size AND verified identical SHA-256 across variants, e.g. `tokenizer.json`
+    or Official shards 2-5 reused by Satellitedown/Bzzimmy) without ever mixing distinct weights.
+    """
+    spec = pack_spec(model_id)
+    files = spec.get("checkpoint_files") or {}
+    if fname not in files:
+        return None
+    _rem, expected_size, expected_sha = files[fname]
+    expected_size = int(expected_size)
+    sub = spec.get("checkpoint_subdir", "checkpoint")
+    for folder in _pack_search_dirs(own_models_dir, model_id):
+        cand = folder / sub / fname
+        try:
+            if cand.is_file() and cand.stat().st_size == expected_size:
+                return cand
+        except OSError:
+            continue
+    # Cross-variant zero-copy reuse ONLY when both variants pin the exact same non-empty SHA-256.
+    if expected_sha:
+        for other_key in MUSE_KEYS:
+            if other_key == model_id:
+                continue
+            ospec = PACKS.get(other_key) or {}
+            ofiles = ospec.get("checkpoint_files") or {}
+            if fname in ofiles and ofiles[fname][2] == expected_sha and int(ofiles[fname][1]) == expected_size:
+                osub = ospec.get("checkpoint_subdir", "checkpoint")
+                for folder in _pack_search_dirs(own_models_dir, other_key):
+                    cand = folder / osub / fname
+                    try:
+                        if cand.is_file() and cand.stat().st_size == expected_size:
+                            return cand
+                    except OSError:
+                        continue
+    return None
+
+
+def find_muse_drafter_file(own_models_dir: Path, model_id: str, fname: str) -> Path | None:
+    """Locate a shared Meta Muse Glimmer 1.5 DFlash-2 assistant checkpoint file."""
+    spec = pack_spec(model_id)
+    files = spec.get("drafter_files") or {}
+    if fname not in files:
+        return None
+    expected_size = int(files[fname][1])
+    sub = spec.get("drafter_subdir", MUSE_DRAFTER_SUBDIR)
+    for folder in _pack_search_dirs(own_models_dir, model_id):
+        for cand in (folder / sub / fname, folder / "Muse-Glimmer-1.5-30B-NVFP4-assistant" / fname):
+            try:
+                if cand.is_file() and cand.stat().st_size == expected_size:
+                    return cand
+            except OSError:
+                continue
+    return None
+
+
+def convert_museglimmer_via_basalt_python(
+    py_exe: Path,
+    vendor_dir: Path | None,
+    runtime_root: Path,
+    checkpoint_dir: Path,
+    drafter_dir: Path | None,
+    out_pack: Path,
+    *,
+    name: str,
+    progress_cb: Callable[[int, int], None] | None = None,
+    cancel_event: threading.Event | None = None,
+    log_cb: Callable[[str], None] | None = None,
+) -> Path:
+    """Run Basalt 0.10.0's `tools/convert/convert.py --checkpoint DIR [--drafter DIR] --out PACK`."""
+    conv = runtime_root / "tools" / "convert" / "convert.py"
+    if not conv.is_file():
+        raise RuntimeError(
+            f"Basalt Muse Glimmer 1.5 converter not found at {conv}. "
+            "Install Basalt 0.10.0+ (jesdga95/basalt release/muse-glimmer) to convert Muse Glimmer 1.5 NVFP4 packs."
+        )
+    out_pack.parent.mkdir(parents=True, exist_ok=True)
+    tmp_out = out_pack.with_suffix(out_pack.suffix + ".tmp")
+    cmd = [
+        str(py_exe), "-I", "-B", "-u", str(conv),
+        "--checkpoint", str(checkpoint_dir.resolve()),
+        "--out", str(tmp_out.resolve()),
+        "--name", name,
+        "--force",
+    ]
+    if drafter_dir is not None and drafter_dir.is_dir():
+        cmd.extend(["--drafter", str(drafter_dir.resolve())])
+
+    env = dict(os.environ)
+    pp = [str(runtime_root.resolve())]
+    if vendor_dir is not None and vendor_dir.is_dir():
+        pp.append(str(vendor_dir.resolve()))
+    env["PYTHONPATH"] = os.pathsep.join(pp)
+
+    proc = subprocess.Popen(
+        cmd,
+        cwd=str(runtime_root.resolve()),
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    tail: list[str] = []
+    pct = 5
+    if progress_cb:
+        progress_cb(pct, 100)
+    assert proc.stdout is not None
+    try:
+        for line in proc.stdout:
+            if cancel_event and cancel_event.is_set():
+                proc.terminate()
+                raise InterruptedError("Muse Glimmer Basalt conversion cancelled")
+            msg = line.strip()
+            if msg:
+                tail.append(msg)
+                if len(tail) > 25:
+                    tail.pop(0)
+                if log_cb:
+                    log_cb(msg)
+                if "writing sections" in msg.lower():
+                    pct = max(pct, 25)
+                elif "gguf" in msg.lower():
+                    pct = max(pct, 75)
+                elif "done:" in msg.lower():
+                    pct = 98
+                if progress_cb:
+                    progress_cb(pct, 100)
+        rc = proc.wait()
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+    if rc != 0:
+        tmp_out.unlink(missing_ok=True)
+        detail = tail[-1] if tail else f"exit code {rc}"
+        raise RuntimeError(f"Basalt Muse Glimmer conversion failed: {detail}")
+    if not tmp_out.is_file():
+        raise RuntimeError("Basalt Muse Glimmer conversion finished without producing output pack.")
+    os.replace(tmp_out, out_pack)
+    if progress_cb:
+        progress_cb(100, 100)
+    return out_pack
 
 
 CYBER_GRAFT_SIBLING: dict[str, str] = {
@@ -1350,19 +1837,22 @@ def build_command(
     ista_pack = is_ista_basalt(model_key)
     glm5_pack = is_glm5(model_key)
     glm5_exl3 = is_glm5_exl3(model_key)
-    loop_mode = "off" if glm5_pack else getattr(config, "basalt_loop", "off")
+    muse_pack = is_museglimmer(model_key)
+    loop_mode = "off" if (glm5_pack or muse_pack) else getattr(config, "basalt_loop", "off")
     loop_profile = LOOP_PROFILES.get(loop_mode) or LOOP_PROFILES["off"]
     adapter = find_loop_adapter_path(config.resolved_models_dir(), loop_mode) if loop_mode != "off" else None
     v073 = is_v073_runtime(root)
     v073_loop2 = is_loop2_v073_runtime(root)
     glm5_loop2 = supports_glm5_exl3_peer(root)
-    use_peer = (
+    use_multi_gpu = (
         v073
         and (not glm5_exl3 or glm5_loop2)
         and second_gpu_index is not None
         and gpu_index is not None
         and second_gpu_index != gpu_index
     )
+    use_split = use_multi_gpu and muse_pack
+    use_peer = use_multi_gpu and not muse_pack
 
     max_slots = MAX_SLOTS if v073 else 4
     slots = 1 if glm5_pack else max(1, min(max_slots, int(config.slots)))
@@ -1381,7 +1871,9 @@ def build_command(
         "--engine-bin", str(binary(root)), "--model", str(resolved_pack),
         "--alias", model_id, "--host", config.bind_host, "--port", str(config.api_port),
     ]
-    if use_peer:
+    if use_split:
+        args.extend(["--gpu", "0,1", "--gpu-mode", "split"])
+    elif use_peer:
         args.extend(["--gpu", "0,1", "--gpu-mode", "peer", "--peer-reserve-mib", "768"])
     else:
         args.extend(["--gpu", "0"])
@@ -1389,7 +1881,19 @@ def build_command(
         args.extend(["--max-running", str(slots)])
     args.extend(["--max-context", str(max_ctx)])
 
-    if glm5_pack:
+    if muse_pack:
+        # Basalt 0.10.0 `museglimmer`: dense 30B NVFP4 + Meta DFlash-2 (--spec 16 default, 0 off),
+        # --kv in {fp16, int8, fp8}, host-staged vision & video (--vision dynamic), 1 GiB reserve.
+        if "--spec" not in extra_flags:
+            draft_n = int(getattr(config, "draft_tokens", 0) or 0)
+            spec_n = max(2, min(16, draft_n)) if draft_n > 0 else 16
+            args.extend(["--spec", str(spec_n) if getattr(config, "spec_enabled", True) else "0"])
+        args.extend([
+            "--kv", kv_mode,
+            "--vision", "dynamic" if bool(config.vision) else "off",
+            "--vram-reserve-mib", str(reserve_arg),
+        ])
+    elif glm5_pack:
         # Basalt 0.7.3-loop2+ runs the CUDA-pinned blk.45 MTP drafter with copies-only VRAM caching,
         # mtp_cache_latents, and 0.80 cumulative confidence cutoff (--spec 3: 19.2 conv / 20.6 prose tok/s exact Top-8).
         can_spec = v073_loop2 and runtime_supports_flag_for_model(root, "spec", "glm5next")
@@ -1464,7 +1968,7 @@ def build_command(
     # 1. Pre-allocate a safe KV pool floor on roomy VRAM cards to eliminate per-request CUDA VMM resize churn.
     # 2. Keep deeper GDN checkpoints on high-RAM hosts so mid-context edits/prunes do not fall back to the root prompt.
     # 3. Skip per-window adaptive expert-swap checks when 100% of ISTA experts sit comfortably in VRAM.
-    if v073_loop2 and not glm5_pack:
+    if v073_loop2 and not glm5_pack and not muse_pack:
         if (
             "--kv-pool" not in extra_flags
             and kv_mode == "nvfp4"
@@ -1514,7 +2018,7 @@ def build_command(
 
     env = dict(os.environ)
     env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
-    if use_peer:
+    if use_multi_gpu:
         env["CUDA_VISIBLE_DEVICES"] = f"{gpu_index},{second_gpu_index}"
     elif gpu_index is not None:
         env["CUDA_VISIBLE_DEVICES"] = str(gpu_index)
@@ -1532,10 +2036,15 @@ def build_command(
         env.pop("AI_STATION_BASALT_VENDOR", None)
     ram_min = spec["legacy_ram_min_gib"] if is_legacy_nvfp4_pack(resolved_pack) else spec["ram_min_gib"]
     env["AI_STATION_BASALT_RAM_MIN_GIB"] = f"{ram_min:.0f}"
-    if glm5_pack:
+    if muse_pack:
         env["AI_STATION_BASALT_SKIP_PLE"] = "1"
+        env["AI_STATION_BASALT_DENSE"] = "1"
+    elif glm5_pack:
+        env["AI_STATION_BASALT_SKIP_PLE"] = "1"
+        env.pop("AI_STATION_BASALT_DENSE", None)
     else:
         env.pop("AI_STATION_BASALT_SKIP_PLE", None)
+        env.pop("AI_STATION_BASALT_DENSE", None)
     if v073_loop2:
         env["AI_STATION_BASALT_COMMIT_AWARE"] = "1"
     else:

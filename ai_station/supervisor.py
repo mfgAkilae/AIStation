@@ -205,6 +205,13 @@ def build_launch_spec(
         miss_keys = {f.get("key") for f in (inst.get("missing") or [])}
         if "basalt_ista_pack" in miss_keys and miss_gb == 0.0 and inst.get("engine_ready"):
             err_msg = "ISTA -> Basalt pack needs one-time local conversion (~2 min, 0 GB download)."
+        elif "basalt_muse_pack" in miss_keys and miss_gb == 0.0 and inst.get("engine_ready"):
+            err_msg = "Muse Glimmer 1.5 -> Basalt pack needs one-time local conversion (~2 min, 0 GB download)."
+        elif basalt_engine.is_museglimmer(mid) and not inst.get("engine_ready"):
+            err_msg = (
+                "Basalt 0.10.0+ (museglimmer engine) is required for Muse Glimmer 1.5 Basalt packs. "
+                "Install Basalt 0.10.0+ or select a Muse Glimmer 1.5 llama.cpp GGUF variant."
+            )
         elif (miss_keys & {"strata_main_prep", "strata_gguf_prep"}) and miss_gb == 0.0 and inst.get("engine_ready"):
             err_msg = "Strata main engine needs one-time local conversion (0 GB download)."
         else:
@@ -227,13 +234,25 @@ def build_launch_spec(
     run_cfg: dict | None = None
 
     if engine == "basalt":
+        rt_path = Path(assets["engine_path"])
+        if basalt_engine.is_museglimmer(mid) and not basalt_engine.supports_museglimmer(rt_path):
+            return {
+                "ok": False,
+                "needs_setup": True,
+                "error": (
+                    "Basalt 0.10.0+ (museglimmer engine) is required for Muse Glimmer 1.5 Basalt packs. "
+                    "Install Basalt 0.10.0+ or select a Muse Glimmer 1.5 llama.cpp GGUF variant."
+                ),
+                "plan": plan,
+                "install": inst,
+            }
         bootstrap = resource_path("engines/basalt_runner.py")
         cuda_dir = Path(assets["cuda_lib_dir"]) if assets.get("cuda_lib_dir") else None
         pack_path = Path(assets["target_path"]) if assets.get("target_path") else None
         py_env = Path(assets["py_env_path"]) if assets.get("py_env_path") else None
         cmd, env = basalt_engine.build_command(
             config,
-            Path(assets["engine_path"]),
+            rt_path,
             Path(assets["model_dir"]),
             bootstrap,
             model_id=api_id,
@@ -319,6 +338,30 @@ def build_launch_spec(
             gpu_index=gpu_idx,
             device_id=device_id,
             cpu_moe_blocks=tuple(plan.get("cpu_moe_blocks") or ()),
+            card=card,
+        )
+    elif engine == "llama_muse":
+        server_bin = Path(assets["engine_path"])
+        device_id = llamacpp_engine.resolve_ggml_device(server_bin, card, backend) if backend != "cuda" else None
+        kv_k, kv_v = llamacpp_engine.sanitize_kv_for_server(server_bin, plan["kv_k"], plan["kv_v"], backend=backend)
+        cmd, env = llamacpp_engine.build_muse_command(
+            config, server_bin,
+            target_path=Path(assets["target_path"]),
+            model_id=api_id,
+            subagent_model_id=sub_id,
+            context=int(plan["context"]),
+            kv_k=kv_k, kv_v=kv_v,
+            batch_size=int(plan.get("batch_size") or 2048),
+            ubatch_size=int(plan.get("ubatch_size") or 512),
+            backend=backend,
+            spec_type=str(plan.get("spec_type") or "none"),
+            drafter_path=Path(assets["drafter_path"]) if assets.get("drafter_path") else None,
+            draft_max=int(plan.get("draft_max") or 16),
+            mmproj_path=Path(assets["mmproj_path"]) if assets.get("mmproj_path") else None,
+            lora_path=Path(assets["lora_path"]) if assets.get("lora_path") else None,
+            gpu_index=gpu_idx,
+            second_gpu_index=sec_idx,
+            device_id=device_id,
             card=card,
         )
     else:

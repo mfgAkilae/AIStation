@@ -171,6 +171,7 @@ def compute_autotune(
         is_mxfp8 = basalt_engine.is_mxfp8(mid)
         is_ista_b = basalt_engine.is_ista_basalt(mid)
         is_glm5_b = basalt_engine.is_glm5(mid)
+        is_muse_b = basalt_engine.is_museglimmer(mid)
         patch["context_size"] = 0
         patch["spec_enabled"] = True
         patch["vision"] = False
@@ -180,7 +181,34 @@ def compute_autotune(
         patch["basalt_drafter"] = "auto"
         patch["slots"] = 1
         patch["main_first"] = False
-        if is_glm5_b:
+        if is_muse_b:
+            patch["second_gpu"] = False
+            if eff_mode == "max_speed":
+                patch["basalt_kv"] = "fp8"
+                patch["vision"] = False
+                patch["slots"] = 1
+                reasons.append(
+                    "Max Speed on Basalt 0.10.0 Muse Glimmer 1.5 NVFP4: FP8 KV (6.5 KiB/pos), DFlash-2 (--spec 16), "
+                    "1 slot & Vision off for peak decode throughput (~267 conv / 918 struct tok/s on RTX 5090)."
+                )
+            elif eff_mode == "max_context":
+                patch["context_size"] = 1_048_576
+                patch["basalt_kv"] = "fp8"
+                patch["vision"] = False
+                patch["slots"] = 1
+                reasons.append(
+                    "Max Context on Basalt 0.10.0 Muse Glimmer 1.5 NVFP4: full 1M context with compact FP8 KV "
+                    "(~6.5 GiB at 1M) + DFlash-2 (--spec 16)."
+                )
+            else:
+                patch["basalt_kv"] = "int8"
+                patch["vision"] = True
+                patch["slots"] = 2 if total_gib >= 27.5 else 1
+                reasons.append(
+                    "Balanced on Basalt 0.10.0 Muse Glimmer 1.5 NVFP4: near-lossless INT8 KV (6.9 KiB/pos, KLD 0.0098), "
+                    "DFlash-2 (--spec 16), host-staged dynamic Vision + Video (0 GiB VRAM idle) & up to 1M context."
+                )
+        elif is_glm5_b:
             is_glm5_exl3_b = basalt_engine.is_glm5_exl3(mid)
             is_glm5_hybrid_b = basalt_engine.is_glm5_exl3_hybrid(mid)
             q_lbl = "EXL3 Hybrid 3.14/2.0" if is_glm5_hybrid_b else ("EXL3 3.14bpw" if is_glm5_exl3_b else "NVFP4")
@@ -406,6 +434,10 @@ def compute_autotune(
                     f"Max Context on Inkling 2 Mini: {patch['kv_cache']} KV + 1 slot + looped-aware Prelude/Coda offload "
                     "(all 12 Loop Core blocks stay 100% on GPU)."
                 )
+            elif engine == "llama_muse":
+                reasons.append(
+                    f"Max Context on Muse Glimmer 1.5 GGUF: {patch['kv_cache']} KV + 1 slot + DFlash-2 to maximize context."
+                )
             else:
                 reasons.append(f"Max Context: {patch['kv_cache']} quantized KV (never FP8 on Gemma 4) + 1 slot to stretch context window.")
         elif eff_mode == "max_speed":
@@ -414,6 +446,12 @@ def compute_autotune(
                 patch["context_size"] = 65_536
                 patch["vision"] = False
                 reasons.append("Max Speed on 12 GB Inkling: 64K Q4_0 KV + DFlash-2 keeps up to 100% of blocks in VRAM (Loop Core always 100% on GPU).")
+            elif engine == "llama_muse":
+                patch["kv_cache"] = "q8_0/q8_0" if total_gib >= 22.0 else "q4_0/q4_0"
+                patch["vision"] = False
+                reasons.append(
+                    f"Max Speed on Muse Glimmer 1.5 GGUF: 1 slot, {patch['kv_cache']} KV, Vision off & DFlash-2 drafting (--spec-draft-n-max 16)."
+                )
             else:
                 patch["kv_cache"] = "auto"
                 patch["vision"] = False
@@ -425,6 +463,13 @@ def compute_autotune(
                 reasons.append(
                     f"Balanced on {total_gib:.0f} GiB Inkling: 64K Q4_0 KV + DFlash-2 with looped-aware Prelude/Coda offload "
                     f"(all 12 Loop Core blocks stay 100% on GPU; {patch['ram_cache_gib']} GiB RAM prompt cache)."
+                )
+            elif engine == "llama_muse":
+                patch["kv_cache"] = "auto"
+                patch["vision"] = bool(spec.get("mmproj")) and total_gib >= 22.0
+                reasons.append(
+                    f"Balanced on Muse Glimmer 1.5 GGUF: 1 slot, auto-fit context into {free_gib:.1f} GiB free VRAM, "
+                    f"DFlash-2 drafting ({patch['ram_cache_gib']} GiB RAM prompt cache)."
                 )
             else:
                 patch["kv_cache"] = "auto"
@@ -483,6 +528,13 @@ GLM5_DEFAULT_PROFILE_IDS: tuple[str, ...] = (
     "glm5_precision",
 )
 
+MUSE_DEFAULT_PROFILE_IDS: tuple[str, ...] = (
+    "muse_fast",
+    "muse_official",
+    "muse_uncensored",
+    "muse_cyber",
+)
+
 
 def _fmt_ctx_short(ctx: int) -> str:
     if not ctx:
@@ -495,6 +547,8 @@ def _fmt_ctx_short(ctx: int) -> str:
 def _profile_engine_short(engine: str, plan: dict, card: dict | None = None) -> str:
     if engine == "basalt":
         mid = plan.get("model_id")
+        if basalt_engine.is_museglimmer(mid):
+            return "Basalt 0.10.0 Muse"
         if basalt_engine.is_glm5_exl3_hybrid(mid):
             return "Basalt 0.9.0-loop2+ GLM5"
         if basalt_engine.is_glm5_exl3(mid):
@@ -527,7 +581,7 @@ def _profile_engine_short(engine: str, plan: dict, card: dict | None = None) -> 
         rt = str(plan.get("runtime_backend") or "cuda")
         lbl = {"cuda": "CUDA", "rocm": "ROCm", "vulkan": "Vulkan"}.get(rt, "Vulkan")
         return f"{lbl} {qwen4_engine.ISTA_BUILD}"
-    if engine == "llama_inkling":
+    if engine in ("llama_inkling", "llama_muse"):
         be = resolve_backend("auto", card) if card is not None else "cuda"
         be_lbl = {"cuda": "CUDA", "rocm": "ROCm", "vulkan": "Vulkan"}.get(be, be.upper())
         return f"{be_lbl} {llamacpp_engine.LLAMA_CPP_TAG}"
@@ -563,6 +617,14 @@ def _profile_plan_line(engine: str, plan: dict) -> str:
                 bits.append("MTP")
             if int(plan.get("slots") or 1) > 1:
                 bits.append(f"{plan['slots']} slots")
+            elif basalt_engine.is_museglimmer(plan.get("model_id")):
+                if spec == "none":
+                    bits.append("1-tok")
+                bits.append("30B NVFP4")
+                if plan.get("muse_offload"):
+                    bits.append("16 GB Offload")
+                elif plan.get("split"):
+                    bits.append("+ Split")
             elif basalt_engine.is_glm5(plan.get("model_id")):
                 if spec == "none":
                     bits.append("1-tok")
@@ -607,6 +669,19 @@ def _profile_plan_line(engine: str, plan: dict) -> str:
         cpu_l = int(plan.get("cpu_layers") or 0)
         pct = int(plan.get("gpu_expert_pct") if plan.get("gpu_expert_pct") is not None else 100)
         bits.append("100% VRAM" if cpu_l <= 0 else f"{pct}% GPU · Core 100%")
+    elif engine == "llama_muse":
+        spec = str(plan.get("spec_type") or "")
+        if spec and spec != "none":
+            if "dflash" in spec:
+                bits.append("DFlash-2")
+            else:
+                bits.append("n-gram")
+        m_spec = catalog.get_model(str(plan.get("model_id") or "")) or {}
+        if m_spec.get("lora"):
+            bits.append("LoRA")
+        if int(plan.get("slots") or 1) > 1:
+            bits.append(f"{plan['slots']} slots")
+        bits.append("2-GPU Split" if plan.get("split") else "100% VRAM")
     return " · ".join(bits)
 
 
@@ -619,6 +694,10 @@ def _profile_matches_config(config: Config, active_model_id: str, model_id: str,
             return False
     if "slots" in patch and model_id in ("qwen4-basalt", "nvfp4-dflash2-32g") and cfg.slots != patch["slots"]:
         return False
+    if basalt_engine.is_museglimmer(model_id):
+        for key in ("basalt_kv", "vision", "slots", "spec_enabled"):
+            if key in patch and getattr(cfg, key, None) != patch[key]:
+                return False
     if basalt_engine.is_glm5(model_id):
         for key in ("spec_enabled", "second_gpu", "basalt_route_tail_skip", "basalt_route_prior"):
             if key in patch and getattr(cfg, key, None) != patch[key]:
@@ -1706,6 +1785,297 @@ def get_glm5_profile(
     return None
 
 
+def build_muse_profiles(
+    config: Config,
+    card: dict | None,
+    *,
+    active_model_id: str = "",
+    host: dict | None = None,
+    all_gpus: list[dict] | None = None,
+    catalog_items: list[dict] | None = None,
+    library: LocalLibrary | None = None,
+    plat: str | None = None,
+) -> list[dict]:
+    """Build 4 hardware-adapted 1-click Muse Glimmer 1.5 presets (Speed, Official, Uncensored, Security / Red-Team)."""
+    h = host or {}
+    host_ram_gib = float(h.get("ram_total_gib") or 0.0)
+    avail_ram_gib = float(h.get("ram_avail_gib") or 0.0)
+    mem_total_mib = float(card.get("mem_total") or 0.0) if card else 0.0
+    total_gib = mem_total_mib / 1024.0
+    blackwell = is_blackwell(card)
+    rows = all_gpus or ([card] if card else [])
+    sec = hardware.second_card(rows, card)
+    use_basalt = bool(blackwell and total_gib >= 14.5)
+
+    def _basalt_patch(mode: str, *, kv: str, vision: bool, slots: int) -> dict:
+        return {
+            "autotune_mode": mode,
+            "backend": "auto",
+            "context_size": 0,
+            "slots": slots,
+            "main_first": False,
+            "vision": vision,
+            "spec_enabled": True,
+            "second_gpu": False,
+            "basalt_memory": "auto",
+            "basalt_conversation_cache_gib": -1,
+            "basalt_loop": "off",
+            "basalt_kv": kv,
+            "basalt_drafter": "auto",
+        }
+
+    def _gguf_patch(mode: str, *, kv: str, vision: bool, second_gpu: bool = False) -> dict:
+        return {
+            "autotune_mode": mode,
+            "backend": "auto",
+            "context_size": 0,
+            "fit_context": True,
+            "slots": 1,
+            "main_first": False,
+            "vision": vision,
+            "spec_enabled": True,
+            "kv_cache": kv,
+            "second_gpu": second_gpu,
+        }
+
+    if use_basalt:
+        offload_note = (
+            " (16 GB Blackwell host-RAM offload via Basalt 0.10.0 + PR #3363)"
+            if total_gib < 27.5
+            else " (100% VRAM on 32 GB Blackwell)"
+        )
+        defs = [
+            {
+                "id": "muse_fast",
+                "name": "Speed",
+                "badge": "Basalt · FP8 KV",
+                "model_id": basalt_engine.KEY_MUSE_OFFICIAL,
+                "detail": (
+                    f"Peak Muse Glimmer 1.5 NVFP4 speed on Basalt 0.10.0{offload_note}: "
+                    "FP8 KV (6.5 KiB/pos), DFlash-2 (--spec 16), 1 slot & Vision off (~267 conv / 918 struct tok/s on RTX 5090)."
+                ),
+                "patch": _basalt_patch("max_speed", kv="fp8", vision=False, slots=1),
+            },
+            {
+                "id": "muse_official",
+                "name": "Official · 1M",
+                "badge": "Basalt · INT8 KV",
+                "model_id": basalt_engine.KEY_MUSE_OFFICIAL,
+                "detail": (
+                    f"Meta Official Muse Glimmer 1.5 30B NVFP4 on Basalt 0.10.0{offload_note}: "
+                    "near-lossless INT8 KV (6.9 KiB/pos, KLD 0.0098), DFlash-2 (--spec 16), dynamic Vision + Video (0 GiB VRAM idle) & up to 1M context."
+                ),
+                "patch": _basalt_patch("balanced", kv="int8", vision=True, slots=2 if total_gib >= 27.5 else 1),
+            },
+            {
+                "id": "muse_uncensored",
+                "name": "Uncensored",
+                "badge": "Surgical NVFP4",
+                "model_id": basalt_engine.KEY_MUSE_UNCENSORED,
+                "detail": (
+                    "Bzzimmy Surgical Uncensored NVFP4 on Basalt 0.10.0 + DFlash-2: minimal refusal-direction edit "
+                    "(shares shard 5 & tokenizer zero-copy with Official NVFP4), INT8 KV & dynamic Vision + Video."
+                ),
+                "patch": _basalt_patch("balanced", kv="int8", vision=True, slots=1),
+            },
+            {
+                "id": "muse_cyber",
+                "name": "Security / Red-Team",
+                "badge": "OpenUncensored",
+                "model_id": basalt_engine.KEY_MUSE_OPENUNCENSORED,
+                "detail": (
+                    "Muse Glimmer 1.5 OpenUncensored NVFP4 on Basalt 0.10.0 + DFlash-2 (INT8 KV): removes false-positive security/red-team refusals "
+                    "while keeping full 1.5 coding & Terminal-Bench strength. No dedicated 1.5 Cyber SFT exists on HF yet — "
+                    "pick muse-glimmer-cyberdefend-q4 for the 1.0 CyberDefend GGUF."
+                ),
+                "patch": _basalt_patch("balanced", kv="int8", vision=False, slots=1),
+            },
+        ]
+    elif total_gib >= 22.0:
+        defs = [
+            {
+                "id": "muse_fast",
+                "name": "Speed",
+                "badge": "KLDQ IQ3 · Fast",
+                "model_id": "muse-glimmer-fast-iq3",
+                "detail": "Fastest 24–32 GB GGUF: Akahsizrr KLDQ-v4 MCKP IQ3_XXS (11.2 GB) + DFlash-2 Q4_0 (--spec-draft-n-max 16) + Q8_0 KV, Vision off.",
+                "patch": _gguf_patch("max_speed", kv="q8_0/q8_0", vision=False),
+            },
+            {
+                "id": "muse_official",
+                "name": "Official · Q4",
+                "badge": "Meta INT4-Q4_K",
+                "model_id": "muse-glimmer-official-q4",
+                "detail": "Official Meta Muse Glimmer 1.5 INT4-Q4_K (15.7 GB) + Meta DFlash-2 + INT4 Vision/Video mmproj.",
+                "patch": _gguf_patch("balanced", kv="auto", vision=True),
+            },
+            {
+                "id": "muse_uncensored",
+                "name": "Uncensored",
+                "badge": "AtomicChat Q4",
+                "model_id": "muse-glimmer-uncensored-q4",
+                "detail": "AtomicChat Uncensored Q4_K_M (16.9 GB) + Meta DFlash-2 + Vision/Video mmproj on llama.cpp.",
+                "patch": _gguf_patch("balanced", kv="auto", vision=True),
+            },
+            {
+                "id": "muse_cyber",
+                "name": "Security / Red-Team",
+                "badge": "CyberDefend 1.0",
+                "model_id": "muse-glimmer-cyberdefend-q4",
+                "detail": (
+                    "Dedicated CyberDefend abliterated fine-tune (Muse Glimmer 1.0 · 34L pruned, Q4_K_M, 16.9 GB). "
+                    "Switch to muse-glimmer-uncensored-q4 if you need Muse 1.5's newer coding & reasoning."
+                ),
+                "patch": _gguf_patch("balanced", kv="auto", vision=False),
+            },
+        ]
+    elif total_gib >= 14.5:
+        defs = [
+            {
+                "id": "muse_fast",
+                "name": "Speed",
+                "badge": "IQ2_XXS · Fast",
+                "model_id": "muse-glimmer-fast-iq2",
+                "detail": "Ultra-fast 16 GB GGUF: Unsloth UD-IQ2_XXS (10.7 GB) + DFlash-2 Q4_0 + Q4_0 KV with huge context headroom.",
+                "patch": _gguf_patch("max_speed", kv="q4_0/q4_0", vision=False),
+            },
+            {
+                "id": "muse_official",
+                "name": "Official · IQ3",
+                "badge": "KLDQ IQ3_XXS",
+                "model_id": "muse-glimmer-fast-iq3",
+                "detail": "Fast Hessian MCKP KLDQ-v4 IQ3_XXS (11.2 GB) + DFlash-2 Q4_0, tuned for 16 GB VRAM with Q4_0 KV.",
+                "patch": _gguf_patch("balanced", kv="q4_0/q4_0", vision=False),
+            },
+            {
+                "id": "muse_uncensored",
+                "name": "Uncensored",
+                "badge": "IQ3_XXS",
+                "model_id": "muse-glimmer-uncensored-iq3",
+                "detail": "AtomicChat Uncensored IQ3_XXS (11.1 GB) + DFlash-2 Q4_0 — fits 16 GB VRAM cleanly with Q4_0 KV.",
+                "patch": _gguf_patch("balanced", kv="q4_0/q4_0", vision=False),
+            },
+            {
+                "id": "muse_cyber",
+                "name": "Security / Red-Team",
+                "badge": "Uncensored 1.5",
+                "model_id": "muse-glimmer-uncensored-iq3",
+                "detail": (
+                    "AtomicChat Uncensored 1.5 IQ3_XXS (11.1 GB) tuned for 16 GB security/red-team workflows without refusals "
+                    "(CyberDefend 1.0 Q4_K_M is 16.9 GB and requires 24 GB+ VRAM)."
+                ),
+                "patch": _gguf_patch("max_speed", kv="q4_0/q4_0", vision=False),
+            },
+        ]
+    else:
+        has_sec = sec is not None and float(sec.get("mem_free") or 0.0) >= vram.MIN_SECOND_GPU_FREE_MIB
+        defs = [
+            {
+                "id": "muse_fast",
+                "name": "Speed",
+                "badge": "IQ2_XXS · 12 GB",
+                "model_id": "muse-glimmer-fast-iq2",
+                "detail": "Fastest 12 GB Muse Glimmer 1.5: Unsloth UD-IQ2_XXS (10.7 GB) with Q4_0 KV and zero-VRAM n-gram.",
+                "patch": _gguf_patch("max_speed", kv="q4_0/q4_0", vision=False, second_gpu=False),
+            },
+            {
+                "id": "muse_official",
+                "name": "Official · 12 GB",
+                "badge": "UD-IQ2_XXS",
+                "model_id": "muse-glimmer-fast-iq2",
+                "detail": "Muse Glimmer 1.5 Unsloth UD-IQ2_XXS (10.7 GB) auto-fitted for 12 GB VRAM.",
+                "patch": _gguf_patch("balanced", kv="q4_0/q4_0", vision=False, second_gpu=False),
+            },
+            {
+                "id": "muse_uncensored",
+                "name": "Uncensored",
+                "badge": "IQ3_XXS",
+                "model_id": "muse-glimmer-uncensored-iq3",
+                "detail": "AtomicChat Uncensored IQ3_XXS (11.1 GB) — fits 12 GB with zero-VRAM n-gram or 2-GPU split.",
+                "patch": _gguf_patch("balanced", kv="q4_0/q4_0", vision=False, second_gpu=has_sec),
+            },
+            {
+                "id": "muse_cyber",
+                "name": "Security / Red-Team",
+                "badge": "2-GPU Split" if has_sec else "24 GB+",
+                "model_id": "muse-glimmer-cyberdefend-q4",
+                "detail": (
+                    "Dedicated CyberDefend abliterated fine-tune (Muse Glimmer 1.0 · 34L pruned, 16.9 GB) — "
+                    "requires 2-GPU split or 24 GB+ VRAM."
+                ),
+                "patch": _gguf_patch("balanced", kv="q4_0/q4_0", vision=False, second_gpu=has_sec),
+            },
+        ]
+
+    cat_by_id = {item["id"]: item for item in (catalog_items or []) if isinstance(item, dict) and item.get("id")}
+    profiles: list[dict] = []
+    for raw in defs:
+        mid = raw["model_id"]
+        spec = catalog.get_model(mid, library) or {}
+        engine = str(spec.get("engine") or "basalt")
+        cand = config.for_model(mid)
+        for k, v in raw["patch"].items():
+            setattr(cand, k, v)
+        cand.model = mid
+        cand.validate()
+        plan_sec = sec if cand.second_gpu else None
+        plan = vram.plan_fit(
+            cand, mid, card,
+            host_ram_gib=host_ram_gib,
+            avail_ram_gib=avail_ram_gib,
+            second_card=plan_sec,
+            library=library,
+        )
+        cat_item = cat_by_id.get(mid)
+        profiles.append({
+            "id": raw["id"],
+            "name": raw["name"],
+            "badge": raw["badge"],
+            "recommended": raw["id"] == "muse_official",
+            "active": _profile_matches_config(config, active_model_id, mid, raw["patch"]),
+            "model_id": mid,
+            "model_short": spec.get("short", mid),
+            "model_title": spec.get("title", mid),
+            "engine": engine,
+            "engine_short": _profile_engine_short(engine, plan, card),
+            "summary": _profile_plan_line(engine, plan),
+            "detail": raw["detail"],
+            "ok": bool(plan.get("ok")),
+            "ready": bool(cat_item.get("ready")) if cat_item else None,
+            "missing_gb": float(cat_item.get("missing_gb") or 0.0) if cat_item else None,
+            "patch": dict(raw["patch"]),
+            "plan": plan,
+        })
+    return profiles
+
+
+def get_muse_profile(
+    preset_id: str,
+    config: Config,
+    card: dict | None,
+    *,
+    active_model_id: str = "",
+    host: dict | None = None,
+    all_gpus: list[dict] | None = None,
+    catalog_items: list[dict] | None = None,
+    library: LocalLibrary | None = None,
+    plat: str | None = None,
+) -> dict | None:
+    key = str(preset_id or "").strip().lower()
+    for prof in build_muse_profiles(
+        config, card,
+        active_model_id=active_model_id,
+        host=host,
+        all_gpus=all_gpus,
+        catalog_items=catalog_items,
+        library=library,
+        plat=plat,
+    ):
+        if prof["id"] == key:
+            return prof
+    return None
+
+
 def get_profile(
     preset_id: str,
     config: Config,
@@ -1718,8 +2088,18 @@ def get_profile(
     library: LocalLibrary | None = None,
     plat: str | None = None,
 ) -> dict | None:
-    """Resolve any 1-click default profile (`qwen4_*`, `glm5_*`, or `inkling_*`)."""
+    """Resolve any 1-click default profile (`qwen4_*`, `muse_*`, `glm5_*`, or `inkling_*`)."""
     key = str(preset_id or "").strip().lower()
+    if key.startswith("muse_"):
+        return get_muse_profile(
+            key, config, card,
+            active_model_id=active_model_id,
+            host=host,
+            all_gpus=all_gpus,
+            catalog_items=catalog_items,
+            library=library,
+            plat=plat,
+        )
     if key.startswith("glm5_"):
         return get_glm5_profile(
             key, config, card,

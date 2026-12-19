@@ -206,6 +206,16 @@ KNOWN_GEOMETRIES: dict[str, ModelGeometry] = {
         head_dim_full=128, head_dim_swa=128, sliding_window=1024,
         expert_count=128, expert_used_count=8,
     ),
+    "muse-glimmer-1.5": ModelGeometry(
+        family="30B Dense", embedding_length=6656, block_count=52, context_length=1_048_576,
+        n_full_kv_layers=13, n_swa_kv_layers=39, full_kv_heads=2, swa_kv_heads=2,
+        head_dim_full=128, head_dim_swa=128, sliding_window=2048,
+    ),
+    "muse-glimmer-1.0-cyberdefend": ModelGeometry(
+        family="30B Pruned Dense", embedding_length=6656, block_count=34, context_length=1_048_576,
+        n_full_kv_layers=9, n_swa_kv_layers=25, full_kv_heads=2, swa_kv_heads=2,
+        head_dim_full=128, head_dim_swa=128, sliding_window=2048,
+    ),
 }
 
 
@@ -302,6 +312,26 @@ def geometry_from_meta(meta: dict) -> ModelGeometry:
     arch = str(meta.get("general.architecture") or "gemma4")
     if arch == "inkling2_loop":
         return KNOWN_GEOMETRIES["inkling2-mini"]
+    if arch in ("muse_glimmer", "museglimmer", "muse-glimmer"):
+        block_count = int(meta.get(f"{arch}.block_count") or 52)
+        embd = int(meta.get(f"{arch}.embedding_length") or 6656)
+        ctx_len = int(meta.get(f"{arch}.context_length") or 1_048_576)
+        swa_window = int(meta.get(f"{arch}.attention.sliding_window") or 2048)
+        head_dim = int(meta.get(f"{arch}.attention.key_length") or 128)
+        kvh = meta.get(f"{arch}.attention.head_count_kv")
+        kv_heads = max(int(x) for x in kvh) if isinstance(kvh, list) and kvh else (int(kvh) if isinstance(kvh, int) and kvh > 0 else 2)
+        swp = meta.get(f"{arch}.attention.sliding_window_pattern")
+        if isinstance(swp, list) and len(swp) >= block_count:
+            n_swa = sum(1 for flag in swp[:block_count] if flag)
+            n_full = max(1, block_count - n_swa)
+        else:
+            n_full = max(1, (block_count + 3) // 4)
+            n_swa = max(0, block_count - n_full)
+        return ModelGeometry(
+            family="30B Dense", embedding_length=embd, block_count=block_count, context_length=ctx_len,
+            n_full_kv_layers=n_full, n_swa_kv_layers=n_swa, full_kv_heads=kv_heads, swa_kv_heads=kv_heads,
+            head_dim_full=head_dim, head_dim_swa=head_dim, sliding_window=swa_window,
+        )
 
     def g(suffix: str, default=None):
         val = meta.get(f"{arch}.{suffix}")
@@ -553,15 +583,24 @@ def inspect_gguf(path: Path | str, *, include_generic: bool = True) -> dict | No
         elif arch == "inkling2_loop":
             role = "target"
             model_family = "inkling"
+        elif arch in ("muse_glimmer", "museglimmer", "muse-glimmer"):
+            role = "target"
+            model_family = "muse"
         elif arch == "dflash":
             role = "drafter_dflash"
-            model_family = "inkling" if "inkling" in low_name else "gemma4"
+            model_family = (
+                "muse" if ("glimmer" in low_name or "muse" in low_name)
+                else ("inkling" if "inkling" in low_name else "gemma4")
+            )
         elif "dspark" in low_name and "inkling" in low_name:
             role = "drafter_dspark"
             model_family = "inkling"
         elif arch == "clip" or kv.get("clip.projector_type") or low_name.startswith("mmproj"):
             role = "mmproj"
-            model_family = "gemma4" if "gemma" in low_name else ("inkling" if "inkling" in low_name else "local")
+            model_family = (
+                "muse" if ("glimmer" in low_name or "muse" in low_name)
+                else ("gemma4" if "gemma" in low_name else ("inkling" if "inkling" in low_name else "local"))
+            )
         elif low_name.startswith(("mtp-", "ple-")) or kv.get("general.type") in ("adapter", "projector"):
             role = "aux"
             model_family = "qwen4" if "qwen4" in low_name else "local"
@@ -624,7 +663,7 @@ def inspect_gguf(path: Path | str, *, include_generic: bool = True) -> dict | No
             info["embedding_length_out"] = int(
                 kv.get("dflash.embedding_length_out") or kv.get("dflash.embedding_length") or 0
             )
-            info["spec_type"] = "draft-dflash2" if "inkling" in low_name else "draft-dflash"
+            info["spec_type"] = "draft-dflash2" if ("inkling" in low_name or "glimmer" in low_name or "muse" in low_name) else "draft-dflash"
         elif role == "drafter_dspark":
             info["embedding_length_out"] = 0
             info["spec_type"] = "draft-dspark"

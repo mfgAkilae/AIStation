@@ -713,3 +713,121 @@ def build_inkling_command(
         cmd += shlex.split(config.extra_args.strip(), posix=os.name != "nt")
 
     return cmd, _common_env(config, server_bin, backend, gpu_index, None, card=card)
+
+
+def muse_reasoning_effort(raw_effort: str) -> str:
+    """Normalize AI Station's reasoning_effort into Muse Glimmer 1.5's native levels (low/medium/high/xhigh/none)."""
+    eff = str(raw_effort or "high").strip().lower()
+    if eff == "max":
+        return "xhigh"
+    if eff == "minimal":
+        return "low"
+    if eff in ("none", "low", "medium", "high", "xhigh"):
+        return eff
+    return "high"
+
+
+def build_muse_command(
+    config: Config,
+    server_bin: Path,
+    *,
+    target_path: Path,
+    model_id: str,
+    subagent_model_id: str,
+    context: int,
+    kv_k: str,
+    kv_v: str,
+    batch_size: int,
+    ubatch_size: int,
+    backend: str,
+    spec_type: str = "none",
+    drafter_path: Path | None = None,
+    draft_max: int = 16,
+    mmproj_path: Path | None = None,
+    lora_path: Path | None = None,
+    gpu_index: int | None = None,
+    second_gpu_index: int | None = None,
+    device_id: str | None = None,
+    card: dict | None = None,
+) -> tuple[list[str], dict[str, str]]:
+    """Build tuned llama-server command line for Muse Glimmer 1.5 (CUDA 13.5 / Vulkan / ROCm)."""
+    split = second_gpu_index is not None and gpu_index is not None
+    slots = max(1, min(4, int(config.slots)))
+    aliases = f"{model_id},{subagent_model_id}" if (config.main_first and slots > 1) else model_id
+
+    cmd: list[str] = [
+        str(server_bin),
+        "--model", str(target_path),
+        "--alias", aliases,
+        "--host", config.bind_host,
+        "--port", str(config.api_port),
+        "--ctx-size", str(context),
+        "--parallel", str(slots),
+    ]
+    if split:
+        cmd += ["--split-mode", "layer", "--main-gpu", "0", "--fit", "on", "--fit-target", str(SPLIT_FIT_TARGET_MIB)]
+    else:
+        cmd += ["--n-gpu-layers", "99", "--split-mode", "none", "--main-gpu", "0"]
+    if slots > 1:
+        cmd += ["--kv-unified"]
+    if config.api_key:
+        cmd += ["--api-key-file", str(config.key_file_path)]
+    if device_id and not split:
+        cmd += ["--device", device_id]
+
+    eff = muse_reasoning_effort(getattr(config, "reasoning_effort", "high"))
+    cmd += [
+        "--flash-attn", "on",
+        "--cache-type-k", kv_k,
+        "--cache-type-v", kv_v,
+        "--batch-size", str(batch_size),
+        "--ubatch-size", str(ubatch_size),
+        "--cache-ram", str(config.effective_cache_ram_mib),
+        "--ctx-checkpoints", str(config.ctx_checkpoints),
+        "--checkpoint-min-step", str(config.checkpoint_min_step),
+        "--jinja",
+        "--reasoning", "off" if eff == "none" else "on",
+    ]
+    if eff != "none":
+        cmd += ["--reasoning-effort", eff]
+
+    # Meta official recommended Muse Glimmer 1.5 sampling: T=1.0, top_p=0.95, top_k=64 (greedy discouraged).
+    cmd += [
+        "--backend-sampling",
+        "--samplers", "top_k;top_p;temperature",
+        "--temp", "1.0",
+        "--top-p", "0.95",
+        "--top-k", "64",
+        "--min-p", "0.0",
+        "--repeat-penalty", "1.0",
+        "--metrics",
+    ]
+    if config.idle_unload_minutes > 0:
+        cmd += ["--sleep-idle-seconds", str(int(config.idle_unload_minutes) * 60)]
+
+    if lora_path is not None:
+        cmd += ["--lora", str(lora_path)]
+
+    if config.vision and mmproj_path is not None:
+        cmd += ["--mmproj", str(mmproj_path)]
+
+    if config.spec_enabled and spec_type and spec_type != "none":
+        cmd += ["--spec-type", spec_type]
+        if drafter_path is not None and "draft-" in spec_type:
+            dk, dv = ("f16", "f16") if "dflash" in spec_type.lower() else (kv_k, kv_v)
+            cmd += [
+                "--spec-draft-model", str(drafter_path),
+                "--n-gpu-layers-draft", "99",
+                "--spec-draft-type-k", dk,
+                "--spec-draft-type-v", dv,
+                "--spec-draft-n-max", str(draft_max),
+                "--spec-draft-n-min", "0",
+                "--spec-draft-sampling", config.draft_sampling,
+            ]
+        elif draft_max:
+            cmd += ["--spec-draft-n-max", str(draft_max)]
+
+    if config.extra_args.strip():
+        cmd += shlex.split(config.extra_args.strip(), posix=os.name != "nt")
+
+    return cmd, _common_env(config, server_bin, backend, gpu_index, second_gpu_index, card=card)

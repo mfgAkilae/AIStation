@@ -25,7 +25,7 @@ from .engines import basalt
 from .weight_cache import PinCancelled, WeightCache
 
 LOG = logging.getLogger(__name__)
-SUPPORTED_ENGINES = ("llama_local", "llama_gemma", "llama_inkling", "llama_qwen4", "basalt")
+SUPPORTED_ENGINES = ("llama_local", "llama_gemma", "llama_inkling", "llama_muse", "llama_qwen4", "basalt")
 
 
 class _GpuAllocationError(RuntimeError):
@@ -53,8 +53,8 @@ class PoolHTTPServer(ThreadingHTTPServer):
 
 
 def supports_split(model: str, engine: str) -> bool:
-    return engine in ("llama_gemma", "llama_local") or (
-        engine == "basalt" and (basalt.is_mxfp8(model) or basalt.is_glm5(model))
+    return engine in ("llama_gemma", "llama_muse", "llama_local") or (
+        engine == "basalt" and (basalt.is_mxfp8(model) or basalt.is_glm5(model) or basalt.is_museglimmer(model))
     )
 
 
@@ -191,14 +191,17 @@ def prepare(cfg: Config, route: Route, library, cards: list[dict], reserve: int)
     # CUDA device order may differ from nvidia-smi, in particular on heterogeneous hosts.
     launch["env"]["CUDA_VISIBLE_DEVICES"] = ",".join(c["uuid"] for c in cards)
     if launch["engine"] == "basalt":
-        if split and "--peer-reserve-mib" not in cmd:
+        is_muse = basalt.is_museglimmer(route.model)
+        if split and not is_muse and "--peer-reserve-mib" not in cmd:
             raise RuntimeError("Installed Basalt runtime lacks peer support")
+        if split and is_muse and "--gpu-mode" not in cmd:
+            raise RuntimeError("Installed Basalt runtime lacks split support")
         for flag in ("--vram-reserve-mib", "--peer-reserve-mib"):
             if flag in cmd:
                 i = cmd.index(flag) + 1
                 cmd[i] = str(max(int(cmd[i]), reserve))
-        # Basalt plans for adaptive expert residency on the primary alone.
-        capacity = cards[0]["mem_free"]
+        # Basalt plans for adaptive expert residency on the primary alone, except dense Muse split.
+        capacity = sum(c["mem_free"] for c in cards) if (split and is_muse) else cards[0]["mem_free"]
     else:
         if split:
             if min(c["mem_free"] for c in cards) < 2048:
@@ -215,7 +218,7 @@ def prepare(cfg: Config, route: Route, library, cards: list[dict], reserve: int)
                 cmd += ["--fit", "off"]
         # On Windows, buffered reads avoid millions of 4 KiB mmap soft faults on load
         # and multi-second PTE teardown when terminating a swapped-out llama-server worker.
-        if (os.name == "nt" and launch["engine"] in ("llama_local", "llama_gemma", "llama_inkling")
+        if (os.name == "nt" and launch["engine"] in ("llama_local", "llama_gemma", "llama_inkling", "llama_muse")
                 and not _has_flag(cmd, "--load-mode", "-lm")):
             cmd += ["--load-mode", "none"]
     needed = float(plan["needed_gib"]) * 1024
@@ -225,7 +228,7 @@ def prepare(cfg: Config, route: Route, library, cards: list[dict], reserve: int)
 
 
 def weight_paths(assets: dict) -> tuple[Path, ...]:
-    paths = [assets.get(k) for k in ("target_path", "drafter_path", "mmproj_path")]
+    paths = [assets.get(k) for k in ("target_path", "drafter_path", "mmproj_path", "lora_path")]
     paths.extend((assets.get("file_paths") or {}).values())
     return tuple(dict.fromkeys(Path(p) for p in paths if p))
 

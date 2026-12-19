@@ -506,6 +506,18 @@ class Station:
             library=self.library,
         )
 
+    def muse_profiles(self, *, include_catalog: bool = True) -> list[dict]:
+        card, rows = self.planning_cards()
+        cat_items = self.get_catalog(force=False) if include_catalog else None
+        return autotune_mod.build_muse_profiles(
+            self.config, card,
+            active_model_id=self.active_model_id,
+            host=self.gpu_monitor.host,
+            all_gpus=rows,
+            catalog_items=cat_items,
+            library=self.library,
+        )
+
     def inkling_profiles(self, *, include_catalog: bool = True) -> list[dict]:
         card, rows = self.planning_cards()
         cat_items = self.get_catalog(force=False) if include_catalog else None
@@ -1963,6 +1975,7 @@ class Station:
             },
             "recommendation": rec,
             "qwen4_profiles": self.qwen4_profiles(include_catalog=True),
+            "muse_profiles": self.muse_profiles(include_catalog=True),
             "glm5_profiles": self.glm5_profiles(include_catalog=True),
             "inkling_profiles": self.inkling_profiles(include_catalog=True),
             "active_model_id": self.active_model_id,
@@ -2164,6 +2177,7 @@ def make_http_server(station: Station, on_quit=None) -> ThreadingHTTPServer:
                 self._send_json(200, {
                     "ok": True,
                     "qwen4_profiles": station.qwen4_profiles(include_catalog=True),
+                    "muse_profiles": station.muse_profiles(include_catalog=True),
                     "glm5_profiles": station.glm5_profiles(include_catalog=True),
                     "inkling_profiles": station.inkling_profiles(include_catalog=True),
                     "gpu_preset": station.gpu_preset(),

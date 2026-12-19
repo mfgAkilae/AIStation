@@ -1,6 +1,6 @@
 # AI Station — Model Catalog
 
-AI Station includes **71 curated models** across **5 model families** plus automatic discovery of arbitrary **Local GGUFs**.
+AI Station includes **84 curated models** across **6 model families** plus automatic discovery of arbitrary **Local GGUFs**.
 
 ## 1. Qwen4 35B A3B (25 models · 1M Context)
 
@@ -34,7 +34,29 @@ AI Station includes **71 curated models** across **5 model families** plus autom
 
 On single-GPU `qwen4-basalt`, Max Speed waits up to 30 seconds for enough free VRAM to fit all 10,240 experts before launch. If memory stays busy, Basalt starts with adaptive GPU/RAM placement. Check **Expert Cache (GPU)** after startup. If the count is low after another workload exits, restart the model when idle to resize the cache.
 
-## 2. GLM-5.3 / Steam 320B (3 models · Basalt 0.8.0 / 0.9.0-loop2 `glm5next` · RTX 5090 + 96–256 GB RAM)
+## 2. Muse Glimmer 1.5 (13 curated models · Basalt 0.10.0 NVFP4 & llama.cpp · 1M Context · Vision + Video)
+
+Meta Superintelligence Labs' 30B dense hybrid-attention architecture (52 layers: 39 SWA w=2048 + 13 global layers, 2 KV heads, 1M context, native vision + video, Meta DFlash-2 speculative drafter). Includes 4 hardware-adapted 1-click presets (**Speed**, **Official · 1M**, **Uncensored**, **Security / Red-Team**).
+
+| Model ID | Engine | Category | Quant | Best For |
+| :--- | :--- | :--- | :--- | :--- |
+| `muse-glimmer-basalt` | Basalt 0.10.0+ (`museglimmer`) | Standard | Meta Official ModelOpt NVFP4 (17.4 GB) + DFlash-2 (1.87 GB), 1-click converted to `.basalt` | **16–32 GB Blackwell (RTX 5090 / 5080 / 5070 Ti)** — 100% VRAM 1M ctx on 32 GB (~267 conv / 918 struct tok/s, 10.3K pp16k), near-lossless INT8 KV (6.9 KiB/pos, KLD 0.0098) or FP8 KV (6.5 KiB/pos), host-staged dynamic Vision + Video (`--vision dynamic`, 0 GiB VRAM idle); 16 GB offload via Basalt PR #3363 |
+| `muse-glimmer-basalt-uncensored` | Basalt 0.10.0+ (`museglimmer`) | Uncensored | Bzzimmy Surgical Uncensored NVFP4 + shared DFlash-2 (zero-copy shard 5 + tokenizer reuse) | **16–32 GB Blackwell · Uncensored** — minimal refusal-direction edit preserving Meta 1.5 coding, reasoning & vision |
+| `muse-glimmer-basalt-openuncensored` | Basalt 0.10.0+ (`museglimmer`) | Uncensored | melkorvp OpenUncensored NVFP4 + shared DFlash-2 | **16–32 GB Blackwell · Security / Red-Team & Uncensored** — removes false-positive security/red-team refusals while keeping full 1.5 Terminal-Bench & coding strength |
+| `muse-glimmer-basalt-abliterated` | Basalt 0.10.0+ (`museglimmer`) | Uncensored | satellitedown Oblique-Abliterated NVFP4 + shared DFlash-2 (zero-copy shards 2–5 + tokenizer reuse; only 4.45 GB unique shard 1) | **16–32 GB Blackwell · Fast Uncensored Switch** — oblique projection abliteration with minimal extra download when Official NVFP4 is already present |
+| `muse-glimmer-official-q4` | llama.cpp (CUDA / Vulkan / ROCm) | Official | Meta Official `INT4-Q4_K` (15.69 GB) + Meta DFlash-2 `INT4-Q4_K` + INT4 Vision/Video `mmproj` | **24–32 GB Non-Blackwell NVIDIA & AMD GPUs** — official Meta QAD 4-bit GGUF with full multimodal & DFlash-2 |
+| `muse-glimmer-q6xl` | llama.cpp (CUDA / Vulkan / ROCm) | Standard | Unsloth `UD-Q6_K_XL` (26.25 GB) + Unsloth DFlash-2 Q8_0 + Q8_0 Vision/Video `mmproj` | **32 GB Max-Precision GGUF** — near-BF16 6-bit Dynamic XL GGUF for 32 GB cards |
+| `muse-glimmer-fast-iq3` | llama.cpp (CUDA / Vulkan / ROCm) | Standard | Akahsizrr `KLDQ-v4-MCKP-IQ3_XXS` (11.19 GB) + ggml-org DFlash-2 Q4_0 | **16–32 GB Fast GGUF** — Hessian MCKP 3-bit for high tok/s and large context headroom on 16 GB+ GPUs |
+| `muse-glimmer-fast-iq2` | llama.cpp (CUDA / Vulkan / ROCm) | Standard | Unsloth `UD-IQ2_XXS` (10.74 GB) + ggml-org DFlash-2 Q4_0 (auto-drops to `ngram-mod` if tight) | **12–16 GB Compact / Ultra-Fast GGUF** — fits 12 GB GPUs (RTX 3080 Ti / 4070 Ti / 5070) |
+| `muse-glimmer-coder-q4` | llama.cpp (CUDA / Vulkan / ROCm) | Fine-Tune | Meta Official `INT4-Q4_K` + `verycoololiver` Fable-5.1 Coder Distill GGUF LoRA (210 MB) | **24–32 GB Coding Fine-Tune** — zero-copy base GGUF reuse with `--lora` (+4.2% HumanEval+) |
+| `muse-glimmer-uncensored-q4` | llama.cpp (CUDA / Vulkan / ROCm) | Uncensored | AtomicChat Uncensored `Q4_K_M` (16.94 GB) + Meta DFlash-2 + Vision/Video `mmproj` | **24–32 GB #1 Uncensored GGUF** |
+| `muse-glimmer-uncensored-iq3` | llama.cpp (CUDA / Vulkan / ROCm) | Uncensored | AtomicChat Uncensored `IQ3_XXS` (11.14 GB) + ggml-org DFlash-2 Q4_0 | **16 GB Uncensored GGUF** |
+| `muse-glimmer-heretic-iq4` | llama.cpp (CUDA / Vulkan / ROCm) | Uncensored | `synthetic0x` Heretic imatrix `IQ4_NL` (16.04 GB) + Meta DFlash-2 + Vision/Video `mmproj` | **24–32 GB Heretic Uncensored GGUF** |
+| `muse-glimmer-cyberdefend-q4` | llama.cpp (CUDA / Vulkan / ROCm) | Cybersecurity | `zapabobouj` CyberDefend Abliterated `Q4_K_M` (16.94 GB, **Muse Glimmer 1.0** · 34L pruned) | **24–32 GB Dedicated CyberDefend GGUF** — dedicated abliterated security/red-team fine-tune based on Muse Glimmer 1.0 (no dedicated Muse Glimmer 1.5 Cyber SFT exists on Hugging Face yet as of Dec 2026) |
+
+> **Basalt 0.10.0 Prerequisite:** Native Basalt `museglimmer` support is introduced in upstream `jesdga95/basalt` PR #3307 (`release/muse-glimmer`, Basalt 0.10.0) + PR #3363 (16 GB Blackwell offload). Place a Basalt 0.10.0+ build in `engine/basalt-0.10.0` (or update via Settings once released upstream); all llama.cpp GGUF variants work immediately on CUDA, Vulkan, and ROCm.
+
+## 3. GLM-5.3 / Steam 320B (3 models · Basalt 0.8.0 / 0.9.0-loop2 `glm5next` · RTX 5090 + 96–256 GB RAM)
 
 | Model ID | Engine | Quant | Best For |
 | :--- | :--- | :--- | :--- |
@@ -42,7 +64,7 @@ On single-GPU `qwen4-basalt`, Max Speed waits up to 30 seconds for enough free V
 | `glm-steam-320b-exl3` | Basalt 0.9.0-loop1+ (`glm5next`) | EXL3 3.14bpw routed experts (107.6 GiB in RAM — fits under Windows WDDM 50% pin cap on 256 GB RAM; AVX2 CPU path) + Q5_K/Q6_K dense (~6.6 GiB) + blk.45 MTP (`--spec 3`) | **RTX 5090 + 128–256 GB RAM (solo or peer on 0.9.0-loop2+)** — MikeRoz `3.14bpw-h6-sc-exl3` spliced onto the NVFP4 base pack (`TheDrummer/GLM-Steam-320B-A18B-v2-EXL3-3.14bpw.basalt`); ~33% smaller experts for faster RAM-bound decode |
 | `glm-steam-320b-exl3-hybrid` | Basalt 0.9.0-loop2+ (`glm5next`) | EXL3 v8 per-expert hybrid (top 84/288 hottest experts/layer at 3–4 bpw, cold at 2.0 bpw; 81.9 GiB experts, 92.3 GiB total, avg 2.299 bpw; AVX2 CPU path) + Q5_K/Q6_K dense + blk.45 MTP (`--spec 3`) | **RTX 5090 + 96–256 GB RAM (Hybrid Speed / Dual-GPU Peer)** — locally spliced via `tools/convert/splice_glm5_exl3_v8.py` (`TheDrummer/GLM-Steam-320B-A18B-v2-EXL3-hybrid-3.14-2.0.basalt`); 25.7 GiB smaller than 3.14bpw with CUDA graphs, 512 MiB reserve & Ampere/Ada peer offload |
 
-## 3. Qwen3.8 27B (6 models · 500+ tok/s · q27 0.12.0)
+## 4. Qwen3.8 27B (6 models · 500+ tok/s · q27 0.12.0)
 
 | Model ID | Category | Quant | Notes |
 | :--- | :--- | :--- | :--- |
@@ -53,7 +75,7 @@ On single-GPU `qwen4-basalt`, Max Speed waits up to 30 seconds for enough free V
 | `qwen38-fleetml` | Uncensored | NVFP4 | OrcaRouter direct uncensored build |
 | `qwen38-aeon` | Uncensored | NVFP4 + FP8 Mixed | Highest-precision uncensored Qwen3.8 |
 
-## 4. Gemma 4 (16 curated models · llama.cpp b13435 CUDA / Vulkan / ROCm)
+## 5. Gemma 4 (16 curated models · llama.cpp b13435 CUDA / Vulkan / ROCm)
 
 - **Official 31B Dense:** `gemma4-31b-q4xl-32g` (**32 GB non-Blackwell Ideal Default**), `gemma4-31b-q5xl-32g`, `gemma4-31b-qat-24g` (Google QAT + QAT MTP)
 - **Official 26B-A4B MoE:** `gemma4-26b-a4b-q6k-32g`, `gemma4-26b-a4b-q4xl-24g` (**24 GB Ideal Default**), `gemma4-26b-a4b-iq3-16g`
@@ -61,13 +83,13 @@ On single-GPU `qwen4-basalt`, Max Speed waits up to 30 seconds for enough free V
 - **Featured Fine-Tunes:** `artemis-v1.2-q5ks-32g`, `artemis-v1.2-q4km-24g`, `sprinkle-vanilla-q6k-32g`, `sprinkle-vanilla-iq4xs-24g`
 - **Uncensored (Heretic):** `heretic-31b-q5km-32g`, `heretic-31b-q4km-24g`, `heretic-26b-a4b-q6k-32g`
 
-## 5. Inkling 2 Mini (21 curated models · llama.cpp b13435 CUDA / Vulkan / ROCm)
+## 6. Inkling 2 Mini (21 curated models · llama.cpp b13435 CUDA / Vulkan / ROCm)
 
 - **32 GB / 24 GB Standard:** `nvfp4-dflash2-32g`, `q8xl-dflash2-32g`, `q4xl-dflash2-32g`, `q4xl-dspark-32g`, `iq4xs-dflash2-24g`, `iq4nl-dflash2-24g`
 - **16 GB / 12 GB Standard:** `iq3-dflash2` (**16 GB Ideal Default** · **12 GB Max Precision via Prelude/Coda offload, 100% Loop Core GPU**), `iq3-dflash2-q8`, `iq3-dspark`, `q3xl-ngram`, `q2xl-dflash2-12g` (**12 GB Allrounder**), `iq2-128k-dflash2` (**12 GB Speed / 256K Long Context**)
 - **Cybersecurity:** `cyber-iq4nl-32g`, `cyber-iq3-16g`, `cyber-q2xl-12g`
 - **Uncensored / Unbound v3.1 (Prime anti-overthink):** `unbound-q4km-32g`, `uncensored-q4k-32g`, `unbound-q6k-32g`, `uncensored-iq3-16g`, `unbound-iq3m-16g`, `uncensored-iq2-12g`
 
-## 5. Arbitrary Local GGUFs
+## 7. Arbitrary Local GGUFs
 
 Drop any `.gguf` into your models folder, add a folder to `scan_dirs`, or run `python run-station.py --model-file C:\path\to\model.gguf`. AI Station parses the GGUF v3 header directly in Python to compute exact VRAM/KV budgets and automatically pair compatible MTP/DFlash drafters and vision `mmproj` files.

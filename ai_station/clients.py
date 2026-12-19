@@ -50,6 +50,13 @@ QWEN4_REASONING_MAP: tuple[tuple[str, str], ...] = (
     ("high", "high"),
     ("xhigh", "xhigh"),
 )
+MUSE_REASONING_MAP: tuple[tuple[str, str], ...] = (
+    ("off", "none"),
+    ("low", "low"),
+    ("medium", "medium"),
+    ("high", "high"),
+    ("xhigh", "xhigh"),
+)
 QWEN38_REASONING_MAP: tuple[tuple[str, str], ...] = (
     ("off", "none"),
     ("low", "low"),
@@ -212,9 +219,31 @@ def family_compat(
     eff_family = family
     if eff_family == "local" and isinstance(local_meta, dict):
         detected = str(local_meta.get("model_family") or "")
-        if detected in ("qwen4", "qwen38", "inkling", "gemma4"):
+        if detected in ("qwen4", "muse", "qwen38", "inkling", "gemma4"):
             eff_family = detected
 
+    if eff_family == "muse":
+        return {
+            "family": "muse",
+            "reasoning": True,
+            "supportsDeveloperRole": True,
+            "supportsReasoningEffort": True,
+            "supportsStore": False,
+            "maxTokensField": "max_tokens",
+            "thinkingFormat": "openai",
+            "default_effort": "high",
+            "reasoning_map": MUSE_REASONING_MAP,
+            "reasoning_levels": [wire for _, wire in MUSE_REASONING_MAP],
+            "pi_thinking_level_map": {
+                "off": "none",
+                "minimal": "low",
+                "low": "low",
+                "medium": "medium",
+                "high": "high",
+                "xhigh": "xhigh",
+                "max": "xhigh",
+            },
+        }
     if eff_family == "glm5":
         return {
             "family": "glm5",

@@ -1,4 +1,4 @@
-"""Unified model & artifact catalog across Qwen4, Qwen3.8, Gemma 4, Inkling 2 Mini, and local GGUFs."""
+"""Unified model & artifact catalog across Qwen4, Muse Glimmer 1.5, GLM-5, Qwen3.8, Gemma 4, Inkling 2 Mini, and local GGUFs."""
 
 from __future__ import annotations
 
@@ -18,6 +18,14 @@ FAMILIES: dict[str, dict] = {
         "short": "Qwen4",
         "engine_label": "Basalt 0.8.0 / Strata 0.2.33 (HIP & CUDA) / llama.cpp b13435",
         "tagline": "1M context hybrid MoE (35B / 3B active) on Basalt, Strata (AMD/NVIDIA), or llama.cpp (ISTA GSQ-RCO & Q4–Q8).",
+        "tone": "accent",
+    },
+    "muse": {
+        "id": "muse",
+        "label": "Muse Glimmer 1.5",
+        "short": "Muse 1.5",
+        "engine_label": "Basalt 0.10.0 (Blackwell NVFP4 + DFlash-2) / llama.cpp",
+        "tagline": "Meta's 30B dense multimodal coder & agent (1M ctx, vision + video, DFlash-2): Official, Fast, Uncensored, Coder & Security.",
         "tone": "accent",
     },
     "glm5": {
@@ -61,7 +69,7 @@ FAMILIES: dict[str, dict] = {
         "tone": "accent",
     },
 }
-FAMILY_ORDER: tuple[str, ...] = ("qwen4", "glm5", "qwen38", "inkling", "gemma4", "local")
+FAMILY_ORDER: tuple[str, ...] = ("qwen4", "muse", "glm5", "qwen38", "inkling", "gemma4", "local")
 
 CATEGORY_LABELS: dict[str, str] = {
     "standard": "Standard",
@@ -120,6 +128,24 @@ INK_UNBOUND_REPO = "nokeepai/Inkling-2-Mini-Unbound-GGUF"
 INK_UNBOUND_REV = "6b0dba38f61bee699689542ec2a9a82750f04341"
 INK_UNCENSORED_REPO = "AtomicChat/Inkling-2-Mini-Uncensored-GGUF"
 INK_UNCENSORED_REV = "08c8d66f208fc48bb0d801cd5374e38fc691cfd3"
+
+# Muse Glimmer 1.5 30B (GGUF + DFlash-2 + Vision + LoRA + CyberDefend 1.0)
+MUSE_META_GGUF_REPO = "meta-models/Muse-Glimmer-1.5-30B-GGUF"
+MUSE_META_GGUF_REV = "916bf4e6737f6e99751310a7d4c569f21da516aa"
+MUSE_UNSLOTH_REPO = "unsloth/Muse-Glimmer-1.5-30B-GGUF"
+MUSE_UNSLOTH_REV = "2f2d818a542e31d00203291df69713c8fbbf11bf"
+MUSE_GGML_REPO = "ggml-org/Muse-Glimmer-1.5-30B-GGUF"
+MUSE_GGML_REV = "4d7120d7c9272fb8b6a99856c30d1a551dcbc2aa"
+MUSE_KLDQ_REPO = "Akahsizrr/Muse-Glimmer-1.5-30B-KLDQ-v4-GGUF"
+MUSE_KLDQ_REV = "ceddba8cf73e74c76dae1dfb22422260ef6536ac"
+MUSE_ATOMIC_UNC_REPO = "AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF"
+MUSE_ATOMIC_UNC_REV = "bf8fdd74c85fb5203b6e015733f1a7621be8ac7d"
+MUSE_HERETIC_REPO = "synthetic0x/Muse-Glimmer-1.5-30B-Heretic-GGUF"
+MUSE_HERETIC_REV = "80365b3aefedb605a56026973f8fdb8c0263517e"
+MUSE_FABLE_LORA_REPO = "verycoololiver/Muse-Glimmer-1.5-30B-Fable-5.1-Coder-Distill-LoRA-GGUF"
+MUSE_FABLE_LORA_REV = "fbd537c5d818ee1c4ebd9750cee488c497e315c6"
+MUSE_CYBERDEFEND_REPO = "zapabobouj/Muse-Glimmer-30B-Abliterated-CyberDefend-GGUF"
+MUSE_CYBERDEFEND_REV = "7fc3dfea8fb3879b90e630dd6ef8d82f6d7cd1c7"
 
 # ---- Byte-exact GGUF Artifact Catalog (Gemma 4 + Inkling 2 Mini) ----
 GEMMA_ARTIFACTS: dict[str, dict] = {
@@ -477,7 +503,110 @@ INKLING_ARTIFACTS: dict[str, dict] = {
     },
 }
 
-ALL_ARTIFACTS: dict[str, dict] = {**GEMMA_ARTIFACTS, **INKLING_ARTIFACTS}
+MUSE_ARTIFACTS: dict[str, dict] = {
+    "muse_target_official_q4": {
+        "repo": MUSE_META_GGUF_REPO, "rev": MUSE_META_GGUF_REV,
+        "remote": "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf", "local": "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+        "bytes": 15_686_273_440,
+        "sha256": "ded20b3bb3e98b9872a53e6e4c59b4b2e4c77d793c9559ac5c534d415addeb91",
+        "role": "target", "geom": "muse-glimmer-1.5", "family": "muse",
+    },
+    "muse_target_q6_k_xl": {
+        "repo": MUSE_UNSLOTH_REPO, "rev": MUSE_UNSLOTH_REV,
+        "remote": "Muse-Glimmer-1.5-30B-UD-Q6_K_XL.gguf", "local": "Muse-Glimmer-1.5-30B-UD-Q6_K_XL.gguf",
+        "bytes": 26_245_435_936,
+        "sha256": "0ebdc4f468f57a18a26afb9bb1d62cef9afb8d98d88c2dc669a6632412606bfc",
+        "role": "target", "geom": "muse-glimmer-1.5", "family": "muse",
+    },
+    "muse_target_kldq_iq3": {
+        "repo": MUSE_KLDQ_REPO, "rev": MUSE_KLDQ_REV,
+        "remote": "Muse-Glimmer-1.5-30B-KLDQ-v4-MCKP-IQ3_XXS.gguf", "local": "Muse-Glimmer-1.5-30B-KLDQ-v4-MCKP-IQ3_XXS.gguf",
+        "bytes": 11_186_016_352,
+        "sha256": "ad11b36f21d71c143a9e9c0218fb5a2995e86bd280401b77c9d21c34a30af2e7",
+        "role": "target", "geom": "muse-glimmer-1.5", "family": "muse",
+    },
+    "muse_target_iq2_xxs": {
+        "repo": MUSE_UNSLOTH_REPO, "rev": MUSE_UNSLOTH_REV,
+        "remote": "Muse-Glimmer-1.5-30B-UD-IQ2_XXS.gguf", "local": "Muse-Glimmer-1.5-30B-UD-IQ2_XXS.gguf",
+        "bytes": 10_740_580_128,
+        "sha256": "e47bd96abd79f277b86a73869b8cdcd29236b8a3a292940aff608cf5ea921339",
+        "role": "target", "geom": "muse-glimmer-1.5", "family": "muse",
+    },
+    "muse_target_unc_q4km": {
+        "repo": MUSE_ATOMIC_UNC_REPO, "rev": MUSE_ATOMIC_UNC_REV,
+        "remote": "Muse-Glimmer-1.5-30B-Uncensored-Q4_K_M.gguf", "local": "Muse-Glimmer-1.5-30B-Uncensored-Q4_K_M.gguf",
+        "bytes": 16_935_315_808,
+        "sha256": "bb4b690104688c195ea1ff9bc8eb8ba6db5fe8a5c8cd27a86df30193ed6365c9",
+        "role": "target", "geom": "muse-glimmer-1.5", "family": "muse",
+    },
+    "muse_target_unc_iq3": {
+        "repo": MUSE_ATOMIC_UNC_REPO, "rev": MUSE_ATOMIC_UNC_REV,
+        "remote": "Muse-Glimmer-1.5-30B-Uncensored-IQ3_XXS.gguf", "local": "Muse-Glimmer-1.5-30B-Uncensored-IQ3_XXS.gguf",
+        "bytes": 11_142_406_176,
+        "sha256": "b4ffe46457d1746c25765d3e11732c4930bfbd653edaed261f45892078d55b12",
+        "role": "target", "geom": "muse-glimmer-1.5", "family": "muse",
+    },
+    "muse_target_heretic_iq4": {
+        "repo": MUSE_HERETIC_REPO, "rev": MUSE_HERETIC_REV,
+        "remote": "Muse-Glimmer-1.5-30B-Heretic-IQ4_NL.gguf", "local": "Muse-Glimmer-1.5-30B-Heretic-IQ4_NL.gguf",
+        "bytes": 16_044_078_016,
+        "sha256": "c632aee9701ca2747c03d5adf8399a41cd58defa0de5429fa54085a132f7e1d4",
+        "role": "target", "geom": "muse-glimmer-1.5", "family": "muse",
+    },
+    "muse_target_cyberdefend_q4": {
+        "repo": MUSE_CYBERDEFEND_REPO, "rev": MUSE_CYBERDEFEND_REV,
+        "remote": "Muse-Glimmer-30B-Abliterated-Q4_K_M.gguf", "local": "Muse-Glimmer-30B-Abliterated-CyberDefend-Q4_K_M.gguf",
+        "bytes": 16_935_292_352,
+        "sha256": "b2fa06cde2db5660bd4520c249b0bdcd9fd8e154182452453944081e08c25341",
+        "role": "target", "geom": "muse-glimmer-1.0-cyberdefend", "family": "muse",
+    },
+    # Muse Glimmer 1.5 LoRAs, Drafters & Vision Projectors
+    "muse_lora_fable_coder": {
+        "repo": MUSE_FABLE_LORA_REPO, "rev": MUSE_FABLE_LORA_REV,
+        "remote": "muse-glimmer-1.5-30b-fable-5.1-coder-distill-lora-f16.gguf",
+        "local": "muse-glimmer-1.5-30b-fable-5.1-coder-distill-lora-f16.gguf",
+        "bytes": 209_641_696,
+        "sha256": "4d61109bfbca3f579d8e96f0a9da9e89a00424ab92bf3f5bf05dd5e2e7727102",
+        "role": "lora", "family": "muse",
+    },
+    "muse_dflash_q4k": {
+        "repo": MUSE_META_GGUF_REPO, "rev": MUSE_META_GGUF_REV,
+        "remote": "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf", "local": "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+        "bytes": 1_883_980_192,
+        "sha256": "f60ab6dee1087d830cea161e8b9aa0190fe4e1dd857a78caa892aa2664f461d2",
+        "role": "drafter", "width": 6656, "spec_type": "draft-dflash2", "family": "muse",
+    },
+    "muse_dflash_q4_0": {
+        "repo": MUSE_GGML_REPO, "rev": MUSE_GGML_REV,
+        "remote": "dflash-Muse-Glimmer-1.5-30B-Q4_0.gguf", "local": "dflash-Muse-Glimmer-1.5-30B-Q4_0.gguf",
+        "bytes": 1_573_620_736,
+        "sha256": "ade49be1cfe1eb9c697431ebd0c86533529207ce19bebc8b98d1ecabe755611a",
+        "role": "drafter", "width": 6656, "spec_type": "draft-dflash2", "family": "muse",
+    },
+    "muse_dflash_q8": {
+        "repo": MUSE_UNSLOTH_REPO, "rev": MUSE_UNSLOTH_REV,
+        "remote": "dflash/dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf", "local": "dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf",
+        "bytes": 2_959_526_912,
+        "sha256": "39f9f578c3a57b6280387c65c9f7092ec25d9c72239a3656506bd666c2d2e164",
+        "role": "drafter", "width": 6656, "spec_type": "draft-dflash2", "family": "muse",
+    },
+    "muse_mmproj_int4": {
+        "repo": MUSE_META_GGUF_REPO, "rev": MUSE_META_GGUF_REV,
+        "remote": "mmproj-Muse-Glimmer-1.5-30B-INT4.gguf", "local": "mmproj-Muse-Glimmer-1.5-30B-INT4.gguf",
+        "bytes": 1_664_293_760,
+        "sha256": "7b7ccaf0d05732d42c6c41add16616086cffdf426c7c55b9460db82429da2827",
+        "role": "mmproj", "family": "muse",
+    },
+    "muse_mmproj_q8": {
+        "repo": MUSE_UNSLOTH_REPO, "rev": MUSE_UNSLOTH_REV,
+        "remote": "mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf", "local": "mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf",
+        "bytes": 2_055_298_080,
+        "sha256": "c4710bf65bd1434e801932207a8912944b0b00153c748949fd76b266f7e5eb48",
+        "role": "mmproj", "family": "muse",
+    },
+}
+
+ALL_ARTIFACTS: dict[str, dict] = {**GEMMA_ARTIFACTS, **INKLING_ARTIFACTS, **MUSE_ARTIFACTS}
 
 
 def artifact_filenames(art: dict) -> tuple[str, ...]:
@@ -1657,9 +1786,315 @@ def _glm5_models() -> dict[str, dict]:
     }
 
 
+def _muse_models() -> dict[str, dict]:
+    basalt_models: dict[str, dict] = {
+        basalt_engine.KEY_MUSE_OFFICIAL: {
+            "family": "muse",
+            "engine": "basalt",
+            "category": "official",
+            "tone": "accent",
+            "short": "Muse 1.5 Basalt NVFP4",
+            "title": "Muse Glimmer 1.5 30B · Official Basalt NVFP4",
+            "quant_badge": "BASALT NVFP4",
+            "badge": "Official · 1M · DFlash-2",
+            "label": "[16-32 GB Blackwell] Muse Glimmer 1.5 30B Official Basalt NVFP4 (DFlash-2, Vision/Video, 1M)",
+            "tier": "24gb",
+            "min_vram_gib": 15,
+            "blackwell_required": True,
+            "recommended_ram_gib": 16,
+            "api_model_id": "muse-glimmer-1.5-30b-basalt",
+            "context": 1_048_576,
+            "max_slots": 8,
+            "bytes": basalt_engine.MUSE_PACK_EST_SIZE,
+            "vram_gib": 18.0,
+            "variant": "Meta Official Muse Glimmer 1.5 30B NVFP4 + DFlash-2",
+            "quality_label": "Bit-exact Meta QAD NVFP4 (KLD 0.0493 · 93.1% Top-1) + DFlash-2 · Basalt 0.10.0",
+            "tagline": (
+                "Meta's official Muse Glimmer 1.5 30B NVFP4 + DFlash-2 on native Basalt 0.10.0: 52-layer dense "
+                "coder & agent (14.6 GiB text + 1.74 GiB DFlash-2 on GPU, 1.7 GiB vision/video staged in host RAM), "
+                "1M context with INT8/FP8/FP16 KV, and up to 267–918 tok/s on RTX 5090."
+            ),
+            "why_choose": (
+                "Preserves Meta's QAD NVFP4 release bit-for-bit with A16 decode and W4A4 FP4 tensor-core prefill "
+                "(10.3K tok/s pp16k, 267 conv / 918 struct / 182 prose tok/s on RTX 5090). Tiny 6.9 KiB/pos INT8 KV "
+                "fits a full 1M context on a single 32 GB RTX 5090 with multi-slot batching & dynamic image/video."
+            ),
+            "best_for": "RTX 50-series Blackwell GPUs (16–32 GB) wanting official Meta Muse Glimmer 1.5 speed, vision/video & 1M agentic coding.",
+            "tradeoff": "Requires Basalt 0.10.0+ (jesdga95/basalt release/muse-glimmer) and a Blackwell GPU; converts locally from Meta's NVFP4 HF release.",
+        },
+        basalt_engine.KEY_MUSE_UNCENSORED: {
+            "family": "muse",
+            "engine": "basalt",
+            "category": "uncensored",
+            "tone": "sub",
+            "short": "Muse 1.5 Uncensored NVFP4",
+            "title": "Muse Glimmer 1.5 30B · Bzzimmy Uncensored (Basalt NVFP4)",
+            "quant_badge": "UNCENSORED NVFP4",
+            "badge": "Basalt NVFP4 · 4% Refusal",
+            "label": "[16-32 GB Blackwell] Muse Glimmer 1.5 Bzzimmy Uncensored Basalt NVFP4 (DFlash-2, 1M)",
+            "tier": "24gb",
+            "min_vram_gib": 15,
+            "blackwell_required": True,
+            "recommended_ram_gib": 16,
+            "api_model_id": "muse-glimmer-1.5-30b-uncensored-basalt",
+            "context": 1_048_576,
+            "max_slots": 8,
+            "bytes": basalt_engine.MUSE_PACK_EST_SIZE,
+            "vram_gib": 18.0,
+            "variant": "Bzzimmy Surgical NVFP4 Uncensored + Meta DFlash-2",
+            "quality_label": "Surgical 104-layer NVFP4 abliteration (KLD 0.087 · MMLU 90.0%) · Basalt 0.10.0",
+            "tagline": (
+                "Surgical NVFP4 abliteration of Meta's official Muse Glimmer 1.5 30B NVFP4: edits only the 104 "
+                "attn/MLP output matrices (all other 2,466 tensors + vision tower untouched), dropping JailbreakBench "
+                "refusals from 93% to 4% while preserving MMLU 90.0% / GSM8K 98.0% and Meta's DFlash-2 drafter."
+            ),
+            "why_choose": (
+                "Native Blackwell NVFP4 + DFlash-2 speed (267–918 tok/s) with minimal benign drift (KLD 0.087), "
+                "full vision/video & 1M context — ideal for unrestricted research, creative work, and authorized red-team auditing."
+            ),
+            "best_for": "RTX 50-series Blackwell GPUs wanting fast, low-drift uncensored Muse Glimmer 1.5 on native Basalt 0.10.0.",
+            "tradeoff": "Requires Basalt 0.10.0+ and Blackwell GPU; shares shard 5, tokenizer & DFlash-2 zero-copy with Official.",
+        },
+        basalt_engine.KEY_MUSE_OPENUNCENSORED: {
+            "family": "muse",
+            "engine": "basalt",
+            "category": "uncensored",
+            "tone": "sub",
+            "short": "Muse 1.5 OpenUncensored NVFP4",
+            "title": "Muse Glimmer 1.5 30B · OpenUncensored (Basalt NVFP4)",
+            "quant_badge": "OPENUNC NVFP4",
+            "badge": "Basalt NVFP4 · Constrained",
+            "label": "[16-32 GB Blackwell] Muse Glimmer 1.5 OpenUncensored NVFP4 (melkorvp, DFlash-2, 1M)",
+            "tier": "24gb",
+            "min_vram_gib": 15,
+            "blackwell_required": True,
+            "recommended_ram_gib": 16,
+            "api_model_id": "muse-glimmer-1.5-30b-openuncensored-basalt",
+            "context": 1_048_576,
+            "max_slots": 8,
+            "bytes": basalt_engine.MUSE_PACK_EST_SIZE,
+            "vram_gib": 18.0,
+            "variant": "OpenUncensored NVFP4 (melkorvp constrained rounding) + Meta DFlash-2",
+            "quality_label": "OpenUncensored 1.5 + v-constrained NVFP4 rounding + DFlash-2 · Basalt 0.10.0",
+            "tagline": (
+                "ModelOpt NVFP4 build of OpenUncensored/Muse-Glimmer-1.5-30B-Uncensored (melkorvp) with "
+                "v-projection-constrained coordinate-descent rounding on the 104 edited matrices so 4-bit rounding "
+                "never re-introduces refusal directions, plus full Meta DFlash-2 and vision/video on Basalt 0.10.0."
+            ),
+            "why_choose": (
+                "Brings the #1 community OpenUncensored 1.5 directional-ablation edit (99% -> 5% refusals, identical MMLU) "
+                "directly to native Basalt 0.10.0 NVFP4 with full 1M context for deep security/code auditing & unrestricted agents."
+            ),
+            "best_for": "RTX 50-series Blackwell GPUs for authorized security research, CTF/red-team code auditing & uncensored agents.",
+            "tradeoff": "Requires Basalt 0.10.0+ and Blackwell GPU; shares tokenizer & Meta DFlash-2 zero-copy with Official.",
+        },
+        basalt_engine.KEY_MUSE_ABLITERATED: {
+            "family": "muse",
+            "engine": "basalt",
+            "category": "uncensored",
+            "tone": "sub",
+            "short": "Muse 1.5 Abliterated NVFP4",
+            "title": "Muse Glimmer 1.5 30B · Oblique Abliterated (Basalt NVFP4)",
+            "quant_badge": "OBLIQUE NVFP4",
+            "badge": "Basalt NVFP4 · 4/5 Shared",
+            "label": "[16-32 GB Blackwell] Muse Glimmer 1.5 Oblique Abliterated Basalt NVFP4 (4.4 GB diff)",
+            "tier": "24gb",
+            "min_vram_gib": 15,
+            "blackwell_required": True,
+            "recommended_ram_gib": 16,
+            "api_model_id": "muse-glimmer-1.5-30b-abliterated-basalt",
+            "context": 1_048_576,
+            "max_slots": 8,
+            "bytes": basalt_engine.MUSE_PACK_EST_SIZE,
+            "vram_gib": 18.0,
+            "variant": "Satellitedown Oblique-Ablated NVFP4 + Meta DFlash-2",
+            "quality_label": "Oblique NVFP4 ablation (shards 2–5 byte-identical to Meta Official) · Basalt 0.10.0",
+            "tagline": (
+                "Lightweight oblique-ablation NVFP4 checkpoint (satellitedown) modifying only shard 1 while keeping "
+                "shards 2–5, vision tower, and Meta's DFlash-2 drafter 100% byte-identical to Official Meta NVFP4."
+            ),
+            "why_choose": (
+                "Zero-copy reuses 4 of 5 shards + tokenizer + DFlash-2 if Official Meta NVFP4 is already downloaded "
+                "(only ~4.45 GB extra download to build a native Basalt 0.10.0 abliterated pack)."
+            ),
+            "best_for": "Blackwell users who already have Official NVFP4 and want a fast-download abliterated Basalt variant.",
+            "tradeoff": "Requires Basalt 0.10.0+ and Blackwell GPU; edits fewer layers than Bzzimmy/OpenUncensored.",
+        },
+    }
+
+    gguf_raw: dict[str, dict] = {
+        "muse-glimmer-official-q4": {
+            "category": "official", "tone": "accent", "short": "Muse 1.5 Official Q4",
+            "title": "Muse Glimmer 1.5 30B · Official INT4-Q4_K", "quant_badge": "OFFICIAL Q4_K",
+            "badge": "24-32 GB Official GGUF",
+            "label": "[24-32 GB] Muse Glimmer 1.5 30B Official INT4-Q4_K + DFlash-2 (1M ctx)",
+            "tier": "24gb", "min_vram_gib": 20, "geom": "muse-glimmer-1.5",
+            "target": "muse_target_official_q4", "drafter": "muse_dflash_q4k", "mmproj": "muse_mmproj_int4",
+            "drafter_label": "Meta DFlash-2 INT4-Q4_K (16 draft tokens · F16 draft KV)",
+            "spec_type": "ngram-mod,draft-dflash2", "draft_n_max": 16,
+            "context": 262_144, "kv_k": "q8_0", "kv_v": "q8_0", "batch_size": 2048, "ubatch_size": 512,
+            "variant": "Meta Official INT4-Q4_K + DFlash-2",
+            "quality_label": "Official Meta QAD INT4-Q4_K GGUF (15.7 GB)",
+            "tagline": "Meta's official QAD-trained INT4-Q4_K GGUF with official DFlash-2 drafter & INT4 vision projector on llama.cpp.",
+            "why_choose": "Official Meta quantization runs on any 24–32 GB NVIDIA CUDA or AMD Vulkan/ROCm GPU with tiny 13 KiB/pos FP16 KV and full DFlash-2 acceleration.",
+            "best_for": "Non-Blackwell 24–32 GB GPUs (RTX 4090 / 3090 / RX 7900 XTX / R9700) or running Muse Glimmer 1.5 right away via llama.cpp.",
+            "tradeoff": "On RTX 50-series Blackwell, Basalt 0.10.0 NVFP4 is faster with native W4A4 prefill.",
+        },
+        "muse-glimmer-q6xl": {
+            "category": "standard", "tone": "good", "short": "Muse 1.5 Q6_K_XL",
+            "title": "Muse Glimmer 1.5 30B · Unsloth UD-Q6_K_XL", "quant_badge": "6-BIT Q6_K_XL",
+            "badge": "32 GB Max Precision",
+            "label": "[32 GB] Muse Glimmer 1.5 30B UD-Q6_K_XL + DFlash-2 Q8",
+            "tier": "32gb", "min_vram_gib": 28, "geom": "muse-glimmer-1.5",
+            "target": "muse_target_q6_k_xl", "drafter": "muse_dflash_q8", "mmproj": "muse_mmproj_q8",
+            "drafter_label": "Unsloth DFlash-2 Q8_0 (16 draft tokens · F16 draft KV)",
+            "spec_type": "ngram-mod,draft-dflash2", "draft_n_max": 16,
+            "context": 262_144, "kv_k": "q8_0", "kv_v": "q8_0", "batch_size": 2048, "ubatch_size": 512,
+            "variant": "Unsloth UD-Q6_K_XL + DFlash-2 Q8_0",
+            "quality_label": "Near-Lossless 6-Bit Dynamic XL (26.2 GB)",
+            "tagline": "Highest-precision single-GPU 6-bit Dynamic XL build of Muse Glimmer 1.5 with Q8_0 DFlash-2 & Q8_0 vision.",
+            "why_choose": "Tiny 13-layer global KV footprint lets 26.2 GB 6-bit weights + Q8_0 KV fit comfortably on 32 GB GPUs (RTX 5090 / R9700 / 2-GPU split).",
+            "best_for": "32 GB GPUs demanding maximum 6-bit numerical fidelity on coding, math, and long-context reasoning.",
+            "tradeoff": "Reads ~60% more weight bytes/token than 4-bit; drops drafter or splits across 2 GPUs if VRAM is tight.",
+        },
+        "muse-glimmer-fast-iq3": {
+            "category": "standard", "tone": "good", "short": "Muse 1.5 Fast IQ3",
+            "title": "Muse Glimmer 1.5 30B · Fast KLDQ-v4 IQ3_XXS", "quant_badge": "FAST IQ3_XXS",
+            "badge": "16 GB Fast · Hessian MCKP",
+            "label": "[16-32 GB] Muse Glimmer 1.5 Fast KLDQ-v4 IQ3_XXS + DFlash-2 Q4",
+            "tier": "16gb", "min_vram_gib": 14, "geom": "muse-glimmer-1.5",
+            "target": "muse_target_kldq_iq3", "drafter": "muse_dflash_q4_0", "mmproj": "muse_mmproj_int4",
+            "drafter_label": "ggml-org DFlash-2 Q4_0 (1.57 GB · 16 draft tokens)",
+            "spec_type": "ngram-mod,draft-dflash2", "draft_n_max": 16,
+            "context": 262_144, "kv_k": "q8_0", "kv_v": "q4_0", "batch_size": 2048, "ubatch_size": 512,
+            "variant": "KLDQ-v4 MCKP IQ3_XXS + DFlash-2 Q4_0",
+            "quality_label": "Hessian MCKP Mixed-Precision 3-Bit (11.2 GB)",
+            "tagline": "Ultra-fast 11.2 GB Hessian/MCKP mixed-precision 3-bit Muse Glimmer 1.5 paired with compact 1.57 GB DFlash-2 Q4_0.",
+            "why_choose": "Per-tensor KLD optimization keeps sensitive layers sharp while slashing weight bandwidth ~30% vs Q4_K — fits 100% in 16 GB GPUs (RTX 5070 Ti / 4080 / RX 9070 XT) with huge context.",
+            "best_for": "16 GB GPUs and speed-first llama.cpp runs across NVIDIA CUDA & AMD Vulkan/ROCm.",
+            "tradeoff": "3-bit compression trades slight precision vs 4-bit Official INT4-Q4_K.",
+        },
+        "muse-glimmer-fast-iq2": {
+            "category": "standard", "tone": "good", "short": "Muse 1.5 Ultra-Fast IQ2",
+            "title": "Muse Glimmer 1.5 30B · Ultra-Fast UD-IQ2_XXS", "quant_badge": "12 GB IQ2_XXS",
+            "badge": "12 GB Compact · Fast",
+            "label": "[12-16 GB] Muse Glimmer 1.5 Unsloth UD-IQ2_XXS + DFlash-2 Q4",
+            "tier": "12gb", "min_vram_gib": 11, "geom": "muse-glimmer-1.5",
+            "target": "muse_target_iq2_xxs", "drafter": "muse_dflash_q4_0", "mmproj": "muse_mmproj_int4",
+            "drafter_label": "ggml-org DFlash-2 Q4_0 (1.57 GB · auto-skipped if tight)",
+            "spec_type": "ngram-mod,draft-dflash2", "draft_n_max": 16,
+            "context": 131_072, "kv_k": "q4_0", "kv_v": "q4_0", "batch_size": 2048, "ubatch_size": 512,
+            "variant": "Unsloth UD-IQ2_XXS + DFlash-2 Q4_0",
+            "quality_label": "Unsloth Dynamic 2-Bit (10.7 GB)",
+            "tagline": "Smallest 10.7 GB Unsloth Dynamic Muse Glimmer 1.5 built to run on 12 GB GPUs (RTX 3080 Ti / 4070 Ti) or secondary cards.",
+            "why_choose": "Brings Muse Glimmer 1.5's 30B agentic coding down to 10.7 GB weights with automatic drafter/KV scaling on 12 GB cards.",
+            "best_for": "12 GB GPUs (RTX 3080 Ti / 4070 / 4070 Ti) or ultra-fast low-VRAM serving.",
+            "tradeoff": "Aggressive 2-bit compression; prefer Fast IQ3 on 16 GB+ GPUs.",
+        },
+        "muse-glimmer-coder-q4": {
+            "category": "finetune", "tone": "accent", "short": "Muse 1.5 Fable Coder",
+            "title": "Muse Glimmer 1.5 30B · Fable 5.1 Coder Distill", "quant_badge": "CODER LoRA",
+            "badge": "Coding Fine-Tune · 0 GB Base",
+            "label": "[24-32 GB] Muse Glimmer 1.5 Official Q4_K + Fable 5.1 Coder LoRA + DFlash-2",
+            "tier": "24gb", "min_vram_gib": 20, "geom": "muse-glimmer-1.5",
+            "target": "muse_target_official_q4", "drafter": "muse_dflash_q4k", "mmproj": "muse_mmproj_int4",
+            "lora": "muse_lora_fable_coder",
+            "drafter_label": "Meta DFlash-2 INT4-Q4_K (16 draft tokens · F16 draft KV)",
+            "spec_type": "ngram-mod,draft-dflash2", "draft_n_max": 16,
+            "context": 262_144, "kv_k": "q8_0", "kv_v": "q8_0", "batch_size": 2048, "ubatch_size": 512,
+            "variant": "Official INT4-Q4_K + Fable 5.1 Coder Distill LoRA (210 MB)",
+            "quality_label": "Claude Fable 5.1 Max / Fable 5 Coder LoRA (+4.2% HumanEval+)",
+            "tagline": "Applies the 210 MB Fable 5.1 Coder Distill LoRA (52 layers × 8 projections) directly onto Meta's official INT4-Q4_K GGUF with zero base re-download.",
+            "why_choose": "Cuts held-out coding trace loss by 34% (0.605 -> 0.401) and boosts HumanEval+ while reusing Meta's official Q4_K base, DFlash-2 drafter, and vision projector zero-copy.",
+            "best_for": "Coding & debugging sessions on 24–32 GB GPUs wanting sharper code generation and concise agent traces.",
+            "tradeoff": "Runs on llama.cpp (`--lora`); Basalt packs do not load GGUF LoRAs dynamically.",
+        },
+        "muse-glimmer-uncensored-q4": {
+            "category": "uncensored", "tone": "sub", "short": "Muse 1.5 Uncensored Q4",
+            "title": "Muse Glimmer 1.5 30B · AtomicChat Uncensored Q4_K_M", "quant_badge": "UNCENSORED Q4",
+            "badge": "24-32 GB #1 Uncensored GGUF",
+            "label": "[24-32 GB] Muse Glimmer 1.5 AtomicChat Uncensored Q4_K_M + DFlash-2",
+            "tier": "24gb", "min_vram_gib": 22, "geom": "muse-glimmer-1.5",
+            "target": "muse_target_unc_q4km", "drafter": "muse_dflash_q4k", "mmproj": "muse_mmproj_int4",
+            "drafter_label": "Meta DFlash-2 INT4-Q4_K (16 draft tokens · F16 draft KV)",
+            "spec_type": "ngram-mod,draft-dflash2", "draft_n_max": 16,
+            "context": 262_144, "kv_k": "q8_0", "kv_v": "q8_0", "batch_size": 2048, "ubatch_size": 512,
+            "variant": "AtomicChat Uncensored Q4_K_M + DFlash-2",
+            "quality_label": "Baked-in refusal ablation Q4_K_M (16.9 GB · #1 GGUF)",
+            "tagline": "Most popular community uncensored Muse Glimmer 1.5 GGUF (AtomicChat Q4_K_M) with baked-in directional ablation, Meta DFlash-2, and vision.",
+            "why_choose": "Removes default refusals cleanly for unrestricted research, red-team analysis & creative tasks across any 24–32 GB CUDA / Vulkan / ROCm GPU.",
+            "best_for": "Non-Blackwell 24–32 GB GPUs wanting unrestricted Muse Glimmer 1.5 with DFlash-2 speed.",
+            "tradeoff": "On Blackwell GPUs prefer Muse 1.5 Bzzimmy/OpenUncensored on Basalt 0.10.0 NVFP4.",
+        },
+        "muse-glimmer-uncensored-iq3": {
+            "category": "uncensored", "tone": "sub", "short": "Muse 1.5 Uncensored IQ3",
+            "title": "Muse Glimmer 1.5 30B · AtomicChat Uncensored IQ3_XXS", "quant_badge": "UNCENSORED IQ3",
+            "badge": "16 GB Uncensored",
+            "label": "[16 GB] Muse Glimmer 1.5 AtomicChat Uncensored IQ3_XXS + DFlash-2 Q4",
+            "tier": "16gb", "min_vram_gib": 14, "geom": "muse-glimmer-1.5",
+            "target": "muse_target_unc_iq3", "drafter": "muse_dflash_q4_0", "mmproj": "muse_mmproj_int4",
+            "drafter_label": "ggml-org DFlash-2 Q4_0 (1.57 GB · 16 draft tokens)",
+            "spec_type": "ngram-mod,draft-dflash2", "draft_n_max": 16,
+            "context": 131_072, "kv_k": "q8_0", "kv_v": "q4_0", "batch_size": 2048, "ubatch_size": 512,
+            "variant": "AtomicChat Uncensored IQ3_XXS + DFlash-2 Q4_0",
+            "quality_label": "Compact 3-Bit Uncensored (11.1 GB)",
+            "tagline": "Compact 11.1 GB uncensored Muse Glimmer 1.5 IQ3_XXS + DFlash-2 Q4_0 sized for 16 GB GPUs.",
+            "why_choose": "Fits 100% on 16 GB GPUs (RTX 5070 Ti / 4080 / RX 9070 XT / RX 6800 XT) with DFlash-2 and 128K+ context.",
+            "best_for": "16 GB GPUs wanting fast unrestricted Muse Glimmer 1.5.",
+            "tradeoff": "3-bit compression vs Q4_K_M.",
+        },
+        "muse-glimmer-heretic-iq4": {
+            "category": "uncensored", "tone": "sub", "short": "Muse 1.5 Heretic IQ4",
+            "title": "Muse Glimmer 1.5 30B · Heretic imatrix IQ4_NL", "quant_badge": "HERETIC IQ4_NL",
+            "badge": "24-32 GB Heretic imatrix",
+            "label": "[24-32 GB] Muse Glimmer 1.5 Heretic imatrix IQ4_NL + DFlash-2",
+            "tier": "24gb", "min_vram_gib": 21, "geom": "muse-glimmer-1.5",
+            "target": "muse_target_heretic_iq4", "drafter": "muse_dflash_q4k", "mmproj": "muse_mmproj_int4",
+            "drafter_label": "Meta DFlash-2 INT4-Q4_K (16 draft tokens · F16 draft KV)",
+            "spec_type": "ngram-mod,draft-dflash2", "draft_n_max": 16,
+            "context": 262_144, "kv_k": "q8_0", "kv_v": "q8_0", "batch_size": 2048, "ubatch_size": 512,
+            "variant": "synthetic0x Heretic imatrix IQ4_NL + DFlash-2",
+            "quality_label": "Heretic Abliterated imatrix IQ4_NL (16.0 GB)",
+            "tagline": "Heretic-abliterated Muse Glimmer 1.5 30B in imatrix-calibrated IQ4_NL with Meta DFlash-2 and vision.",
+            "why_choose": "Non-linear IQ4_NL + importance-matrix calibration preserves high accuracy in 16.0 GB while removing refusals via Heretic.",
+            "best_for": "24–32 GB GPUs wanting Heretic abliteration with imatrix IQ4_NL precision.",
+            "tradeoff": "Slightly slower CPU/GPU dequant than Q4_K_M on older cards; use Basalt NVFP4 on Blackwell.",
+        },
+        "muse-glimmer-cyberdefend-q4": {
+            "category": "cybersecurity", "tone": "warn", "short": "Muse CyberDefend (1.0)",
+            "title": "Muse Glimmer (1.0) · CyberDefend Abliterated Q4_K_M", "quant_badge": "CYBERDEFEND Q4",
+            "badge": "Cyber · 34L Pruned (v1.0)",
+            "label": "[24-32 GB] Muse Glimmer 1.0 CyberDefend Abliterated Q4_K_M (34-layer pruned)",
+            "tier": "24gb", "min_vram_gib": 20, "geom": "muse-glimmer-1.0-cyberdefend",
+            "target": "muse_target_cyberdefend_q4", "drafter": None, "mmproj": None,
+            "drafter_label": "ngram-mod only (34-layer Bonsai-pruned v1.0)",
+            "spec_type": "ngram-mod", "draft_n_max": 12,
+            "context": 262_144, "kv_k": "q8_0", "kv_v": "q8_0", "batch_size": 2048, "ubatch_size": 512,
+            "variant": "zapabobouj Muse Glimmer 1.0 CyberDefend Q4_K_M",
+            "quality_label": "CyberDefend Abliterated · Bonsai 34-layer v1.0 (16.9 GB)",
+            "tagline": (
+                "Cybersecurity-tuned abliterated Muse Glimmer 1.0 (34-layer Bonsai-pruned GGUF). Note: no dedicated "
+                "Muse Glimmer 1.5 Cybersecurity SFT exists on Hugging Face yet — for 1.5 security & red-team tasks on "
+                "Blackwell, pair OpenUncensored/Bzzimmy 1.5 NVFP4 on Basalt 0.10.0."
+            ),
+            "why_choose": "Dedicated CyberDefend security-focused Muse Glimmer checkpoint with zero-refusal defensive/offensive security fluency.",
+            "best_for": "Dedicated CyberDefend workflows on 24–32 GB GPUs while Muse Glimmer 1.5 Cyber fine-tunes mature.",
+            "tradeoff": "Based on Muse Glimmer 1.0 (34 pruned layers, no DFlash-2 drafter); for 1.5 coding/Terminal-Bench power use Basalt Uncensored NVFP4.",
+        },
+    }
+    for entry in gguf_raw.values():
+        entry["family"] = "muse"
+        entry["engine"] = "llama_muse"
+        entry["api_model_id"] = "muse-glimmer-1.5"
+        entry["max_slots"] = 4
+        entry["bytes"] = MUSE_ARTIFACTS[entry["target"]]["bytes"]
+    return {**basalt_models, **gguf_raw}
+
+
 # ---- Complete Unified Curated Model Dictionary ----
 MODELS: dict[str, dict] = {
     **_qwen4_models(),
+    **_muse_models(),
     **_glm5_models(),
     **_qwen38_models(),
     **_gemma4_models(),
@@ -1742,6 +2177,29 @@ MODEL_ALIASES: dict[str, str] = {
     "sprinkle": "sprinkle-vanilla-q6k-32g",
     "inkling": "iq3-dflash2",
     "inkling-nvfp4": "nvfp4-dflash2-32g",
+    "muse": "muse-glimmer-basalt",
+    "muse-1.5": "muse-glimmer-basalt",
+    "muse-glimmer": "muse-glimmer-basalt",
+    "muse-glimmer-1.5": "muse-glimmer-basalt",
+    "glimmer": "muse-glimmer-basalt",
+    "glimmer-1.5": "muse-glimmer-basalt",
+    "muse-basalt": "muse-glimmer-basalt",
+    "muse-official": "muse-glimmer-official-q4",
+    "muse-q4": "muse-glimmer-official-q4",
+    "muse-q6": "muse-glimmer-q6xl",
+    "muse-fast": "muse-glimmer-fast-iq3",
+    "muse-iq3": "muse-glimmer-fast-iq3",
+    "muse-iq2": "muse-glimmer-fast-iq2",
+    "muse-coder": "muse-glimmer-coder-q4",
+    "muse-fable": "muse-glimmer-coder-q4",
+    "muse-uncensored": "muse-glimmer-basalt-uncensored",
+    "muse-openuncensored": "muse-glimmer-basalt-openuncensored",
+    "muse-abliterated": "muse-glimmer-basalt-abliterated",
+    "muse-uncensored-q4": "muse-glimmer-uncensored-q4",
+    "muse-uncensored-iq3": "muse-glimmer-uncensored-iq3",
+    "muse-heretic": "muse-glimmer-heretic-iq4",
+    "muse-cyber": "muse-glimmer-cyberdefend-q4",
+    "cyberdefend": "muse-glimmer-cyberdefend-q4",
 }
 
 SPEC_EXPLAINED: dict[str, str] = {
@@ -1778,9 +2236,19 @@ def get_model(model_id: str, library: LocalLibrary | None = None) -> dict | None
         lm = library.find_model(mid)
         if lm:
             arch = lm.get("architecture") or ""
-            family = "inkling" if arch == "inkling2_loop" else ("gemma4" if arch == "gemma4" else "local")
-            engine = "llama_inkling" if arch == "inkling2_loop" else ("llama_gemma" if arch == "gemma4" else "llama_local")
-            api_id = "inkling-2-mini" if arch == "inkling2_loop" else ("gemma-4" if arch == "gemma4" else lm.get("id", "local-model").replace("local:", ""))
+            is_muse_arch = arch in ("muse_glimmer", "museglimmer", "muse-glimmer")
+            family = (
+                "muse" if is_muse_arch
+                else ("inkling" if arch == "inkling2_loop" else ("gemma4" if arch == "gemma4" else "local"))
+            )
+            engine = (
+                "llama_muse" if is_muse_arch
+                else ("llama_inkling" if arch == "inkling2_loop" else ("llama_gemma" if arch == "gemma4" else "llama_local"))
+            )
+            api_id = (
+                "muse-glimmer-1.5" if is_muse_arch
+                else ("inkling-2-mini" if arch == "inkling2_loop" else ("gemma-4" if arch == "gemma4" else lm.get("id", "local-model").replace("local:", "")))
+            )
             geom_d = lm.get("geometry") or {}
             return {
                 "id": mid,
@@ -1865,6 +2333,8 @@ def geometry_for_model(model_id: str, local_meta: dict | None = None) -> ModelGe
     if spec:
         if spec.get("geom") and spec["geom"] in KNOWN_GEOMETRIES:
             return KNOWN_GEOMETRIES[spec["geom"]]
+        if spec.get("family") == "muse":
+            return KNOWN_GEOMETRIES["muse-glimmer-1.5"]
         if spec.get("family") == "inkling":
             return KNOWN_GEOMETRIES["inkling2-mini"]
     return KNOWN_GEOMETRIES["31b"]

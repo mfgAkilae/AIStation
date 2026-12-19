@@ -1328,6 +1328,7 @@
             <span id="qwen4ProfilesTitleText">Qwen4 Default Profiles</span>
             <div class="q4-prof-tabs" id="profileFamilyTabs" role="tablist" aria-label="Profile family">
               <button type="button" class="q4-prof-tab active" data-profile-tab="qwen4" id="profileTabQwen4">Qwen4</button>
+              <button type="button" class="q4-prof-tab" data-profile-tab="muse" id="profileTabMuse">Muse 1.5</button>
               <button type="button" class="q4-prof-tab" data-profile-tab="glm5" id="profileTabGlm5">GLM-5</button>
               <button type="button" class="q4-prof-tab" data-profile-tab="inkling" id="profileTabInkling">Inkling 2</button>
             </div>
@@ -1344,6 +1345,7 @@
           <div class="fam-tabs" id="familyChips" role="tablist" aria-label="Model families">
             <button class="fam-tab active" data-fam="all">All</button>
             <button class="fam-tab" data-fam="qwen4">Qwen4</button>
+            <button class="fam-tab" data-fam="muse">Muse 1.5</button>
             <button class="fam-tab" data-fam="glm5">GLM-5</button>
             <button class="fam-tab" data-fam="qwen38">Qwen3.8</button>
             <button class="fam-tab" data-fam="inkling">Inkling 2</button>
@@ -1944,7 +1946,7 @@
                   </div>
                   <div class="field">
                     <label for="s_basalt_kv">Basalt KV Cache</label>
-                    <select id="s_basalt_kv"><option value="auto">Auto (NVFP4 batched · INT8 on MXFP8)</option><option value="nvfp4">NVFP4 (Tensor-core batched · min VRAM)</option><option value="int8">INT8 (Near-FP16 KLD · batched)</option></select>
+                    <select id="s_basalt_kv"><option value="auto">Auto (NVFP4 batched · INT8 on MXFP8 / Muse)</option><option value="nvfp4">NVFP4 (Qwen4 tensor-core batched · min VRAM)</option><option value="int8">INT8 (Near-FP16 KLD · 6.9 KiB/pos on Muse)</option><option value="fp8">FP8 (Muse 1.5 compact · 6.5 KiB/pos)</option><option value="fp16">FP16 (Muse 1.5 exact · 13 KiB/pos)</option></select>
                   </div>
                   <div class="field">
                     <label for="s_basalt_drafter">Basalt 0.8.0 Drafter</label>
@@ -1957,6 +1959,35 @@
                   <div class="field">
                     <label for="s_qwen4_profile">Qwen4 llama.cpp Profile</label>
                     <select id="s_qwen4_profile"><option value="coding">coding (1M mmap)</option><option value="coding-ram">coding-ram (1M RAM)</option><option value="coding-agents">coding-agents (4 slots)</option><option value="throughput">throughput (fast 131K)</option></select>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div class="s-section" data-fam-group="muse">
+              <div class="s-section-head"><h3>Muse Glimmer 1.5 · Basalt 0.10.0 &amp; llama.cpp Tuning</h3></div>
+              <div class="s-card">
+                <div class="form-grid">
+                  <div class="field">
+                    <label for="s_muse_basalt_kv">Basalt 0.10.0 KV Cache</label>
+                    <select id="s_muse_basalt_kv">
+                      <option value="auto">Auto (INT8 balanced · FP8 in Max Speed)</option>
+                      <option value="int8">INT8 (Near-lossless KLD 0.0098 · 6.9 KiB/pos)</option>
+                      <option value="fp8">FP8 (Compact · 6.5 KiB/pos · max speed)</option>
+                      <option value="fp16">FP16 (Exact · 13 KiB/pos)</option>
+                    </select>
+                    <span class="help">Applies to Basalt 0.10.0 NVFP4 packs (30B dense + DFlash-2 --spec 16 + host-staged dynamic Vision &amp; Video).</span>
+                  </div>
+                  <div class="field">
+                    <label for="s_muse_reasoning_effort">Reasoning Effort</label>
+                    <select id="s_muse_reasoning_effort">
+                      <option value="none">none (low)</option>
+                      <option value="low">low</option>
+                      <option value="medium">medium</option>
+                      <option value="high">high (default)</option>
+                      <option value="xhigh">xhigh</option>
+                    </select>
+                    <span class="help">Default reasoning depth for llama.cpp GGUFs (--reasoning-effort) and agent registration; clients can override per request.</span>
                   </div>
                 </div>
               </div>
@@ -3258,10 +3289,11 @@
       const grid = $("qwen4ProfilesGrid");
       if (!panel || !grid) return;
       const q4Profiles = (d && d.qwen4_profiles) || [];
+      const museProfiles = (d && d.muse_profiles) || [];
       const glmProfiles = (d && d.glm5_profiles) || [];
       const inkProfiles = (d && d.inkling_profiles) || [];
-      const byTab = { qwen4: q4Profiles, glm5: glmProfiles, inkling: inkProfiles };
-      const available = ["qwen4", "glm5", "inkling"].filter((k) => byTab[k].length > 0);
+      const byTab = { qwen4: q4Profiles, muse: museProfiles, glm5: glmProfiles, inkling: inkProfiles };
+      const available = ["qwen4", "muse", "glm5", "inkling"].filter((k) => byTab[k].length > 0);
       $("toggleProfiles").classList.toggle("hidden", !available.length);
       if (!available.length) {
         panel.classList.add("hidden");
@@ -3271,7 +3303,12 @@
       const profiles = byTab[state.profileTab];
       panel.classList.remove("hidden");
       const titleEl = $("qwen4ProfilesTitleText");
-      const tabTitles = { qwen4: "Qwen4 Default Profiles", glm5: "GLM-5 Default Profiles", inkling: "Inkling 2 Default Profiles" };
+      const tabTitles = {
+        qwen4: "Qwen4 Default Profiles",
+        muse: "Muse Glimmer 1.5 Profiles",
+        glm5: "GLM-5 Default Profiles",
+        inkling: "Inkling 2 Default Profiles",
+      };
       if (titleEl) titleEl.textContent = tabTitles[state.profileTab] || "Default Profiles";
       const tabBox = $("profileFamilyTabs");
       if (tabBox) {
@@ -3367,7 +3404,7 @@
       if (!state.data) return;
       const rec = state.data.recommendation || {};
       const picks = rec.family_picks || {};
-      const fams = ["qwen4", "qwen38", "inkling", "gemma4"];
+      const fams = ["qwen4", "muse", "qwen38", "inkling", "gemma4"];
       const html = `<span class="fam-quick-lbl">Top picks:</span>` + fams.map((fid) => {
         const fmeta = state.data.families[fid] || { short: fid, engine_label: "" };
         const mid = picks[fid];
@@ -3392,7 +3429,7 @@
           $("clearFilters").click();
           state.selectedModel = btn.dataset.pick;
           const picked = state.catalog.find((x) => x.id === state.selectedModel);
-          if (picked && (picked.family === "inkling" || picked.family === "qwen4" || picked.family === "glm5")) {
+          if (picked && ["qwen4", "muse", "glm5", "inkling"].includes(picked.family)) {
             state.profileTab = picked.family;
             if (state.data) renderQwen4Profiles(state.data);
           }
@@ -5058,7 +5095,7 @@
       c.onclick = () => {
         state.famFilter = c.dataset.fam;
         $("familyChips").querySelectorAll(".fam-tab").forEach((x) => x.classList.toggle("active", x === c));
-        if (c.dataset.fam === "inkling" || c.dataset.fam === "qwen4" || c.dataset.fam === "glm5") {
+        if (["qwen4", "muse", "glm5", "inkling"].includes(c.dataset.fam)) {
           state.profileTab = c.dataset.fam;
           if (state.data) renderQwen4Profiles(state.data);
         }
@@ -5225,7 +5262,21 @@
 
     // ---- Context-Aware Settings Dialog ----
     const settingsModal = $("settingsModal");
-    const FAMILY_LABELS = { qwen4: "Qwen4 · Basalt / Strata", qwen38: "Qwen3.8 (q27)", gemma4: "Gemma 4", inkling: "Inkling 2" };
+    const FAMILY_LABELS = { qwen4: "Qwen4 · Basalt / Strata", muse: "Muse Glimmer 1.5", glm5: "GLM-5", qwen38: "Qwen3.8 (q27)", gemma4: "Gemma 4", inkling: "Inkling 2" };
+
+    function syncMuseMirrors() {
+      const bkv = $("s_basalt_kv");
+      const mkv = $("s_muse_basalt_kv");
+      if (bkv && mkv) {
+        mkv.value = ["auto", "int8", "fp8", "fp16"].includes(bkv.value) ? bkv.value : "fp8";
+      }
+      const reff = $("s_reasoning_effort");
+      const mreff = $("s_muse_reasoning_effort");
+      if (reff && mreff) {
+        const mapped = reff.value === "max" ? "xhigh" : (reff.value === "minimal" ? "low" : reff.value);
+        mreff.value = ["none", "low", "medium", "high", "xhigh"].includes(mapped) ? mapped : "high";
+      }
+    }
 
     function arrangeFamilySettings(family) {
       const activeSlot = $("activeFamilySlot");
@@ -5280,6 +5331,7 @@
         }
       }
       syncQuickPills();
+      syncMuseMirrors();
     }
 
     async function refreshAutotunePreview(applyToForm = false) {
@@ -5412,6 +5464,7 @@
       }).join("");
 
       syncQuickPills();
+      syncMuseMirrors();
       switchSettingsTab(tab);
       if (!settingsModal.open) settingsModal.showModal();
       refreshAutotunePreview(false);
@@ -5504,6 +5557,16 @@
     $("s_extra_env").addEventListener("input", () => {
       $("s_q27_precision").value = readA4x2($("s_extra_env").value);
     });
+    $("s_muse_basalt_kv").addEventListener("change", () => {
+      $("s_basalt_kv").value = $("s_muse_basalt_kv").value;
+      schedulePlanPreview();
+    });
+    $("s_basalt_kv").addEventListener("change", syncMuseMirrors);
+    $("s_muse_reasoning_effort").addEventListener("change", () => {
+      $("s_reasoning_effort").value = $("s_muse_reasoning_effort").value;
+      schedulePlanPreview();
+    });
+    $("s_reasoning_effort").addEventListener("change", syncMuseMirrors);
     $("s_main_first").addEventListener("change", () => {
       if ($("s_main_first").checked && (Number($("s_slots").value) || 1) < 2) {
         $("s_slots").value = "2";

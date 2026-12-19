@@ -723,10 +723,10 @@ def _resolve_gemma_drafter(
 
     if not is_local:
         dkey = spec.get("drafter")
-        if dkey and dkey in catalog.GEMMA_ARTIFACTS:
-            art = catalog.GEMMA_ARTIFACTS[dkey]
+        if dkey and dkey in catalog.ALL_ARTIFACTS:
+            art = catalog.ALL_ARTIFACTS[dkey]
             d_meta = {"key": dkey, "bytes": art["bytes"], "spec_type": art.get("spec_type", "draft-mtp"), "label": spec.get("drafter_label") or art["local"]}
-            if config.gemma_spec_mode == "draft-dflash" and geom.embedding_length == 5376:
+            if spec.get("family") == "gemma4" and config.gemma_spec_mode == "draft-dflash" and geom.embedding_length == 5376:
                 df = catalog.GEMMA_ARTIFACTS["dflash_31b_q8"]
                 d_meta = {"key": "dflash_31b_q8", "bytes": df["bytes"], "spec_type": "draft-dflash", "label": "Gemma 4 31B DFlash (Q8_0)"}
             mode = spec.get("spec_type") or auto_gemma_spec_for(d_meta["spec_type"])
@@ -735,8 +735,8 @@ def _resolve_gemma_drafter(
             return d_meta, mode
         return None, "ngram-mod" if config.gemma_spec_mode == "auto" else config.gemma_spec_mode
 
-    # Local Gemma 4 GGUF: auto-pair compatible local drafter if present
-    if local_meta and local_meta.get("architecture") == "gemma4" and library is not None:
+    # Local Gemma 4 / Muse Glimmer GGUF: auto-pair compatible local drafter if present
+    if local_meta and local_meta.get("architecture") in ("gemma4", "muse_glimmer", "museglimmer", "muse-glimmer") and library is not None:
         matched = library.best_drafter_for(local_meta)
         if matched:
             mode = auto_gemma_spec_for(matched["spec_type"]) if config.gemma_spec_mode == "auto" else config.gemma_spec_mode
@@ -799,8 +799,115 @@ def plan_fit(
     notes: list[str] = []
     warnings: list[str] = []
 
-    # ---- 1. Basalt (Qwen4 NVFP4 / MXFP8 / ISTA & GLM-5.3 / Steam 320B NVFP4) ----
+    # ---- 1. Basalt (Qwen4 NVFP4 / MXFP8 / ISTA, Muse Glimmer 1.5 NVFP4 & GLM-5.3 / Steam 320B) ----
     if engine == "basalt":
+        is_muse = basalt_engine.is_museglimmer(mid)
+        if is_muse:
+            spec_pack = basalt_engine.pack_spec(mid)
+            blackwell = is_blackwell(card)
+            if card and not blackwell:
+                warnings.append("Basalt Muse Glimmer 1.5 NVFP4 requires an RTX 50-series Blackwell GPU (sm_120).")
+            slots = max(1, min(basalt_engine.MAX_SLOTS, int(config.slots)))
+            kv_mode = basalt_engine.effective_kv(config, slots, model_id=mid, is_v073=True)
+            if str(config.basalt_kv or "").strip().lower() == "nvfp4":
+                notes.append("Muse Glimmer 1.5 uses FP8/INT8/FP16 KV on Basalt 0.10.0 (mapped nvfp4 -> fp8)")
+            use_split = bool(
+                config.second_gpu
+                and second_card
+                and (second_card.get("mem_free") or 0) >= MIN_SECOND_GPU_FREE_MIB
+                and (not card or second_card.get("index") != card.get("index"))
+            )
+            eff_free_gib = free_mib / 1024.0 + (
+                float(second_card.get("mem_free") or 0.0) / 1024.0 if use_split and second_card else 0.0
+            )
+            # Basalt 0.10.0 museglimmer: 14.6 GiB text + 1.74 GiB DFlash-2 on GPU; 1.7 GiB vision stays in host RAM.
+            weights_gib = 14.6 + (1.74 if config.spec_enabled else 0.0)
+            reserve_gib = float(spec_pack.get("vram_reserve_mib", 1024)) / 1024.0
+            kv_kib_per_pos = {"fp16": 13.0, "int8": 6.9, "fp8": 6.5}.get(kv_mode, 6.9)
+            swa_gib_per_slot = {"fp16": 0.156, "int8": 0.083, "fp8": 0.078}.get(kv_mode, 0.083)
+            fixed_gib = round(weights_gib + swa_gib_per_slot * slots, 2)
+            req_ctx = int(config.context_size or 0)
+            if req_ctx > 0:
+                basalt_ctx = max(8192, min(1_048_576, req_ctx))
+            else:
+                avail_for_kv = max(0.0, eff_free_gib - fixed_gib - reserve_gib)
+                if eff_free_gib >= fixed_gib + reserve_gib + (1_048_576 * kv_kib_per_pos) / (1024.0 ** 2):
+                    basalt_ctx = 1_048_576
+                elif total_mib < 22_000 and not use_split:
+                    # 16 GB Blackwell uses PR #3363 host-RAM layer offload (64K–128K INT8 default).
+                    basalt_ctx = 65_536
+                else:
+                    raw_tok = int((avail_for_kv * (1024.0 ** 2)) / kv_kib_per_pos)
+                    for step_ctx in (524_288, 262_144, 131_072, 65_536, 32_768):
+                        if raw_tok >= step_ctx:
+                            basalt_ctx = step_ctx
+                            break
+                    else:
+                        basalt_ctx = 65_536
+            kv_gib = round((basalt_ctx * kv_kib_per_pos) / (1024.0 ** 2), 2)
+            single_16g_offload = (not use_split) and total_mib >= 15_000 and total_mib < 22_000
+            needed_gib = round((12.84 + kv_gib + 0.5) if single_16g_offload else (fixed_gib + kv_gib + reserve_gib), 1)
+            min_total_req = float(spec_pack.get("min_total_mib", 15_000))
+            min_free_req = float(spec_pack.get("min_free_mib", 11_000))
+            ok = (not card) or (blackwell and total_mib >= min_total_req and (free_mib >= min_free_req or use_split))
+            if single_16g_offload:
+                notes.append(
+                    "16 GB Blackwell single-card host-RAM layer offload (~12.8 GiB VRAM + ~3.5 GiB pinned RAM; requires Basalt 0.10.0 + PR #3363)"
+                )
+            elif use_split and second_card:
+                notes.append(
+                    f"2-GPU layer split active (--gpu-mode split): {second_card.get('name', 'GPU 1')} "
+                    f"(~{float(second_card.get('mem_free') or 0) / 1024.0:.1f} GiB free)"
+                )
+            if config.vision:
+                notes.append("Vision & video tower (1.7 GiB) streams from host RAM via --vision dynamic (0 GiB VRAM idle)")
+            basalt_spec = basalt_engine.effective_drafter(config, model_id=mid, is_v073=True)
+            kv_note = f"{kv_mode.upper()} elastic" + (" batched" if slots > 1 else "")
+            notes.insert(
+                0,
+                f"Basalt 0.10.0 Muse Glimmer 1.5 NVFP4 · 30B dense · {slots} slot(s) · {kv_note} KV"
+                + (" · DFlash-2 (--spec 16)" if basalt_spec == "dflash2" else " · plain decode"),
+            )
+            conv_gib = basalt_engine.conversation_cache_gib(config, host_ram_gib, "ram", model_id=mid)
+            if conv_gib:
+                notes.append(
+                    f"Conversation cache: {conv_gib} GiB RAM, up to "
+                    f"{basalt_engine.conversation_cache_slots(conv_gib)} parked conversations"
+                )
+            return {
+                "ok": ok,
+                "model_id": mid,
+                "family": family,
+                "engine": engine,
+                "context": basalt_ctx,
+                "slots": slots,
+                "kv_k": kv_mode,
+                "kv_v": kv_mode,
+                "kv_label": kv_note,
+                "kv_downgraded": False,
+                "fixed_gib": round(12.84 if single_16g_offload else fixed_gib, 1),
+                "kv_gib": kv_gib,
+                "needed_gib": needed_gib,
+                "free_gib": round(free_mib / 1024.0, 2),
+                "spec_type": basalt_spec,
+                "basalt_memory_effective": "ram",
+                "basalt_cache_slots": 0,
+                "basalt_loop": "off",
+                "basalt_kv_effective": kv_mode,
+                "basalt_conversation_cache_gib": conv_gib,
+                "basalt_v073": True,
+                "muse_offload": single_16g_offload,
+                "split": use_split,
+                "second_gpu": second_card if use_split else None,
+                "notes": notes,
+                "warnings": warnings,
+                "error": "" if ok else (
+                    "Requires 16 GB+ RTX 50-series Blackwell GPU (sm_120)"
+                    if not blackwell or total_mib < min_total_req
+                    else f"Only {free_mib / 1024:.1f} GiB VRAM free"
+                ),
+            }
+
         is_mxfp8 = basalt_engine.is_mxfp8(mid)
         is_ista = basalt_engine.is_ista_basalt(mid)
         is_glm5 = basalt_engine.is_glm5(mid)
@@ -1313,11 +1420,13 @@ def plan_fit(
             "error": "",
         }
 
-    # ---- 5. Gemma 4 & Generic Local GGUFs (llama.cpp b13435) ----
+    # ---- 5. Gemma 4, Muse Glimmer 1.5 GGUFs & Generic Local GGUFs (llama.cpp) ----
     slots = max(1, min(4, int(config.slots)))
     local_meta = spec.get("local_meta")
     geom = catalog.geometry_for_model(mid, local_meta)
     weight_bytes = int(local_meta["bytes"]) if local_meta else int(catalog.ALL_ARTIFACTS[spec["target"]]["bytes"])
+    if spec.get("lora") and spec["lora"] in catalog.ALL_ARTIFACTS:
+        weight_bytes += int(catalog.ALL_ARTIFACTS[spec["lora"]]["bytes"])
     drafter_meta, spec_type = _resolve_gemma_drafter(config, mid, spec, geom, library)
     drafter_bytes = int(drafter_meta["bytes"]) if drafter_meta else 0
     drafter_type = str(drafter_meta.get("spec_type") or "") if drafter_meta else ""
@@ -1445,12 +1554,24 @@ def plan_fit(
 
     if fit.get("kv_downgraded"):
         notes.append(f"KV stepped down to {fit['kv_k']}/{fit['kv_v']} to fit {fit['context']:,} tokens")
-    tuning = config.resolve_gemma_tuning(spec.get("default_profile", "gemma4-balanced"), local_meta=local_meta)
-    default_draft_max = 6 if tuning.get("profile") == "gemma4-coding" else (
-        DEFAULT_DFLASH_DRAFT_TOKENS if "dflash" in spec_type else (
-            DEFAULT_MTP_DRAFT_TOKENS if "mtp" in spec_type else DEFAULT_NGRAM_DRAFT_TOKENS
+    if family == "muse":
+        tuning = {}
+        default_draft_max = (
+            int(spec.get("draft_n_max") or 16)
+            if "dflash" in spec_type
+            else DEFAULT_NGRAM_DRAFT_TOKENS
         )
-    )
+        if "dflash" in spec_type.lower():
+            notes.append("Meta DFlash-2 draft KV pinned to F16/F16 (up to 16 draft tokens/round)")
+        if spec.get("lora"):
+            notes.append("LoRA adapter active: Fable 5.1 Coder Distill (~210 MB)")
+    else:
+        tuning = config.resolve_gemma_tuning(spec.get("default_profile", "gemma4-balanced"), local_meta=local_meta)
+        default_draft_max = 6 if tuning.get("profile") == "gemma4-coding" else (
+            DEFAULT_DFLASH_DRAFT_TOKENS if "dflash" in spec_type else (
+                DEFAULT_MTP_DRAFT_TOKENS if "mtp" in spec_type else DEFAULT_NGRAM_DRAFT_TOKENS
+            )
+        )
     sub_ctx, sub_fits = compute_subagent_context(fit["context"], slots, config.main_first, config.subagent_context)
     return {
         "ok": True,

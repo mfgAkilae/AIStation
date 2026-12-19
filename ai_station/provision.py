@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import sys
 import threading
 import time
@@ -248,9 +249,45 @@ def resolve_model_assets(
         mdir = pack_path.parent if pack_path is not None else None
         is_ista = basalt_engine.is_ista_basalt(mid)
         is_splice = basalt_engine.is_local_nvfp4_splice(mid)
+        is_muse = basalt_engine.is_museglimmer(mid)
         base_pack_path: Path | None = None
 
-        if is_splice and pack_path is None:
+        if is_muse and pack_path is None:
+            for fname, (_rem, fsize, _sha) in (spec_pack.get("checkpoint_files") or {}).items():
+                fp = basalt_engine.find_muse_checkpoint_file(own_models, mid, fname)
+                files.append({
+                    "key": f"muse_ckpt_{fname}",
+                    "name": fname,
+                    "role": "target",
+                    "bytes": int(fsize),
+                    "gb": round(int(fsize) / 1e9, 3),
+                    "present": fp is not None,
+                    "path": str(fp) if fp else "",
+                    "reused_from": _track_reuse(fp),
+                })
+            for fname, (_rem, fsize, _sha) in (spec_pack.get("drafter_files") or {}).items():
+                fp = basalt_engine.find_muse_drafter_file(own_models, mid, fname)
+                files.append({
+                    "key": f"muse_draft_{fname}",
+                    "name": f"assistant-dflash2/{fname}",
+                    "role": "drafter",
+                    "bytes": int(fsize),
+                    "gb": round(int(fsize) / 1e9, 3),
+                    "present": fp is not None,
+                    "path": str(fp) if fp else "",
+                    "reused_from": _track_reuse(fp),
+                })
+            files.append({
+                "key": "basalt_muse_pack",
+                "name": f"{spec_pack['file']} (local convert ~2 min)",
+                "role": "target",
+                "bytes": 0,
+                "gb": 0.0,
+                "present": False,
+                "path": "",
+                "reused_from": "",
+            })
+        elif is_splice and pack_path is None:
             bkey = str(spec_pack.get("base_pack_key") or basalt_engine.KEY)
             bspec = basalt_engine.pack_spec(bkey)
             base_pack_path = basalt_engine.find_model_file(own_models, bkey, need_loop=False)
@@ -404,7 +441,7 @@ def resolve_model_assets(
                 "path": str(pack_path) if pack_path else "",
                 "reused_from": pack_src,
             })
-        loop_mode = "off" if basalt_engine.is_glm5(mid) else config.basalt_loop
+        loop_mode = "off" if (basalt_engine.is_glm5(mid) or is_muse) else config.basalt_loop
         loop_path = basalt_engine.find_loop_adapter_path(own_models, loop_mode) if loop_mode != "off" else None
         if loop_mode != "off":
             tier = basalt_engine.LOOP_PROFILES[loop_mode]["tier"]
@@ -421,15 +458,30 @@ def resolve_model_assets(
                 "reused_from": lsrc,
             })
         cuda_dir = qwen4_engine.find_executable(own_work)
+        engine_ready = (rt is not None) and (not is_muse or basalt_engine.supports_museglimmer(rt))
+        if is_muse:
+            if engine_ready and rt is not None:
+                eng_label = (
+                    f"Basalt {runtime_store.version(rt)} (museglimmer)"
+                    if runtime_store.managed(rt)
+                    else "Basalt 0.10.0+ (museglimmer)"
+                )
+            else:
+                eng_label = "Basalt 0.10.0+ required (museglimmer)"
+        else:
+            eng_label = (
+                f"Basalt {runtime_store.version(rt)}"
+                if rt and runtime_store.managed(rt)
+                else basalt_engine.engine_label_for(need_loop=need_loop)
+            )
         return {
             "ok": True,
             "engine": engine,
-            "engine_ready": rt is not None,
+            "engine_ready": engine_ready,
             "engine_path": str(rt) if rt else "",
             "py_env_path": str(py_env) if py_env else "",
             "engine_reused_from": rt_src,
-            "engine_label": (f"Basalt {runtime_store.version(rt)}" if rt and runtime_store.managed(rt)
-                             else basalt_engine.engine_label_for(need_loop=need_loop)),
+            "engine_label": eng_label,
             "cuda_lib_dir": str(cuda_dir.parent) if cuda_dir else "",
             "model_dir": str(mdir) if mdir else "",
             "target_path": str(pack_path) if pack_path else "",
@@ -846,12 +898,13 @@ def resolve_model_assets(
             "reused_from": reused_sources,
         }
 
-    # ---- Gemma 4 / Inkling 2 Mini / Local GGUFs (llama.cpp b13435) ----
+    # ---- Gemma 4 / Inkling 2 Mini / Muse Glimmer 1.5 / Local GGUFs (llama.cpp) ----
     # Engine binary resolution depends on backend; check cuda or vulkan
     is_local = bool(spec.get("is_local"))
     target_path: Path | None = None
     drafter_path: Path | None = None
     mmproj_path: Path | None = None
+    lora_path: Path | None = None
 
     if is_local:
         lm = spec.get("local_meta") or {}
@@ -956,6 +1009,22 @@ def resolve_model_assets(
                 "path": str(mmproj_path) if mmproj_path else "",
                 "reused_from": msrc,
             })
+        if spec.get("lora") and spec["lora"] in catalog.ALL_ARTIFACTS:
+            lkey = spec["lora"]
+            lart = catalog.ALL_ARTIFACTS[lkey]
+            lora_path = find_gguf_artifact(config, lkey, library)
+            lsrc = _track_reuse(lora_path)
+            files.append({
+                "key": lkey,
+                "name": lart["local"],
+                "role": "adapter",
+                "repo": lart["repo"],
+                "bytes": lart["bytes"],
+                "gb": round(lart["bytes"] / 1e9, 2),
+                "present": lora_path is not None,
+                "path": str(lora_path) if lora_path else "",
+                "reused_from": lsrc,
+            })
 
     return {
         "ok": True,
@@ -965,6 +1034,7 @@ def resolve_model_assets(
         "target_path": str(target_path) if target_path else "",
         "drafter_path": str(drafter_path) if drafter_path else "",
         "mmproj_path": str(mmproj_path) if mmproj_path else "",
+        "lora_path": str(lora_path) if lora_path else "",
         "installed": all(f["present"] for f in files),
         "files": files,
         "missing": [f for f in files if not f["present"]],
@@ -990,7 +1060,7 @@ def check_installation(
             "missing": [], "assets": assets, "error": assets.get("error", "Unknown model"),
         }
     engine = assets["engine"]
-    if engine in ("llama_gemma", "llama_inkling", "llama_local"):
+    if engine in ("llama_gemma", "llama_inkling", "llama_muse", "llama_local"):
         server = llamacpp_engine.installed_server(config, backend)
         assets["engine_ready"] = server is not None
         assets["engine_path"] = str(server) if server else ""
@@ -1116,17 +1186,27 @@ def provision_model(
 
     # ---- Step 1: Engine runtime ----
     if engine == "basalt":
+        is_muse = basalt_engine.is_museglimmer(mid)
         need_loop = basalt_engine.needs_loop_build(config, mid)
-        lbl = basalt_engine.engine_label_for(need_loop=need_loop)
-        if not basalt_engine.ready(own_work, need_loop=need_loop):
-            emit("engine", 0, 1, f"Installing {lbl} runtime")
-            basalt_engine.install(
-                own_work,
-                lambda d, t, label=lbl: emit("engine", d, t, label),
-                cancelled,
-                log,
-                need_loop=need_loop,
-            )
+        if is_muse:
+            rt_muse = basalt_engine.find_runtime(own_work, need_loop=False, model_id=mid)
+            if rt_muse is None or not basalt_engine.supports_museglimmer(rt_muse):
+                raise RuntimeError(
+                    "Basalt 0.10.0+ (with museglimmer engine) is required for Muse Glimmer 1.5 Basalt packs. "
+                    "Install Basalt 0.10.0+ (jesdga95/basalt PR #3307 / release/muse-glimmer) into engine/basalt-0.10.0 "
+                    "or use a Muse Glimmer 1.5 llama.cpp GGUF model."
+                )
+        else:
+            lbl = basalt_engine.engine_label_for(need_loop=need_loop)
+            if not basalt_engine.ready(own_work, need_loop=need_loop):
+                emit("engine", 0, 1, f"Installing {lbl} runtime")
+                basalt_engine.install(
+                    own_work,
+                    lambda d, t, label=lbl: emit("engine", d, t, label),
+                    cancelled,
+                    log,
+                    need_loop=need_loop,
+                )
         # Ensure CUDA runtime DLLs exist if not already in sibling QwenStation
         if os.name == "nt" and qwen4_engine.find_executable(own_work) is None:
             emit("engine", 0, 1, "Installing CUDA 13.5 runtime DLLs")
@@ -1189,12 +1269,17 @@ def provision_model(
         spec_pack = basalt_engine.pack_spec(mid)
         is_ista = basalt_engine.is_ista_basalt(mid)
         is_splice = basalt_engine.is_local_nvfp4_splice(mid)
+        is_muse = basalt_engine.is_museglimmer(mid)
         existing = basalt_engine.find_model_file(own_models, mid, need_loop=need_loop)
 
         def _basalt_python_env() -> tuple[Path, Path, Path | None]:
-            rt = basalt_engine.find_runtime(own_work, need_loop=False)
+            rt = basalt_engine.find_runtime(own_work, need_loop=False, model_id=mid)
             if rt is None:
-                raise RuntimeError("Basalt 0.8.0 runtime is required for Basalt pack conversion.")
+                raise RuntimeError(
+                    "Basalt 0.10.0+ runtime is required for Muse Glimmer 1.5 pack conversion."
+                    if is_muse
+                    else "Basalt 0.8.0+ runtime is required for Basalt pack conversion."
+                )
             py_env = basalt_engine.find_py_env(own_work, rt) or rt
             if os.name == "nt":
                 py_exe = (rt / "python/python.exe") if (rt / "python/python.exe").is_file() else (py_env / "python/python.exe")
@@ -1229,7 +1314,82 @@ def provision_model(
             if cancelled():
                 raise DownloadCancelled("Cancelled")
 
-        if existing is None and is_splice:
+        if existing is None and is_muse:
+            ckpt_dir = own_models / spec_pack["dir"] / spec_pack.get("checkpoint_subdir", "checkpoint")
+            draft_dir = own_models / spec_pack["dir"] / spec_pack.get("drafter_subdir", basalt_engine.MUSE_DRAFTER_SUBDIR)
+            ckpt_dir.mkdir(parents=True, exist_ok=True)
+            dl_rows = []
+            for fname, (rem, fsize, fsha) in (spec_pack.get("checkpoint_files") or {}).items():
+                dest = ckpt_dir / fname
+                if dest.is_file() and dest.stat().st_size == int(fsize):
+                    continue
+                reused = basalt_engine.find_muse_checkpoint_file(own_models, mid, fname)
+                if reused is not None and reused.resolve() != dest.resolve():
+                    try:
+                        os.link(reused, dest)
+                    except OSError:
+                        shutil.copy2(reused, dest)
+                    log(f"Reused verified shard {fname} zero-copy from {reused.parent.parent.name}")
+                    continue
+                ckpt_repo = spec_pack.get("checkpoint_repo") or spec_pack["repo"]
+                ckpt_rev = spec_pack.get("checkpoint_rev") or spec_pack["rev"]
+                url = f"https://huggingface.co/{ckpt_repo}/resolve/{ckpt_rev}/{rem}?download=true"
+                dl_rows.append((fname, dest, url, int(fsize), str(fsha or ""), ckpt_repo))
+            reused_drafter_dirs: set[Path] = set()
+            all_drafter_reused = bool(spec_pack.get("drafter_files"))
+            for fname, (rem, fsize, fsha) in (spec_pack.get("drafter_files") or {}).items():
+                fp = basalt_engine.find_muse_drafter_file(own_models, mid, fname)
+                if fp is not None:
+                    reused_drafter_dirs.add(fp.parent)
+                else:
+                    all_drafter_reused = False
+            resolved_draft_dir: Path | None = None
+            if all_drafter_reused and len(reused_drafter_dirs) == 1:
+                resolved_draft_dir = next(iter(reused_drafter_dirs))
+            elif spec_pack.get("drafter_files"):
+                draft_dir.mkdir(parents=True, exist_ok=True)
+                for fname, (rem, fsize, fsha) in (spec_pack.get("drafter_files") or {}).items():
+                    dest = draft_dir / fname
+                    if dest.is_file() and dest.stat().st_size == int(fsize):
+                        continue
+                    reused = basalt_engine.find_muse_drafter_file(own_models, mid, fname)
+                    if reused is not None and reused.resolve() != dest.resolve():
+                        try:
+                            os.link(reused, dest)
+                        except OSError:
+                            shutil.copy2(reused, dest)
+                        continue
+                    url = f"https://huggingface.co/{spec_pack['drafter_repo']}/resolve/{spec_pack['drafter_rev']}/{rem}?download=true"
+                    dl_rows.append((f"assistant-dflash2/{fname}", dest, url, int(fsize), str(fsha or ""), spec_pack["drafter_repo"]))
+                resolved_draft_dir = draft_dir
+            _run_downloads(dl_rows)
+            rt, py_exe, vendor_dir = _basalt_python_env()
+            if not basalt_engine.supports_museglimmer(rt):
+                raise RuntimeError(
+                    "Basalt 0.10.0+ (with museglimmer engine) is required to convert Muse Glimmer 1.5 NVFP4 packs."
+                )
+            out_dir = own_models / spec_pack["dir"]
+            out_dir.mkdir(parents=True, exist_ok=True)
+            out_pack = out_dir / spec_pack["file"]
+            log(
+                f"Converting Muse Glimmer 1.5 NVFP4 checkpoint ({ckpt_dir.name})"
+                + (f" + DFlash-2 drafter ({resolved_draft_dir.name})" if resolved_draft_dir else "")
+                + f" -> {out_pack.name}"
+            )
+            emit("model", 0, 100, f"Converting {out_pack.name}")
+            basalt_engine.convert_museglimmer_via_basalt_python(
+                py_exe,
+                vendor_dir,
+                rt,
+                ckpt_dir,
+                resolved_draft_dir,
+                out_pack,
+                name=out_pack.stem,
+                progress_cb=lambda d, t, fn=out_pack.name: emit("model", d, t, f"Converting {fn}"),
+                cancel_event=cancel_event,
+                log_cb=log,
+            )
+        elif existing is None and is_splice:
             bkey = str(spec_pack.get("base_pack_key") or basalt_engine.KEY)
             bspec = basalt_engine.pack_spec(bkey)
             dl_rows: list[tuple[str, Path, str, int, str, str]] = []
@@ -1439,7 +1599,7 @@ def provision_model(
                 )
             except TargetExists:
                 pass
-        loop_mode = "off" if basalt_engine.is_glm5(mid) else config.basalt_loop
+        loop_mode = "off" if (basalt_engine.is_glm5(mid) or is_muse) else config.basalt_loop
         if loop_mode != "off" and not basalt_engine.loop_adapter_ready(own_models, loop_mode):
             basalt_engine.install_loop_adapter(
                 own_models, loop_mode,

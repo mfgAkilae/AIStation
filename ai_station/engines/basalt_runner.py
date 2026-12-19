@@ -22,9 +22,12 @@ def main():
     # Available-RAM threshold for locking the PLE table in RAM + resident CPU experts.
     # NVFP4 legacy: ~39 GiB; calibrated NVFP4 (IQ4_NL PLE): ~32 GiB; MXFP8 (Q8_0 PLE + spilled experts): ~48 GiB.
     skip_ple = os.environ.pop("AI_STATION_BASALT_SKIP_PLE", "").strip() == "1"
+    dense_model = os.environ.pop("AI_STATION_BASALT_DENSE", "").strip() == "1"
     commit_aware = os.environ.pop("AI_STATION_BASALT_COMMIT_AWARE", "").strip() == "1"
     raw_min = os.environ.pop("AI_STATION_BASALT_RAM_MIN_GIB", "").strip()
-    if skip_ple:
+    if dense_model:
+        print("[station] Basalt dense model: VRAM resident + host-staged vision", flush=True)
+    elif skip_ple:
         print("[station] Basalt expert tier: auto (VRAM hot cache + host RAM homes)", flush=True)
         # Legacy Basalt 0.7.3-loop1 can over-commit when Windows pagefile is small; loop2+ handles
         # WDDM host-VMM pin budgets natively without forcing experts to SSD or breaking copies-only mode.
