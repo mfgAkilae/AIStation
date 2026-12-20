@@ -486,3 +486,59 @@ class DesktopPoolTests(unittest.TestCase):
             self.assertNotIn(removed, html)
         for required in ('id="memoryStrip"', 'id="telemModelTabs"', 'id="s_pool_ram_gib"', 'id="s_pool_reserve_mib"', 'data-preset="gpu_auto"'):
             self.assertIn(required, html)
+
+    def test_adopted_engine_stop_restores_transparent_pool_and_engine_update_refreshes_routes(self):
+        cfg = Config(
+            mock=False, open_window=False, scan_dirs=[], api_port=free_port(),
+            station_port=free_port(), config_path=str(self.root / "ai-station.json"),
+            storage_dir=str(self.root), models_dir=str(self.root / "models"),
+        )
+        cards = [{
+            "index": 0, "name": "NVIDIA GeForce RTX 5090", "vendor": "nvidia", "uuid": "GPU-0000",
+            "mem_total": 32607, "mem_free": 31000, "mem_used": 1607, "supported": True,
+            "discrete": True, "blackwell": True, "backend": "cuda",
+        }]
+        station = app.Station(cfg)
+        self.addCleanup(station.shutdown)
+        station.gpu_monitor.all_gpus = cards
+        station.gpu_monitor.latest = cards[0]
+
+        Route = pool_control.model_pool.Route
+        initial_routes = {"qwen4-basalt": Route("qwen4-basalt", ())}
+        updated_routes = {
+            "qwen4-basalt": Route("qwen4-basalt", ()),
+            "gemma4-e4b-q8-12g": Route("gemma4-e4b-q8-12g", ()),
+        }
+        current_routes = [initial_routes]
+
+        with patch.object(pool_control.model_pool, "pool_cards", return_value={0: cards[0]}), \
+                patch.object(pool_control.model_pool, "installed_routes", side_effect=lambda *_a, **_k: dict(current_routes[0])), \
+                patch.object(station.gpu_monitor, "start"), patch.object(station.github, "load"), \
+                patch.object(station.updates, "check_async"), \
+                patch.object(station.supervisor, "adopt_external", return_value=True):
+            station.start_background(auto_start_model=False)
+            # Adopted single engine held port 8003 at startup, so pool stayed dormant.
+            self.assertIsNone(station.desktop_pool.pool)
+            station.supervisor.state = "running"
+            station.supervisor.external = False
+
+            def fake_stop():
+                station.supervisor.state = "stopped"
+                return True, "Stopped"
+
+            with patch.object(station.supervisor, "stop", side_effect=fake_stop):
+                ok, _msg, _ext = station.stop_model()
+                self.assertTrue(ok)
+            # Stopping the adopted single engine immediately restores the transparent pool.
+            self.assertIsNotNone(station.desktop_pool.pool)
+            with urlopen(f"http://127.0.0.1:{station.desktop_pool.port}/v1/models", timeout=2) as resp:
+                self.assertEqual([m["id"] for m in json.loads(resp.read())["data"]], ["qwen4-basalt"])
+
+            # Engine update callback refreshes automatic pool routes immediately.
+            current_routes[0] = updated_routes
+            station._on_engine_update()
+            with urlopen(f"http://127.0.0.1:{station.desktop_pool.port}/models", timeout=2) as resp:
+                self.assertEqual(
+                    [m["id"] for m in json.loads(resp.read())["data"]],
+                    ["qwen4-basalt", "gemma4-e4b-q8-12g"],
+                )

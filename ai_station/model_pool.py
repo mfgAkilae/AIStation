@@ -7,6 +7,7 @@ import http.client
 import json
 import logging
 import os
+import re
 import secrets
 import shlex
 import signal
@@ -14,6 +15,7 @@ import socket
 import tempfile
 import threading
 import time
+import urllib.parse
 from collections import Counter, OrderedDict, deque
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field, replace
@@ -433,6 +435,7 @@ class Pool:
             if not self.routes and not allow_empty:
                 raise ValueError("Install a supported model and its engine first")
         self.idle_seconds = 60 * profile.get("idle_minutes", 0)
+        self.created_at = int(time.time())
         self.root = root
         self.cache = WeightCache(budget)
         self.live: dict[str, Resident] = {}
@@ -516,27 +519,150 @@ class Pool:
             self.library = library
             self.routes = routes
 
+    def _resolve_request_locked(self, name: str) -> tuple[str, bool]:
+        if not self.automatic or name in self.routes:
+            return name, False
+        # Existing clients may send the engine's API ID or -subagent alias. Never guess a quantization.
+        for subagent in (False, True):
+            fn = catalog.subagent_api_id if subagent else catalog.model_api_id
+            matches = [mid for mid in self.routes if fn(mid, self.library) == name]
+            if len(matches) == 1:
+                return matches[0], subagent
+            if len(matches) > 1:
+                live_matches = [mid for mid in matches if mid in self.live]
+                if len(live_matches) == 1:
+                    return live_matches[0], subagent
+                if self.config.model in matches:
+                    return self.config.model, subagent
+                raise ValueError("Ambiguous model name. Choose an exact ID from /v1/models")
+        return name, False
+
     def resolve_request(self, name: str) -> tuple[str, bool]:
         with self.changed:
-            if not self.automatic or name in self.routes:
-                return name, False
-            # Existing clients may send the engine's API ID or -subagent alias. Never guess a quantization.
-            for subagent in (False, True):
-                fn = catalog.subagent_api_id if subagent else catalog.model_api_id
-                matches = [mid for mid in self.routes if fn(mid, self.library) == name]
-                if len(matches) == 1:
-                    return matches[0], subagent
-                if len(matches) > 1:
-                    live_matches = [mid for mid in matches if mid in self.live]
-                    if len(live_matches) == 1:
-                        return live_matches[0], subagent
-                    if self.config.model in matches:
-                        return self.config.model, subagent
-                    raise ValueError("Ambiguous model name. Choose an exact ID from /v1/models")
-            return name, False
+            return self._resolve_request_locked(name)
 
     def request_name(self, name: str) -> str:
         return self.resolve_request(name)[0]
+
+    def _model_card_locked(self, name: str) -> dict:
+        route = self.routes[name]
+        spec = catalog.get_model(route.model, self.library) or {}
+        slot = self.live.get(name)
+        cached = self.cache.entries.get(name)
+        pool_state = (
+            "starting" if name == self.starting else
+            slot.worker.state if slot else
+            "ram" if cached else
+            "parking" if (name == self._parking_name or name in self._park_queue) else
+            "cold"
+        )
+        status_value = (
+            "loaded" if pool_state == "running" else
+            "loading" if pool_state == "starting" else
+            "unloaded"
+        )
+        cfg = self.config.for_model(route.model)
+        ctx = None
+        if slot and isinstance(slot.plan, dict):
+            plan_ctx = slot.plan.get("context")
+            if isinstance(plan_ctx, int) and not isinstance(plan_ctx, bool) and plan_ctx > 0:
+                ctx = plan_ctx
+        if ctx is None:
+            for cand in (route.context_size, cfg.context_size, spec.get("context")):
+                if isinstance(cand, int) and not isinstance(cand, bool) and cand > 0:
+                    ctx = cand
+                    break
+        engine = str(spec.get("engine") or "")
+        family = str(spec.get("family") or "")
+        has_vision = bool(
+            cfg.vision and (
+                spec.get("mmproj")
+                or engine in ("basalt", "q27")
+                or family in ("gemma4", "inkling", "muse", "mistral5", "qwen4", "qwen38", "glm5")
+            )
+        )
+        card: dict = {
+            "id": name,
+            "object": "model",
+            "created": self.created_at,
+            "owned_by": "ai-station",
+            "name": str(spec.get("title") or name),
+            "status": {"value": status_value},
+            "architecture": {
+                "input_modalities": ["text", "image"] if has_vision else ["text"],
+                "output_modalities": ["text"],
+            },
+            "ai_station": {
+                "model": route.model,
+                "engine": engine,
+                "family": family,
+                "state": pool_state,
+                "gpus": list(self._gpus(name)),
+            },
+        }
+        if ctx:
+            card["context_length"] = ctx
+            card["max_model_len"] = ctx
+            card["meta"] = {"n_ctx": ctx}
+        return card
+
+    def model_cards(self) -> list[dict]:
+        """Return OpenAI/llama.cpp-compatible model cards with running models listed first."""
+        with self.changed:
+            running = [n for n in self.routes if n in self.live and self.live[n].worker.state == "running"]
+            running_set = set(running)
+            ordered = running + [n for n in self.routes if n not in running_set]
+            return [self._model_card_locked(n) for n in ordered]
+
+    def model_card(self, raw_name: str) -> dict | None:
+        with self.changed:
+            name, _ = self._resolve_request_locked(raw_name)
+            if name not in self.routes:
+                return None
+            return self._model_card_locked(name)
+
+    def default_running_route(self) -> str:
+        """Return the sole currently running route when a client omits the model name."""
+        with self.changed:
+            running = [
+                n for n, s in self.live.items()
+                if s.worker.state == "running" and self.starting != n
+            ]
+            if len(running) == 1:
+                return running[0]
+            if len(running) > 1:
+                raise ValueError("Multiple models are loaded; specify a model ID from /v1/models")
+            raise ValueError("Expected a model name")
+
+    @contextmanager
+    def lease_running(self, model: str | None = None):
+        """Lease an already-running worker without triggering loads or VRAM evictions."""
+        with self.changed:
+            if self.closing.is_set():
+                raise RuntimeError("Pool is stopping")
+            if isinstance(model, str) and model.strip():
+                name, _ = self._resolve_request_locked(model.strip())
+                if name not in self.routes:
+                    raise KeyError("Unknown pool model")
+                slot = self.live.get(name)
+                if not slot or slot.worker.state != "running" or self.starting == name:
+                    raise LookupError("Model is not currently loaded")
+            else:
+                running = [
+                    (n, s) for n, s in self.live.items()
+                    if s.worker.state == "running" and self.starting != n
+                ]
+                if not running:
+                    raise LookupError("No model is currently loaded")
+                name, slot = max(running, key=lambda item: item[1].last_used)
+            slot.active += 1
+        try:
+            yield name, slot.worker
+        finally:
+            with self.changed:
+                slot.active -= 1
+                slot.last_used = time.perf_counter()
+                self.changed.notify_all()
 
     def _maintain(self) -> None:
         while not self.closing.wait(5):
@@ -1230,6 +1356,33 @@ class Pool:
             self.cache.close()
 
 
+_MAX_BODY_BYTES = 64 * 1024 ** 2
+_OPENAI_POST_PATHS = {
+    "/v1/chat/completions": "/v1/chat/completions",
+    "/chat/completions": "/v1/chat/completions",
+    "/v1/completions": "/v1/completions",
+    "/completions": "/v1/completions",
+    "/v1/responses": "/v1/responses",
+    "/responses": "/v1/responses",
+    "/v1/embeddings": "/v1/embeddings",
+    "/embeddings": "/v1/embeddings",
+}
+_TOKENIZE_POST_PATHS = {
+    "/tokenize": "/tokenize",
+    "/v1/tokenize": "/tokenize",
+    "/detokenize": "/detokenize",
+    "/v1/detokenize": "/detokenize",
+}
+_SLOT_ACTION_RE = re.compile(r"^/slots/(\d+)$")
+
+
+def _normalize_request_target(raw_path: str) -> tuple[str, dict[str, list[str]]]:
+    parsed = urllib.parse.urlsplit(raw_path)
+    path = re.sub(r"/+", "/", parsed.path or "/").rstrip("/") or "/"
+    query = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+    return path, query
+
+
 def handler_for(pool: Pool):
     class Handler(BaseHTTPRequestHandler):
         timeout = 900
@@ -1237,37 +1390,128 @@ def handler_for(pool: Pool):
         def log_message(self, format, *args):
             LOG.debug(format, *args)
 
-        def reply(self, status: int, data: dict) -> None:
+        def reply(self, status: int, data: dict, *, head_only: bool = False) -> None:
             body = json.dumps(data).encode()
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
-            self.wfile.write(body)
+            if not head_only:
+                self.wfile.write(body)
 
-        def authorized(self) -> bool:
+        def authorized(self, *, head_only: bool = False) -> bool:
             key = pool.config.api_key
-            if key and not hmac.compare_digest(self.headers.get("Authorization", "").encode(),
-                                               f"Bearer {key}".encode()):
-                self.reply(401, {"error": {"message": "Invalid API key"}})
+            if not key:
+                return True
+            auth = self.headers.get("Authorization", "")
+            api_key_hdr = self.headers.get("X-API-Key", "")
+            ok = (
+                hmac.compare_digest(auth.encode(), f"Bearer {key}".encode())
+                or hmac.compare_digest(api_key_hdr.encode(), key.encode())
+            )
+            if not ok:
+                self.reply(401, {"error": {"message": "Invalid API key"}}, head_only=head_only)
                 return False
             return True
 
-        def do_GET(self):
-            if not self.authorized():
+        def _read_body(self, *, allow_empty: bool = False) -> bytes:
+            te = self.headers.get("Transfer-Encoding")
+            if te:
+                encodings = [part.strip().lower() for part in te.split(",") if part.strip()]
+                if encodings != ["chunked"]:
+                    raise ValueError("Unsupported Transfer-Encoding")
+                chunks = bytearray()
+                while True:
+                    line = self.rfile.readline(1024)
+                    if not line:
+                        raise ValueError("Unexpected EOF in chunked request body")
+                    size_token = line.split(b";", 1)[0].strip()
+                    try:
+                        size = int(size_token, 16)
+                    except ValueError as exc:
+                        raise ValueError("Invalid chunk size") from exc
+                    if size < 0 or len(chunks) + size > _MAX_BODY_BYTES:
+                        raise ValueError("Request body exceeds 64 MiB limit")
+                    if size == 0:
+                        while True:
+                            trailer = self.rfile.readline(8192)
+                            if not trailer or trailer in (b"\r\n", b"\n"):
+                                break
+                        break
+                    data = self.rfile.read(size)
+                    if len(data) != size:
+                        raise ValueError("Truncated chunk in request body")
+                    chunks.extend(data)
+                    eol = self.rfile.readline(8)
+                    if eol not in (b"\r\n", b"\n"):
+                        raise ValueError("Invalid chunk terminator")
+                if not chunks and not allow_empty:
+                    raise ValueError("Expected a JSON body up to 64 MiB")
+                return bytes(chunks)
+            raw_len = self.headers.get("Content-Length")
+            if raw_len is None:
+                if allow_empty:
+                    return b""
+                raise ValueError("Expected a JSON body up to 64 MiB with Content-Length")
+            length = int(raw_len)
+            if length == 0 and allow_empty:
+                return b""
+            if not 0 < length <= _MAX_BODY_BYTES:
+                raise ValueError("Expected a JSON body up to 64 MiB with Content-Length")
+            data = self.rfile.read(length)
+            if len(data) != length:
+                raise ValueError("Truncated request body")
+            return data
+
+        def _handle_get(self, *, head_only: bool = False) -> None:
+            if not self.authorized(head_only=head_only):
                 return
-            if self.path == "/v1/models":
-                self.reply(200, {"object": "list", "data": [
-                    {"object": "model", "id": name, "owned_by": "ai-station"} for name in pool.routes
-                ]})
-            elif self.path == "/health":
+            path, query = _normalize_request_target(self.path)
+            if path in ("/v1/models", "/models"):
+                cards = pool.model_cards()
+                self.reply(200, {"object": "list", "data": cards, "models": cards}, head_only=head_only)
+                return
+            for prefix in ("/v1/models/", "/models/"):
+                if path.startswith(prefix) and len(path) > len(prefix):
+                    raw_id = urllib.parse.unquote(path[len(prefix):])
+                    try:
+                        card = pool.model_card(raw_id)
+                    except ValueError as exc:
+                        self.reply(400, {"error": {"message": str(exc)}}, head_only=head_only)
+                        return
+                    if card is None:
+                        self.reply(404, {"error": {"message": "Unknown pool model"}}, head_only=head_only)
+                        return
+                    self.reply(200, card, head_only=head_only)
+                    return
+            if path in ("/health", "/v1/health"):
                 with pool.changed:
                     loaded = [n for n, s in pool.live.items() if s.worker.state == "running"]
-                self.reply(200, {"status": "ok", "service": "ai-station", "loaded": loaded})
-            elif self.path == "/pool/status":
-                self.reply(200, pool.status())
-            else:
-                self.reply(404, {"error": {"message": "Unknown endpoint"}})
+                self.reply(200, {"status": "ok", "service": "ai-station", "loaded": loaded}, head_only=head_only)
+                return
+            if path == "/pool/status":
+                self.reply(200, pool.status(), head_only=head_only)
+                return
+            if path in ("/props", "/slots"):
+                model_param = (query.get("model") or [""])[0]
+                try:
+                    with pool.lease_running(model_param) as (_name, worker):
+                        self.forward(worker.config, "GET", path, head_only=head_only)
+                except ValueError as exc:
+                    self.reply(400, {"error": {"message": str(exc)}}, head_only=head_only)
+                except (KeyError, LookupError) as exc:
+                    msg = exc.args[0] if exc.args else str(exc)
+                    self.reply(404, {"error": {"message": msg}}, head_only=head_only)
+                except (RuntimeError, OSError, http.client.HTTPException) as exc:
+                    self.reply(503, {"error": {"message": str(exc)}}, head_only=head_only)
+                return
+            self.reply(404, {"error": {"message": "Unknown endpoint"}}, head_only=head_only)
+
+        def do_GET(self):
+            self._handle_get(head_only=False)
+
+        def do_HEAD(self):
+            self._handle_get(head_only=True)
 
         def do_POST(self):
             if not self.authorized():
@@ -1275,52 +1519,107 @@ def handler_for(pool: Pool):
             if self.headers.get("Origin"):
                 self.reply(403, {"error": {"message": "Use a local API client"}})
                 return
-            if self.path not in ("/v1/chat/completions", "/v1/completions", "/v1/responses",
-                                 "/v1/embeddings", "/pool/load", "/pool/unload"):
+            path, query = _normalize_request_target(self.path)
+            slot_match = _SLOT_ACTION_RE.match(path)
+            is_openai = path in _OPENAI_POST_PATHS
+            is_completion = path == "/completion"
+            is_tokenize = path in _TOKENIZE_POST_PATHS
+            is_pool_ctl = path in ("/pool/load", "/pool/unload")
+            if not (is_openai or is_completion or is_tokenize or is_pool_ctl or slot_match):
                 self.reply(404, {"error": {"message": "Unknown endpoint"}})
                 return
             try:
-                length = int(self.headers.get("Content-Length", "0"))
-                if not 0 < length <= 64 * 1024 ** 2 or self.headers.get("Transfer-Encoding"):
-                    raise ValueError("Expected a JSON body up to 64 MiB with Content-Length")
-                body = json.loads(self.rfile.read(length))
-                if not isinstance(body, dict) or not isinstance(body.get("model"), str):
+                if slot_match:
+                    raw = self._read_body(allow_empty=True)
+                    model_param = (query.get("model") or [""])[0]
+                    fwd_params = [(k, v) for k, vals in query.items() if k != "model" for v in vals]
+                    fwd_path = path + (f"?{urllib.parse.urlencode(fwd_params)}" if fwd_params else "")
+                    with pool.lease_running(model_param) as (_name, worker):
+                        self.forward(worker.config, "POST", fwd_path, raw if raw else None)
+                    return
+
+                raw = self._read_body(allow_empty=False)
+                body = json.loads(raw)
+                if not isinstance(body, dict):
+                    raise ValueError("Expected a JSON object")
+
+                if is_tokenize:
+                    raw_model = body.get("model")
+                    if raw_model is not None and not isinstance(raw_model, str):
+                        raise ValueError("Expected a model name")
+                    with pool.lease_running(raw_model) as (_name, worker):
+                        if "model" in body:
+                            body["model"] = worker.api_model_id
+                        self.forward(worker.config, "POST", _TOKENIZE_POST_PATHS[path], json.dumps(body).encode())
+                    return
+
+                raw_model = body.get("model")
+                if is_pool_ctl:
+                    if not isinstance(raw_model, str) or not raw_model.strip():
+                        raise ValueError("Expected a model name")
+                    name, is_subagent = pool.resolve_request(raw_model)
+                elif raw_model is None or (isinstance(raw_model, str) and not raw_model.strip()):
+                    name, is_subagent = pool.default_running_route(), False
+                elif isinstance(raw_model, str):
+                    name, is_subagent = pool.resolve_request(raw_model)
+                else:
                     raise ValueError("Expected a model name")
-                name, is_subagent = pool.resolve_request(body["model"])
+
                 if name not in pool.routes:
                     self.reply(404, {"error": {"message": "Unknown pool model"}})
                     return
-                if self.path == "/pool/unload":
+                if path == "/pool/unload":
                     pool.unload(name, body.get("cold") is True)
                     self.reply(200, pool.status())
                     return
                 with pool.lease(name) as worker:
-                    if self.path == "/pool/load":
+                    if path == "/pool/load":
                         self.reply(200, pool.status())
                         return
-                    if is_subagent and getattr(worker.config, "main_first", False):
-                        body["model"] = catalog.subagent_api_id(pool.routes[name].model, pool.library)
+                    if is_openai:
+                        if is_subagent and getattr(worker.config, "main_first", False):
+                            body["model"] = catalog.subagent_api_id(pool.routes[name].model, pool.library)
+                        else:
+                            body["model"] = worker.api_model_id
+                        target_path = _OPENAI_POST_PATHS[path]
                     else:
-                        body["model"] = worker.api_model_id
+                        if "model" in body:
+                            body["model"] = worker.api_model_id
+                        target_path = "/completion"
                     with pool.changed:
                         pool.requests[name] += 1
-                    self.forward(worker.config, body)
+                    self.forward(worker.config, "POST", target_path, json.dumps(body).encode())
             except ValueError as exc:
                 self.reply(400, {"error": {"message": str(exc)}})
-            except (RuntimeError, OSError, http.client.HTTPException) as exc:
-                self.reply(503, {"error": {"message": str(exc)}})
+            except KeyError as exc:
+                msg = exc.args[0] if exc.args else str(exc)
+                self.reply(404, {"error": {"message": msg}})
+            except (LookupError, RuntimeError, OSError, http.client.HTTPException) as exc:
+                msg = exc.args[0] if exc.args else str(exc)
+                self.reply(503, {"error": {"message": msg}})
 
-        def forward(self, cfg: Config, body: dict) -> None:
+        def forward(
+            self,
+            cfg: Config,
+            method: str,
+            target_path: str,
+            body: bytes | None = None,
+            *,
+            head_only: bool = False,
+        ) -> None:
             conn = http.client.HTTPConnection(LOCAL_HOST, cfg.api_port, timeout=self.timeout)
             try:
-                conn.request("POST", self.path, json.dumps(body).encode(), {
-                    "Content-Type": "application/json", "Authorization": f"Bearer {cfg.api_key}",
-                })
+                headers = {"Authorization": f"Bearer {cfg.api_key}"}
+                if body is not None:
+                    headers["Content-Type"] = "application/json"
+                conn.request(method, target_path, body, headers)
                 with conn.getresponse() as result:
                     self.send_response(result.status)
                     self.send_header("Content-Type", result.getheader("Content-Type", "application/json"))
                     self.send_header("Connection", "close")
                     self.end_headers()
+                    if head_only:
+                        return
                     try:
                         while chunk := result.read1(65536):
                             self.wfile.write(chunk)

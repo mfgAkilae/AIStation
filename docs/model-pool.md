@@ -75,9 +75,11 @@ python run-station.py --model-pool pool.json --api-port 8003
 
 | Endpoint | Behavior |
 |---|---|
-| `GET /v1/models` | List installed model IDs (or manual aliases) without loading weights |
-| `GET /health` | Health status and list of currently loaded models |
-| `POST /v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/embeddings` | Load/restore requested model on demand and stream or return completion |
+| `GET`/`HEAD /v1/models`, `/models` | List installed model IDs (or manual aliases) with OpenAI + llama.cpp metadata (`created`, `status`, `context_length`, `meta.n_ctx`) without loading weights; running models appear first |
+| `GET`/`HEAD /v1/models/{id}`, `/models/{id}` | Retrieve a single model card by exact ID (including URL-encoded `local:...`) or API alias |
+| `GET`/`HEAD /health`, `/v1/health` | Health status and list of currently loaded models |
+| `POST /v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/embeddings` (and `/chat/completions`, `/completions`, `/responses`, `/embeddings`) | Load/restore requested model on demand (or route to the sole loaded worker if `model` is omitted) and stream or return completion |
+| `POST /completion`, `GET /props`, `GET`/`POST /slots`, `POST /tokenize`, `POST /detokenize` | llama.cpp-compatible endpoints for clients such as SillyTavern (`/props`, `/slots`, `/tokenize`, `/detokenize` query the loaded worker without triggering cold loads) |
 | `GET /pool/status` | Inspect device assignments, active requests, locked RAM bytes, and warnings |
 | `POST /pool/load` | Preload a model with `{"model":"..."}` |
 | `POST /pool/unload` | Park an idle model in RAM with `{"model":"..."}` or release RAM too with `{"model":"...","cold":true}` |

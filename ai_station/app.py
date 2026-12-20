@@ -286,7 +286,7 @@ class Station:
         self.setup = setup_mod.SetupManager(config)
         self.github = github_account.GitHubAccount(persist=not config.mock)
         self.engine_updates = engine_updates.EngineUpdates(
-            config, self.current_card, self.invalidate_catalog, account=self.github,
+            config, self.current_card, self._on_engine_update, account=self.github,
         )
         self.updates = updater.UpdateChecker(
             enabled=config.check_updates and not config.mock, config=config, account=self.github,
@@ -441,6 +441,29 @@ class Station:
     def invalidate_catalog(self) -> None:
         with self._lock:
             self._catalog_cache = None
+
+    def _on_engine_update(self) -> None:
+        self.invalidate_catalog()
+        pool = self.desktop_pool.pool
+        if pool and pool.automatic:
+            try:
+                pool.refresh_library(self.library)
+            except Exception:
+                LOG.exception("Failed to refresh model routes after engine update")
+
+    def _restore_transparent_pool_if_idle(self) -> None:
+        if (
+            self.config.mock
+            or self.supervisor.external
+            or self.desktop_pool.pool is not None
+            or not self.desktop_pool.settings["profile"].get("automatic", True)
+            or not self._has_pool_gpu()
+        ):
+            return
+        try:
+            self._ensure_transparent_pool()
+        except (OSError, RuntimeError, ValueError) as exc:
+            self.desktop_pool.error = str(exc)
 
     def preview_plan(self, overrides: dict | None = None, *, cards: tuple[dict | None, list[dict]] | None = None) -> dict:
         mid = self.active_model_id
@@ -1045,11 +1068,14 @@ class Station:
                 if unloaded:
                     return True, "Stopped loaded model(s)", False
                 return True, "Already idle", False
+            was_active = self.supervisor.state in ("running", "sleeping", "starting")
             ok, msg = self.supervisor.stop()
             if ok:
                 self._stopped_at = round(time.time(), 3)
                 if self.config.mock:
                     self.gpu_monitor.discover_now()
+                elif was_active:
+                    self._restore_transparent_pool_if_idle()
             is_ext = bool(self.supervisor.snapshot().get("external"))
             return ok, msg, is_ext
 
@@ -1872,6 +1898,7 @@ class Station:
                 cur_state = self.supervisor.snapshot()["state"]
                 port_down = self.config.mock or sup_mod.probe_api(self.config, timeout=1.0) is None
                 if cur_state == "stopped" and port_down:
+                    self._restore_transparent_pool_if_idle()
                     return 200, {
                         "ok": True,
                         "status": "unloaded",

@@ -746,3 +746,190 @@ class PoolTests(unittest.TestCase):
                     conn.close()
             finally:
                 api.shutdown()
+
+    def test_openai_and_sillytavern_model_discovery_and_compat_endpoints(self):
+        local_id = "local:artemis-31b-q5-k-s"
+        pool = self.automatic_pool()
+        pool.routes[local_id] = mp.Route(local_id, ())
+        pool.config.api_key = "secretkey"
+        seen: list[tuple[str, str, dict | bytes | None]] = []
+
+        class Backend(mp.BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                del format, args
+
+            def do_GET(self):
+                seen.append(("GET", self.path, None))
+                if self.path == "/props":
+                    body = json.dumps({
+                        "chat_template": "{{ messages }}",
+                        "default_generation_settings": {"n_ctx": 65536},
+                    }).encode()
+                elif self.path == "/slots":
+                    body = json.dumps([{"id": 0, "state": 0}]).encode()
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                raw = self.rfile.read(length) if length else b""
+                payload = json.loads(raw) if raw else None
+                seen.append(("POST", self.path, payload))
+                body = json.dumps({"ok": True, "path": self.path, "tokens": [1, 2, 3]}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        with mp.ThreadingHTTPServer(("127.0.0.1", 0), Backend) as backend, \
+                mp.ThreadingHTTPServer(("127.0.0.1", 0), mp.handler_for(pool)) as api:
+            for server in (backend, api):
+                threading.Thread(target=server.serve_forever, daemon=True).start()
+            try:
+                auth = {"Authorization": "Bearer secretkey"}
+                xkey = {"X-API-Key": "secretkey"}
+                conn = http.client.HTTPConnection("127.0.0.1", api.server_port, timeout=5)
+
+                # All standard /v1/models and /models variants work without loading any model.
+                for path in ("/v1/models", "/v1/models/", "/v1/models?detailed=true", "/models", "/models/"):
+                    conn.request("GET", path, headers=xkey)
+                    resp = conn.getresponse()
+                    self.assertEqual(resp.status, 200, path)
+                    doc = json.loads(resp.read())
+                    self.assertEqual(doc["object"], "list")
+                    self.assertEqual([m["id"] for m in doc["data"]], [MAIN, GEMMA, local_id])
+                    self.assertEqual(doc["models"], doc["data"])
+                    self.assertIsInstance(doc["data"][0]["created"], int)
+                    self.assertEqual(doc["data"][0]["status"]["value"], "unloaded")
+                    self.assertGreater(doc["data"][0]["context_length"], 0)
+                    self.assertEqual(doc["data"][0]["meta"]["n_ctx"], doc["data"][0]["context_length"])
+                self.assertEqual(pool.live, {})
+
+                # HEAD on /v1/models and /v1/health returns 200 with empty body.
+                for path in ("/v1/models", "/models", "/health", "/v1/health"):
+                    conn.request("HEAD", path, headers=auth)
+                    resp = conn.getresponse()
+                    self.assertEqual(resp.status, 200, path)
+                    self.assertGreater(int(resp.getheader("Content-Length", "0")), 0)
+                    self.assertEqual(resp.read(), b"")
+
+                # Single model lookup supports URL-encoded local:... IDs and API aliases.
+                conn.request("GET", "/v1/models/local%3Aartemis-31b-q5-k-s", headers=auth)
+                resp = conn.getresponse()
+                self.assertEqual(resp.status, 200)
+                self.assertEqual(json.loads(resp.read())["id"], local_id)
+
+                conn.request("GET", f"/models/{mp.catalog.model_api_id(GEMMA, pool.library)}", headers=auth)
+                resp = conn.getresponse()
+                self.assertEqual(resp.status, 200)
+                self.assertEqual(json.loads(resp.read())["id"], GEMMA)
+
+                conn.request("GET", "/v1/models/does-not-exist", headers=auth)
+                resp = conn.getresponse()
+                self.assertEqual(resp.status, 404)
+                resp.read()
+
+                # Omitting model when nothing is loaded returns 400.
+                conn.request("POST", "/v1/chat/completions", json.dumps({"messages": []}), headers=auth)
+                resp = conn.getresponse()
+                self.assertEqual(resp.status, 400)
+                resp.read()
+
+                # Load GEMMA: running model moves to the front of /v1/models with status=loaded.
+                with pool.lease(GEMMA) as worker:
+                    worker.config.api_port = backend.server_port
+                    worker.plan = {"context": 65536}
+                    pool.live[GEMMA].plan = {"context": 65536}
+
+                conn.request("GET", "/v1/models", headers=auth)
+                resp = conn.getresponse()
+                doc = json.loads(resp.read())
+                self.assertEqual([m["id"] for m in doc["data"]], [GEMMA, MAIN, local_id])
+                self.assertEqual(doc["data"][0]["status"]["value"], "loaded")
+                self.assertEqual(doc["data"][0]["context_length"], 65536)
+                self.assertEqual(doc["data"][1]["status"]["value"], "unloaded")
+
+                # /props, /slots, /tokenize, /detokenize forward to running worker without triggering cold loads.
+                conn.request("GET", f"/props?model={GEMMA}", headers=auth)
+                resp = conn.getresponse()
+                self.assertEqual(resp.status, 200)
+                self.assertEqual(json.loads(resp.read())["default_generation_settings"]["n_ctx"], 65536)
+
+                conn.request("GET", f"/props?model={MAIN}", headers=auth)
+                resp = conn.getresponse()
+                self.assertEqual(resp.status, 404)
+                resp.read()
+                self.assertEqual(list(pool.live), [GEMMA])
+
+                conn.request("GET", "/slots", headers=auth)
+                resp = conn.getresponse()
+                self.assertEqual(resp.status, 200)
+                self.assertEqual(json.loads(resp.read())[0]["id"], 0)
+
+                conn.request("POST", "/slots/0?action=erase", headers=auth)
+                resp = conn.getresponse()
+                self.assertEqual(resp.status, 200)
+                resp.read()
+
+                conn.request("POST", "/v1/tokenize", json.dumps({"model": GEMMA, "content": "hi"}), headers=auth)
+                resp = conn.getresponse()
+                self.assertEqual(resp.status, 200)
+                self.assertEqual(json.loads(resp.read())["tokens"], [1, 2, 3])
+
+                conn.request("POST", "/tokenize", json.dumps({"model": MAIN, "content": "hi"}), headers=auth)
+                resp = conn.getresponse()
+                self.assertEqual(resp.status, 503)
+                resp.read()
+                self.assertEqual(list(pool.live), [GEMMA])
+
+                # Non-/v1, trailing/double slash, llama.cpp /completion, empty model default, and chunked POST.
+                conn.request("POST", "/chat/completions", json.dumps({"model": "", "messages": []}), headers=auth)
+                resp = conn.getresponse()
+                self.assertEqual(resp.status, 200)
+                self.assertEqual(json.loads(resp.read())["path"], "/v1/chat/completions")
+
+                conn.request("POST", "/v1//chat/completions/", json.dumps({"messages": []}), headers=auth)
+                resp = conn.getresponse()
+                self.assertEqual(resp.status, 200)
+                self.assertEqual(json.loads(resp.read())["path"], "/v1/chat/completions")
+
+                conn.request("POST", "/completion", json.dumps({"prompt": "Hello"}), headers=auth)
+                resp = conn.getresponse()
+                self.assertEqual(resp.status, 200)
+                self.assertEqual(json.loads(resp.read())["path"], "/completion")
+
+                chunk_payload = json.dumps({"model": GEMMA, "prompt": "Chunked"}).encode()
+                chunk_wire = f"{len(chunk_payload):x}\r\n".encode() + chunk_payload + b"\r\n0\r\n\r\n"
+                conn.request("POST", "/completions", chunk_wire,
+                             headers={**auth, "Transfer-Encoding": "chunked"})
+                resp = conn.getresponse()
+                self.assertEqual(resp.status, 200)
+                self.assertEqual(json.loads(resp.read())["path"], "/v1/completions")
+
+                # Origin header on POST remains blocked for CSRF defense.
+                conn.request("POST", "/v1/chat/completions", json.dumps({"model": GEMMA}),
+                             headers={**auth, "Origin": "https://evil.example"})
+                resp = conn.getresponse()
+                self.assertEqual(resp.status, 403)
+                resp.read()
+
+                # Close connection and verify forwarded paths and clean lease release.
+                conn.close()
+                self.assertEqual(pool.status()["models"][GEMMA]["active"], 0)
+                self.assertIn(("GET", "/props", None), seen)
+                self.assertIn(("GET", "/slots", None), seen)
+                self.assertIn(("POST", "/slots/0?action=erase", None), seen)
+                self.assertIn(("POST", "/tokenize", {"model": "backend-id", "content": "hi"}), seen)
+                self.assertIn(("POST", "/completion", {"prompt": "Hello"}), seen)
+                self.assertIn(("POST", "/v1/completions", {"model": "backend-id", "prompt": "Chunked"}), seen)
+            finally:
+                api.shutdown()
+                backend.shutdown()
