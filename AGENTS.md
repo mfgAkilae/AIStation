@@ -5,3 +5,4 @@
 - **Verification:** Run `python -m unittest discover -s tests -v` before committing. Verify engine/VRAM planner changes against `MODELS.md` and `tests/`.
 - **Packaging:** Windows installer via `build-exe.ps1`; Linux AppImage via `build-linux.py`; NixOS via `flake.nix`.
 - **Zero-copy asset reuse:** Do not silently delete or mutate sibling model folders discovered from scan directories.
+- **Autonomous Commit, Push & Release:** After verification passes on user-facing fixes or features, finish by committing, bumping the patch/minor version (`ai_station/__init__.py`, `README.md`, `flake.nix`, `windows/ai-station.iss`) in a `chore(release): bump version to vX.Y.Z` commit, fast-forwarding `main`, tagging `vX.Y.Z`, and pushing `main` + tag to `origin`. Wait for `.github/workflows/ci.yml` and `.github/workflows/release.yml` to succeed and confirm the published GitHub Release assets (`.exe`, `.AppImage`, `.sha256`).
