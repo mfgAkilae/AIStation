@@ -34,6 +34,24 @@ class DesktopPoolTests(unittest.TestCase):
         }}
         self.cards = [{"vendor": "nvidia", "index": 0}]
 
+    def test_automatic_desktop_lists_installed_ids_without_saving_generated_rows(self):
+        mp = pool_control.model_pool
+        control = pool_control.DesktopPool(self.cfg)
+        self.addCleanup(control.stop, shutdown=True)
+        self.assertTrue(control.settings["profile"]["automatic"])
+        self.data["profile"]["automatic"] = True
+        routes = {"local:tiny": mp.Route("local:tiny", ())}
+        with patch.object(mp.hardware, "_query_nvidia", return_value=self.cards), patch.object(
+                mp, "installed_routes", return_value=routes):
+            control.configure(self.data, None, self.cards, start=True)
+        with urlopen(f"http://127.0.0.1:{control.port}/v1/models", timeout=2) as res:
+            self.assertEqual([m["id"] for m in json.load(res)["data"]], ["local:tiny"])
+        self.assertEqual(control.pool.live, {})
+        self.assertTrue(control.snapshot()["status"]["dynamic"])
+        with self.assertRaisesRegex(ValueError, "Automatic"):
+            control.tune("local:tiny", {}, self.cards)
+        self.assertEqual(json.loads(control.path.read_text()), self.data)
+
     def test_import_copy_and_persist_without_mutating_cli_profile(self):
         path = self.root / "model-pool.json"
         original = json.dumps(self.data["profile"])

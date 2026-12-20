@@ -2,16 +2,32 @@
 
 Each project uses the same OpenAI base URL and sends a different `model`. The pool runs inside AI Station or as a separate headless process.
 
-## Set up the pool in AI Station
+## Automatic mode
+
+Install models and their engines in **Models**. Open **Model pool**, stop any running single model, select **Automatically serve all installed CUDA models** and choose **Save & start pool**. Automatic mode is preselected for new pools. Select **Start the pool instead of a single model** to keep using it on startup. Existing profiles keep their current behavior. Turning automatic mode off restores the saved manual rows.
+
+For headless use, run `python run-station.py --model-pool auto` or use `{"automatic": true}` as the JSON profile. No GPU list, model rows or RAM budget are required.
+
+1. Request `GET /v1/models` for installed, pool-supported catalog IDs and local GGUF IDs. Discovery loads no weights. The desktop refreshes the list on setup completion and library scans. Restart a headless pool to rescan.
+2. Send the exact ID as `model` in a normal OpenAI request. An engine API name also works when unique or when it matches the station's selected variant. Use exact IDs to disambiguate variants. Manual aliases are inactive in automatic mode. Unknown names never trigger downloads.
+3. On each load the pool tries NVIDIA GPUs in descending order of free VRAM, then supported two-GPU splits. The launch planner checks hardware compatibility, context and free memory at request time. If necessary the pool parks the least recently used idle worker on an eligible GPU and measures again. Active requests and streams retain their workers.
+4. **Overview** shows resident and parked models. **Manage pool** lists all available IDs. Automatic models inherit saved tuning. The default RAM limit is half of system RAM with 8 GiB headroom. **Memory limits and idle timeout** lets you adjust the defaults. Parking retains weight files only. A reload rebuilds the KV cache and may fall back to disk.
+
+Only the CUDA engines supported by the pool participate. Strata, q27 and non-CUDA runtimes remain available in single-model mode. With LAN sharing enabled, every authorized client can request every discovered model, including local GGUFs. Use manual mode for a restricted list.
+
+## Manual profiles
+
+Clear **Automatically serve all installed CUDA models** to manage individual routes.
+
 
 1. Install the models in **Models**, then open **Model pool** or find it with Ctrl+K. Choose **Add model** for each additional project. Give each row a unique API name, such as `main` or `helper`.
-2. Select a GPU for each row. Choose **Split** to use two GPUs for a supported model. The first GPU is the primary. Enable **Keep in RAM** on models you switch between frequently. The shared RAM limit appears when needed. **Advanced** contains the extra VRAM reserve. The pool uses the same API URL as single-model mode.
+2. Select a GPU for each row. Choose **Split** to use two GPUs for a supported model. The first GPU is the primary. Enable **Keep in RAM** on models you switch between frequently. The shared RAM limit appears when needed. **Memory limits and idle timeout** contains the extra VRAM reserve. The pool uses the same API URL as single-model mode.
 3. **Save** keeps the setup for later. To switch modes now, stop any running single model, then choose **Save & start pool**. Copy the local URL into each project and use the API name from its row. The first request loads the model.
 4. **Overview** shows which models are loaded, parked in RAM or available on demand. Use **Load**, **Park**, **Unload** and **Free RAM** to change residency manually. **Manage pool → Stop pool** returns to the editor and releases the workers and RAM locks. Wait for active requests before stopping.
 
 Single-model mode remains the default. The optional startup checkbox makes the pool take precedence when AI Station starts. Clear it and save to restore the previous startup behavior. Exiting AI Station stops its pool. The desktop stores the profile beside its settings as `ai-station.pool.json`. On first use it can import `model-pool.json` from the configured storage directory. The original CLI file stays unchanged.
 
-## Dynamic VRAM and RAM parking
+## Dynamic VRAM and RAM parking for manual profiles
 
 Stop the pool, enable **Dynamic VRAM and RAM parking** in the editor and select **Save & start pool**. For headless use, set `"dynamic": true` next to `"models"`. Existing profiles keep exclusive GPU placement until enabled.
 
@@ -32,7 +48,7 @@ From an installed model in **Models**, choose **Add to pool** to create a row, o
 - **Telemetry** brings all pool sections together on one page. Use the shortcuts at the top to jump between sections. **Model pool** shows placement, load time, active and waiting requests, routed requests, context and recent transitions. Select an API name for that worker’s charts, engine slots, requests and logs. After unloading, the last session stays available until the next launch, model replacement, reset or pool shutdown.
 - **GPUs & RAM** shows usage across all applications, the launch estimate for each loaded model and the actual locked weight bytes for parked models. **Free RAM** releases the lock.
 
-## Headless alternative
+## Headless manual profiles
 
 1. Install the engines and models through AI Station. Use `python run-station.py --list-models` for curated IDs and `python run-station.py --scan` for local GGUF IDs. Check GPU indices with `nvidia-smi -L`.
 2. Copy [model-pool.example.json](../model-pool.example.json) to `pool.json` and edit the routes. Use a RAM budget suitable for your machine. The example assumes a large host with an RTX 5090 at index 0 and a 3080 Ti at index 1.
@@ -89,7 +105,7 @@ curl http://127.0.0.1:8003/v1/chat/completions -H "Content-Type: application/jso
 
 | Endpoint | Behavior |
 |---|---|
-| GET /v1/models | List project aliases without loading weights |
+| GET /v1/models | List automatic model IDs or manual aliases without loading weights |
 | GET /pool/status | Inspect device assignments, active requests, locked bytes and warnings |
 | POST /pool/load | Preload a route with `{"model":"main"}` |
 | POST /pool/unload | Park an idle route with `{"model":"main"}` or release it completely with `{"model":"main","cold":true}` |

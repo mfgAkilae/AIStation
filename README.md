@@ -10,9 +10,9 @@ One unified desktop app and CLI for **Qwen4 35B A3B**, **Mistral 5 Nano**, **Mus
 
 ## Start with your GPU
 
-For several projects sharing NVIDIA GPUs, open **Models → Model pool**. Assign an API name and GPU to each model. Enable **Dynamic VRAM and RAM parking** to share spare GPU capacity, park idle models and restore them on demand. Fixed placement also supports **Keep in RAM** per model. **Save & start pool** serves all configured names on one local API. See the [model pool guide](docs/model-pool.md) for supported splits and memory limits.
+For on-demand inference, open **Models → Model pool**, enable **Automatically serve all installed CUDA models** and choose **Save & start pool**. Apps use the same OpenAI URL and pick an ID from `/v1/models`. AI Station loads the requested model on a suitable NVIDIA GPU, shares spare VRAM and parks idle weights in RAM when needed. Headless users can run `python run-station.py --model-pool auto`.
 
-Open **Telemetry** with the pool running to see running workers, parked weights, queued requests and load times. Choose a slot to inspect its performance, requests and logs. **Tune** changes that slot’s model, GPU, context and parallelism. **GPUs & RAM** shows GPU usage and locked RAM by slot.
+**Telemetry** shows GPU placement, parked weights, queued requests and load times. Manual profiles still support custom API names, GPU assignments and per-slot tuning. See the [model pool guide](docs/model-pool.md) for supported engines, memory limits and LAN access.
 
 Open **Overview** and keep **GPU: Auto (Best)** or select a specific GPU. AI Station picks a model and engine, tunes the launch settings, and checks the plan against available VRAM. If the first choice does not fit, it checks smaller alternatives. **Preset details** explains the choice. Use **Auto**, **Fastest**, **Multi Agent**, **Cybersecurity** or **Creative Writing** to preview a preset for the selected GPU. Fastest prioritizes single-session speed. Multi Agent requires two slots. The preview shows the model, context, slots and estimated VRAM. Only the start button applies settings or downloads a model.
 

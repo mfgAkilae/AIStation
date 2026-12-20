@@ -23,7 +23,7 @@ class DesktopPool:
         self.resources = ExitStack()
         self.error = ""
         self.settings = {"port": config.api_port, "autostart": False, "profile": {
-            "models": {}, "ram_gib": 0, "reserve_mib": 512,
+            "automatic": True, "models": {}, "ram_gib": 0, "reserve_mib": 512,
         }}
         try:
             if not config.mock and self.path.is_file():
@@ -48,6 +48,8 @@ class DesktopPool:
         if type(data["autostart"]) is not bool:
             raise ValueError("Invalid pool startup preference")
         profile = data["profile"]
+        if isinstance(profile, dict) and profile.get("automatic") is True:
+            profile.setdefault("models", {})
         if (not isinstance(profile, dict) or not isinstance(profile.get("models"), dict)
                 or not all(isinstance(row, dict) for row in profile["models"].values())):
             raise ValueError("Invalid model list")
@@ -78,6 +80,8 @@ class DesktopPool:
         pool = self.pool
         if not pool or not isinstance(name, str) or name not in pool.routes or not isinstance(row, dict):
             raise ValueError("Choose a slot in the running pool")
+        if pool.automatic:
+            raise ValueError("Automatic models use their saved tuning profiles")
         data = copy.deepcopy(self.settings)
         data["profile"]["models"][name] = row
         routes, _, _ = model_pool.parse_profile(data["profile"], pool.library)
@@ -113,6 +117,8 @@ class DesktopPool:
             raise ValueError("Choose a different port from the station dashboard")
         routes, _, _ = model_pool.parse_profile(data["profile"], library)
         available = {c["index"] for c in cards if c.get("vendor") == "nvidia"}
+        if data["profile"].get("automatic") and not available and not start:
+            raise ValueError("Automatic placement requires an NVIDIA GPU")
         for name, route in routes.items():
             if not set(route.gpus) <= available:
                 raise ValueError(f"{name}: choose an available NVIDIA GPU")

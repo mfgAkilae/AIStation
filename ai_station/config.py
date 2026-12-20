@@ -14,6 +14,8 @@ import sys
 import tempfile
 import threading
 import time
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -295,7 +297,25 @@ def _read_json_quiet(path: Path) -> dict:
     return {}
 
 
+_sibling_snapshot: ContextVar[dict[str, list[Path]] | None] = ContextVar("sibling_snapshot", default=None)
+
+
+@contextmanager
+def catalog_scan():
+    """Share one directory discovery across engine probes for this catalog build only."""
+    token = _sibling_snapshot.set(discover_sibling_assets())
+    try:
+        yield
+    finally:
+        _sibling_snapshot.reset(token)
+
+
 def discover_sibling_assets() -> dict[str, list[Path]]:
+    snapshot = _sibling_snapshot.get()
+    return snapshot if snapshot is not None else _scan_sibling_assets()
+
+
+def _scan_sibling_assets() -> dict[str, list[Path]]:
     """Read-only discovery of sibling QwenStation / GemmaStation / InklingStation folders for zero-copy reuse."""
     qwen_prefixes: list[Path] = []
     llama_bin_roots: list[Path] = []

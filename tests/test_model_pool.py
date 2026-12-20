@@ -26,6 +26,35 @@ CARDS = [
 
 
 class PlacementTests(unittest.TestCase):
+    def test_catalog_discovery_snapshot_expires_after_each_scan(self):
+        from ai_station import config
+        with patch.object(config, "_scan_sibling_assets", side_effect=[{}, {"model_dirs": []}]) as scan:
+            with config.catalog_scan():
+                self.assertEqual(config.discover_sibling_assets(), {})
+                self.assertEqual(config.discover_sibling_assets(), {})
+                self.assertEqual(scan.call_count, 1)
+            self.assertEqual(config.discover_sibling_assets(), {"model_dirs": []})
+
+    def test_automatic_catalog_uses_installed_cuda_targets_only(self):
+        from ai_station.gguf_meta import LocalLibrary
+        lib = LocalLibrary(targets=[{"id": "local:tiny", "filename": "tiny.gguf", "path": "tiny.gguf"}])
+        checked = []
+
+        def check(cfg, mid, backend, library, **kwargs):
+            self.assertEqual((cfg.backend, backend), ("cuda", "cuda"))
+            checked.append(mid)
+            return {"ready": mid in (MAIN, GEMMA, "local:tiny"),
+                    "assets": {"runtime_backend": "vulkan" if mid == MAIN else "cuda"}}
+
+        cfg = Config(backend="vulkan")
+        with patch.object(mp.provision, "check_installation", side_effect=check):
+            routes = mp.installed_routes(cfg, lib)
+        self.assertEqual(set(routes), {GEMMA, "local:tiny"})
+        self.assertNotIn("qwen4-strata-compact", checked)
+        self.assertEqual(cfg.backend, "vulkan")
+        with self.assertRaises(ValueError):
+            mp.parse_profile({"automatic": "yes"}, lib)
+
     def test_tuning_overrides_are_per_alias_and_validated(self):
         cfg = Config(model_settings={MAIN: {"context_size": 65536, "slots": 2}})
         common = {"model": MAIN, "gpus": [0]}
@@ -208,6 +237,64 @@ class PoolTests(unittest.TestCase):
             return cards
         self.patch(mp, "placement", side_effect=placement)
         return pool
+
+    def automatic_pool(self):
+        routes = {mid: mp.Route(mid, ()) for mid in (MAIN, GEMMA)}
+        self.patch(mp, "installed_routes", return_value=routes)
+        pool = mp.Pool(self.pool.config, {"automatic": True}, self.file.parent)
+        self.addCleanup(pool.close)
+        self.assertEqual(pool.cache.budget, 32 * 2**30)
+        self.assertFalse(pool.live)
+        return pool
+
+    def test_automatic_tries_free_gpu_then_supported_split(self):
+        pool = self.automatic_pool()
+        with patch.object(hardware, "_query_nvidia", return_value=[dict(CARDS[0], mem_free=1000), CARDS[1]]):
+            with pool.lease(MAIN):
+                self.assertEqual(pool.live[MAIN].gpus, (1,))
+
+        def split_only(cfg, route, *args):
+            if not cfg.second_gpu:
+                raise RuntimeError("Not enough VRAM")
+            return {"assets": {"target_path": str(self.file)}}
+
+        with patch.object(mp, "prepare", side_effect=split_only), pool.lease(GEMMA):
+            self.assertEqual(pool.live[GEMMA].gpus, (0, 1))
+            self.assertIn(MAIN, pool.live)
+
+    def test_automatic_park_and_restore_protects_active_request(self):
+        pool = self.automatic_pool()
+
+        def fits(cfg, route, lib, cards, reserve):
+            if pool.live and cards[0]["mem_free"] < 31000:
+                raise RuntimeError("Not enough VRAM")
+            return {"assets": {"target_path": str(self.file)}}
+
+        with patch.object(mp, "prepare", side_effect=fits), patch.object(
+                hardware, "_query_nvidia", return_value=CARDS[:1]):
+            with pool.lease(MAIN) as first:
+                with self.assertRaises(mp.PoolConflictError):
+                    with pool.lease(GEMMA, timeout=0):
+                        self.fail("Cannot evict an active request")
+                first.stop.assert_not_called()
+            with pool.lease(GEMMA):
+                self.wait_parked(pool)
+                self.assertEqual(pool.status()["models"][MAIN]["state"], "ram")
+            with pool.lease(MAIN) as restored:
+                self.assertIsNot(first, restored)
+                self.assertTrue(any(e["message"] == "Loading parked weights" for e in pool.events))
+
+    def test_automatic_refresh_and_unambiguous_api_names(self):
+        pool = self.automatic_pool()
+        with patch.object(mp.catalog, "model_api_id", return_value="shared"):
+            with self.assertRaisesRegex(ValueError, "Ambiguous"):
+                pool.request_name("shared")
+            self.assertEqual(pool.request_name(GEMMA), GEMMA)
+            with pool.lease(MAIN) as active, patch.object(mp, "installed_routes", return_value={}):
+                pool.refresh_library(pool.library)
+                active.stop.assert_not_called()
+                self.assertEqual(pool.request_name("shared"), MAIN)
+                self.assertNotIn(GEMMA, pool.routes)
 
     def test_dynamic_keeps_fitting_workers_then_reclaims_lru_and_restores(self):
         pool = self.dynamic_pool(capacity=2)

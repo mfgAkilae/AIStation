@@ -361,6 +361,9 @@ class Station:
         with self._lock:
             self.library = lib
             self._catalog_cache = None
+        pool = self.desktop_pool.pool
+        if pool and pool.automatic:
+            pool.refresh_library(lib)
         return lib
 
     def current_card(self) -> dict | None:
@@ -1507,6 +1510,7 @@ class Station:
                 "pool": {
                     "port": pool_port,
                     "dynamic": raw_pool["dynamic"],
+                    "automatic": raw_pool.get("automatic", False),
                     "ram_bytes": int(raw_pool.get("ram_bytes") or 0),
                     "ram_limit": int(raw_pool.get("ram_limit") or 0),
                     "ram_gib": int(profile.get("ram_gib") or 0),
@@ -1964,6 +1968,7 @@ class Station:
             "app_title": APP_TITLE,
             "api_url": self.config.api_base_url,
             "pool_running": pool_active,
+            "pool_automatic": bool(self.desktop_pool.settings["profile"].get("automatic")),
             "pool_port": self.desktop_pool.port,
             "pool_shared": self.desktop_pool.bound_shared if pool_active else False,
             "pool_error": bool(self.desktop_pool.error),
@@ -2743,7 +2748,7 @@ def build_parser() -> argparse.ArgumentParser:
         description="AI Station — Unified local AI hub (Qwen4, Qwen3.8, Gemma 4, Inkling 2 Mini & local GGUFs) with hardware-ideal defaults.",
     )
     p.add_argument("--config", help="Path to ai-station.json")
-    p.add_argument("--model-pool", type=Path, help="Serve a headless, on-demand CUDA model pool from a JSON profile")
+    p.add_argument("--model-pool", type=Path, help="Serve installed CUDA models on demand (auto) or use a pool JSON profile")
     p.add_argument("--model", "--preset", "--weights", dest="model", help="Model ID or alias (e.g. qwen4-basalt, qwen38-gittensor, gemma4-31b-q4xl-32g, iq3-dflash2)")
     p.add_argument("--model-file", help="Run a specific local .gguf file directly")
     p.add_argument("--gpu", dest="gpu_match", help="Select a specific GPU by name substring or index (e.g. '5090', '3080 Ti', '6800')")

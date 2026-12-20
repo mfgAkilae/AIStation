@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Callable
 
 from . import catalog, gguf_meta, hardware, vram
-from .config import Config, data_dir, discover_sibling_assets, is_blackwell, resource_path
+from .config import Config, catalog_scan, data_dir, discover_sibling_assets, is_blackwell, resource_path
 from .engines import basalt as basalt_engine
 from .engines import basalt_ista, runtime_store
 from .engines import llamacpp as llamacpp_engine
@@ -1972,6 +1972,7 @@ def provision_model(
     return check_installation(config, mid, backend, library=library, plan=plan, card=card, host_ram_gib=host_ram_gib)
 
 
+@catalog_scan()
 def build_catalog(
     config: Config,
     card: dict | None,

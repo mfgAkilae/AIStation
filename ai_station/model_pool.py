@@ -19,8 +19,8 @@ from dataclasses import dataclass, field, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from . import catalog, hardware, metrics, supervisor
-from .config import Config, LOCAL_HOST, MAX_IDLE_UNLOAD_MINUTES, MAX_SLOTS, MIN_FIT_CONTEXT, NATIVE_MAX_CONTEXT
+from . import catalog, hardware, metrics, provision, supervisor
+from .config import Config, LOCAL_HOST, MAX_IDLE_UNLOAD_MINUTES, MAX_SLOTS, MIN_FIT_CONTEXT, NATIVE_MAX_CONTEXT, catalog_scan
 from .engines import basalt
 from .weight_cache import PinCancelled, WeightCache
 
@@ -76,11 +76,14 @@ def slot_limit(model: str, engine: str) -> int:
 
 
 def parse_profile(data: dict, library) -> tuple[dict[str, Route], int, int]:
-    if not isinstance(data, dict) or data.keys() - {"models", "ram_gib", "reserve_mib", "dynamic", "idle_minutes"}:
+    if not isinstance(data, dict) or data.keys() - {"models", "ram_gib", "reserve_mib", "dynamic", "idle_minutes", "automatic"}:
         raise ValueError("Unknown field in pool profile")
-    dynamic = data.get("dynamic", False)
+    automatic = data.get("automatic", False)
+    if type(automatic) is not bool or type(data.get("dynamic", False)) is not bool:
+        raise ValueError("Use boolean automatic and dynamic")
+    dynamic = automatic or data.get("dynamic", False)
     idle = data.get("idle_minutes", 0)
-    if type(dynamic) is not bool or type(idle) is not int or not 0 <= idle <= MAX_IDLE_UNLOAD_MINUTES:
+    if type(idle) is not int or not 0 <= idle <= MAX_IDLE_UNLOAD_MINUTES:
         raise ValueError(f"Use boolean dynamic and integer idle_minutes from 0 to {MAX_IDLE_UNLOAD_MINUTES}")
     if idle and not dynamic:
         raise ValueError("idle_minutes requires dynamic mode")
@@ -90,6 +93,11 @@ def parse_profile(data: dict, library) -> tuple[dict[str, Route], int, int]:
         raise ValueError("Use integer ram_gib >= 0 and reserve_mib >= 256")
     if dynamic and not budget:
         budget = int(hardware.host_memory_gib()[0] // 2)
+    if automatic:
+        if not isinstance(data.get("models", {}), dict):
+            raise ValueError("Invalid manual model list")
+        # Keep manual routes dormant so switching modes never rewrites the user's assignments.
+        return {}, budget, reserve
     models = data.get("models")
     if not isinstance(models, dict) or not models:
         raise ValueError("Pool requires a non-empty models object")
@@ -123,6 +131,27 @@ def parse_profile(data: dict, library) -> tuple[dict[str, Route], int, int]:
             raise ValueError(f"{name}: choose 1–{limit} parallel slots")
         routes[name] = Route(catalog.resolve_model_id(model), tuple(gpus), ram, ctx, slots)
     return routes, budget, reserve
+
+
+@catalog_scan()
+def installed_routes(config: Config, library) -> dict[str, Route]:
+    """Expose installed CUDA models by stable catalog ID, independent of current free VRAM."""
+    routes = {}
+    total, _ = hardware.host_memory_gib()
+    for mid in [*catalog.MODELS, *(m["id"] for m in library.models)]:
+        spec = catalog.get_model(mid, library)
+        if not spec or spec["engine"] not in SUPPORTED_ENGINES:
+            continue
+        cfg = config.for_model(mid)
+        cfg.backend = "cuda"
+        try:
+            check = provision.check_installation(cfg, mid, "cuda", library, host_ram_gib=total)
+        except (OSError, ValueError, RuntimeError) as exc:
+            LOG.warning("Skipping unavailable pool model %s: %s", mid, exc)
+            continue
+        if check["ready"] and check["assets"].get("runtime_backend", "cuda") == "cuda":
+            routes[mid] = Route(mid, ())
+    return routes
 
 
 class WorkerConfig(Config):
@@ -251,7 +280,14 @@ class Pool:
         self.config = config
         self.library = config.scan_library()
         self.routes, budget, self.reserve = parse_profile(profile, self.library)
-        self.dynamic = profile.get("dynamic", False)
+        self.automatic = profile.get("automatic", False)
+        self.dynamic = self.automatic or profile.get("dynamic", False)
+        if self.automatic:
+            if not hardware._query_nvidia(with_uuid=True):
+                raise ValueError("Automatic placement requires an NVIDIA GPU")
+            self.routes = installed_routes(config, self.library)
+            if not self.routes:
+                raise ValueError("Install a supported CUDA model and its engine first")
         self.idle_seconds = 60 * profile.get("idle_minutes", 0)
         self.root = root
         self.cache = WeightCache(budget)
@@ -275,6 +311,33 @@ class Pool:
 
         if self.dynamic:
             threading.Thread(target=self._maintain, daemon=True, name="pool-memory").start()
+
+    def refresh_library(self, library) -> None:
+        """Publish a new catalog atomically. Keep leased and parked routes addressable."""
+        routes = installed_routes(self.config, library)
+        with self.changed:
+            if self.closing.is_set():
+                return
+            for name, route in self.routes.items():
+                if (name in self.live or self.waiting[name] or name == self.starting
+                        or name in self.cache.entries or name in self._park_queue or name == self._parking_name):
+                    routes.setdefault(name, route)
+            self.library = library
+            self.routes = routes
+
+    def request_name(self, name: str) -> str:
+        with self.changed:
+            if not self.automatic or name in self.routes:
+                return name
+            # Existing clients may send the engine's API ID. Never guess a quantization.
+            matches = [mid for mid in self.routes if catalog.model_api_id(mid, self.library) == name]
+            if len(matches) == 1:
+                return matches[0]
+            if self.config.model in matches:
+                return self.config.model
+            if len(matches) > 1:
+                raise ValueError("Ambiguous model name. Choose an exact ID from /v1/models")
+            return name
 
     def _maintain(self) -> None:
         while not self.closing.wait(5):
@@ -328,7 +391,7 @@ class Pool:
     def telemetry(self, selected: str) -> dict:
         with self.changed:
             if selected not in self.routes:
-                selected = next(iter(self.live), next(iter(self.routes)))
+                selected = next(iter(self.live), next(iter(self.routes), ""))
             slot = self.live.get(selected)
             session = self._session(slot) if slot else self.previous.get(selected, {})
             return {"name": selected, "events": list(self.events), **session}
@@ -364,7 +427,10 @@ class Pool:
                     "locked_bytes": cached[0] if cached else 0,
                     "warning": self.warnings.get(name) or (slot.worker.error if slot and slot.worker.state == "error" else None),
                 }
-            return {"models": result, "dynamic": self.dynamic, "ram_bytes": self.cache.used, "ram_limit": self.cache.budget}
+            return {
+                "models": result, "automatic": self.automatic, "dynamic": self.dynamic,
+                "ram_bytes": self.cache.used, "ram_limit": self.cache.budget,
+            }
 
     def _stop(self, name: str) -> Resident:
         slot = self.live[name]
@@ -641,10 +707,18 @@ class Pool:
         retry_until = 0.0
         while not self.closing.is_set():
             rows = {r["index"]: r for r in hardware._query_nvidia(with_uuid=True)}
+            if self.automatic:
+                devices = sorted(rows, key=lambda i: rows[i].get("mem_free") or 0, reverse=True)
+                if not devices:
+                    raise RuntimeError("Missing NVIDIA GPU telemetry")
+                candidates = [replace(route, gpus=(i,)) for i in devices]
+                if supports_split(route.model, catalog.engine_of(route.model, self.library)):
+                    candidates.extend(replace(route, gpus=(i, j)) for i in devices for j in devices if i != j)
             errors = []
             victims = []
             busy = False
             for candidate in candidates:
+                cfg.second_gpu = len(candidate.gpus) == 2
                 try:
                     cards = placement(candidate, self.reserve, rows)
                     return cards, prepare(cfg, candidate, self.library, cards, self.reserve)
@@ -673,7 +747,7 @@ class Pool:
                 self.changed.wait(0.05)
                 continue
             if victims:
-                victim = victims[0]
+                victim = min(victims, key=lambda n: self.live[n].last_used) if self.automatic else victims[0]
                 self._event(victim, f"Making room for {name}")
                 stopped[victim] = self._stop(victim)
                 retry_until = time.monotonic() + 3
@@ -844,6 +918,8 @@ class Pool:
         # Serialize admission through readiness. Inference and streaming run outside the lock.
         deadline = time.monotonic() + timeout
         with self.changed:
+            if name not in self.routes:
+                raise ValueError(f"Unknown pool model: {name}")
             while True:
                 if self.closing.is_set():
                     raise RuntimeError("Pool is stopping")
@@ -946,7 +1022,7 @@ def handler_for(pool: Pool):
                 body = json.loads(self.rfile.read(length))
                 if not isinstance(body, dict) or not isinstance(body.get("model"), str):
                     raise ValueError("Expected a model name")
-                name = body["model"]
+                name = pool.request_name(body["model"])
                 if name not in pool.routes:
                     self.reply(404, {"error": {"message": "Unknown pool model"}})
                     return
@@ -991,7 +1067,10 @@ def handler_for(pool: Pool):
 
 
 def serve(config: Config, path: Path) -> int:
-    profile = json.loads(path.read_text(encoding="utf-8-sig"))
+    if path == Path("auto") and not path.is_file():
+        profile = {"automatic": True}
+    else:
+        profile = json.loads(path.read_text(encoding="utf-8-sig"))
     bind_host = config.bind_host
     with tempfile.TemporaryDirectory(prefix="ai-station-pool-") as root:
         pool = Pool(config, profile, Path(root))
