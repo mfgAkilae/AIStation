@@ -642,8 +642,10 @@ def _query_wddm() -> list[dict]:
     for row in rows:
         # On an APU the ASIC sensor is the whole SoC package; the graphics rail is the GPU's own draw.
         gfx_power = row.pop("power_gfx", None)
+        gfx_limit = row.pop("power_limit_gfx", None)
         if gfx_power is not None and (row.get("power") is None or _INTEGRATED_RE.search(row["name"])):
             row["power"] = gfx_power
+            row["power_limit"] = gfx_limit
     return rows
 
 

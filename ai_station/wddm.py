@@ -48,11 +48,15 @@ PMLOG_TEMPERATURE_GFX = 28
 PMLOG_GFX_POWER = 30
 PMLOG_BUS_SPEED = 40
 PMLOG_BUS_LANES = 41
+PMLOG_SSTOTAL_POWERLIMIT = 47
+PMLOG_SSDGPU_POWERLIMIT = 49
+PMLOG_BOARD_POWER = 73
 ADL_PMLOG_MAX_SENSORS = 256
 ADL_VENDOR_AMD = 1002  # ADL reports the PCI vendor id in decimal digits
 
 ADAPTER_REFRESH_SECONDS = 5.0
 REGISTRY_REFRESH_SECONDS = 30.0
+POWER_LIMIT_REFRESH_SECONDS = 30.0
 ADL_MAX_FAILURES = 5
 SENSOR_RETRY_SECONDS = 30.0
 
@@ -142,6 +146,10 @@ class _AdlPmLogData(ctypes.Structure):
     _fields_ = [("size", ctypes.c_int), ("sensors", _AdlSensor * ADL_PMLOG_MAX_SENSORS)]
 
 
+class _AdlPmLogSensorLimits(ctypes.Structure):
+    _fields_ = [("SensorLimits", (ctypes.c_int * 2) * ADL_PMLOG_MAX_SENSORS)]
+
+
 def luid_key(high: int, low: int) -> str:
     """LUID as the PDH instance names spell it: `luid_0x00000000_0x000184d0` (lower case)."""
     return f"luid_0x{high & 0xFFFFFFFF:08x}_0x{low & 0xFFFFFFFF:08x}"
@@ -204,6 +212,13 @@ def decode_pmlog(sensors: dict[int, int]) -> dict:
                 return sensors[sid]
         return None
 
+    def pick_range(lo: int, hi: int, *ids: int) -> int | None:
+        for sid in ids:
+            val = sensors.get(sid)
+            if val is not None and lo <= val < hi:
+                return val
+        return None
+
     out: dict = {}
     temp = pick(PMLOG_TEMPERATURE_EDGE, PMLOG_TEMPERATURE_GFX, PMLOG_TEMPERATURE_HOTSPOT)
     if temp is not None and 0 < temp < 150:
@@ -214,12 +229,16 @@ def decode_pmlog(sensors: dict[int, int]) -> dict:
     fan_rpm = pick(PMLOG_FAN_RPM)
     if fan_rpm is not None and 0 <= fan_rpm < 20_000:
         out["fan_rpm"] = int(fan_rpm)
-    power = pick(PMLOG_ASIC_POWER)
-    if power is not None and 0 < power < 1_000:
+    # RDNA3+ report total board power (73); RDNA2 (e.g. RX 6800 XT) reports ASIC power (23).
+    power = pick_range(1, 1_000, PMLOG_BOARD_POWER, PMLOG_ASIC_POWER)
+    if power is not None:
         out["power"] = float(power)
-    gfx_power = pick(PMLOG_GFX_POWER)
-    if gfx_power is not None and 0 < gfx_power < 1_000:
+    gfx_power = pick_range(1, 1_000, PMLOG_GFX_POWER)
+    if gfx_power is not None:
         out["power_gfx"] = float(gfx_power)
+    power_limit = pick_range(10, 1_000, PMLOG_SSDGPU_POWERLIMIT, PMLOG_SSTOTAL_POWERLIMIT)
+    if power_limit is not None:
+        out["power_limit"] = float(power_limit)
     clock = pick(PMLOG_CLK_GFXCLK)
     if clock is not None and 0 < clock < 10_000:
         out["sm_clock"] = int(clock)
@@ -233,6 +252,42 @@ def decode_pmlog(sensors: dict[int, int]) -> dict:
     if gen is not None and lanes is not None and 1 <= gen <= 7 and 1 <= lanes <= 32:
         out["pcie_gen"] = int(gen)
         out["pcie_width"] = int(lanes)
+    return out
+
+
+def decode_pmlog_limits(
+    limits: dict[int, tuple[int, int]],
+    *,
+    sensors: dict[int, int] | None = None,
+) -> dict:
+    """Extract plausible wattage ceilings from `ADL2_Adapter_PMLog_SensorLimits_Get` (`{sid: (min, max)}`)."""
+
+    def _max_watts(sid: int, min_cap: int = 10) -> float | None:
+        pair = limits.get(sid)
+        if not pair or len(pair) < 2:
+            return None
+        lo, hi = int(pair[0]), int(pair[1])
+        if 0 <= lo < hi and min_cap <= hi < 1_000:
+            return float(hi)
+        return None
+
+    out: dict = {}
+    s = sensors or {}
+    has_board = PMLOG_BOARD_POWER in s and 0 < s[PMLOG_BOARD_POWER] < 1_000
+    has_asic = PMLOG_ASIC_POWER in s and 0 < s[PMLOG_ASIC_POWER] < 1_000
+    order = (
+        (PMLOG_BOARD_POWER, PMLOG_ASIC_POWER)
+        if has_board or not has_asic
+        else (PMLOG_ASIC_POWER, PMLOG_BOARD_POWER)
+    )
+    for sid in order:
+        cap = _max_watts(sid, min_cap=10)
+        if cap is not None:
+            out["power_limit"] = cap
+            break
+    gfx_cap = _max_watts(PMLOG_GFX_POWER, min_cap=5)
+    if gfx_cap is not None:
+        out["power_limit_gfx"] = gfx_cap
     return out
 
 
@@ -525,6 +580,11 @@ class _Adl:
         if self._od6_power is not None:
             self._od6_power.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_int)]
             self._od6_power.restype = ctypes.c_int
+        self._pmlog_limits = getattr(d, "ADL2_Adapter_PMLog_SensorLimits_Get", None)
+        if self._pmlog_limits is not None:
+            self._pmlog_limits.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(_AdlPmLogSensorLimits)]
+            self._pmlog_limits.restype = ctypes.c_int
+        self._limits_cache: dict[int, tuple[float, dict[int, tuple[int, int]]]] = {}
         self._ctx = ctypes.c_void_p()
         if d.ADL2_Main_Control_Create(self._malloc, 1, ctypes.byref(self._ctx)) != 0:
             raise OSError("ADL2_Main_Control_Create failed")
@@ -589,6 +649,24 @@ class _Adl:
                 return round(watts, 1)
         return None
 
+    def _read_pmlog_limits(self, index: int) -> dict[int, tuple[int, int]]:
+        if self._pmlog_limits is None:
+            return {}
+        now = time.monotonic()
+        cached = self._limits_cache.get(index)
+        if cached is not None and now - cached[0] < POWER_LIMIT_REFRESH_SECONDS:
+            return cached[1]
+        limits = _AdlPmLogSensorLimits()
+        raw: dict[int, tuple[int, int]] = {}
+        try:
+            if self._pmlog_limits(self._ctx, index, ctypes.byref(limits)) == 0:
+                for sid in (PMLOG_BOARD_POWER, PMLOG_ASIC_POWER, PMLOG_GFX_POWER):
+                    raw[sid] = (int(limits.SensorLimits[sid][0]), int(limits.SensorLimits[sid][1]))
+        except Exception:
+            raw = {}
+        self._limits_cache[index] = (now, raw)
+        return raw
+
     def read(self, name: str, device_id: int, twins: int = 1) -> dict:
         """Sensors of the AMD card DXGI calls `name`; empty when ADL cannot be mapped to it with certainty."""
         index = pick_adl_adapter(self._adapters, name=name, device_id=device_id, twins=twins)
@@ -608,6 +686,12 @@ class _Adl:
                 if pwr is not None:
                     decoded["power"] = pwr
             if decoded:
+                if ("power" in decoded and "power_limit" not in decoded) or "power_gfx" in decoded:
+                    lim_fields = decode_pmlog_limits(self._read_pmlog_limits(idx), sensors=sensors)
+                    if "power" in decoded and "power_limit" not in decoded and "power_limit" in lim_fields:
+                        decoded["power_limit"] = lim_fields["power_limit"]
+                    if "power_gfx" in decoded and "power_limit_gfx" in lim_fields:
+                        decoded["power_limit_gfx"] = lim_fields["power_limit_gfx"]
                 self.failures = 0
                 if card is not None and candidates[0] != idx:
                     card["indices"] = [idx, *(c for c in candidates if c != idx)]
@@ -618,7 +702,11 @@ class _Adl:
             pwr = self._read_od6_power(idx)
             if pwr is not None:
                 self.failures = 0
-                return {"power": pwr}
+                out = {"power": pwr}
+                lim_fields = decode_pmlog_limits(self._read_pmlog_limits(idx))
+                if "power_limit" in lim_fields:
+                    out["power_limit"] = lim_fields["power_limit"]
+                return out
         self.failures += 1
         return {}
 

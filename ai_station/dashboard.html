@@ -3982,8 +3982,15 @@
       const fanVal = gpu.fan, rpm = gpu.fan_rpm;
       $("gpuUtil").textContent = utilVal != null ? `${Math.round(utilVal)}%` : "—";
       $("gpuUtilSub").textContent = hwGpu.throttle ? `Throttle: ${hwGpu.throttle}` : "No thermal throttle";
+      const histEnd = Number.isFinite(m.sampled_at) ? m.sampled_at : null;
+      const winPowers = (m.history || [])
+        .filter(p => (histEnd == null || (p.t >= histEnd - state.chartWindow && p.t <= histEnd + .1)) && Number.isFinite(p.power))
+        .map(p => p.power);
+      const pwrPeak = winPowers.length ? Math.max(...winPowers, pwrVal ?? 0) : pwrVal;
       $("gpuPower").textContent = pwrVal != null ? `${Math.round(pwrVal)} W` : "—";
-      $("gpuPowerSub").textContent = pwrLim ? `Limit ${Math.round(pwrLim)} W (${pwrVal != null ? Math.round(100 * pwrVal / pwrLim) : 0}%)` : "—";
+      $("gpuPowerSub").textContent = pwrLim
+        ? `Limit ${Math.round(pwrLim)} W (${pwrVal != null ? Math.round(100 * pwrVal / pwrLim) : 0}%)`
+        : (pwrVal != null ? `Peak ${Math.round(pwrPeak)} W · Limit n/a` : "—");
       $("gpuTemp").textContent = tempVal != null ? `${Math.round(tempVal)} °C` : "—";
       $("gpuFanSub").textContent = [
         Number.isFinite(gpu.coolant_temp) && `Coolant ${gpu.coolant_temp} °C`,
@@ -4305,6 +4312,17 @@
       const hasFlow = pts.some(p => Number.isFinite(p.flow_lph));
       const flow = state.hardwareChart === "flow";
       $("flowChartButton").classList.toggle("hidden", !hasFlow && !flow);
+      const powerVals = pts.map(p => p.power).filter(Number.isFinite);
+      const hasPower = powerVals.length > 0;
+      const maxPower = hasPower ? Math.max(...powerVals) : 0;
+      const powerScale = powerLimit || (hasPower ? Math.max(50, Math.ceil(maxPower / 50) * 50) : 0);
+      const powerSeries = powerLimit
+        ? ["Power", "%", "warn", p => p.power == null ? null : 100 * p.power / powerLimit,
+            p => p.power == null ? null : `${(100 * p.power / powerLimit).toFixed(1)} % (${Math.round(p.power)} W)`]
+        : hasPower
+          ? ["Power", `W (/${powerScale} W)`, "warn", p => p.power == null ? null : 100 * p.power / powerScale,
+              p => p.power == null ? null : `${p.power.toFixed(1)} W`]
+          : ["Power", "W", "warn", () => null];
       const sensors = flow ? [
         ["Flow", "L/h", "sub", p => p.flow_lph],
       ] : host ? [
@@ -4312,14 +4330,14 @@
       ] : [
         ["GPU", "%", "data", p => p.util], ["VRAM", "%", "sub", p => p.mem_pct],
         ["Temp", "°C", "bad", p => p.temp],
-        ["Power", "%", "warn", p => p.power == null || !powerLimit ? null : 100 * p.power / powerLimit],
+        powerSeries,
       ];
       if (!host && !flow && pts.some(p => Number.isFinite(p.coolant_temp))) {
         sensors.push(["Coolant", "°C", "good", p => p.coolant_temp]);
       }
       $("gpuLegend").innerHTML = sensors.map(([label, u, c]) =>
         `<span class="leg-item"><i class="leg-dot" style="background:var(--${c})"></i>${label} ${u}</span>`).join("") +
-        (flow && !hasFlow ? "No flow samples" : !host && !flow && !powerLimit ? "Power limit unavailable" : "");
+        (flow && !hasFlow ? "No flow samples" : !host && !flow && !powerLimit && !hasPower ? "Power unavailable" : "");
 
       function draw(box, limit, series, baseline) {
         if (box.clientWidth <= 0) return;
@@ -4344,7 +4362,11 @@
           mark.style.left = x(p.t) + "px";
           tip.style[x(p.t) > w/2 ? "left" : "right"] = "6px";
           tip.style[x(p.t) > w/2 ? "right" : "left"] = "auto";
-          tip.textContent = clockText(p.t) + "  ·  " + series.map(([label,u,,fn]) => {
+          tip.textContent = clockText(p.t) + "  ·  " + series.map(([label,u,,fn,fmt]) => {
+            if (fmt) {
+              const text = fmt(p);
+              return `${label} ${text ?? "—"}`;
+            }
             const v = fn(p);
             return `${label} ${Number.isFinite(v) ? v.toFixed(1)+" "+u : "—"}`;
           }).join("  ·  ");

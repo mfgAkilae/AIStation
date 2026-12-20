@@ -1177,6 +1177,75 @@ class DashboardLayoutAndSpecTests(unittest.TestCase):
         html = (Path(__file__).resolve().parent.parent / "ai_station" / "dashboard.html").read_text(encoding="utf-8")
         self.assertIn("srv.plan && srv.plan.strata_backend", html)
 
+    def test_adl_pmlog_power_board_and_sensor_limits(self) -> None:
+        # RDNA3+ board power + SmartShift limit directly in PMLog
+        row = wddm.decode_pmlog({
+            wddm.PMLOG_BOARD_POWER: 312,
+            wddm.PMLOG_ASIC_POWER: 295,
+            wddm.PMLOG_SSDGPU_POWERLIMIT: 340,
+        })
+        self.assertEqual(row["power"], 312.0)
+        self.assertEqual(row["power_limit"], 340.0)
+
+        # Zero board power falls back cleanly to ASIC power (RDNA2 RX 6800 XT)
+        rdna2 = wddm.decode_pmlog({
+            wddm.PMLOG_BOARD_POWER: 0,
+            wddm.PMLOG_ASIC_POWER: 257,
+            wddm.PMLOG_SSTOTAL_POWERLIMIT: 0,
+        })
+        self.assertEqual(rdna2["power"], 257.0)
+        self.assertNotIn("power_limit", rdna2)
+
+        # ADL2_Adapter_PMLog_SensorLimits_Get supplies the wattage ceiling for the matching power rail
+        lim = wddm.decode_pmlog_limits(
+            {
+                wddm.PMLOG_BOARD_POWER: (0, 0),
+                wddm.PMLOG_ASIC_POWER: (0, 300),
+                wddm.PMLOG_GFX_POWER: (0, 260),
+            },
+            sensors={wddm.PMLOG_ASIC_POWER: 257},
+        )
+        self.assertEqual(lim, {"power_limit": 300.0, "power_limit_gfx": 260.0})
+
+        # Out-of-range / sentinel limits are ignored instead of poisoning percentages
+        self.assertEqual(
+            wddm.decode_pmlog_limits({
+                wddm.PMLOG_ASIC_POWER: (0, 1000),
+                wddm.PMLOG_BOARD_POWER: (0, 65535),
+                wddm.PMLOG_GFX_POWER: (50, 20),
+            }),
+            {},
+        )
+
+        # Integrated APU switches both power and power_limit to the GFX rail in _query_wddm
+        sample_rows = [
+            {
+                "index": 0, "name": "AMD Radeon RX 6800 XT", "vendor": "amd",
+                "mem_total": 16368.0, "mem_used": 14336.0, "mem_free": 2032.0,
+                "power": 257.0, "power_limit": 300.0, "power_gfx": 210.0, "power_limit_gfx": 250.0,
+            },
+            {
+                "index": 1, "name": "AMD Radeon(TM) Graphics", "vendor": "amd",
+                "mem_total": 512.0, "mem_used": 100.0, "mem_free": 412.0,
+                "power": 120.0, "power_limit": 170.0, "power_gfx": 14.0, "power_limit_gfx": 35.0,
+            },
+        ]
+        with mock.patch.object(wddm, "sample", return_value=[dict(r) for r in sample_rows]):
+            out = hardware._query_wddm()
+        self.assertEqual((out[0]["power"], out[0]["power_limit"]), (257.0, 300.0))
+        self.assertNotIn("power_limit_gfx", out[0])
+        self.assertEqual((out[1]["power"], out[1]["power_limit"]), (14.0, 35.0))
+        self.assertNotIn("power_limit_gfx", out[1])
+
+    def test_dashboard_plots_power_curve_and_peak_subtitle_without_power_limit(self) -> None:
+        html = (Path(__file__).resolve().parent.parent / "ai_station" / "dashboard.html").read_text(encoding="utf-8")
+        # Power card falls back to Peak W instead of bare "—" when power draw is live but power_limit is absent
+        self.assertIn("Peak ${Math.round(pwrPeak)} W · Limit n/a", html)
+        # Chart auto-scales Watt readings into a plotted curve instead of returning null & printing "Power limit unavailable"
+        self.assertIn("Math.max(50, Math.ceil(maxPower / 50) * 50)", html)
+        self.assertIn("W (/${powerScale} W)", html)
+        self.assertNotIn("Power limit unavailable", html)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1899,6 +1899,165 @@ strata:last_hit_rate{model_name="qwen4-35b-a3b-compact"} 0.945
                 (bdir / "hipblaslt.dll").write_bytes(b"x")
                 self.assertEqual(llamacpp_engine.rocm_windows_blas_missing(env={"HIP_PATH": td, "PATH": ""}), [])
 
+    def test_qwen4_loop_wrap_recovery_config_detector_and_runner_patch(self) -> None:
+        # 1. Default Qwen4 Strata run config enables wrap loop recovery + reasoning_close_retry,
+        #    and honors AI_STATION_STRATA_LOOP_RECOVERY overrides.
+        self.assertEqual(strata_engine.effective_loop_recovery(""), "wrap")
+        self.assertEqual(strata_engine.effective_loop_recovery("AI_STATION_STRATA_LOOP_RECOVERY=off"), False)
+        self.assertEqual(strata_engine.effective_loop_recovery("AI_STATION_STRATA_LOOP_RECOVERY=stop"), "stop")
+        self.assertEqual(strata_engine.effective_loop_recovery("AI_STATION_STRATA_LOOP_RECOVERY=recover"), "recover")
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            ctrl, eng = td_p / "ctrl", td_p / "eng"
+            eng.mkdir()
+            (eng / strata_engine.engine_exe_name()).write_bytes(b"exe")
+            raw, ple, tok = td_p / "Compact.strata", td_p / "PLE-Q8.gguf", td_p / "tokenizer"
+            tok.mkdir()
+            plan = strata_engine.plan_strata(
+                Config(model="qwen4-strata-compact", extra_env="STRATA_QWEN4_ON_MAIN=0"),
+                "qwen4-strata-compact",
+                RX_6800_XT_DESKTOP_2GB,
+                host_ram_gib=32.0,
+                plat="windows",
+            )
+            rc = strata_engine.build_run_config(
+                Config(model="qwen4-strata-compact"),
+                model_id="qwen4-strata-compact",
+                api_model_id="qwen4-35b-a3b-compact",
+                subagent_model_id="qwen4-sub",
+                control_root=ctrl,
+                engine_dir=eng,
+                model_path=raw,
+                ple_path=ple,
+                tokenizer_dir=tok,
+                plan=plan,
+            )
+            self.assertEqual(rc["reasoning_loop_recovery"], "wrap")
+            self.assertTrue(rc["reasoning_close_retry"])
+
+            rc_off = strata_engine.build_run_config(
+                Config(model="qwen4-strata-compact", extra_env="AI_STATION_STRATA_LOOP_RECOVERY=off"),
+                model_id="qwen4-strata-compact",
+                api_model_id="qwen4-35b-a3b-compact",
+                subagent_model_id="qwen4-sub",
+                control_root=ctrl,
+                engine_dir=eng,
+                model_path=raw,
+                ple_path=ple,
+                tokenizer_dir=tok,
+                plan=plan,
+            )
+            self.assertFalse(rc_off["reasoning_loop_recovery"])
+
+        # 2. Tight-tail detector catches Qwen4 rumination loops early without false positives on normal coding thoughts.
+        loop_text = (
+            "Hmm, OK. Let me just do it. Let me read the output file. Let me do it.\n"
+            "OK, enough. Let me just do it. Let me read the output file. Let me do it.\n"
+            "Hmm, let me think. OK, enough. Let me just do it. Let me read the output file. Let me do it.\n"
+            "OK, let me just do it. Let me read the output file. Let me do it.\n"
+            "Hmm, OK. Let me just do it. Let me read the output file. Let me do it.\n"
+            "OK, let me stop. Let me just read the output file. Let me do it. Let me read the file. Let me do it.\n"
+        ) * 3
+        wrapped_cov = strata_runner.enhanced_reasoning_repeat_coverage(lambda _text: 0.0)
+        self.assertGreaterEqual(wrapped_cov(loop_text), 0.55)
+
+        normal_coding = (
+            "Let me inspect ai_station/wddm.py and hardware.py for the AMD power limit query.\n"
+            "First, check PMLOG_BOARD_POWER (73) and PMLOG_ASIC_POWER (23) priority order.\n"
+            "Second, bind ADL2_Adapter_PMLog_SensorLimits_Get using _AdlPmLogSensorLimits.\n"
+            "Third, update dashboard.html renderCharts to auto-scale Watt power when power_limit is absent.\n"
+            "Fourth, verify each unit test assertion:\n"
+            "  assert row['power'] == 257.0\n"
+            "  assert row['temp'] == 78.0\n"
+            "  assert row['fan'] == 49.0\n"
+            "  assert row['sm_clock'] == 2237\n"
+            "  assert row['mem_clock'] == 1982\n"
+            "Now check the Strata control server loop recovery path across v0.2.33 and v0.2.35.\n"
+            "When reasoning_repeat_coverage exceeds LOOP_COVERAGE, wrap closes </think> without breaking KV prefix.\n"
+        ) * 4
+        self.assertEqual(wrapped_cov(normal_coding), 0.0)
+
+        # 3. In-memory server.py patcher activates "wrap" on Strata 0.1.83-0.1.85 shapes, preserves native "wrap",
+        #    and safely degrades on unrecognized server code.
+        sample_server = (
+            "class Svc:\n"
+            "    def run(self, trace=None):\n"
+            "        recovery_count = 0\n"
+            "        n = 512\n"
+            "        thought = 512\n"
+            "        st = {}\n"
+            "        repeat_coverage = 0.8\n"
+            "        LOOP_COVERAGE = 0.25\n"
+            "        emb = None\n"
+            "        for _ in range(1):\n"
+            "            seg, wrap, leaving = [], False, False   # this pass's tokens; the budget is reached; closed\n"
+            "            for _tok in (1,):\n"
+            "                if repeat_coverage >= LOOP_COVERAGE:\n"
+            '                    if self.reasoning_loop_recovery == "stop":\n'
+            "                        looped = True        # #728\n"
+            "                        break\n"
+            "                    if not emb:\n"
+            "                        recover_prompt = None\n"
+            "            reached, opener = thought, ''\n"
+            "            if wrap:\n"
+            "                print(f\"[strata] thinking budget reached ({reached} tokens): wrapping up the thinking\", flush=True)\n"
+            "            return wrap, loop_wrap, recovery_count, st, trace\n"
+            "def validate(cfg):\n"
+            '    recovery = cfg.get("reasoning_loop_recovery", False)\n'
+            '    if recovery is not False and recovery not in ("stop", "recover"):\n'
+            '        raise SystemExit("bad")\n'
+            "    return recovery\n"
+        )
+        patched, ok = strata_runner.patch_server_source_for_loop_wrap(sample_server)
+        self.assertTrue(ok)
+        self.assertNotEqual(patched, sample_server)
+        ns: dict = {}
+        exec(compile(patched, "<test-server>", "exec"), ns)
+        self.assertEqual(ns["validate"]({"reasoning_loop_recovery": "wrap"}), "wrap")
+        svc = ns["Svc"]()
+        svc.reasoning_loop_recovery = "wrap"
+        svc.status_lock = threading.Lock()
+        trace: dict = {}
+        wrap_flag, loop_wrap_flag, rec_count, st_out, trace_out = svc.run(trace)
+        self.assertTrue(wrap_flag)
+        self.assertTrue(loop_wrap_flag)
+        self.assertEqual(rec_count, 1)
+        self.assertEqual(st_out["reasoning_recoveries"], 1)
+        self.assertEqual(trace_out["reasoning_recoveries"], 1)
+        self.assertEqual(trace_out["reasoning_repeat_coverage"], 0.8)
+
+        # Already-native server is returned untouched with ok=True
+        native_server = 'def parse_reasoning_loop_recovery(v): return v\n'
+        same, native_ok = strata_runner.patch_server_source_for_loop_wrap(native_server)
+        self.assertTrue(native_ok)
+        self.assertEqual(same, native_server)
+
+        # Unrecognized server degrades cleanly (ok=False) and runner strips "wrap" before running
+        _, bad_ok = strata_runner.patch_server_source_for_loop_wrap("print('unrecognized')\n")
+        self.assertFalse(bad_ok)
+
+        runner_script = Path(__file__).resolve().parent.parent / "ai_station" / "engines" / "strata_runner.py"
+        with isolated_env() as root:
+            ctrl = root / "ctrl"
+            (ctrl / "serve").mkdir(parents=True)
+            (ctrl / "serve" / "__init__.py").write_text("", encoding="utf-8")
+            seen_file = root / "seen.json"
+            (ctrl / "serve" / "server.py").write_text(
+                "import json, sys\nfrom pathlib import Path\n"
+                "cfg = json.loads(Path(sys.argv[sys.argv.index('--config') + 1]).read_text(encoding='utf-8'))\n"
+                f"Path(r'{seen_file}').write_text(json.dumps(cfg), encoding='utf-8')\n",
+                encoding="utf-8",
+            )
+            cfg_file = root / "run.json"
+            cfg_file.write_text(json.dumps({"reasoning_loop_recovery": "wrap"}), encoding="utf-8")
+            res = subprocess.run(
+                [sys.executable, "-B", "-u", str(runner_script), str(ctrl), str(cfg_file), "--port", "8003"],
+                capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr + "\n" + res.stdout)
+            self.assertFalse(json.loads(seen_file.read_text(encoding="utf-8"))["reasoning_loop_recovery"])
+
 
 if __name__ == "__main__":
     unittest.main()

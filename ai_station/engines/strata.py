@@ -60,6 +60,7 @@ MAIN_VISION_GGUF = "mmproj-Qwen4-35B-A3B-Vision.gguf"
 MAIN_PROFILE_FILE = "profile.bin"
 MAIN_ENV: tuple[tuple[str, str], ...] = (("STRATA_PREFILL_CPU_SHARE", "auto"),)
 STRATA_QWEN4_ON_MAIN_ENV = "STRATA_QWEN4_ON_MAIN"
+STRATA_LOOP_RECOVERY_ENV = "AI_STATION_STRATA_LOOP_RECOVERY"
 
 DFLASH2_DOWNLOAD_BYTES = 790_000_000
 DFLASH2_PACK_NAMES: tuple[str, ...] = (
@@ -1458,6 +1459,22 @@ def _extra_arg_flags(extra_tokens: list[str]) -> set[str]:
     return {tok.split("=", 1)[0] for tok in extra_tokens if tok.startswith("--")}
 
 
+def effective_loop_recovery(extra_env: str | None = None) -> str | bool:
+    """Resolve Qwen4 Strata `reasoning_loop_recovery` mode (default `'wrap'`, override via `AI_STATION_STRATA_LOOP_RECOVERY`)."""
+    env_map = _extra_env_map(extra_env)
+    raw = env_map.get(STRATA_LOOP_RECOVERY_ENV)
+    if raw is None:
+        raw = os.environ.get(STRATA_LOOP_RECOVERY_ENV)
+    if raw is None or not str(raw).strip():
+        return "wrap"
+    low = str(raw).strip().lower()
+    if low in ("0", "false", "off", "no", "none"):
+        return False
+    if low in ("wrap", "stop", "recover"):
+        return low
+    return "wrap"
+
+
 def select_route(
     model_id: str,
     backend: str,
@@ -2223,6 +2240,7 @@ def build_run_config(
         native_gguf = None
 
     effort = map_effort(getattr(config, "reasoning_effort", "high"))
+    loop_recovery = effective_loop_recovery(getattr(config, "extra_env", ""))
     aliases: list[str] = []
     if config.main_first and slots > 1 and subagent_model_id and subagent_model_id != api_model_id:
         aliases.append(subagent_model_id)
@@ -2243,9 +2261,11 @@ def build_run_config(
         "effort": effort,
         "thinking": "off" if effort == "off" else "on",
         "ui_thinking_written": "off" if effort == "off" else "on",
+        "reasoning_close_retry": True,
+        "reasoning_loop_recovery": loop_recovery,
         "env": child_env,
     }
-    if use_main and backend == "cuda" and slots > 1 and not loop_on:
+    if use_main and slots > 1 and not loop_on:
         cfg["parallel"] = slots
     if aliases:
         cfg["aliases"] = aliases
