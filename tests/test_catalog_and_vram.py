@@ -49,6 +49,22 @@ class CatalogAndVramTests(unittest.TestCase):
         plan_fp8 = vram.plan_fit(cfg_fp8, "gemma4-31b-q4xl-32g", rtx5090)
         self.assertTrue(any("FP8" in w for w in plan_fp8["warnings"]))
 
+    def test_gemma_thinking_budget_for_presets_and_local_ggufs(self):
+        card = dict(index=0, name="RTX 5090", vendor="nvidia", mem_total=32607, mem_free=31600, nvfp4=True)
+        library = vram.LocalLibrary(targets=[
+            dict(id="local:" + name, path=name, filename=name, architecture=arch, geometry={}, bytes=10**10)
+            for name, arch in (("Artemis", "gemma4"), ("Sprinkle", "gemma4"), ("Other", "llama"))
+        ])
+        for mid in ("artemis-v1.2-q5ks-32g", "sprinkle-vanilla-iq4xs-24g", "gemma4-31b-q4xl-32g",
+                    "local:Artemis", "local:Sprinkle", "local:Other"):
+            with self.subTest(mid=mid):
+                plan = vram.plan_fit(Config(model=mid), mid, card, library=library)
+                self.assertTrue(plan["ok"], plan["error"])
+                tuning = plan["tuning"]
+                gemma = mid != "local:Other"
+                self.assertEqual(tuning["reasoning_budget"], 4096 if gemma else -1)
+                self.assertEqual(bool(tuning.get("auto_reasoning_budget")), gemma)
+
     def test_gemma4_non_blackwell_swaps_nvfp4_to_q4_0(self) -> None:
         rtx3090 = {"index": 0, "name": "NVIDIA GeForce RTX 3090", "vendor": "nvidia", "mem_total": 24576.0, "mem_free": 23000.0}
         cfg = Config(model="gemma4-31b-qat-24g", kv_cache="auto")

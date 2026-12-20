@@ -652,6 +652,18 @@ class PoolTests(unittest.TestCase):
             cache.park("oversize", (self.file, self.file))
         self.assertEqual(cache.used, 7)
 
+    def test_gemma_budget_only_adjusts_automatic_thinking(self):
+        auto = {"auto_reasoning_budget": True, "reasoning_budget": 4096}
+        for plan in (None, {"family": "local", "tuning": auto},
+                     {"family": "gemma4", "tuning": {"reasoning_budget": 8192}}):
+            payload = {"max_tokens": 128}
+            mp._reserve_gemma_answer(plan, payload)
+            self.assertEqual(payload, {"max_tokens": 128})
+        for limit in (None, True, 0, -1, "512", 8192):
+            payload = {"max_tokens": limit}
+            mp._reserve_gemma_answer({"family": "gemma4", "tuning": auto}, payload)
+            self.assertNotIn("reasoning_budget_tokens", payload)
+
     def test_http_stream_rewrites_model_and_releases_lease(self):
         self.pool.config.api_key = "abcdefgh"
         seen = []
@@ -846,7 +858,9 @@ class PoolTests(unittest.TestCase):
                 # Load GEMMA: running model moves to the front of /v1/models with status=loaded.
                 with pool.lease(GEMMA) as worker:
                     worker.config.api_port = backend.server_port
-                    worker.plan = {"context": 65536}
+                    worker.plan = {"context": 65536, "family": "gemma4", "tuning": {
+                        "reasoning_budget": 4096, "auto_reasoning_budget": True,
+                    }}
                     pool.live[GEMMA].plan = {"context": 65536}
 
                 conn.request("GET", "/v1/models", headers=auth)
@@ -913,6 +927,24 @@ class PoolTests(unittest.TestCase):
                 resp = conn.getresponse()
                 self.assertEqual(resp.status, 200)
                 self.assertEqual(json.loads(resp.read())["path"], "/v1/completions")
+
+                for path, opts, budget in [
+                    ("/chat/completions", {"max_tokens": 1024}, 512),
+                    ("/v1/chat/completions", {"max_completion_tokens": 401}, 200),
+                    ("/v1/responses", {"max_output_tokens": 128}, 64),
+                    ("/v1/chat/completions", {"max_tokens": 32000}, None),
+                    ("/chat/completions", {"max_tokens": 512, "reasoning_budget_tokens": 80}, 80),
+                    ("/completions", {"max_tokens": 128}, None),
+                ]:
+                    payload = {"model": GEMMA, "temperature": 0, "stream": True, **opts}
+                    conn.request("POST", path, json.dumps(payload), headers=auth)
+                    resp = conn.getresponse()
+                    resp.read()
+                    self.assertEqual(resp.status, 200)
+                    expected = dict(payload, model="backend-id")
+                    if budget is not None:
+                        expected["reasoning_budget_tokens"] = budget
+                    self.assertEqual(seen[-1][2], expected)
 
                 # Origin header on POST remains blocked for CSRF defense.
                 conn.request("POST", "/v1/chat/completions", json.dumps({"model": GEMMA}),

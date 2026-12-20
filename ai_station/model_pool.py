@@ -1383,6 +1383,21 @@ def _normalize_request_target(raw_path: str) -> tuple[str, dict[str, list[str]]]
     return path, query
 
 
+def _reserve_gemma_answer(plan: dict | None, body: dict) -> None:
+    """Reduce only the automatic thinking budget for small chat completion limits."""
+    if not plan or plan.get("family") != "gemma4" or "reasoning_budget_tokens" in body:
+        return
+    tuning = plan.get("tuning") or {}
+    if not tuning.get("auto_reasoning_budget"):
+        return
+    for key in ("max_completion_tokens", "max_tokens", "max_output_tokens", "n_predict"):
+        limit = body.get(key)
+        if type(limit) is int and limit > 0:
+            if limit // 2 < tuning["reasoning_budget"]:
+                body["reasoning_budget_tokens"] = limit // 2
+            return
+
+
 def handler_for(pool: Pool):
     class Handler(BaseHTTPRequestHandler):
         timeout = 900
@@ -1582,6 +1597,8 @@ def handler_for(pool: Pool):
                         else:
                             body["model"] = worker.api_model_id
                         target_path = _OPENAI_POST_PATHS[path]
+                        if target_path in ("/v1/chat/completions", "/v1/responses"):
+                            _reserve_gemma_answer(getattr(worker, "plan", None), body)
                     else:
                         if "model" in body:
                             body["model"] = worker.api_model_id

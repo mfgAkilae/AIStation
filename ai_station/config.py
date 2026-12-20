@@ -30,6 +30,7 @@ CONFIG_NAME = "ai-station.json"
 DEFAULT_API_PORT = 8003
 DEFAULT_STATION_PORT = 8013
 OUTPUT_LIMIT = 32768
+GEMMA_AUTO_REASONING_BUDGET = 4096
 MAX_SLOTS = 8
 MAX_LLAMA_SLOTS = 4
 MAX_DRAFT_TOKENS = 16
@@ -108,7 +109,7 @@ GEMMA_TUNING_PROFILES: dict[str, dict] = {
     "gemma4-balanced": {
         "label": "Google defaults",
         "short": "Official",
-        "description": "Google's recommended sampling: T=1.0, top_p=0.95, top_k=64, GPU sampling, thinking on.",
+        "description": "Google's recommended sampling with T=1.0, top_p=0.95, top_k=64 and bounded thinking.",
         "temp": 1.0, "top_p": 0.95, "top_k": 64, "min_p": 0.0,
         "repeat_penalty": 1.0, "presence_penalty": 0.0, "dry_multiplier": 0.0,
         "reasoning": "on", "reasoning_budget": -1, "chat_template_mode": "embedded",
@@ -727,6 +728,14 @@ class Config:
                 "chat_template_mode": self.chat_template_mode,
             }
         p = GEMMA_TUNING_PROFILES[prof_id]
+        reasoning = p["reasoning"] if self.reasoning_mode == "auto" else self.reasoning_mode
+        budget = int(self.reasoning_budget) if self.reasoning_budget != -1 else int(p["reasoning_budget"])
+        # Generic local GGUFs also use this builder. Only Gemma has a known thinking channel here.
+        auto_budget = (
+            reasoning == "on" and budget < 0
+            and (local_meta is None or local_meta.get("architecture") == "gemma4")
+            and not re.search(r"(?:^|\s)--reasoning-budget(?:=|\s)", self.extra_args)
+        )
         return {
             "profile": prof_id,
             "profile_label": p["label"],
@@ -737,8 +746,9 @@ class Config:
             "repeat_penalty": float(p["repeat_penalty"]),
             "presence_penalty": float(p["presence_penalty"]),
             "dry_multiplier": float(p["dry_multiplier"]),
-            "reasoning": p["reasoning"] if self.reasoning_mode == "auto" else self.reasoning_mode,
-            "reasoning_budget": int(self.reasoning_budget) if self.reasoning_budget != -1 else int(p["reasoning_budget"]),
+            "reasoning": reasoning,
+            "reasoning_budget": GEMMA_AUTO_REASONING_BUDGET if auto_budget else budget,
+            "auto_reasoning_budget": auto_budget,
             "chat_template_mode": (
                 self.chat_template_mode
                 if self.chat_template_mode == "canonical"

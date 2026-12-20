@@ -40,10 +40,41 @@ class EngineCommandTests(unittest.TestCase):
         )
         self.assertNotIn("--reasoning-effort", cmd)
         self.assertIn("--reasoning", cmd)
+        self.assertEqual(cmd[cmd.index("--reasoning-budget") + 1], "4096")
+        self.assertNotIn("--backend-sampling", cmd)
         self.assertIn("--sleep-idle-seconds", cmd)
         self.assertIn("900", cmd)
         self.assertIn("gemma-4,gemma-4-subagent", cmd)
         self.assertEqual(env["CUDA_VISIBLE_DEVICES"], "0")
+
+    def test_gemma_reasoning_modes_and_explicit_budgets(self):
+        for args in ("--reasoning-budget=1024", "--reasoning-budget -1"):
+            tuning = Config(extra_args=args).resolve_gemma_tuning()
+            self.assertFalse(tuning["auto_reasoning_budget"])
+            self.assertEqual(tuning["reasoning_budget"], -1)
+        for options, mode, budget in [
+            ({"reasoning_mode": "off"}, "off", None),
+            ({"tuning_profile": "gemma4-fast"}, "off", None),
+            ({"tuning_profile": "custom"}, "on", None),
+            ({"reasoning_budget": 0}, "on", "0"),
+            ({"reasoning_budget": 8192}, "on", "8192"),
+        ]:
+            with self.subTest(options=options):
+                cfg = Config(**options)
+                tuning = cfg.resolve_gemma_tuning("gemma4-creative")
+                self.assertFalse(tuning.get("auto_reasoning_budget"))
+                cmd, _ = llamacpp_engine.build_gemma_command(
+                    cfg, Path("/bin/llama-server"), target_path=Path("/models/gemma4.gguf"),
+                    model_id="gemma-4", subagent_model_id="sub", context=65536,
+                    kv_k="q8_0", kv_v="q8_0", batch_size=2048, ubatch_size=512,
+                    backend="cuda", tuning=tuning,
+                )
+                self.assertEqual(cmd[cmd.index("--reasoning") + 1], mode)
+                self.assertEqual("--backend-sampling" in cmd, budget is None)
+                if budget is None:
+                    self.assertNotIn("--reasoning-budget", cmd)
+                else:
+                    self.assertEqual(cmd[cmd.index("--reasoning-budget") + 1], budget)
 
     def test_inkling_command_pins_dflash2_f16_draft_kv_and_reasoning_effort(self) -> None:
         cfg = Config(model="nvfp4-dflash2-32g", reasoning_effort="xhigh")

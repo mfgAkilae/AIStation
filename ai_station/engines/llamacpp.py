@@ -690,7 +690,8 @@ def build_gemma_command(
     reasoning_flag = "off" if tuning.get("reasoning") == "off" else "on"
     reasoning_budget = int(tuning.get("reasoning_budget", -1))
     cmd += ["--reasoning", reasoning_flag]
-    if reasoning_flag != "off" and reasoning_budget >= 0:
+    bounded_thinking = reasoning_flag != "off" and reasoning_budget >= 0
+    if bounded_thinking:
         cmd += ["--reasoning-budget", str(reasoning_budget)]
 
     temp = float(tuning.get("temp", 1.0))
@@ -713,7 +714,8 @@ def build_gemma_command(
         chain.append("min_p")
     chain.append("temperature")
 
-    if not has_penalties and not has_dry:
+    # llama.cpp needs the host sampler to close the thinking channel at the budget.
+    if not has_penalties and not has_dry and not bounded_thinking:
         cmd += ["--backend-sampling"]
     cmd += [
         "--samplers", ";".join(chain),
