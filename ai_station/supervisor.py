@@ -55,8 +55,8 @@ _NTSTATUS = {
 }
 
 _HINTS = (
-    (re.compile(r"out of memory|cudaMalloc failed|ggml_backend_cuda_buffer_type_alloc_buffer|failed to allocate", re.I),
-     "GPU ran out of VRAM. Lower Context Size, enable 4-bit KV cache, disable the drafter, or choose a smaller quant."),
+    (re.compile(r"out of (?:device )?memory|cudaMalloc failed|ggml_backend_cuda_buffer_type_alloc_buffer|failed to allocate|lower --max-context|needs \d+ MiB,\s*\d+ MiB available", re.I),
+     "GPU ran out of VRAM. Lower Context Size, enable 4-bit KV cache (NVFP4), disable the drafter, or choose a smaller quant."),
     (re.compile(r"cublas|cudart|libcudart|nvcuda|driver version is insufficient", re.I),
      "CUDA runtime/driver issue. Update your NVIDIA driver (570+ for CUDA 13.5) or switch Backend to Vulkan."),
     (re.compile(r"draft model.*incompatible|vocab.*mismatch|speculative", re.I),
@@ -70,7 +70,7 @@ _HINTS = (
 )
 
 _CLI_ERROR_RE = re.compile(
-    r"(?:^|\b)(?:server\.py|strata-q4-lite|llama-server|basalt)(?:\.exe)?:\s*error:\s*(.+)",
+    r"(?:(?:^|\b)(?:server\.py|strata-q4-lite|llama-server|basalt)(?:\.exe)?:\s*error:|\[(?:server|engine)\]\s*error:)\s*(.+)",
     re.I,
 )
 
@@ -212,7 +212,7 @@ def build_launch_spec(
         elif basalt_engine.is_museglimmer(mid) and not inst.get("engine_ready"):
             err_msg = (
                 "Basalt 0.10.0+ (museglimmer engine) is required for Muse Glimmer 1.5 Basalt packs. "
-                "Install Basalt 0.10.0+ or select a Muse Glimmer 1.5 llama.cpp GGUF variant."
+                "Click Setup/Load to install Basalt 0.10.0 automatically, or select a llama.cpp GGUF variant."
             )
         elif basalt_engine.is_mistral5(mid) and not inst.get("engine_ready"):
             err_msg = (
@@ -253,7 +253,7 @@ def build_launch_spec(
                 "needs_setup": True,
                 "error": (
                     "Basalt 0.10.0+ (museglimmer engine) is required for Muse Glimmer 1.5 Basalt packs. "
-                    "Install Basalt 0.10.0+ or select a Muse Glimmer 1.5 llama.cpp GGUF variant."
+                    "Click Setup/Load to install Basalt 0.10.0 automatically, or select a llama.cpp GGUF variant."
                 ),
                 "plan": plan,
                 "install": inst,
@@ -287,6 +287,8 @@ def build_launch_spec(
             second_gpu_index=sec_idx,
             cuda_lib_dir=cuda_dir,
             conversation_cache_gib=int(plan.get("basalt_conversation_cache_gib") or 0),
+            context=int(plan.get("context") or 0) or None,
+            kv_mode=str(plan.get("basalt_kv_effective") or "") or None,
             host_ram_gib=host_ram_gib,
         )
     elif engine == "strata":

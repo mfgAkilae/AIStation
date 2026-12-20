@@ -257,9 +257,11 @@ class Mistral5NanoTests(unittest.TestCase):
             res10 = provision.resolve_model_assets(cfg, "mistral5-nano-basalt")
             self.assertTrue(res10["engine_ready"])
 
-            # Provisioning mistral5-nano-basalt-derisked downloads Blackfrost shards and invokes Basalt converter
+            # Provisioning mistral5-nano-basalt-derisked downloads Blackfrost shards, auto-installs converter tools, and invokes converter
             downloaded_urls: list[str] = []
-            converted_calls: list[tuple[Path, Path]] = []
+            converted_calls: list[tuple[Path, Path, Path | None]] = []
+            conv_install_calls: list[Path] = []
+            fake_conv_root = work_dir / "engine" / basalt_engine.V0100_CONVERTER_BUILD
 
             def fake_dl(url, dest, **kwargs):
                 downloaded_urls.append(url)
@@ -267,16 +269,23 @@ class Mistral5NanoTests(unittest.TestCase):
                 dest.write_bytes(b"dl")
                 return dest
 
+            def fake_install_conv(prefix, progress, cancelled, log, *, runtime_root=None):
+                conv_install_calls.append(prefix)
+                return fake_conv_root
+
             def fake_convert(py_exe, vendor_dir, rt, ckpt_dir, out_pack, **kwargs):
-                converted_calls.append((ckpt_dir, out_pack))
+                converted_calls.append((ckpt_dir, out_pack, kwargs.get("converter_root")))
                 out_pack.write_bytes(b"pack")
                 return out_pack
 
             with mock.patch("ai_station.provision.download_file_resumable", side_effect=fake_dl), \
+                 mock.patch("ai_station.engines.basalt.install_v0100_converter", side_effect=fake_install_conv), \
                  mock.patch("ai_station.engines.basalt.convert_mistral5_via_basalt_python", side_effect=fake_convert), \
                  mock.patch("ai_station.engines.qwen4.find_executable", return_value=tmp / "fake-cuda" / "llama-server.exe"):
                 provision.provision_model(cfg, basalt_engine.KEY_MISTRAL5_DERISKED, "cuda", card=RTX_5090, host_ram_gib=64.0)
+            self.assertEqual(len(conv_install_calls), 1)
             self.assertEqual(len(converted_calls), 1)
+            self.assertEqual(converted_calls[0][2], fake_conv_root)
             self.assertTrue(any("Blackfrost-Research/NemoChonk-Nano-95B-A7B-Preview-Derisked" in u for u in downloaded_urls))
 
             # llama.cpp b13435 does NOT satisfy llama_mistral5; b13525 DOES

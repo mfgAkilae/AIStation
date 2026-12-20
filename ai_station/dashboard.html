@@ -1948,7 +1948,7 @@
                   </div>
                   <div class="field">
                     <label for="s_basalt_kv">Basalt KV Cache</label>
-                    <select id="s_basalt_kv"><option value="auto">Auto (NVFP4 batched · INT8 on MXFP8 / Mistral 5 / Muse)</option><option value="nvfp4">NVFP4 (Qwen4 tensor-core batched · min VRAM)</option><option value="int8">INT8 (Near-FP16 KLD · 6.4 KiB/pos Mistral 5 · 6.9 KiB/pos Muse)</option><option value="fp8">FP8 (Mistral 5 &amp; Muse compact · max speed)</option><option value="fp16">FP16 (Muse 1.5 exact · 13 KiB/pos)</option></select>
+                    <select id="s_basalt_kv"><option value="auto">Auto (NVFP4 batched · INT8 on MXFP8 / Mistral 5 / Muse w/ NVFP4 fallback)</option><option value="nvfp4">NVFP4 (Qwen4 &amp; Muse 1.5 hybrid 3.7 KiB/pos · min VRAM)</option><option value="int8">INT8 (Near-FP16 KLD · 6.4 KiB/pos Mistral 5 · 6.9 KiB/pos Muse)</option><option value="fp8">FP8 (Mistral 5 &amp; Muse compact · max speed)</option><option value="fp16">FP16 (Muse 1.5 exact · 13 KiB/pos)</option></select>
                   </div>
                   <div class="field">
                     <label for="s_basalt_drafter">Basalt 0.8.0 Drafter</label>
@@ -1999,8 +1999,9 @@
                   <div class="field">
                     <label for="s_muse_basalt_kv">Basalt 0.10.0 KV Cache</label>
                     <select id="s_muse_basalt_kv">
-                      <option value="auto">Auto (INT8 balanced · FP8 in Max Speed)</option>
-                      <option value="int8">INT8 (Near-lossless KLD 0.0098 · 6.9 KiB/pos)</option>
+                      <option value="auto">Auto (INT8 balanced · NVFP4 auto-fit · FP8 Max Speed)</option>
+                      <option value="nvfp4">NVFP4 (Meta hybrid 3.7 KiB/pos · 1M in 3.9 GiB · min VRAM)</option>
+                      <option value="int8">INT8 (Near-lossless KLD 0.049 · 6.9 KiB/pos)</option>
                       <option value="fp8">FP8 (Compact · 6.5 KiB/pos · max speed)</option>
                       <option value="fp16">FP16 (Exact · 13 KiB/pos)</option>
                     </select>
@@ -5298,7 +5299,7 @@
       const bkv = $("s_basalt_kv");
       const mkv = $("s_muse_basalt_kv");
       if (bkv && mkv) {
-        mkv.value = ["auto", "int8", "fp8", "fp16"].includes(bkv.value) ? bkv.value : "fp8";
+        mkv.value = ["auto", "nvfp4", "int8", "fp8", "fp16"].includes(bkv.value) ? bkv.value : "auto";
       }
       const m5kv = $("s_mistral5_basalt_kv");
       if (bkv && m5kv) {

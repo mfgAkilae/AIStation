@@ -1243,17 +1243,14 @@ def provision_model(
         is_muse = basalt_engine.is_museglimmer(mid)
         is_mistral5 = basalt_engine.is_mistral5(mid)
         need_loop = basalt_engine.needs_loop_build(config, mid)
-        if is_muse:
-            rt_muse = basalt_engine.find_runtime(own_work, need_loop=False, model_id=mid)
-            if rt_muse is None or not basalt_engine.supports_museglimmer(rt_muse):
-                raise RuntimeError(
-                    "Basalt 0.10.0+ (with museglimmer engine) is required for Muse Glimmer 1.5 Basalt packs. "
-                    "Install Basalt 0.10.0+ (jesdga95/basalt PR #3307 / release/muse-glimmer) into engine/basalt-0.10.0 "
-                    "or use a Muse Glimmer 1.5 llama.cpp GGUF model."
-                )
-        elif is_mistral5:
-            rt_m5 = basalt_engine.find_runtime(own_work, need_loop=False, model_id=mid)
-            if rt_m5 is None or not basalt_engine.supports_mistral5(rt_m5):
+        if is_muse or is_mistral5:
+            rt_v0100 = basalt_engine.find_runtime(own_work, need_loop=False, model_id=mid)
+            need_v0100 = (
+                rt_v0100 is None
+                or (is_muse and not basalt_engine.supports_museglimmer(rt_v0100))
+                or (is_mistral5 and not basalt_engine.supports_mistral5(rt_v0100))
+            )
+            if need_v0100:
                 emit("engine", 0, 1, f"Installing {basalt_engine.V0100_ENGINE} runtime")
                 basalt_engine.install_v0100(
                     own_work,
@@ -1414,6 +1411,16 @@ def provision_model(
                 raise RuntimeError(
                     "Basalt 0.10.0+ (with mistral5 engine) is required to convert Mistral 5 Nano checkpoints."
                 )
+            conv_root = basalt_engine.find_converter_root(own_work, rt)
+            if conv_root is None:
+                emit("engine", 0, 1, f"Installing {basalt_engine.V0100_ENGINE} converter tools")
+                conv_root = basalt_engine.install_v0100_converter(
+                    own_work,
+                    lambda d, t: emit("engine", d, t, f"{basalt_engine.V0100_ENGINE} converter tools"),
+                    cancelled,
+                    log,
+                    runtime_root=rt,
+                )
             out_dir = own_models / spec_pack["dir"]
             out_dir.mkdir(parents=True, exist_ok=True)
             out_pack = out_dir / spec_pack["file"]
@@ -1426,6 +1433,7 @@ def provision_model(
                 ckpt_dir,
                 out_pack,
                 name=out_pack.stem,
+                converter_root=conv_root,
                 progress_cb=lambda d, t, fn=out_pack.name: emit("model", d, t, f"Converting {fn}"),
                 cancel_event=cancel_event,
                 log_cb=log,
@@ -1484,6 +1492,16 @@ def provision_model(
                 raise RuntimeError(
                     "Basalt 0.10.0+ (with museglimmer engine) is required to convert Muse Glimmer 1.5 NVFP4 packs."
                 )
+            conv_root = basalt_engine.find_converter_root(own_work, rt)
+            if conv_root is None:
+                emit("engine", 0, 1, f"Installing {basalt_engine.V0100_ENGINE} converter tools")
+                conv_root = basalt_engine.install_v0100_converter(
+                    own_work,
+                    lambda d, t: emit("engine", d, t, f"{basalt_engine.V0100_ENGINE} converter tools"),
+                    cancelled,
+                    log,
+                    runtime_root=rt,
+                )
             out_dir = own_models / spec_pack["dir"]
             out_dir.mkdir(parents=True, exist_ok=True)
             out_pack = out_dir / spec_pack["file"]
@@ -1501,6 +1519,7 @@ def provision_model(
                 resolved_draft_dir,
                 out_pack,
                 name=out_pack.stem,
+                converter_root=conv_root,
                 progress_cb=lambda d, t, fn=out_pack.name: emit("model", d, t, f"Converting {fn}"),
                 cancel_event=cancel_event,
                 log_cb=log,

@@ -6,10 +6,12 @@ import json
 import os
 import re
 import struct
+import sys
 import tempfile
 import threading
 import unittest
 import urllib.request
+import zipfile
 from contextlib import contextmanager
 from pathlib import Path
 from unittest import mock
@@ -191,10 +193,11 @@ class MuseGlimmerTests(unittest.TestCase):
                 rt10,
             )
 
-            # KV mode: never emits nvfp4
+            # KV mode: Basalt 0.10.0 supports fp16, int8, fp8, and Meta's hybrid nvfp4 KV natively
             self.assertEqual(basalt_engine.effective_kv(cfg_mod.Config(basalt_kv="auto", autotune_mode="balanced"), 1, model_id="muse-glimmer-basalt"), "int8")
             self.assertEqual(basalt_engine.effective_kv(cfg_mod.Config(basalt_kv="auto", autotune_mode="max_speed"), 1, model_id="muse-glimmer-basalt"), "fp8")
-            self.assertEqual(basalt_engine.effective_kv(cfg_mod.Config(basalt_kv="nvfp4"), 1, model_id="muse-glimmer-basalt"), "fp8")
+            self.assertEqual(basalt_engine.effective_kv(cfg_mod.Config(basalt_kv="auto", autotune_mode="max_context"), 1, model_id="muse-glimmer-basalt"), "nvfp4")
+            self.assertEqual(basalt_engine.effective_kv(cfg_mod.Config(basalt_kv="nvfp4"), 1, model_id="muse-glimmer-basalt"), "nvfp4")
             self.assertEqual(basalt_engine.effective_kv(cfg_mod.Config(basalt_kv="fp16"), 1, model_id="muse-glimmer-basalt"), "fp16")
             self.assertEqual(basalt_engine.effective_kv(cfg_mod.Config(basalt_kv="fp8"), 1, model_id="muse-glimmer-basalt"), "fp8")
             self.assertEqual(basalt_engine.effective_drafter(cfg_mod.Config(spec_enabled=True), model_id="muse-glimmer-basalt"), "dflash2")
@@ -237,9 +240,18 @@ class MuseGlimmerTests(unittest.TestCase):
             self.assertIn("--gpu-mode", cmd2)
             self.assertEqual(cmd2[cmd2.index("--gpu-mode") + 1], "split")
             self.assertEqual(cmd2[cmd2.index("--gpu") + 1], "0,1")
-            self.assertEqual(cmd2[cmd2.index("--kv") + 1], "fp8")
+            self.assertEqual(cmd2[cmd2.index("--kv") + 1], "nvfp4")
             self.assertEqual(cmd2[cmd2.index("--spec") + 1], "0")
             self.assertEqual(cmd2[cmd2.index("--vision") + 1], "off")
+
+            # Explicit planned context and KV overrides must be honored in the emitted command
+            cmd3, _ = basalt_engine.build_command(
+                cfg, rt10, pack.parent, Path("basalt_runner.py"),
+                model_id="muse-glimmer-1.5-30b-nvfp4", model_key="muse-glimmer-basalt",
+                pack_path=pack, gpu_index=0, context=655_360, kv_mode="nvfp4", host_ram_gib=64.0,
+            )
+            self.assertEqual(cmd3[cmd3.index("--max-context") + 1], "655360")
+            self.assertEqual(cmd3[cmd3.index("--kv") + 1], "nvfp4")
 
     def test_zero_copy_shard_reuse_and_asset_resolution(self) -> None:
         with isolated_env() as tmp:
@@ -317,9 +329,12 @@ class MuseGlimmerTests(unittest.TestCase):
             self.assertIn("adapter", roles)
             self.assertIn("drafter", roles)
 
-            # Provisioning muse-glimmer-basalt-abliterated builds valid HF URLs, hardlinks reused shards, and invokes converter
+            # Provisioning muse-glimmer-basalt-abliterated builds valid HF URLs, hardlinks reused shards,
+            # auto-installs missing converter tools, and invokes converter with converter_root
             downloaded_urls: list[str] = []
-            converted_calls: list[tuple[Path, Path | None, Path]] = []
+            converted_calls: list[tuple[Path, Path | None, Path, Path | None]] = []
+            conv_install_calls: list[Path] = []
+            fake_conv_root = tmp / "work" / "engine" / basalt_engine.V0100_CONVERTER_BUILD
 
             def fake_dl(url, dest, **kwargs):
                 downloaded_urls.append(url)
@@ -327,21 +342,148 @@ class MuseGlimmerTests(unittest.TestCase):
                 dest.write_bytes(b"dl")
                 return dest
 
+            def fake_install_conv(prefix, progress, cancelled, log, *, runtime_root=None):
+                conv_install_calls.append(prefix)
+                return fake_conv_root
+
             def fake_convert(py_exe, vendor_dir, rt, ckpt_dir, draft_dir, out_pack, **kwargs):
-                converted_calls.append((ckpt_dir, draft_dir, out_pack))
+                converted_calls.append((ckpt_dir, draft_dir, out_pack, kwargs.get("converter_root")))
                 out_pack.write_bytes(b"pack")
                 return out_pack
 
             with mock.patch.object(Path, "stat", fake_stat), \
                  mock.patch("ai_station.provision.download_file_resumable", side_effect=fake_dl), \
+                 mock.patch("ai_station.engines.basalt.install_v0100_converter", side_effect=fake_install_conv), \
                  mock.patch("ai_station.engines.basalt.convert_museglimmer_via_basalt_python", side_effect=fake_convert), \
                  mock.patch("ai_station.engines.qwen4.find_executable", return_value=tmp / "fake-cuda" / "llama-server.exe"):
                 provision.provision_model(cfg, basalt_engine.KEY_MUSE_ABLITERATED, "cuda", card=RTX_5090, host_ram_gib=64.0)
+            self.assertEqual(len(conv_install_calls), 1)
             self.assertEqual(len(converted_calls), 1)
+            self.assertEqual(converted_calls[0][3], fake_conv_root)
             self.assertTrue(any("satellitedown/Muse-Glimmer-1.5-30B-NVFP4-Abliterated" in u and "model-00001-of-00005.safetensors" in u for u in downloaded_urls))
             # Shards 2-5 and drafter model.safetensors were reused zero-copy -> NOT re-downloaded!
             self.assertFalse(any("model-00002-of-00005.safetensors" in u for u in downloaded_urls))
             self.assertFalse(any("Muse-Glimmer-1.5-30B-NVFP4-assistant" in u for u in downloaded_urls))
+
+    def test_basalt_v0100_converter_install_and_isolated_bootstrap(self) -> None:
+        with isolated_env() as tmp:
+            work = tmp / "work"
+            # Managed Engine Updates Basalt 0.10.0 directory (no tools/convert/ shipped in release zip)
+            managed_rt = _make_fake_basalt_runtime(
+                work / "engine" / "updates" / "basalt" / "0.10.0-4600a9a7978d",
+                with_muse=True,
+            )
+            self.assertIsNone(basalt_engine.find_converter_root(work, managed_rt))
+
+            # Build a synthetic GitHub source archive with converter files + excluded test/unrelated files
+            conv_src = (
+                "import argparse, pathlib, sys\n"
+                "HERE = pathlib.Path(__file__).resolve().parent\n"
+                "sys.path.insert(0, str(HERE.parent))\n"
+                "import _fake_vendor_dep\n"
+                "import model_file\n"
+                "ap = argparse.ArgumentParser()\n"
+                "ap.add_argument('--checkpoint', required=True)\n"
+                "ap.add_argument('--drafter', default='')\n"
+                "ap.add_argument('--out', required=True)\n"
+                "ap.add_argument('--name', required=True)\n"
+                "ap.add_argument('--workers', default='1')\n"
+                "ap.add_argument('--force', action='store_true')\n"
+                "a = ap.parse_args()\n"
+                "print('writing sections:', _fake_vendor_dep.TAG, model_file.TAG, flush=True)\n"
+                "print('gguf 100%', flush=True)\n"
+                "pathlib.Path(a.out).write_text(f'{a.name}|{_fake_vendor_dep.TAG}|{model_file.TAG}|{bool(a.drafter)}', encoding='utf-8')\n"
+                "print('done: ok', flush=True)\n"
+            ).encode("utf-8")
+            included = [
+                ("tools/convert/convert.py", conv_src),
+                ("tools/convert/checkpoint_museglimmer.py", b"# muse\n"),
+                ("tools/convert/checkpoint_mistral5.py", b"# mistral5\n"),
+                ("tools/model_file.py", b"TAG = 'MODEL_FILE_OK'\n"),
+                ("tools/gguf_writer.py", b"# writer\n"),
+                ("data/draft-vocab/qwen4-mtp.txt", b"0\n"),
+            ]
+            src_zip = tmp / "basalt-src.zip"
+            with zipfile.ZipFile(src_zip, "w", zipfile.ZIP_DEFLATED) as zf:
+                prefix = "basalt-testrev/"
+                for rel, data in included:
+                    zf.writestr(prefix + rel, data)
+                zf.writestr(prefix + "tools/convert/test_ignored.py", b"# should be skipped\n")
+                zf.writestr(prefix + "tools/convert/testdata/skip.bin", b"skip")
+                zf.writestr(prefix + "README.md", b"# skipped\n")
+            good_sha = basalt_engine._converter_tree_sha256(included)
+
+            def fake_dl_zip(url, archive, expected_sha, progress, cancelled):
+                archive.write_bytes(src_zip.read_bytes())
+
+            # Tampered tree SHA-256 must fail cleanly without leaving an installed directory
+            with mock.patch("ai_station.engines.basalt.download_verified", side_effect=fake_dl_zip), \
+                 mock.patch.object(basalt_engine, "V0100_CONVERTER_TREE_SHA256", "0" * 64):
+                with self.assertRaises(ValueError):
+                    basalt_engine.install_v0100_converter(work, None, lambda: False, lambda _m: None, runtime_root=managed_rt)
+            self.assertFalse((work / "engine" / basalt_engine.V0100_CONVERTER_BUILD).exists())
+
+            # Verified install succeeds and excludes test/unrelated files
+            with mock.patch("ai_station.engines.basalt.download_verified", side_effect=fake_dl_zip), \
+                 mock.patch.object(basalt_engine, "V0100_CONVERTER_TREE_SHA256", good_sha):
+                installed = basalt_engine.install_v0100_converter(work, None, lambda: False, lambda _m: None, runtime_root=managed_rt)
+            self.assertEqual(installed, work / "engine" / basalt_engine.V0100_CONVERTER_BUILD)
+            self.assertEqual(basalt_engine.find_converter_root(work, managed_rt), installed)
+            self.assertFalse((installed / "tools" / "convert" / "test_ignored.py").exists())
+            self.assertFalse((installed / "tools" / "convert" / "testdata").exists())
+            self.assertFalse((installed / "README.md").exists())
+
+            # Real subprocess execution under `-I` with a separate vendor_dir proves PYTHONPATH is not needed
+            vendor_dir = tmp / "isolated_vendor"
+            vendor_dir.mkdir(parents=True)
+            (vendor_dir / "_fake_vendor_dep.py").write_text("TAG = 'VENDOR_OK'\n", encoding="utf-8")
+            ckpt_dir = tmp / "ckpt"
+            draft_dir = tmp / "draft"
+            ckpt_dir.mkdir()
+            draft_dir.mkdir()
+
+            out_muse = tmp / "out" / "Muse-Glimmer-1.5-30B-NVFP4.basalt"
+            muse_logs: list[str] = []
+            # Omit converter_root to also verify automatic discovery relative to managed updates runtime
+            basalt_engine.convert_museglimmer_via_basalt_python(
+                Path(sys.executable),
+                vendor_dir,
+                managed_rt,
+                ckpt_dir,
+                draft_dir,
+                out_muse,
+                name="MuseTest",
+                log_cb=muse_logs.append,
+            )
+            self.assertEqual(out_muse.read_text(encoding="utf-8"), "MuseTest|VENDOR_OK|MODEL_FILE_OK|True")
+
+            out_m5 = tmp / "out" / "Mistral-5-Nano-Derisked.basalt"
+            basalt_engine.convert_mistral5_via_basalt_python(
+                Path(sys.executable),
+                vendor_dir,
+                managed_rt,
+                ckpt_dir,
+                out_m5,
+                name="M5Test",
+                workers=2,
+                converter_root=installed,
+            )
+            self.assertEqual(out_m5.read_text(encoding="utf-8"), "M5Test|VENDOR_OK|MODEL_FILE_OK|False")
+
+            # install_v0100 must NOT treat an existing Basalt 0.9.0 runtime as satisfying 0.10.0 (Muse Glimmer)
+            work09 = tmp / "work09"
+            _make_fake_basalt_runtime(work09 / "engine" / "basalt-0.9.0-loop2", with_muse=False)
+            dl_calls: list[str] = []
+
+            def fake_v0100_dl(url, archive, sha, progress, cancelled):
+                dl_calls.append(url)
+                raise RuntimeError("triggered-v0100-download")
+
+            with mock.patch("ai_station.engines.basalt.download_verified", side_effect=fake_v0100_dl):
+                with self.assertRaisesRegex(RuntimeError, "triggered-v0100-download"):
+                    basalt_engine.install_v0100(work09, None, lambda: False, lambda _m: None)
+            self.assertEqual(len(dl_calls), 1)
+            self.assertIn("v0.10.0", dl_calls[0])
 
     def test_llamacpp_muse_command_builder(self) -> None:
         cfg = cfg_mod.Config(
@@ -397,6 +539,113 @@ class MuseGlimmerTests(unittest.TestCase):
         self.assertEqual(p5090["basalt_kv_effective"], "int8")
         self.assertEqual(p5090["spec_type"], "dflash2")
         self.assertFalse(p5090["muse_offload"])
+
+        # Busy RTX 5090 (~25.81 GiB free, 8 slots, Vision on):
+        # 1) Explicit NVFP4 KV fits full 1M context (~24.8 GiB) instead of remapping to FP8 and OOMing
+        busy_5090 = dict(RTX_5090, mem_free=26_429.0)
+        p_nvfp4 = vram.plan_fit(
+            cfg_mod.Config(model="muse-glimmer-basalt", basalt_kv="nvfp4", vision=True, slots=8, context_size=1_048_576),
+            "muse-glimmer-basalt", busy_5090, host_ram_gib=247.7,
+        )
+        self.assertTrue(p_nvfp4["ok"])
+        self.assertEqual(p_nvfp4["basalt_kv_effective"], "nvfp4")
+        self.assertEqual(p_nvfp4["context"], 1_048_576)
+        self.assertFalse(p_nvfp4["kv_downgraded"])
+        self.assertLessEqual(p_nvfp4["needed_gib"], p_nvfp4["free_gib"])
+
+        # 2) Auto KV on busy RTX 5090 downgrades INT8 -> NVFP4 to preserve full 1M context
+        p_auto = vram.plan_fit(
+            cfg_mod.Config(model="muse-glimmer-basalt", basalt_kv="auto", vision=True, slots=8, context_size=1_048_576),
+            "muse-glimmer-basalt", busy_5090, host_ram_gib=247.7,
+        )
+        self.assertTrue(p_auto["ok"])
+        self.assertEqual(p_auto["basalt_kv_effective"], "nvfp4")
+        self.assertTrue(p_auto["kv_downgraded"])
+        self.assertEqual(p_auto["context"], 1_048_576)
+
+        # 3) Explicit FP8 KV on busy RTX 5090 auto-fits context below 1M so Basalt never crashes on load
+        p_fp8 = vram.plan_fit(
+            cfg_mod.Config(model="muse-glimmer-basalt", basalt_kv="fp8", vision=True, slots=8, context_size=1_048_576),
+            "muse-glimmer-basalt", busy_5090, host_ram_gib=247.7,
+        )
+        self.assertTrue(p_fp8["ok"])
+        self.assertEqual(p_fp8["basalt_kv_effective"], "fp8")
+        self.assertLess(p_fp8["context"], 1_048_576)
+        self.assertGreaterEqual(p_fp8["context"], 524_288)
+        self.assertLessEqual(p_fp8["needed_gib"], p_fp8["free_gib"])
+        self.assertTrue(any("NVFP4" in w for w in p_fp8["warnings"]))
+
+        # 4) Severely occupied 32 GB card (< weights + workspace + reserve) fails pre-flight cleanly
+        crowded_5090 = dict(RTX_5090, mem_free=19_000.0)
+        p_crowd = vram.plan_fit(
+            cfg_mod.Config(model="muse-glimmer-basalt", basalt_kv="nvfp4", vision=True, slots=8),
+            "muse-glimmer-basalt", crowded_5090, host_ram_gib=247.7,
+        )
+        self.assertFalse(p_crowd["ok"])
+        self.assertIn("VRAM", p_crowd["error"])
+
+        # 5) Basalt Muse --gpu-mode split requires Blackwell on the 2nd GPU too (skips sm_86 RTX 3080 Ti)
+        p_bad_split = vram.plan_fit(
+            cfg_mod.Config(model="muse-glimmer-basalt", basalt_kv="nvfp4", second_gpu=True),
+            "muse-glimmer-basalt", RTX_5090, second_card=RTX_3080_TI, host_ram_gib=64.0,
+        )
+        self.assertTrue(p_bad_split["ok"])
+        self.assertFalse(p_bad_split["split"])
+        self.assertTrue(any("sm_120" in w for w in p_bad_split["warnings"]))
+
+        rtx_5070_ti_gpu1 = dict(RTX_5070_TI, index=1)
+        p_good_split = vram.plan_fit(
+            cfg_mod.Config(model="muse-glimmer-basalt", basalt_kv="fp16", second_gpu=True),
+            "muse-glimmer-basalt", RTX_5090, second_card=rtx_5070_ti_gpu1, host_ram_gib=64.0,
+        )
+        self.assertTrue(p_good_split["ok"])
+        self.assertTrue(p_good_split["split"])
+        self.assertEqual(p_good_split["context"], 1_048_576)
+
+        # 6) Supervisor passes fitted context & effective KV into Basalt command AND diagnoses `[server] error:` lines
+        with isolated_env() as tmp:
+            rt10 = _make_fake_basalt_runtime(tmp / "work" / "engine" / "basalt-0.10.0", with_muse=True)
+            pack = tmp / "models" / "Muse-Glimmer-1.5-Basalt" / "Muse-Glimmer-1.5-30B-NVFP4.basalt"
+            pack.parent.mkdir(parents=True, exist_ok=True)
+            pack.write_bytes(b"pack")
+            cfg_launch = cfg_mod.Config(
+                storage_dir=str(tmp / "work"), models_dir=str(tmp / "models"), scan_dirs=[],
+                model="muse-glimmer-basalt", basalt_kv="fp8", vision=True, slots=8, context_size=1_048_576,
+            )
+            fake_inst = {
+                "ready": True, "engine_ready": True, "missing_gb": 0.0, "missing": [],
+                "assets": {
+                    "engine_path": str(rt10), "model_dir": str(pack.parent),
+                    "target_path": str(pack), "py_env_path": str(rt10), "cuda_lib_dir": "",
+                },
+            }
+            with mock.patch("ai_station.provision.check_installation", return_value=fake_inst):
+                launch_fp8 = supervisor.build_launch_spec(cfg_launch, "muse-glimmer-basalt", "cuda", busy_5090, host_ram_gib=247.7)
+            self.assertTrue(launch_fp8["ok"])
+            cmd_fp8 = launch_fp8["cmd"]
+            self.assertEqual(cmd_fp8[cmd_fp8.index("--max-context") + 1], str(launch_fp8["plan"]["context"]))
+            self.assertLess(int(cmd_fp8[cmd_fp8.index("--max-context") + 1]), 1_048_576)
+            self.assertEqual(cmd_fp8[cmd_fp8.index("--kv") + 1], "fp8")
+
+            cfg_auto = cfg_mod.Config(
+                storage_dir=str(tmp / "work"), models_dir=str(tmp / "models"), scan_dirs=[],
+                model="muse-glimmer-basalt", basalt_kv="auto", vision=True, slots=8, context_size=1_048_576,
+            )
+            with mock.patch("ai_station.provision.check_installation", return_value=fake_inst):
+                launch_auto = supervisor.build_launch_spec(cfg_auto, "muse-glimmer-basalt", "cuda", busy_5090, host_ram_gib=247.7)
+            self.assertTrue(launch_auto["ok"])
+            cmd_auto = launch_auto["cmd"]
+            self.assertEqual(cmd_auto[cmd_auto.index("--max-context") + 1], "1048576")
+            self.assertEqual(cmd_auto[cmd_auto.index("--kv") + 1], "nvfp4")
+
+            sup = supervisor.Supervisor(cfg_launch)
+            err, hint = sup._diagnose(1, [
+                "[server] planning weight allocation",
+                "[server] error: muse-glimmer-1.5-30b-basalt did not load: --max-context 1048576 needs 9207 MiB, 8406 MiB available; lower --max-context",
+                "[server] stopped",
+            ])
+            self.assertIn("needs 9207 MiB, 8406 MiB available", err)
+            self.assertIn("VRAM", hint)
 
         # RTX 5070 Ti (16 GB Blackwell): fits via PR #3363 16 GB host-RAM offload
         p5070ti = vram.plan_fit(cfg_mod.Config(model="muse-glimmer-basalt"), "muse-glimmer-basalt", RTX_5070_TI, host_ram_gib=64.0)
@@ -507,6 +756,9 @@ class MuseGlimmerTests(unittest.TestCase):
                 self.assertIn("profileTabMuse", html)
                 self.assertIn('data-fam="muse"', html)
                 self.assertIn('data-fam-group="muse"', html)
+                self.assertIn('id="s_muse_basalt_kv"', html)
+                muse_sel = html.split('id="s_muse_basalt_kv"', 1)[1].split("</select>", 1)[0]
+                self.assertIn('value="nvfp4"', muse_sel)
 
                 pres = json.loads(urllib.request.urlopen(f"{base}/api/presets").read().decode("utf-8"))
                 self.assertEqual(len(pres["muse_profiles"]), 4)

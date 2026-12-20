@@ -808,48 +808,145 @@ def plan_fit(
             if card and not blackwell:
                 warnings.append("Basalt Muse Glimmer 1.5 NVFP4 requires an RTX 50-series Blackwell GPU (sm_120).")
             slots = max(1, min(basalt_engine.MAX_SLOTS, int(config.slots)))
+            raw_kv = str(config.basalt_kv or "auto").strip().lower()
             kv_mode = basalt_engine.effective_kv(config, slots, model_id=mid, is_v073=True)
-            if str(config.basalt_kv or "").strip().lower() == "nvfp4":
-                notes.append("Muse Glimmer 1.5 uses FP8/INT8/FP16 KV on Basalt 0.10.0 (mapped nvfp4 -> fp8)")
+            kv_downgraded = False
             use_split = bool(
                 config.second_gpu
                 and second_card
+                and is_blackwell(second_card)
                 and (second_card.get("mem_free") or 0) >= MIN_SECOND_GPU_FREE_MIB
                 and (not card or second_card.get("index") != card.get("index"))
             )
-            eff_free_gib = free_mib / 1024.0 + (
-                float(second_card.get("mem_free") or 0.0) / 1024.0 if use_split and second_card else 0.0
+            if config.second_gpu and second_card and not is_blackwell(second_card):
+                warnings.append(
+                    f"2nd GPU {second_card.get('name', 'GPU 1')} skipped for Basalt Muse split "
+                    "(--gpu-mode split requires a Blackwell sm_120 2nd GPU)."
+                )
+            eff_free_mib = free_mib + (
+                float(second_card.get("mem_free") or 0.0) if use_split and second_card else 0.0
             )
-            # Basalt 0.10.0 museglimmer: 14.6 GiB text + 1.74 GiB DFlash-2 on GPU; 1.7 GiB vision stays in host RAM.
-            weights_gib = 14.6 + (1.74 if config.spec_enabled else 0.0)
-            reserve_gib = float(spec_pack.get("vram_reserve_mib", 1024)) / 1024.0
-            kv_kib_per_pos = {"fp16": 13.0, "int8": 6.9, "fp8": 6.5}.get(kv_mode, 6.9)
-            swa_gib_per_slot = {"fp16": 0.156, "int8": 0.083, "fp8": 0.078}.get(kv_mode, 0.083)
-            fixed_gib = round(weights_gib + swa_gib_per_slot * slots, 2)
-            req_ctx = int(config.context_size or 0)
-            if req_ctx > 0:
-                basalt_ctx = max(8192, min(1_048_576, req_ctx))
-            else:
-                avail_for_kv = max(0.0, eff_free_gib - fixed_gib - reserve_gib)
-                if eff_free_gib >= fixed_gib + reserve_gib + (1_048_576 * kv_kib_per_pos) / (1024.0 ** 2):
-                    basalt_ctx = 1_048_576
-                elif total_mib < 22_000 and not use_split:
-                    # 16 GB Blackwell uses PR #3363 host-RAM layer offload (64K–128K INT8 default).
-                    basalt_ctx = 65_536
-                else:
-                    raw_tok = int((avail_for_kv * (1024.0 ** 2)) / kv_kib_per_pos)
-                    for step_ctx in (524_288, 262_144, 131_072, 65_536, 32_768):
-                        if raw_tok >= step_ctx:
-                            basalt_ctx = step_ctx
-                            break
-                    else:
-                        basalt_ctx = 65_536
-            kv_gib = round((basalt_ctx * kv_kib_per_pos) / (1024.0 ** 2), 2)
+            eff_free_gib = eff_free_mib / 1024.0
             single_16g_offload = (not use_split) and total_mib >= 15_000 and total_mib < 22_000
-            needed_gib = round((12.84 + kv_gib + 0.5) if single_16g_offload else (fixed_gib + kv_gib + reserve_gib), 1)
+
+            # Measured from Basalt 0.10.0 `basalt --gpu-plan` on Muse-Glimmer-1.5-30B-NVFP4.basalt:
+            # - weights on GPU: 17,162 MiB text/embed/head + 1,826 MiB DFlash-2 = 18,988 MiB (18.54 GiB)
+            # - workspace (prompt + batch window scratch): 854 (1 slot), 1,018 (2), 1,082 (3), ~1,146.5 + 0.9*(slots-4)
+            # - reserve: --vram-reserve-mib (1024 MiB) + 230 MiB when --vision dynamic is enabled (+1024 MiB per split peer)
+            # - kv.full(ctx): kv_base_mib (39 SWA rings + drafter ring) + ctx * bytes_per_tok
+            weights_mib = 17_162.0 + (1_826.0 if config.spec_enabled else 0.0)
+            if slots <= 1:
+                workspace_mib = 854.0
+            elif slots == 2:
+                workspace_mib = 1_018.0
+            elif slots == 3:
+                workspace_mib = 1_082.0
+            else:
+                workspace_mib = 1_146.5 + (slots - 4) * 0.9
+            fixed_mib = weights_mib + workspace_mib
+            base_reserve_mib = float(spec_pack.get("vram_reserve_mib", 1024))
+            vision_reserve_mib = 230.0 if config.vision else 0.0
+            split_reserve_mib = base_reserve_mib if use_split else 0.0
+            reserve_mib = base_reserve_mib + vision_reserve_mib + split_reserve_mib + float(extra_vram_reserve_mib)
+            fit_margin_mib = 256.0  # WDDM / cudaMemGetInfo vs nvidia-smi drift headroom
+
+            kv_bytes_table = {"nvfp4": 3744, "fp8": 6656, "int8": 7072, "fp16": 13312}
+            kv_base_table = {"nvfp4": 227.0, "fp8": 148.5, "int8": 153.5, "fp16": 227.0}
+            drafter_ring_delta = 0.0 if config.spec_enabled else 41.2
+
+            def _muse_kv_mib(ctx_tok: int, mode_name: str) -> float:
+                bpt = kv_bytes_table.get(mode_name, 7072)
+                base = kv_base_table.get(mode_name, 153.5) - drafter_ring_delta
+                return base + (ctx_tok * bpt) / (1024.0 ** 2)
+
+            def _muse_total_mib(ctx_tok: int, mode_name: str) -> float:
+                return fixed_mib + reserve_mib + _muse_kv_mib(ctx_tok, mode_name)
+
+            def _muse_max_ctx_for(mode_name: str, budget_mib: float, cap_tok: int) -> int:
+                bpt = kv_bytes_table.get(mode_name, 7072)
+                base = kv_base_table.get(mode_name, 153.5) - drafter_ring_delta
+                avail_kv_mib = budget_mib - fixed_mib - reserve_mib - fit_margin_mib - base
+                if avail_kv_mib <= 0:
+                    return 0
+                raw_tok = int((avail_kv_mib * (1024.0 ** 2)) / bpt)
+                if raw_tok >= cap_tok:
+                    return cap_tok
+                for step_ctx in (
+                    1_048_576, 786_432, 655_360, 524_288, 393_216,
+                    262_144, 196_608, 131_072, 98_304, 65_536, 32_768, 16_384, 8_192,
+                ):
+                    if step_ctx <= cap_tok and raw_tok >= step_ctx:
+                        return step_ctx
+                return 0
+
+            req_ctx = int(config.context_size or 0)
+            target_ctx = max(8192, min(1_048_576, req_ctx)) if req_ctx > 0 else 1_048_576
+            vram_insufficient = False
+            min_needed_mib = _muse_total_mib(8_192, "nvfp4" if raw_kv == "auto" else kv_mode)
+
+            if single_16g_offload:
+                # 16 GB Blackwell uses PR #3363 host-RAM layer offload (64K–128K default).
+                basalt_ctx = target_ctx if req_ctx > 0 else 65_536
+            else:
+                need_target_mib = _muse_total_mib(target_ctx, kv_mode)
+                # When KV is Auto and the preferred mode (int8/fp8) does not fit target_ctx in VRAM,
+                # step down to Basalt 0.10.0's native hybrid NVFP4 KV (3.7 KiB/pos) to keep full context.
+                if (
+                    raw_kv == "auto"
+                    and kv_mode != "nvfp4"
+                    and (config.fit_context or req_ctx == 0)
+                    and (need_target_mib + fit_margin_mib) > eff_free_mib
+                ):
+                    orig_kv = kv_mode
+                    kv_mode = "nvfp4"
+                    kv_downgraded = True
+                    notes.append(
+                        f"Auto-switched Muse KV from {orig_kv.upper()} to NVFP4 (3.7 KiB/pos) "
+                        f"to fit {target_ctx:,} context in {eff_free_gib:.1f} GiB free VRAM"
+                    )
+                    need_target_mib = _muse_total_mib(target_ctx, kv_mode)
+
+                if (need_target_mib + fit_margin_mib) <= eff_free_mib:
+                    basalt_ctx = target_ctx
+                elif config.fit_context or req_ctx == 0:
+                    fitted_ctx = _muse_max_ctx_for(kv_mode, eff_free_mib, target_ctx)
+                    if fitted_ctx >= 8_192:
+                        basalt_ctx = fitted_ctx
+                        kv_hint = (
+                            " (select NVFP4 KV for full 1M context)"
+                            if kv_mode != "nvfp4"
+                            else ""
+                        )
+                        warnings.append(
+                            f"Fitted Muse context {target_ctx:,} → {fitted_ctx:,} for {kv_mode.upper()} KV "
+                            f"in {eff_free_gib:.1f} GiB free VRAM{kv_hint}."
+                        )
+                    else:
+                        basalt_ctx = 8_192
+                        vram_insufficient = True
+                else:
+                    basalt_ctx = target_ctx
+                    warnings.append(
+                        f"Auto-fit context is off; requesting {target_ctx:,} tokens with {kv_mode.upper()} KV "
+                        f"(~{need_target_mib / 1024.0:.1f} GiB needed vs {eff_free_gib:.1f} GiB free)."
+                    )
+                    if eff_free_mib < _muse_total_mib(8_192, kv_mode):
+                        vram_insufficient = True
+
+            kv_gib = round(_muse_kv_mib(basalt_ctx, kv_mode) / 1024.0, 2)
+            fixed_gib = round(fixed_mib / 1024.0, 2)
+            needed_gib = round(
+                (12.84 + kv_gib + 0.5) if single_16g_offload else (_muse_total_mib(basalt_ctx, kv_mode) / 1024.0),
+                1,
+            )
             min_total_req = float(spec_pack.get("min_total_mib", 15_000))
             min_free_req = float(spec_pack.get("min_free_mib", 11_000))
-            ok = (not card) or (blackwell and total_mib >= min_total_req and (free_mib >= min_free_req or use_split))
+            ok = (not card) or (
+                blackwell
+                and total_mib >= min_total_req
+                and (free_mib >= min_free_req or use_split)
+                and not vram_insufficient
+            )
             if single_16g_offload:
                 notes.append(
                     "16 GB Blackwell single-card host-RAM layer offload (~12.8 GiB VRAM + ~3.5 GiB pinned RAM; requires Basalt 0.10.0 + PR #3363)"
@@ -884,7 +981,7 @@ def plan_fit(
                 "kv_k": kv_mode,
                 "kv_v": kv_mode,
                 "kv_label": kv_note,
-                "kv_downgraded": False,
+                "kv_downgraded": kv_downgraded,
                 "fixed_gib": round(12.84 if single_16g_offload else fixed_gib, 1),
                 "kv_gib": kv_gib,
                 "needed_gib": needed_gib,
@@ -904,7 +1001,11 @@ def plan_fit(
                 "error": "" if ok else (
                     "Requires 16 GB+ RTX 50-series Blackwell GPU (sm_120)"
                     if not blackwell or total_mib < min_total_req
-                    else f"Only {free_mib / 1024:.1f} GiB VRAM free"
+                    else (
+                        f"Only {eff_free_gib:.1f} GiB VRAM free (Muse Glimmer 1.5 needs >= {min_needed_mib / 1024.0:.1f} GiB for weights + workspace + reserve)"
+                        if vram_insufficient
+                        else f"Only {free_mib / 1024:.1f} GiB VRAM free"
+                    )
                 ),
             }
 

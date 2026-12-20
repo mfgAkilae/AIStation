@@ -1951,16 +1951,16 @@ def _muse_models() -> dict[str, dict]:
             "quality_label": "Bit-exact Meta QAD NVFP4 (KLD 0.0493 · 93.1% Top-1) + DFlash-2 · Basalt 0.10.0",
             "tagline": (
                 "Meta's official Muse Glimmer 1.5 30B NVFP4 + DFlash-2 on native Basalt 0.10.0: 52-layer dense "
-                "coder & agent (14.6 GiB text + 1.74 GiB DFlash-2 on GPU, 1.7 GiB vision/video staged in host RAM), "
-                "1M context with INT8/FP8/FP16 KV, and up to 267–918 tok/s on RTX 5090."
+                "coder & agent (~18.5 GiB text + DFlash-2 on GPU, 1.7 GiB vision/video staged in host RAM), "
+                "1M context with NVFP4/INT8/FP8/FP16 KV, and up to 292–999 tok/s on RTX 5090."
             ),
             "why_choose": (
                 "Preserves Meta's QAD NVFP4 release bit-for-bit with A16 decode and W4A4 FP4 tensor-core prefill "
-                "(10.3K tok/s pp16k, 267 conv / 918 struct / 182 prose tok/s on RTX 5090). Tiny 6.9 KiB/pos INT8 KV "
-                "fits a full 1M context on a single 32 GB RTX 5090 with multi-slot batching & dynamic image/video."
+                "(10.3K tok/s pp16k, 292 conv / 999 struct / 199 prose tok/s on RTX 5090). Compact 3.7 KiB/pos NVFP4 "
+                "(or 6.9 KiB/pos INT8) KV fits a full 1M context on a single 32 GB RTX 5090 with multi-slot batching & dynamic image/video."
             ),
             "best_for": "RTX 50-series Blackwell GPUs (16–32 GB) wanting official Meta Muse Glimmer 1.5 speed, vision/video & 1M agentic coding.",
-            "tradeoff": "Requires Basalt 0.10.0+ (jesdga95/basalt release/muse-glimmer) and a Blackwell GPU; converts locally from Meta's NVFP4 HF release.",
+            "tradeoff": "Requires Basalt 0.10.0+ (auto-installed on Setup/Load) and a Blackwell GPU; converts locally from Meta's NVFP4 HF release.",
         },
         basalt_engine.KEY_MUSE_UNCENSORED: {
             "family": "muse",

@@ -222,12 +222,12 @@ def compute_autotune(
                 )
             elif eff_mode == "max_context":
                 patch["context_size"] = 1_048_576
-                patch["basalt_kv"] = "fp8"
+                patch["basalt_kv"] = "nvfp4"
                 patch["vision"] = False
                 patch["slots"] = 1
                 reasons.append(
-                    "Max Context on Basalt 0.10.0 Muse Glimmer 1.5 NVFP4: full 1M context with compact FP8 KV "
-                    "(~6.5 GiB at 1M) + DFlash-2 (--spec 16)."
+                    "Max Context on Basalt 0.10.0 Muse Glimmer 1.5 NVFP4: full 1M context with Meta's hybrid NVFP4 KV "
+                    "(~3.9 GiB at 1M, 3.7 KiB/pos) + DFlash-2 (--spec 16)."
                 )
             else:
                 patch["basalt_kv"] = "int8"

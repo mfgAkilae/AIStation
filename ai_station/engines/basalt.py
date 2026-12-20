@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
@@ -99,6 +102,14 @@ V0100_ARCHIVE_HASHES = {
     "windows": "4b73a23ae413702caa71bf60c27fcbc089a5cdb1756b135b4dc9d1ab848a19b6",
     "linux": "9770620da927d1cb6e6d3e0a5235f04f3cd12d49457ae837060ded0833251392",
 }
+# Upstream Basalt release archives (`tools/package_release.py`) ship only `tools/model_file.py`,
+# `tools/tokenizer.py`, and `tools/migrations/config_v1_to_v2.py` — never `tools/convert/`.
+# Pin the official v0.10.0 release tag commit and verify the extracted converter tree by SHA-256
+# so local checkpoint conversions work even when Basalt came from upstream releases or Engine Updates.
+V0100_CONVERTER_BUILD = "basalt-convert-0.10.0"
+V0100_SOURCE_REV = "a4cfc94f798402d9895a55a68fdd3fafcc6ec429"
+V0100_SOURCE_URL = f"https://github.com/jesdga95/basalt/archive/{V0100_SOURCE_REV}.zip"
+V0100_CONVERTER_TREE_SHA256 = "8545679d85ebed289ea6bdd173315f59b38eadad10e05f667f40d64ca7f27bf4"
 LOCAL_PREFERRED_BUILDS: tuple[str, ...] = (
     "basalt-0.10.0-loop1",
     "basalt-0.10.0",
@@ -979,7 +990,7 @@ PACKS: dict[str, dict] = {
 MEMORY_MODES = ("auto", "ram", "ssd")
 LOOP_MODES = ("off", "t2", "t3", "t3_cd")
 KV_MODES = ("auto", "int8", "nvfp4", "fp8", "fp16")
-MUSE_KV_MODES = ("fp16", "int8", "fp8")
+MUSE_KV_MODES = ("fp16", "int8", "fp8", "nvfp4")
 MISTRAL5_KV_MODES = ("fp8", "int8")
 DRAFTER_MODES = ("auto", "dmtp", "dflash2", "mtp")
 MAX_SLOTS = 8
@@ -1345,13 +1356,13 @@ def effective_kv(
         return "fp16"
     mode = str(getattr(config, "basalt_kv", "auto") or "auto").strip().lower()
     if is_museglimmer(mid):
-        # Basalt 0.10.0 `museglimmer` supports `fp16` (13 KiB/pos), `int8` (6.9 KiB/pos, near-FP16 KLD),
-        # and `fp8` (6.5 KiB/pos). It rejects `nvfp4`, so map `nvfp4` -> `fp8`.
+        # Basalt 0.10.0 `museglimmer` supports `fp16` (13 KiB/pos), `int8` (6.9 KiB/pos, KLD 0.0493),
+        # `fp8` (6.5 KiB/pos), and `nvfp4` (3.7 KiB/pos, Meta's hybrid global-NVFP4 + FP16-SWA recipe).
         if mode in MUSE_KV_MODES:
             return mode
-        if mode == "nvfp4":
-            return "fp8"
         at_mode = str(getattr(config, "autotune_mode", "balanced") or "balanced").strip().lower()
+        if at_mode == "max_context":
+            return "nvfp4"
         return "fp8" if at_mode == "max_speed" else "int8"
     if is_mistral5(mid):
         # Basalt 0.10.0 `mistral5` supports `fp8` and `int8` (both 6.4 KiB/pos: 528B attn + 132B indexer).
@@ -1785,6 +1796,192 @@ def find_muse_drafter_file(own_models_dir: Path, model_id: str, fname: str) -> P
     return None
 
 
+_CONVERTER_REQUIRED_FILES = (
+    "tools/convert/convert.py",
+    "tools/convert/checkpoint_museglimmer.py",
+    "tools/convert/checkpoint_mistral5.py",
+    "tools/model_file.py",
+    "tools/gguf_writer.py",
+)
+
+# Windows embeddable Python (`python314._pth`) and isolated mode (`-I`) both ignore `PYTHONPATH`.
+# Bootstrapping via `runpy.run_path` prepends `tool_root` and `vendor_dir` directly onto `sys.path`
+# (which `multiprocessing.spawn` also propagates to worker processes on Windows).
+_CONVERTER_BOOTSTRAP = (
+    "import json, runpy, sys; "
+    "sys.path[:0] = json.loads(sys.argv[1]); "
+    "script = sys.argv[2]; "
+    "sys.argv = sys.argv[2:]; "
+    "runpy.run_path(script, run_name='__main__')"
+)
+
+
+def _has_converter(root: Path | None) -> bool:
+    if root is None:
+        return False
+    return all((root / rel).is_file() for rel in _CONVERTER_REQUIRED_FILES)
+
+
+def _want_converter_member(rel: str) -> bool:
+    if not rel or rel.endswith("/"):
+        return False
+    parts = rel.split("/")
+    if any(p in ("", ".", "..", "__pycache__", "testdata") for p in parts):
+        return False
+    name = parts[-1]
+    if name.startswith("test_") or name.endswith(".pyc"):
+        return False
+    if parts[0] == "tools" and len(parts) == 2 and name.endswith(".py"):
+        return True
+    if parts[:2] == ["tools", "convert"]:
+        return True
+    if parts[:2] == ["data", "draft-vocab"]:
+        return True
+    return False
+
+
+def _converter_tree_sha256(entries: list[tuple[str, bytes]]) -> str:
+    digest = hashlib.sha256()
+    for rel, data in sorted(entries, key=lambda item: item[0]):
+        digest.update(rel.encode("utf-8"))
+        digest.update(b"\0")
+        digest.update(str(len(data)).encode("ascii"))
+        digest.update(b"\0")
+        digest.update(data)
+        digest.update(b"\0")
+    return digest.hexdigest()
+
+
+def find_converter_root(own_prefix: Path, runtime_root: Path | None = None) -> Path | None:
+    """Locate a Basalt 0.10.0+ tree containing `tools/convert/convert.py` and its helper modules."""
+    if _has_converter(runtime_root):
+        return runtime_root
+    roots = [own_prefix, *discover_sibling_assets()["qwen_prefixes"]]
+    for root in roots:
+        cand = root / "engine" / V0100_CONVERTER_BUILD
+        if _has_converter(cand):
+            return cand
+    if runtime_root is not None:
+        for base in (runtime_root.parent, runtime_root.parent.parent.parent):
+            cand = base / V0100_CONVERTER_BUILD
+            if _has_converter(cand):
+                return cand
+    return None
+
+
+def _extract_converter_archive(
+    archive: Path,
+    stage: Path,
+    expected_tree_sha256: str,
+    cancelled,
+) -> None:
+    """Extract only the verified Basalt converter subset from a GitHub source archive."""
+    entries: list[tuple[str, bytes]] = []
+    stage_resolved = stage.resolve()
+    with zipfile.ZipFile(archive) as packed:
+        infos = packed.infolist()
+        if not infos:
+            raise RuntimeError("The Basalt converter source archive is empty.")
+        top_names = {info.filename.split("/", 1)[0] for info in infos if info.filename}
+        if len(top_names) != 1:
+            raise RuntimeError("Unexpected top-level layout in Basalt converter source archive.")
+        prefix = next(iter(top_names)) + "/"
+        for info in infos:
+            if cancelled and cancelled():
+                raise InterruptedError("Cancelled")
+            if info.is_dir() or not info.filename.startswith(prefix):
+                continue
+            mode = (info.external_attr >> 16) & 0o170000
+            if mode and stat.S_ISLNK(mode):
+                continue
+            rel = info.filename[len(prefix):]
+            if not _want_converter_member(rel):
+                continue
+            dest = (stage / rel).resolve()
+            if not dest.is_relative_to(stage_resolved):
+                raise RuntimeError(f"Unsafe path in Basalt converter archive: {rel}")
+            data = packed.read(info.filename)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(data)
+            entries.append((rel, data))
+    if not entries or not _has_converter(stage):
+        raise RuntimeError("The Basalt converter source archive is missing required converter modules.")
+    actual_sha = _converter_tree_sha256(entries)
+    if expected_tree_sha256 and actual_sha != expected_tree_sha256.lower():
+        raise ValueError(
+            f"SHA-256 tree mismatch for {V0100_CONVERTER_BUILD}: expected {expected_tree_sha256}, got {actual_sha}"
+        )
+
+
+def install_v0100_converter(
+    prefix: Path,
+    progress,
+    cancelled,
+    log,
+    *,
+    runtime_root: Path | None = None,
+) -> Path:
+    """Install SHA-256 tree-verified Basalt 0.10.0 converter scripts (`tools/convert/`)."""
+    found = find_converter_root(prefix, runtime_root)
+    if found is not None:
+        return found
+    target = prefix / "engine" / V0100_CONVERTER_BUILD
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=target.parent) as temp:
+        stage = Path(temp) / "converter"
+        stage.mkdir()
+        archive = Path(temp) / f"{V0100_CONVERTER_BUILD}.zip"
+        log(f"Downloading {V0100_ENGINE} converter tools (jesdga95/basalt@{V0100_SOURCE_REV[:12]})")
+        download_verified(V0100_SOURCE_URL, archive, "", progress, cancelled)
+        log(f"Verifying and installing {V0100_ENGINE} converter tools")
+        _extract_converter_archive(archive, stage, V0100_CONVERTER_TREE_SHA256, cancelled)
+        if cancelled and cancelled():
+            raise InterruptedError("Cancelled")
+        replace_dir_with_retry(stage, target, is_complete=_has_converter)
+    return target
+
+
+def _resolve_converter_root(runtime_root: Path, converter_root: Path | None = None) -> Path:
+    if converter_root is not None and (converter_root / "tools" / "convert" / "convert.py").is_file():
+        return converter_root
+    if (runtime_root / "tools" / "convert" / "convert.py").is_file():
+        return runtime_root
+    for base in (runtime_root.parent, runtime_root.parent.parent.parent):
+        cand = base / V0100_CONVERTER_BUILD
+        if (cand / "tools" / "convert" / "convert.py").is_file():
+            return cand
+    return converter_root if converter_root is not None else runtime_root
+
+
+def _converter_subprocess_spec(
+    py_exe: Path,
+    vendor_dir: Path | None,
+    tool_root: Path,
+    conv: Path,
+    script_args: list[str],
+) -> tuple[list[str], dict[str, str]]:
+    extra_paths = [str(tool_root.resolve())]
+    if vendor_dir is not None and vendor_dir.is_dir():
+        extra_paths.append(str(vendor_dir.resolve()))
+    cmd = [
+        str(py_exe), "-I", "-B", "-u", "-c", _CONVERTER_BOOTSTRAP,
+        json.dumps(extra_paths),
+        str(conv.resolve()),
+        *script_args,
+    ]
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.pathsep.join(extra_paths)
+    return cmd, env
+
+
+def _cleanup_tmp_pack(tmp_out: Path) -> None:
+    for cand in (tmp_out, tmp_out.with_name(tmp_out.name + ".part"), tmp_out.with_name(tmp_out.name + ".partial")):
+        try:
+            cand.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
 def convert_museglimmer_via_basalt_python(
     py_exe: Path,
     vendor_dir: Path | None,
@@ -1794,38 +1991,35 @@ def convert_museglimmer_via_basalt_python(
     out_pack: Path,
     *,
     name: str,
+    converter_root: Path | None = None,
     progress_cb: Callable[[int, int], None] | None = None,
     cancel_event: threading.Event | None = None,
     log_cb: Callable[[str], None] | None = None,
 ) -> Path:
     """Run Basalt 0.10.0's `tools/convert/convert.py --checkpoint DIR [--drafter DIR] --out PACK`."""
-    conv = runtime_root / "tools" / "convert" / "convert.py"
+    tool_root = _resolve_converter_root(runtime_root, converter_root)
+    conv = tool_root / "tools" / "convert" / "convert.py"
     if not conv.is_file():
         raise RuntimeError(
             f"Basalt Muse Glimmer 1.5 converter not found at {conv}. "
-            "Install Basalt 0.10.0+ (jesdga95/basalt release/muse-glimmer) to convert Muse Glimmer 1.5 NVFP4 packs."
+            "Run Setup/Load to install the Basalt 0.10.0 converter tools automatically."
         )
     out_pack.parent.mkdir(parents=True, exist_ok=True)
     tmp_out = out_pack.with_suffix(out_pack.suffix + ".tmp")
-    cmd = [
-        str(py_exe), "-I", "-B", "-u", str(conv),
+    script_args = [
         "--checkpoint", str(checkpoint_dir.resolve()),
         "--out", str(tmp_out.resolve()),
         "--name", name,
         "--force",
     ]
     if drafter_dir is not None and drafter_dir.is_dir():
-        cmd.extend(["--drafter", str(drafter_dir.resolve())])
+        script_args.extend(["--drafter", str(drafter_dir.resolve())])
 
-    env = dict(os.environ)
-    pp = [str(runtime_root.resolve())]
-    if vendor_dir is not None and vendor_dir.is_dir():
-        pp.append(str(vendor_dir.resolve()))
-    env["PYTHONPATH"] = os.pathsep.join(pp)
+    cmd, env = _converter_subprocess_spec(py_exe, vendor_dir, tool_root, conv, script_args)
 
     proc = subprocess.Popen(
         cmd,
-        cwd=str(runtime_root.resolve()),
+        cwd=str(tool_root.resolve()),
         env=env,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
@@ -1839,9 +2033,11 @@ def convert_museglimmer_via_basalt_python(
     if progress_cb:
         progress_cb(pct, 100)
     assert proc.stdout is not None
+    cancelled_run = False
     try:
         for line in proc.stdout:
             if cancel_event and cancel_event.is_set():
+                cancelled_run = True
                 proc.terminate()
                 raise InterruptedError("Muse Glimmer Basalt conversion cancelled")
             msg = line.strip()
@@ -1863,8 +2059,19 @@ def convert_museglimmer_via_basalt_python(
     finally:
         if proc.poll() is None:
             proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
+        try:
+            proc.stdout.close()
+        except OSError:
+            pass
+        if cancelled_run:
+            _cleanup_tmp_pack(tmp_out)
     if rc != 0:
-        tmp_out.unlink(missing_ok=True)
+        _cleanup_tmp_pack(tmp_out)
         detail = tail[-1] if tail else f"exit code {rc}"
         raise RuntimeError(f"Basalt Muse Glimmer conversion failed: {detail}")
     if not tmp_out.is_file():
@@ -1902,37 +2109,34 @@ def convert_mistral5_via_basalt_python(
     *,
     name: str,
     workers: int = 0,
+    converter_root: Path | None = None,
     progress_cb: Callable[[int, int], None] | None = None,
     cancel_event: threading.Event | None = None,
     log_cb: Callable[[str], None] | None = None,
 ) -> Path:
     """Run Basalt 0.10.0's `tools/convert/convert.py --checkpoint DIR --out PACK` for Mistral 5 Nano."""
-    conv = runtime_root / "tools" / "convert" / "convert.py"
+    tool_root = _resolve_converter_root(runtime_root, converter_root)
+    conv = tool_root / "tools" / "convert" / "convert.py"
     if not conv.is_file():
         raise RuntimeError(
             f"Basalt Mistral 5 converter not found at {conv}. "
-            "Install Basalt 0.10.0+ to convert Mistral 5 Nano safetensors checkpoints."
+            "Run Setup/Load to install the Basalt 0.10.0 converter tools automatically."
         )
     out_pack.parent.mkdir(parents=True, exist_ok=True)
     tmp_out = out_pack.with_suffix(out_pack.suffix + ".tmp")
     eff_workers = workers if workers > 0 else max(4, min(16, os.cpu_count() or 8))
-    cmd = [
-        str(py_exe), "-I", "-B", "-u", str(conv),
+    script_args = [
         "--checkpoint", str(checkpoint_dir.resolve()),
         "--out", str(tmp_out.resolve()),
         "--name", name,
         "--workers", str(eff_workers),
         "--force",
     ]
-    env = dict(os.environ)
-    pp = [str(runtime_root.resolve())]
-    if vendor_dir is not None and vendor_dir.is_dir():
-        pp.append(str(vendor_dir.resolve()))
-    env["PYTHONPATH"] = os.pathsep.join(pp)
+    cmd, env = _converter_subprocess_spec(py_exe, vendor_dir, tool_root, conv, script_args)
 
     proc = subprocess.Popen(
         cmd,
-        cwd=str(runtime_root.resolve()),
+        cwd=str(tool_root.resolve()),
         env=env,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
@@ -1946,9 +2150,11 @@ def convert_mistral5_via_basalt_python(
     if progress_cb:
         progress_cb(pct, 100)
     assert proc.stdout is not None
+    cancelled_run = False
     try:
         for line in proc.stdout:
             if cancel_event and cancel_event.is_set():
+                cancelled_run = True
                 proc.terminate()
                 raise InterruptedError("Mistral 5 Nano Basalt conversion cancelled")
             msg = line.strip()
@@ -1971,8 +2177,19 @@ def convert_mistral5_via_basalt_python(
     finally:
         if proc.poll() is None:
             proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
+        try:
+            proc.stdout.close()
+        except OSError:
+            pass
+        if cancelled_run:
+            _cleanup_tmp_pack(tmp_out)
     if rc != 0:
-        tmp_out.unlink(missing_ok=True)
+        _cleanup_tmp_pack(tmp_out)
         detail = tail[-1] if tail else f"exit code {rc}"
         raise RuntimeError(f"Basalt Mistral 5 conversion failed: {detail}")
     if not tmp_out.is_file():
@@ -2162,8 +2379,8 @@ def install(prefix: Path, progress, cancelled, log, *, need_loop: bool = False) 
 
 def install_v0100(prefix: Path, progress, cancelled, log) -> Path:
     """Install verified upstream Basalt 0.10.0 (native `mistral5` & `museglimmer` support)."""
-    found = find_runtime(prefix, need_loop=False, model_id=KEY_MISTRAL5_OFFICIAL)
-    if found is not None and supports_mistral5(found):
+    found = find_runtime(prefix, need_loop=False, model_id=KEY_MUSE_OFFICIAL)
+    if found is not None and supports_museglimmer(found) and supports_mistral5(found):
         return found
 
     if find_py_env(prefix) is None:
@@ -2211,6 +2428,8 @@ def build_command(
     cuda_lib_dir: Path | None = None,
     conversation_cache_gib: int = 0,
     vram_reserve_mib: int | None = None,
+    context: int | None = None,
+    kv_mode: str | None = None,
     host_ram_gib: float = 0.0,
 ) -> tuple[list[str], dict[str, str]]:
     root = runtime_root.resolve()
@@ -2248,8 +2467,17 @@ def build_command(
 
     max_slots = MAX_SLOTS if v073 else 4
     slots = 1 if glm5_pack else max(1, min(max_slots, int(config.slots)))
-    kv_mode = effective_kv(config, slots, model_id=model_key, is_v073=v073)
-    max_ctx = effective_context(config, model_id=model_key)
+    req_kv = str(kv_mode or "").strip().lower()
+    if req_kv and v073:
+        eff_kv = req_kv
+    else:
+        eff_kv = effective_kv(config, slots, model_id=model_key, is_v073=v073)
+    kv_mode = eff_kv
+    max_ctx = (
+        max(8192, min(1_048_576, int(context)))
+        if (context is not None and int(context) > 0)
+        else effective_context(config, model_id=model_key)
+    )
     default_reserve = 512 if (glm5_pack and glm5_loop2) else (spec["vram_reserve_mib"] if v073 else 1024)
     reserve_arg = int(vram_reserve_mib) if vram_reserve_mib is not None else default_reserve
     pack_secs = basalt_ista.pack_sections(resolved_pack) if (ista_pack and resolved_pack.is_file()) else set()
@@ -2275,7 +2503,7 @@ def build_command(
 
     if muse_pack:
         # Basalt 0.10.0 `museglimmer`: dense 30B NVFP4 + Meta DFlash-2 (--spec 16 default, 0 off),
-        # --kv in {fp16, int8, fp8}, host-staged vision & video (--vision dynamic), 1 GiB reserve.
+        # --kv in {fp16, int8, fp8, nvfp4}, host-staged vision & video (--vision dynamic), 1 GiB reserve.
         if "--spec" not in extra_flags:
             draft_n = int(getattr(config, "draft_tokens", 0) or 0)
             spec_n = max(2, min(16, draft_n)) if draft_n > 0 else 16
