@@ -10,11 +10,9 @@ One unified desktop app and CLI for **Qwen4 35B A3B**, **Mistral 5 Nano**, **Mus
 
 ## Start with your GPU
 
-For on-demand inference, open **Models → Model pool**, enable **Automatically serve all supported GPU models** and choose **Save & start pool**. Apps use the same OpenAI URL and pick an ID from `/v1/models`. AI Station loads the requested model on a compatible NVIDIA, AMD or Intel GPU, shares spare VRAM and parks idle weights in RAM when needed. Headless users can run `python run-station.py --model-pool auto`.
-
-**Telemetry** shows GPU placement, parked weights, queued requests and load times. Manual profiles still support custom API names, GPU assignments and per-slot tuning. See the [model pool guide](docs/model-pool.md) for supported engines, memory limits and LAN access.
-
 Open **Overview** and keep **GPU: Auto (Best)** or select a specific GPU. AI Station picks a model and engine, tunes the launch settings, and checks the plan against available VRAM. If the first choice does not fit, it checks smaller alternatives. **Preset details** explains the choice. Use **Auto**, **Fastest**, **Multi Agent**, **Cybersecurity** or **Creative Writing** to preview a preset for the selected GPU. Fastest prioritizes single-session speed. Multi Agent requires two slots. The preview shows the model, context, slots and estimated VRAM. Only the start button applies settings or downloads a model.
+
+**Automatic background VRAM & RAM parking** runs transparently — no separate mode or manual setup required. Apps connect to the same OpenAI URL and can request any installed model ID from `/v1/models` on demand. AI Station places each model on a compatible NVIDIA, AMD or Intel GPU, shares spare VRAM across cards, and automatically parks idle models in RAM instead of cold-unloading them when space is needed. Active requests stay protected. Adjust the RAM parking limit, idle park timeout and VRAM reserve in **Settings → Model & Engine → Hardware, GPU & Memory Tuning**. Headless users can still run `python run-station.py --model-pool auto` or supply a manual profile (see the [on-demand GPU guide](docs/model-pool.md)).
 
 **Tune preset** saves a local model choice, parallel slots and context in tokens for the selected GPU and preset. Leave fields at their recommended values to keep automatic tuning. Multi Agent requires at least two slots. Saving checks the plan without interrupting the current session. **Reset to defaults** clears only this preset on this GPU.
 
@@ -22,9 +20,9 @@ The [GPU illustration](docs/gpu-images.md) follows the selected GPU and works of
 
 Coolant temperatures and measured flow appear in **Telemetry** and CSV exports when available. Windows reads HWiNFO's Gadget exports and Linux reads labeled hwmon sensors. Without a flow reading the animation is illustrative. A measured 0 L/h stops it.
 
-Choose **Start preset** to save tuning for that model and start it. The button shows the download size when files are missing. Starting a different preset replaces the current session. Use **Models** for manual selection, Qwen4 and Inkling profiles, local GGUFs, and advanced tuning.
+Choose **Start preset** to save tuning for that model and start it. The button shows the download size when files are missing. Switching presets parks idle models on that GPU in RAM for quick reloads. Use **Models** for manual selection, model profiles, local GGUFs, and advanced tuning.
 
-**Telemetry** shows performance, slots and engine details, requests, and logs with coding agents. Choose a window from 1 to 30 minutes. Move the pointer across either chart or focus it and use the arrow keys to inspect both charts at the same time. **Pause** freezes the display while collection continues. **Export CSV** saves the selected window of numeric samples with UTC timestamps. Gaps in engine data stay blank, even when GPU readings continue.
+**Telemetry** shows performance, slots and engine details, requests, and logs with coding agents. When multiple models are loaded simultaneously across GPUs, switch between them directly from the telemetry bar. Choose a window from 1 to 30 minutes. Move the pointer across either chart or focus it and use the arrow keys to inspect both charts at the same time. **Pause** freezes the display while collection continues. **Export CSV** saves the selected window of numeric samples with UTC timestamps. Gaps in engine data stay blank, even when GPU readings continue.
 
 ## Features
 

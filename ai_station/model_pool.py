@@ -8,6 +8,7 @@ import json
 import logging
 import os
 import secrets
+import shlex
 import signal
 import socket
 import tempfile
@@ -26,7 +27,51 @@ from .weight_cache import PinCancelled, WeightCache
 
 LOG = logging.getLogger(__name__)
 GPU_VENDORS = hardware.POOL_VENDORS
-SUPPORTED_ENGINES = ("llama_local", "llama_gemma", "llama_inkling", "llama_muse", "llama_mistral5", "llama_qwen4", "basalt", "strata")
+SUPPORTED_ENGINES = ("llama_local", "llama_gemma", "llama_inkling", "llama_muse", "llama_mistral5", "llama_qwen4", "basalt", "strata", "q27")
+_ISOLATED_CLI_FLAGS = frozenset({
+    "--host", "--port", "--api-key", "--device", "-dev",
+    "--tensor-split", "--gpu", "--gpu-mode", "--cuda-device", "--main-gpu",
+})
+_ISOLATED_ENV_KEYS = frozenset({
+    "CUDA_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES",
+    "GGML_VK_VISIBLE_DEVICES", "AI_STATION_API_KEY", "QWEN_STATION_API_KEY",
+})
+
+
+def _sanitize_extra_args(raw: str) -> str:
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    try:
+        tokens = shlex.split(text, posix=os.name != "nt")
+    except ValueError:
+        return ""
+    kept: list[str] = []
+    skip_next = False
+    for tok in tokens:
+        if skip_next:
+            skip_next = False
+            continue
+        low = tok.lower()
+        flag = low.split("=", 1)[0]
+        if flag in _ISOLATED_CLI_FLAGS:
+            if "=" not in tok:
+                skip_next = True
+            continue
+        kept.append(f'"{tok}"' if (" " in tok and not (tok.startswith('"') and tok.endswith('"'))) else tok)
+    return " ".join(kept)
+
+
+def _sanitize_extra_env(raw: str) -> str:
+    kept: list[str] = []
+    for pair in str(raw or "").strip().split():
+        if "=" not in pair:
+            continue
+        key = pair.split("=", 1)[0].strip().upper()
+        if not key or key in _ISOLATED_ENV_KEYS or key.endswith("VISIBLE_DEVICES"):
+            continue
+        kept.append(pair)
+    return " ".join(kept)
 
 
 class _GpuAllocationError(RuntimeError):
@@ -73,6 +118,8 @@ class Route:
 def slot_limit(model: str, engine: str) -> int:
     if engine == "basalt":
         return 1 if basalt.is_glm5(model) else min(MAX_SLOTS, basalt.MAX_SLOTS)
+    if engine == "q27":
+        return min(MAX_SLOTS, 8)
     return 4
 
 
@@ -141,6 +188,8 @@ def backends(model: str, engine: str, card: dict, preferred: str) -> tuple[str, 
         if not pkg or (pkg["backend"] == "hip" and card.get("amd_count", 1) != 1):
             return ()
         return (pkg["backend"],)
+    if engine == "q27":
+        return ("cuda",) if vendor == "nvidia" else ()
     if vendor == "nvidia":
         return ("cuda",)
     if engine == "basalt" or (engine == "llama_qwen4" and not qwen4.is_ista_profile(model)):
@@ -189,7 +238,14 @@ class WorkerConfig(Config):
         return self._pool_key_path
 
 
-def worker_config(config: Config, route: Route, root: Path, *, dynamic: bool = False) -> WorkerConfig:
+def worker_config(
+    config: Config,
+    route: Route,
+    root: Path,
+    *,
+    dynamic: bool = False,
+    preserve_extras: bool = False,
+) -> WorkerConfig:
     cfg = WorkerConfig(**vars(config.for_model(route.model)))
     cfg.model_settings = {}
     if route.context_size is not None:
@@ -197,6 +253,7 @@ def worker_config(config: Config, route: Route, root: Path, *, dynamic: bool = F
     if route.slots is not None:
         cfg.slots = route.slots
     cfg._preferred_backend = cfg.backend
+    cfg._prefer_second_gpu = bool(cfg.second_gpu)
     cfg.lan = False
     cfg.api_host = LOCAL_HOST
     cfg.register_clients = False
@@ -210,7 +267,11 @@ def worker_config(config: Config, route: Route, root: Path, *, dynamic: bool = F
     cfg.second_gpu = len(route.gpus) == 2
     cfg.idle_unload_minutes = 0
     cfg.fit_context = True
-    cfg.extra_args = cfg.extra_env = ""
+    if preserve_extras:
+        cfg.extra_args = _sanitize_extra_args(cfg.extra_args)
+        cfg.extra_env = _sanitize_extra_env(cfg.extra_env)
+    else:
+        cfg.extra_args = cfg.extra_env = ""
     if dynamic or route.ram:
         cfg.basalt_memory = "ram"
     return cfg
@@ -276,7 +337,7 @@ def _prepare_backend(cfg: Config, route: Route, library, cards: list[dict], rese
         prefixes = ("vulkan",) if cfg.backend == "vulkan" else ("rocm", "hip")
         if not device.lower().startswith(prefixes):
             raise RuntimeError("Could not uniquely match GPU in llama.cpp device list")
-    if launch["engine"] == "strata":
+    if launch["engine"] in ("strata", "q27"):
         capacity = cards[0]["mem_free"]
     elif launch["engine"] == "basalt":
         is_muse = basalt.is_museglimmer(route.model)
@@ -323,7 +384,18 @@ def weight_paths(assets: dict) -> tuple[Path, ...]:
     paths.extend((assets.get("file_paths") or {}).values())
     prep = assets.get("prep_paths") or {}
     paths.extend(prep.get(k) for k in ("gguf", "mmproj"))
-    return tuple(dict.fromkeys(Path(p) for p in paths if p))
+    out: list[Path] = []
+    for raw in paths:
+        if not raw:
+            continue
+        p = Path(raw)
+        if p.is_dir():
+            for child in sorted(p.iterdir()):
+                if child.is_file() and child.suffix.lower() in (".safetensors", ".gguf", ".bin"):
+                    out.append(child)
+        else:
+            out.append(p)
+    return tuple(dict.fromkeys(out))
 
 
 @dataclass
@@ -338,24 +410,34 @@ class Resident:
 
 
 class Pool:
-    def __init__(self, config: Config, profile: dict, root: Path):
+    def __init__(
+        self,
+        config: Config,
+        profile: dict,
+        root: Path,
+        *,
+        allow_empty: bool = False,
+        preserve_extras: bool = False,
+    ):
         self.config = config
         self.library = config.scan_library()
         self.routes, budget, self.reserve = parse_profile(profile, self.library)
         self.automatic = profile.get("automatic", False)
         self.dynamic = self.automatic or profile.get("dynamic", False)
+        self._preserve_extras = preserve_extras
         if self.automatic:
             cards = pool_cards()
-            if not cards:
+            if not cards and not allow_empty:
                 raise ValueError("Automatic placement requires a supported GPU")
-            self.routes = installed_routes(config, self.library, cards)
-            if not self.routes:
+            self.routes = installed_routes(config, self.library, cards) if cards else {}
+            if not self.routes and not allow_empty:
                 raise ValueError("Install a supported model and its engine first")
         self.idle_seconds = 60 * profile.get("idle_minutes", 0)
         self.root = root
         self.cache = WeightCache(budget)
         self.live: dict[str, Resident] = {}
         self.warnings: dict[str, str] = {}
+        self._gpu_free_before: dict[str, float] = {}
         self.changed = threading.Condition()
         self.closing = threading.Event()
         self.starting: str | None = None
@@ -375,9 +457,55 @@ class Pool:
         if self.dynamic:
             threading.Thread(target=self._maintain, daemon=True, name="pool-memory").start()
 
+    def gpu_free_before(self) -> dict[str, float]:
+        with self.changed:
+            return dict(self._gpu_free_before)
+
+    def update_limits(
+        self,
+        *,
+        ram_gib: int | None = None,
+        idle_minutes: int | None = None,
+        reserve_mib: int | None = None,
+    ) -> None:
+        with self.changed:
+            if reserve_mib is not None:
+                self.reserve = max(256, int(reserve_mib))
+            if idle_minutes is not None:
+                self.idle_seconds = max(0, int(idle_minutes)) * 60
+            if ram_gib is not None:
+                budget = int(ram_gib)
+                if self.dynamic and budget == 0:
+                    budget = int(hardware.host_memory_gib()[0] // 2)
+                self.cache.budget = max(0, budget) * (1024 ** 3)
+                prefer, protected = self._eviction_sets()
+                while self.cache.entries and self.cache.used > self.cache.budget:
+                    victim = self.cache._next_victim(prefer, protected)
+                    if victim is None:
+                        break
+                    self.cache.drop(victim)
+                    self._event(victim, "Released from RAM after limit update")
+            self.changed.notify_all()
+
+    def release_all_ram(self) -> list[str]:
+        with self.changed:
+            while self._parking_name is not None:
+                self._cancel_park(self._parking_name, wait=True)
+            for queued in list(self._park_queue):
+                self._cancel_park(queued)
+            released = list(self.cache.entries)
+            for name in released:
+                self.cache.drop(name)
+                self.warnings.pop(name, None)
+                self._event(name, "Released from RAM")
+            if released:
+                self.changed.notify_all()
+            return released
+
     def refresh_library(self, library) -> None:
         """Publish a new catalog atomically. Keep leased and parked routes addressable."""
-        routes = installed_routes(self.config, library, pool_cards())
+        cards = pool_cards()
+        routes = installed_routes(self.config, library, cards) if cards else {}
         with self.changed:
             if self.closing.is_set():
                 return
@@ -388,19 +516,27 @@ class Pool:
             self.library = library
             self.routes = routes
 
-    def request_name(self, name: str) -> str:
+    def resolve_request(self, name: str) -> tuple[str, bool]:
         with self.changed:
             if not self.automatic or name in self.routes:
-                return name
-            # Existing clients may send the engine's API ID. Never guess a quantization.
-            matches = [mid for mid in self.routes if catalog.model_api_id(mid, self.library) == name]
-            if len(matches) == 1:
-                return matches[0]
-            if self.config.model in matches:
-                return self.config.model
-            if len(matches) > 1:
-                raise ValueError("Ambiguous model name. Choose an exact ID from /v1/models")
-            return name
+                return name, False
+            # Existing clients may send the engine's API ID or -subagent alias. Never guess a quantization.
+            for subagent in (False, True):
+                fn = catalog.subagent_api_id if subagent else catalog.model_api_id
+                matches = [mid for mid in self.routes if fn(mid, self.library) == name]
+                if len(matches) == 1:
+                    return matches[0], subagent
+                if len(matches) > 1:
+                    live_matches = [mid for mid in matches if mid in self.live]
+                    if len(live_matches) == 1:
+                        return live_matches[0], subagent
+                    if self.config.model in matches:
+                        return self.config.model, subagent
+                    raise ValueError("Ambiguous model name. Choose an exact ID from /v1/models")
+            return name, False
+
+    def request_name(self, name: str) -> str:
+        return self.resolve_request(name)[0]
 
     def _maintain(self) -> None:
         while not self.closing.wait(5):
@@ -505,6 +641,11 @@ class Pool:
         if not ok:
             raise RuntimeError(message)
         del self.live[name]
+        for idx in slot.gpus:
+            if not any(idx in other.gpus for other in self.live.values()):
+                prefix = f"{idx}|"
+                for gkey in [k for k in self._gpu_free_before if k.startswith(prefix)]:
+                    self._gpu_free_before.pop(gkey, None)
         self.previous[name] = last
         self._event(name, "Unloaded from GPU")
         slot.worker.config.key_file_path.unlink(missing_ok=True)
@@ -761,7 +902,14 @@ class Pool:
                     self.changed.notify_all()
             return unloaded, parked, released
 
-    def _dynamic_plan(self, name: str, cfg: Config, stopped: dict[str, Resident]) -> tuple:
+    def _dynamic_plan(
+        self,
+        name: str,
+        cfg: Config,
+        stopped: dict[str, Resident],
+        *,
+        preferred_gpus: tuple[int, ...] | None = None,
+    ) -> tuple:
         """Prefer a live fit. Only consider eviction on devices that could run this model."""
         route = self.routes[name]
         candidates = [route]
@@ -775,38 +923,63 @@ class Pool:
                 devices = sorted(rows, key=lambda i: rows[i].get("mem_free") or 0, reverse=True)
                 if not devices:
                     raise RuntimeError("Missing GPU telemetry")
-                candidates = [replace(route, gpus=(i,)) for i in devices]
-                if supports_split(route.model, catalog.engine_of(route.model, self.library)):
-                    cuda = [i for i in devices if rows[i].get("vendor") == "nvidia"]
-                    candidates.extend(replace(route, gpus=(i, j)) for i in cuda for j in cuda if i != j)
+                can_split = supports_split(route.model, catalog.engine_of(route.model, self.library))
+                cuda = [i for i in devices if rows[i].get("vendor") == "nvidia"]
+                pref = tuple(i for i in (preferred_gpus or ()) if i in rows)
+                if pref:
+                    pref_cands = [replace(route, gpus=(i,)) for i in pref]
+                    if can_split and getattr(cfg, "_prefer_second_gpu", False):
+                        pref_cands.extend(replace(route, gpus=(i, j)) for i in pref if i in cuda for j in cuda if i != j)
+                    rest_cands = [replace(route, gpus=(i,)) for i in devices if i not in pref]
+                    if can_split:
+                        rest_cands.extend(
+                            replace(route, gpus=(i, j))
+                            for i in cuda for j in cuda
+                            if i != j and (i, j) not in {c.gpus for c in pref_cands}
+                        )
+                    tiers = [pref_cands, rest_cands]
+                else:
+                    all_cands = [replace(route, gpus=(i,)) for i in devices]
+                    if can_split:
+                        all_cands.extend(replace(route, gpus=(i, j)) for i in cuda for j in cuda if i != j)
+                    tiers = [all_cands]
+            else:
+                tiers = [candidates]
             errors = []
             victims = []
             busy = False
-            for candidate in candidates:
-                cfg.second_gpu = len(candidate.gpus) == 2
-                try:
-                    cards = placement(candidate, self.reserve, rows)
-                    return cards, prepare(cfg, candidate, self.library, cards, self.reserve)
-                except RuntimeError as exc:
-                    errors.append(f"GPU {candidate.gpus}: {exc}")
-                occupants = [n for n in self.live if set(candidate.gpus).intersection(self._gpus(n))]
-                if not occupants:
-                    continue
-                # Probe an upper bound only. Never launch from estimated free memory.
-                possible = dict(rows)
-                for i in candidate.gpus:
-                    if i in rows and rows[i].get("mem_free") is not None:
-                        possible[i] = dict(rows[i], mem_free=rows[i].get("mem_total"))
-                try:
-                    probe = placement(candidate, self.reserve, possible)
-                    prepare(cfg, candidate, self.library, probe, self.reserve)
-                except RuntimeError:
-                    continue
-                idle = [n for n in occupants if not self.live[n].active]
-                if not idle:
-                    busy = True
-                    continue
-                victims.append(min(idle, key=lambda n: self.live[n].last_used))
+            for tier in tiers:
+                tier_victims = []
+                tier_busy = False
+                for candidate in tier:
+                    cfg.second_gpu = len(candidate.gpus) == 2
+                    try:
+                        cards = placement(candidate, self.reserve, rows)
+                        return cards, prepare(cfg, candidate, self.library, cards, self.reserve)
+                    except RuntimeError as exc:
+                        errors.append(f"GPU {candidate.gpus}: {exc}")
+                    occupants = [n for n in self.live if set(candidate.gpus).intersection(self._gpus(n))]
+                    if not occupants:
+                        continue
+                    # Probe an upper bound only. Never launch from estimated free memory.
+                    possible = dict(rows)
+                    for i in candidate.gpus:
+                        if i in rows and rows[i].get("mem_free") is not None:
+                            possible[i] = dict(rows[i], mem_free=rows[i].get("mem_total"))
+                    try:
+                        probe = placement(candidate, self.reserve, possible)
+                        prepare(cfg, candidate, self.library, probe, self.reserve)
+                    except RuntimeError:
+                        continue
+                    idle = [n for n in occupants if not self.live[n].active]
+                    if not idle:
+                        tier_busy = True
+                        continue
+                    tier_victims.append(min(idle, key=lambda n: self.live[n].last_used))
+                if tier_victims or tier_busy:
+                    victims = tier_victims
+                    busy = tier_busy
+                    break
             # Drivers may report a stale allocation briefly after process exit.
             if time.monotonic() < retry_until:
                 self.changed.wait(0.05)
@@ -834,10 +1007,10 @@ class Pool:
                     raise
                 self.changed.wait(0.05)
 
-    def _start(self, name: str, stopped: dict[str, Resident]) -> Resident:
+    def _start(self, name: str, stopped: dict[str, Resident], *, preferred_gpus: tuple[int, ...] | None = None) -> Resident:
         while True:
             try:
-                return self._launch(name, stopped)
+                return self._launch(name, stopped, preferred_gpus=preferred_gpus)
             except _GpuAllocationError as exc:
                 # The engine exceeded its estimate. Each retry must free a real worker.
                 devices = set(exc.gpus)
@@ -852,21 +1025,28 @@ class Pool:
                 self._event(victim, f"Retrying {name} after a GPU allocation failure")
                 stopped[victim] = self._stop(victim)
 
-    def _launch(self, name: str, stopped: dict[str, Resident]) -> Resident:
+    def _launch(self, name: str, stopped: dict[str, Resident], *, preferred_gpus: tuple[int, ...] | None = None) -> Resident:
         route = self.routes[name]
         # Avoid competing with an unfinished background VirtualLock for the model about to load.
         self._cancel_park(name, wait=True)
         if self.closing.is_set():
             raise RuntimeError("Pool is stopping")
-        cfg = worker_config(self.config, route, self.root, dynamic=self.dynamic)
+        cfg = worker_config(self.config, route, self.root, dynamic=self.dynamic, preserve_extras=self._preserve_extras)
         if self.dynamic:
-            cards, launch = self._dynamic_plan(name, cfg, stopped)
+            cards, launch = self._dynamic_plan(name, cfg, stopped, preferred_gpus=preferred_gpus)
         else:
             cards, launch = self._fixed_plan(route, cfg, bool(stopped))
         tracker = metrics.Tracker()
         worker = supervisor.Supervisor(cfg, on_log_line=tracker.ingest_log_line)
+        gpu_indices = tuple(card["index"] for card in cards)
+        for card in cards:
+            idx = card["index"]
+            gkey = hardware.gpu_key(card)
+            if gkey and gkey not in self._gpu_free_before and not any(idx in s.gpus for s in self.live.values()):
+                if card.get("mem_free") is not None:
+                    self._gpu_free_before[gkey] = float(card["mem_free"]) + float(self.reserve)
         slot = Resident(worker, weight_paths(launch["assets"]), tracker=tracker, plan=launch.get("plan", {}),
-                        gpus=tuple(card["index"] for card in cards))
+                        gpus=gpu_indices)
         self.live[name] = slot
         try:
             ok, message = worker.start(
@@ -896,7 +1076,13 @@ class Pool:
         self.warnings.pop(name, None)
         return slot
 
-    def _run_reserved_start(self, name: str, *, queued: bool = False) -> Resident:
+    def _run_reserved_start(
+        self,
+        name: str,
+        *,
+        queued: bool = False,
+        preferred_gpus: tuple[int, ...] | None = None,
+    ) -> Resident:
         """Execute a start whose `self.starting == name` reservation is already held."""
         stopped: dict[str, Resident] = {}
         notify = True
@@ -905,7 +1091,10 @@ class Pool:
                 stopped[n] = self._stop(n)
             started = time.monotonic()
             self._event(name, "Loading parked weights" if name in self.cache.entries else "Starting engine")
-            slot = self._start(name, stopped)
+            if preferred_gpus is not None:
+                slot = self._start(name, stopped, preferred_gpus=preferred_gpus)
+            else:
+                slot = self._start(name, stopped)
             self.load_times[name] = round(time.monotonic() - started, 2)
             self._event(name, f"Ready in {self.load_times[name]} s")
             return slot
@@ -926,7 +1115,13 @@ class Pool:
                 if n != name and not self.closing.is_set():
                     self._schedule_park(n, previous)
 
-    def start_async(self, name: str) -> tuple[str, threading.Event, list[BaseException]]:
+    def start_async(
+        self,
+        name: str,
+        *,
+        preferred_gpus: tuple[int, ...] | None = None,
+        force_reload: bool = False,
+    ) -> tuple[str, threading.Event, list[BaseException]]:
         """Atomically reserve `self.starting` and load `name` on a background thread.
 
         Returns `(status, done_event, error_box)` where `status` is `"already_loaded"`
@@ -943,7 +1138,7 @@ class Pool:
             if self.starting:
                 raise PoolConflictError("model_loading", f"Pool is currently loading {self.starting}")
             slot = self.live.get(name)
-            if slot and slot.worker.state == "running":
+            if slot and slot.worker.state == "running" and not force_reload:
                 done.set()
                 return "already_loaded", done, errors
             busy = [n for n in self._conflicts(name) if self.live[n].active]
@@ -961,7 +1156,7 @@ class Pool:
                         self.starting = None
                         self.changed.notify_all()
                         raise RuntimeError("Pool is stopping")
-                    self._run_reserved_start(name)
+                    self._run_reserved_start(name, preferred_gpus=preferred_gpus)
             except BaseException as exc:
                 errors.append(exc)
                 LOG.warning("Pool load failed for %s: %s", name, exc)
@@ -979,7 +1174,7 @@ class Pool:
         return "loading", done, errors
 
     @contextmanager
-    def lease(self, name: str, timeout: float = 120):
+    def lease(self, name: str, timeout: float = 120, *, preferred_gpus: tuple[int, ...] | None = None):
         # Serialize admission through readiness. Inference and streaming run outside the lock.
         deadline = time.monotonic() + timeout
         with self.changed:
@@ -994,7 +1189,7 @@ class Pool:
                 if not self.starting and not any(self.live[n].active for n in self._conflicts(name)):
                     self.starting = name
                     try:
-                        slot = self._run_reserved_start(name, queued=True)
+                        slot = self._run_reserved_start(name, queued=True, preferred_gpus=preferred_gpus)
                         break
                     except PoolConflictError:
                         if not self.dynamic:
@@ -1065,6 +1260,10 @@ def handler_for(pool: Pool):
                 self.reply(200, {"object": "list", "data": [
                     {"object": "model", "id": name, "owned_by": "ai-station"} for name in pool.routes
                 ]})
+            elif self.path == "/health":
+                with pool.changed:
+                    loaded = [n for n, s in pool.live.items() if s.worker.state == "running"]
+                self.reply(200, {"status": "ok", "service": "ai-station", "loaded": loaded})
             elif self.path == "/pool/status":
                 self.reply(200, pool.status())
             else:
@@ -1087,7 +1286,7 @@ def handler_for(pool: Pool):
                 body = json.loads(self.rfile.read(length))
                 if not isinstance(body, dict) or not isinstance(body.get("model"), str):
                     raise ValueError("Expected a model name")
-                name = pool.request_name(body["model"])
+                name, is_subagent = pool.resolve_request(body["model"])
                 if name not in pool.routes:
                     self.reply(404, {"error": {"message": "Unknown pool model"}})
                     return
@@ -1099,7 +1298,10 @@ def handler_for(pool: Pool):
                     if self.path == "/pool/load":
                         self.reply(200, pool.status())
                         return
-                    body["model"] = worker.api_model_id
+                    if is_subagent and getattr(worker.config, "main_first", False):
+                        body["model"] = catalog.subagent_api_id(pool.routes[name].model, pool.library)
+                    else:
+                        body["model"] = worker.api_model_id
                     with pool.changed:
                         pool.requests[name] += 1
                     self.forward(worker.config, body)

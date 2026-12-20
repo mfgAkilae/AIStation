@@ -34,6 +34,9 @@ MAX_SLOTS = 8
 MAX_LLAMA_SLOTS = 4
 MAX_DRAFT_TOKENS = 16
 MAX_RAM_CACHE_GIB = 128
+MAX_POOL_RAM_GIB = 2048
+MIN_POOL_RESERVE_MIB = 256
+MAX_POOL_RESERVE_MIB = 8192
 MAX_IDLE_UNLOAD_MINUTES = 1440
 MAX_BASALT_CONVERSATION_CACHE_GIB = 256
 MAX_STRATA_VRAM_RESERVE_MIB = 8192
@@ -479,6 +482,8 @@ class Config:
     fit_context: bool = True
     spec_enabled: bool = True
     ram_cache_gib: int = 8
+    pool_ram_gib: int = 0  # 0 = auto (half of system RAM with 8 GiB headroom)
+    pool_reserve_mib: int = 512  # Extra VRAM headroom per GPU for transparent background parking
     ctx_checkpoints: int = 16
     checkpoint_min_step: int = 8192
     idle_unload_minutes: int = 0
@@ -815,6 +820,12 @@ class Config:
             raise ValueError(f"draft_tokens must be between 0 and {MAX_DRAFT_TOKENS}")
         if not 0 <= self.ram_cache_gib <= MAX_RAM_CACHE_GIB:
             raise ValueError(f"ram_cache_gib must be between 0 and {MAX_RAM_CACHE_GIB}")
+        if (isinstance(self.pool_ram_gib, bool) or not isinstance(self.pool_ram_gib, int)
+                or not 0 <= self.pool_ram_gib <= MAX_POOL_RAM_GIB):
+            raise ValueError(f"pool_ram_gib must be between 0 and {MAX_POOL_RAM_GIB}")
+        if (isinstance(self.pool_reserve_mib, bool) or not isinstance(self.pool_reserve_mib, int)
+                or not MIN_POOL_RESERVE_MIB <= self.pool_reserve_mib <= MAX_POOL_RESERVE_MIB):
+            raise ValueError(f"pool_reserve_mib must be between {MIN_POOL_RESERVE_MIB} and {MAX_POOL_RESERVE_MIB}")
         if not 0 <= self.idle_unload_minutes <= MAX_IDLE_UNLOAD_MINUTES:
             raise ValueError(f"idle_unload_minutes must be between 0 and {MAX_IDLE_UNLOAD_MINUTES}")
         if not -1 <= self.reasoning_budget <= 131_072:
@@ -872,6 +883,8 @@ _FILE_KEYS: dict[str, type | tuple[type, ...]] = {
     "fit_context": bool,
     "spec_enabled": bool,
     "ram_cache_gib": int,
+    "pool_ram_gib": int,
+    "pool_reserve_mib": int,
     "ctx_checkpoints": int,
     "checkpoint_min_step": int,
     "idle_unload_minutes": int,

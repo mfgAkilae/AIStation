@@ -245,6 +245,27 @@ class PlacementTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "peer support"):
             mp.prepare(Config(), route, None, CARDS, 512)
 
+    def test_q27_supported_and_expands_checkpoint_dir_weights(self):
+        self.assertIn("q27", mp.SUPPORTED_ENGINES)
+        self.assertEqual(mp.backends("qwen38-gittensor", "q27", CARDS[0], "auto"), ("cuda",))
+        self.assertEqual(mp.backends("qwen38-gittensor", "q27", RADEON, "auto"), ())
+        with tempfile.TemporaryDirectory() as tmp:
+            ckpt = Path(tmp) / "q27-ckpt"
+            ckpt.mkdir()
+            shard1 = ckpt / "model-00001-of-00002.safetensors"
+            shard2 = ckpt / "model-00002-of-00002.safetensors"
+            readme = ckpt / "README.md"
+            for p in (shard1, shard2, readme):
+                p.write_bytes(b"data")
+            paths = mp.weight_paths({"target_path": str(ckpt)})
+            self.assertEqual(paths, (shard1, shard2))
+        with patch.object(hardware, "host_memory_gib", return_value=(64.0, 32.0)), \
+                patch.object(mp.supervisor, "build_launch_spec", return_value=dict(
+                    ok=True, assets={}, engine="q27", env={"CUDA_VISIBLE_DEVICES": "0"},
+                    cmd=["python", "q27_runner.py"], plan={"needed_gib": 20})):
+            launch = mp.prepare(Config(), mp.Route("qwen38-gittensor", (0,)), None, CARDS[:1], 512)
+        self.assertEqual(launch["env"]["CUDA_VISIBLE_DEVICES"], "GPU-main")
+
 
 class PoolTests(unittest.TestCase):
     def setUp(self):
@@ -660,3 +681,68 @@ class PoolTests(unittest.TestCase):
             finally:
                 api.shutdown()
                 backend.shutdown()
+
+    def test_preferred_gpu_evicts_preferred_card_before_fallback(self):
+        pool = self.automatic_pool()
+        def fits(cfg, route, lib, cards, reserve):
+            idx = cards[0]["index"]
+            occupied = any(idx in s.gpus for s in pool.live.values())
+            if occupied and cards[0]["mem_free"] < cards[0]["mem_total"] - reserve:
+                raise RuntimeError("Not enough VRAM")
+            return {"assets": {"target_path": str(self.file)}}
+        with patch.object(mp, "prepare", side_effect=fits):
+            # External request (no preferred GPU): loads MAIN on GPU 0, then GEMMA on free GPU 1 without eviction.
+            with pool.lease(MAIN):
+                self.assertEqual(pool.live[MAIN].gpus, (0,))
+            with pool.lease(GEMMA):
+                self.assertEqual(pool.live[GEMMA].gpus, (1,))
+                self.assertIn(MAIN, pool.live)
+            # Explicit preferred GPU 0 for GEMMA parks MAIN on GPU 0 and moves GEMMA onto GPU 0.
+            pool.unload(GEMMA, cold=False)
+            with pool.lease(GEMMA, preferred_gpus=(0,)):
+                self.assertEqual(pool.live[GEMMA].gpus, (0,))
+                self.assertNotIn(MAIN, pool.live)
+            self.wait_parked(pool)
+            self.assertEqual(pool.status()["models"][MAIN]["state"], "ram")
+
+    def test_subagent_routing_health_live_limits_and_safe_extras(self):
+        cfg = Config(model_settings={MAIN: {
+            "extra_args": "--kv-pool 1M --port 9999 --host 0.0.0.0 --prompt-cache 16",
+            "extra_env": "Q27_ACT_A4X2=all CUDA_VISIBLE_DEVICES=0 AI_STATION_API_KEY=leak",
+        }})
+        preserved = mp.worker_config(cfg, mp.Route(MAIN, (0,)), Path("private"), preserve_extras=True)
+        self.assertEqual(preserved.extra_args, "--kv-pool 1M --prompt-cache 16")
+        self.assertEqual(preserved.extra_env, "Q27_ACT_A4X2=all")
+
+        pool = self.automatic_pool()
+        pool.config.main_first = True
+        sub_id = mp.catalog.subagent_api_id(MAIN, pool.library)
+        self.assertEqual(pool.resolve_request(sub_id), (MAIN, True))
+
+        # Live limit updates & release_all_ram
+        with pool.lease(MAIN):
+            pass
+        pool.unload(MAIN, cold=False)
+        self.assertEqual(pool.cache.used, 7)
+        pool.update_limits(ram_gib=0, idle_minutes=5, reserve_mib=1024)
+        self.assertEqual(pool.idle_seconds, 300)
+        self.assertEqual(pool.reserve, 1024)
+        self.assertEqual(pool.cache.budget, 32 * 2**30)
+        self.assertEqual(pool.release_all_ram(), [MAIN])
+        self.assertEqual(pool.cache.used, 0)
+
+        # GET /health returns 200 with loaded models
+        with mp.ThreadingHTTPServer(("127.0.0.1", 0), mp.handler_for(pool)) as api:
+            threading.Thread(target=api.serve_forever, daemon=True).start()
+            try:
+                with pool.lease(MAIN):
+                    conn = http.client.HTTPConnection("127.0.0.1", api.server_port, timeout=5)
+                    conn.request("GET", "/health")
+                    resp = conn.getresponse()
+                    self.assertEqual(resp.status, 200)
+                    body = json.loads(resp.read())
+                    self.assertEqual(body["status"], "ok")
+                    self.assertEqual(body["loaded"], [MAIN])
+                    conn.close()
+            finally:
+                api.shutdown()

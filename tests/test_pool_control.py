@@ -9,7 +9,7 @@ from contextlib import ExitStack
 from unittest.mock import patch
 from urllib.request import urlopen
 
-from ai_station import app, pool_control
+from ai_station import app, pool_control, weight_cache
 from ai_station.config import Config
 from tests.isolation import isolated_env
 from tests.test_app_and_settings import _req
@@ -368,3 +368,121 @@ class DesktopPoolTests(unittest.TestCase):
                 deadline = time.monotonic() + 5
                 while pool.starting is not None and time.monotonic() < deadline:
                     time.sleep(0.02)
+
+    def test_transparent_background_pool_unifies_presets_parking_telemetry_and_rebind(self):
+        import types
+        from pathlib import Path
+        from ai_station.model_pool import Resident, Route
+
+        class FakeWorker:
+            def __init__(self, mid, port=0):
+                self.state = "running"
+                self.error = ""
+                self.hint = ""
+                self.model_id = mid
+                self.api_model_id = mid
+                self.config = types.SimpleNamespace(
+                    api_key="", key_file_path=self.root_path / f"{mid}.key",
+                    api_port=port, backend="cuda", main_first=False,
+                )
+
+            def snapshot(self):
+                return {
+                    "state": self.state, "model_id": self.model_id, "api_model_id": self.api_model_id,
+                    "engine": "basalt", "engine_label": "Basalt", "backend": "cuda",
+                    "plan": {"context": 65536, "slots": 2, "needed_gib": 20.0},
+                    "plan_text": "64K · 2 slots", "log": ["ready"], "error": "", "hint": "",
+                }
+
+            def stop(self):
+                self.state = "stopped"
+                return True, "stopped"
+
+        FakeWorker.root_path = self.root
+        weight_file = self.root / "w.gguf"
+        weight_file.write_bytes(b"weights")
+
+        self.cfg.mock = False
+        self.cfg.autostart = False
+        self.cfg.api_port = free_port()
+        station = app.Station(self.cfg)
+        self.addCleanup(station.shutdown)
+        cards = [
+            {"vendor": "nvidia", "index": 0, "uuid": "GPU-0", "name": "NVIDIA GeForce RTX 5090",
+             "short_name": "RTX 5090", "mem_used": 2048, "mem_total": 32768, "mem_free": 30720, "selected": True},
+            {"vendor": "amd", "index": 2, "name": "AMD Radeon(TM) Graphics",
+             "short_name": "Radeon", "mem_used": 1024, "mem_total": 16384, "mem_free": 15360, "selected": False},
+        ]
+        station.gpu_monitor.all_gpus = cards
+        station.gpu_monitor.latest = cards[0]
+        routes = {
+            "qwen4-basalt": Route("qwen4-basalt", ()),
+            "gemma4-e4b-q8-12g": Route("gemma4-e4b-q8-12g", ()),
+        }
+
+        with patch.object(pool_control.model_pool, "pool_cards", return_value={0: cards[0], 2: cards[1]}), \
+                patch.object(pool_control.model_pool, "installed_routes", return_value=dict(routes)), \
+                patch.object(station.gpu_monitor, "start"), patch.object(station.github, "load"), \
+                patch.object(station.updates, "check_async"), patch.object(station.supervisor, "adopt_external", return_value=False):
+            station.start_background(auto_start_model=False)
+            pool = station.desktop_pool.pool
+            self.assertIsNotNone(pool)
+            self.assertTrue(station.desktop_pool.transparent)
+            self.assertTrue(pool.automatic)
+
+            # Live worker on GPU 0 + concurrent worker on GPU 2.
+            w0 = Resident(FakeWorker("qwen4-basalt"), (weight_file,), plan={"context": 65536, "slots": 2, "needed_gib": 20.0}, gpus=(0,))
+            w2 = Resident(FakeWorker("gemma4-e4b-q8-12g"), (weight_file,), plan={"context": 32768, "slots": 1, "needed_gib": 6.0}, gpus=(2,))
+            with pool.changed:
+                pool.live["qwen4-basalt"] = w0
+                pool.live["gemma4-e4b-q8-12g"] = w2
+                pool._gpu_free_before["0|NVIDIA GeForce RTX 5090"] = 30720.0
+
+            # planning_cards sees full pre-model free VRAM even while GPU 0 reports low free VRAM.
+            cards[0]["mem_free"] = 4096
+            planned_card, _ = station.planning_cards()
+            self.assertEqual(planned_card["mem_free"], 30720.0)
+
+            # Unified state_payload exposes clean residency + focused telemetry per inspected model.
+            st_default = station.state_payload()
+            self.assertTrue(st_default["residency"]["enabled"])
+            self.assertEqual(len(st_default["residency"]["loaded"]), 2)
+            st_gemma = station.state_payload(inspect_model="gemma4-e4b-q8-12g")
+            self.assertEqual(st_gemma["telemetry_model_id"], "gemma4-e4b-q8-12g")
+            self.assertEqual(st_gemma["telemetry_gpu"]["index"], 2)
+
+            # Stopping parks models in RAM (not cold-unloaded); release_all frees RAM.
+            with patch.object(weight_cache, "_pin"), \
+                    patch.object(pool_control.model_pool.hardware, "host_memory_gib", return_value=(64, 32)):
+                ok, msg, _ = station.stop_model(cold=False)
+                self.assertTrue(ok, msg)
+                self.assertIn("Parked", msg)
+                self.assertEqual(pool.live, {})
+                self.assertEqual(set(pool.cache.entries), {"qwen4-basalt", "gemma4-e4b-q8-12g"})
+                st_parked = station.state_payload()
+                self.assertEqual(len(st_parked["residency"]["loaded"]), 0)
+                self.assertEqual(len(st_parked["residency"]["parked"]), 2)
+                self.assertEqual(st_parked["server"]["state"], "stopped")
+
+                # Rebinding HTTP listener to a new port preserves parked RAM and running pool.
+                new_port = free_port()
+                station.config.api_port = new_port
+                station.desktop_pool.rebind()
+                self.assertEqual(station.desktop_pool.port, new_port)
+                self.assertEqual(set(pool.cache.entries), {"qwen4-basalt", "gemma4-e4b-q8-12g"})
+                with urlopen(f"http://127.0.0.1:{new_port}/health", timeout=2) as resp:
+                    self.assertEqual(json.loads(resp.read())["status"], "ok")
+
+                # Live settings limit update & release_all via /api/pool.
+                station.desktop_pool.update_limits(ram_gib=32, idle_minutes=15, reserve_mib=768)
+                self.assertEqual(pool.idle_seconds, 900)
+                self.assertEqual(pool.reserve, 768)
+                station.desktop_pool.model_action("release_all")
+                self.assertEqual(pool.cache.used, 0)
+
+        # Dashboard HTML enforces clean Overview presets & pure Telemetry without pool takeover cruft.
+        html = (Path(__file__).resolve().parent.parent / "ai_station" / "dashboard.html").read_text(encoding="utf-8")
+        for removed in ('id="poolHome"', 'id="poolDialog"', 'id="slotDialog"', 'id="poolInventory"', 'id="poolMemoryPanel"', 'id="btnPool"', '.pool-on'):
+            self.assertNotIn(removed, html)
+        for required in ('id="memoryStrip"', 'id="telemModelTabs"', 'id="s_pool_ram_gib"', 'id="s_pool_reserve_mib"', 'data-preset="gpu_auto"'):
+            self.assertIn(required, html)

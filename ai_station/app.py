@@ -395,13 +395,18 @@ class Station:
         )
 
     def planning_cards(self) -> tuple[dict | None, list[dict]]:
-        """GPU readings adjusted for free VRAM before our model loaded (so plans reflect restart capacity)."""
+        """GPU readings adjusted for free VRAM before our model(s) loaded (so plans reflect restart capacity)."""
         sup_state = self.supervisor.state
         free_before = (
-            self.supervisor.free_before
+            dict(self.supervisor.free_before)
             if sup_state in ("starting", "running", "sleeping", "stopping")
             else {}
         )
+        pool = getattr(getattr(self, "desktop_pool", None), "pool", None)
+        if pool is not None:
+            for gkey, mem_free in pool.gpu_free_before().items():
+                if gkey not in free_before or mem_free > free_before[gkey]:
+                    free_before[gkey] = mem_free
         rows = hardware.free_without_model(self.gpu_monitor.all_gpus, free_before)
         cur = self.current_card()
         if cur is None:
@@ -674,6 +679,14 @@ class Station:
             spec = catalog.get_model(mid, self.library)
             install = preview["install"]
             cfg = self.config.for_model(mid)
+            pool = getattr(getattr(self, "desktop_pool", None), "pool", None)
+            live_on_card = False
+            if pool is not None and card.get("index") is not None:
+                with pool.changed:
+                    slot = pool.live.get(mid)
+                    live_on_card = bool(
+                        slot and slot.worker.state == "running" and card["index"] in slot.gpus
+                    )
             return {
                 "id": preset_id, "ok": True, "name": OVERVIEW_PRESETS[preset_id],
                 "model_id": mid, "model_short": spec["short"],
@@ -683,7 +696,7 @@ class Station:
                 "ready": self.config.mock or install["ready"],
                 "missing_gb": 0.0 if self.config.mock else install["missing_gb"],
                 "configured": (
-                    mid == self.active_model_id and self._launch_gpu == hardware.gpu_key(card)
+                    (live_on_card or (mid == self.active_model_id and self._launch_gpu == hardware.gpu_key(card)))
                     and all(getattr(cfg, k) == v for k, v in tuned["patch"].items())
                 ),
             }
@@ -742,6 +755,7 @@ class Station:
                 auto_download=auto_download,
                 persist=persist,
                 async_start=not self.config.mock,
+                force_reload=bool(res["changed"]),
             )
             loaded = ok
             if load_msg:
@@ -794,11 +808,121 @@ class Station:
             "message": restart_msg,
         }
 
-    def start_model(self, model_id: str | None = None, *, auto_download: bool = False) -> tuple[bool, str]:
+    def _has_pool_gpu(self) -> bool:
+        return any(c.get("vendor") in model_pool.GPU_VENDORS for c in self.gpu_monitor.all_gpus)
+
+    def _preferred_gpus_for(self, model_id: str) -> tuple[int, ...] | None:
+        del model_id
+        card = self.gpu_monitor.latest
+        if card and card.get("index") is not None and card.get("vendor") in model_pool.GPU_VENDORS:
+            return (int(card["index"]),)
+        return None
+
+    def _ensure_transparent_pool(self) -> model_pool.Pool | None:
+        if self.config.mock or self.supervisor.external:
+            return None
+        pool = self.desktop_pool.pool
+        if pool is not None:
+            return pool if pool.automatic else None
+        if not self._has_pool_gpu():
+            return None
+        self.desktop_pool.start_transparent(self.library, self.gpu_monitor.all_gpus)
+        return self.desktop_pool.pool
+
+    def start_model(
+        self,
+        model_id: str | None = None,
+        *,
+        auto_download: bool = False,
+        force_reload: bool = False,
+        wait: bool = False,
+    ) -> tuple[bool, str]:
         with self._lifecycle_lock:
-            if self.desktop_pool.pool:
+            pool = self.desktop_pool.pool
+            if pool is not None and not pool.automatic:
                 return False, "Stop the model pool before starting a single model"
+            if not self.config.mock and not self.supervisor.external and self._has_pool_gpu():
+                return self._start_in_pool(
+                    model_id, auto_download=auto_download, force_reload=force_reload, wait=wait,
+                )
             return self._start_single(model_id, auto_download=auto_download)
+
+    def _start_in_pool(
+        self,
+        model_id: str | None,
+        *,
+        auto_download: bool,
+        force_reload: bool = False,
+        wait: bool = False,
+    ) -> tuple[bool, str]:
+        mid = catalog.resolve_model_id(model_id or self.active_model_id)
+        spec = catalog.get_model(mid, self.library)
+        if spec is None:
+            return False, f"Unknown model: {mid}"
+        if spec.get("engine") not in model_pool.SUPPORTED_ENGINES:
+            if self.desktop_pool.pool is not None:
+                return False, f"Engine {spec.get('engine')} is unsupported in background mode"
+            return self._start_single(mid, auto_download=auto_download)
+        prev_mid = self.active_model_id
+        self.active_model_id = mid
+        if prev_mid and prev_mid != mid:
+            self.vram_guard.clear_event()
+        self.config.sync_active_model(mid)
+        model_cfg = self.config.for_model(mid)
+        card, rows = self.planning_cards()
+        backend = self.effective_backend(card, model_id=mid)
+        host = self.gpu_monitor.host
+        sec_min = vram.MIN_BASALT_PEER_FREE_MIB if (basalt_engine.is_glm5(mid) or basalt_engine.is_mxfp8(mid)) else vram.MIN_SECOND_GPU_FREE_MIB
+        sec = hardware.second_card(rows, card, min_free_mib=sec_min) if model_cfg.second_gpu else None
+        host_ram = float(host.get("ram_total_gib") or 0.0)
+        extra_reserve = int(getattr(self.vram_guard, "extra_reserve_mib", 0) or 0)
+        plan = vram.plan_fit(
+            model_cfg, mid, card,
+            host_ram_gib=host_ram,
+            avail_ram_gib=float(host.get("ram_avail_gib") or 0.0),
+            second_card=sec, library=self.library,
+            extra_vram_reserve_mib=extra_reserve,
+        )
+        setup_snap = self.setup.check(mid, backend, library=self.library, plan=plan, card=card, host_ram_gib=host_ram)
+        if setup_snap["state"] == "running":
+            return False, "Download already in progress"
+        if setup_snap["state"] == "needed":
+            if not auto_download:
+                return False, f"Model/engine requires {setup_snap['missing_gb']:.1f} GB download"
+            return self.setup.start(
+                mid, backend, library=self.library, plan=plan, card=card, host_ram_gib=host_ram,
+                on_done=lambda ready_mid: self._after_setup_done(ready_mid),
+            )
+        if self.supervisor.state in ("running", "sleeping", "starting"):
+            stopped_ok, stop_err = self.supervisor.stop()
+            if not stopped_ok:
+                return False, stop_err
+        try:
+            pool = self._ensure_transparent_pool()
+        except (OSError, RuntimeError, ValueError) as exc:
+            self.desktop_pool.error = str(exc)
+            return False, str(exc)
+        if pool is None:
+            return self._start_single(mid, auto_download=auto_download)
+        if mid not in pool.routes:
+            pool.refresh_library(self.library)
+        if mid not in pool.routes:
+            return False, f"No compatible GPU runtime installed for {mid}"
+        self.sync_enabled_agents(mid)
+        preferred = self._preferred_gpus_for(mid)
+        self._launch_gpu = hardware.gpu_key(card) if card else None
+        try:
+            status, done, errors = pool.start_async(mid, preferred_gpus=preferred, force_reload=force_reload)
+        except (model_pool.PoolConflictError, ValueError, RuntimeError, OSError) as exc:
+            return False, str(exc)
+        if status == "already_loaded":
+            return True, "Already running"
+        if wait:
+            done.wait()
+            if errors:
+                return False, str(errors[0])
+            return True, "Started"
+        return True, "Starting"
 
     def _start_single(self, model_id: str | None, *, auto_download: bool) -> tuple[bool, str]:
         mid = catalog.resolve_model_id(model_id or self.active_model_id)
@@ -894,8 +1018,8 @@ class Station:
                 return
             self.start_model(model_id, auto_download=False)
 
-    def stop_model(self) -> tuple[bool, str, bool]:
-        """Cancel pending switches/downloads and stop the active inference engine."""
+    def stop_model(self, *, cold: bool = False) -> tuple[bool, str, bool]:
+        """Cancel pending switches/downloads and park/stop active inference engine(s)."""
         with self._lifecycle_lock:
             with self._switch_lock:
                 self._switch_gen += 1
@@ -905,6 +1029,22 @@ class Station:
                 self.vram_guard.stop_preserving_cushion()
             else:
                 self.vram_guard.clear_event()
+            pool = self.desktop_pool.pool
+            if pool is not None and pool.automatic:
+                try:
+                    unloaded, parked, released = pool.unload_many(cold=cold)
+                except model_pool.PoolConflictError as exc:
+                    return False, str(exc), False
+                except (RuntimeError, ValueError) as exc:
+                    return False, str(exc), False
+                self._stopped_at = round(time.time(), 3)
+                if parked:
+                    return True, f"Parked {', '.join(parked)} in RAM", False
+                if released:
+                    return True, "Released parked models from RAM", False
+                if unloaded:
+                    return True, "Stopped loaded model(s)", False
+                return True, "Already idle", False
             ok, msg = self.supervisor.stop()
             if ok:
                 self._stopped_at = round(time.time(), 3)
@@ -973,8 +1113,10 @@ class Station:
         auto_download: bool = True,
         persist: bool = True,
         async_start: bool = False,
+        force_reload: bool = False,
     ) -> tuple[bool, str]:
-        if self.desktop_pool.pool:
+        pool = self.desktop_pool.pool
+        if pool is not None and not pool.automatic:
             return False, "Stop the model pool before switching to a single model"
         mid = catalog.resolve_model_id(model_id)
         if catalog.get_model(mid, self.library) is None:
@@ -992,7 +1134,7 @@ class Station:
                 pass
         self.invalidate_catalog()
         if not async_start:
-            return self.start_model(mid, auto_download=auto_download)
+            return self.start_model(mid, auto_download=auto_download, force_reload=force_reload, wait=True)
 
         with self._switch_lock:
             self._switch_gen += 1
@@ -1005,7 +1147,7 @@ class Station:
                     with self._switch_lock:
                         if self._switch_gen != gen:
                             return
-                    self.start_model(mid, auto_download=auto_download)
+                    self.start_model(mid, auto_download=auto_download, force_reload=force_reload)
             except Exception as exc:
                 LOG.exception("Background model switch to %s failed: %s", mid, exc)
             finally:
@@ -1035,15 +1177,26 @@ class Station:
         self.updates.check_async()
         threading.Thread(target=self._poll_metrics_loop, name="metrics-poller", daemon=True).start()
 
-        if auto_start_model and self.desktop_pool.settings["autostart"] and not self.config.mock:
-            try:
-                self.configure_pool(self.desktop_pool.settings, start=True, persist=False)
-            except (OSError, RuntimeError, ValueError) as exc:
-                self.desktop_pool.error = str(exc)
-            return
-        if auto_start_model and self.config.autostart:
-            if not self.config.mock and self.supervisor.adopt_external():
+        if not self.config.mock:
+            manual_autostart = (
+                auto_start_model
+                and self.desktop_pool.settings.get("autostart")
+                and not self.desktop_pool.settings["profile"].get("automatic")
+            )
+            if manual_autostart:
+                try:
+                    self.configure_pool(self.desktop_pool.settings, start=True, persist=False)
+                except (OSError, RuntimeError, ValueError) as exc:
+                    self.desktop_pool.error = str(exc)
                 return
+            if self.supervisor.adopt_external():
+                return
+            if self._has_pool_gpu():
+                try:
+                    self._ensure_transparent_pool()
+                except (OSError, RuntimeError, ValueError) as exc:
+                    self.desktop_pool.error = str(exc)
+        if auto_start_model and self.config.autostart:
             card = self.current_card()
             backend = self.effective_backend(card)
             host_ram = float(self.gpu_monitor.host.get("ram_total_gib") or 0.0)
@@ -1092,11 +1245,18 @@ class Station:
             if pool:
                 cards = {c["index"]: c for c in self.gpu_monitor.all_gpus if c.get("vendor") in model_pool.GPU_VENDORS}
                 for index, slot in pool.poll_targets():
+                    slot_gpu = cards.get(index)
+                    slot_seq = slot.tracker.history_seq
                     try:
-                        self._poll_engine(slot.worker.snapshot(), cards.get(index), host,
+                        wsnap = slot.worker.snapshot()
+                        self._poll_engine(wsnap, slot_gpu, host,
                                           config=slot.worker.config, tracker=slot.tracker)
+                        self._vram_guard_tick(wsnap, gpu=slot_gpu)
                     except Exception:
                         LOG.exception("Cannot sample pool worker on GPU %s", index)
+                    finally:
+                        if (slot_gpu or host) and slot.tracker.history_seq == slot_seq:
+                            slot.tracker.record_hardware_tick(gpu=slot_gpu, host=host)
         finally:
             # GPU/host charts must keep moving while the engine loads, answers slowly or returns bad data,
             # and when only the host sample is available (GPU query still warming up or failing).
@@ -1760,6 +1920,11 @@ class Station:
                                 "message": "model must be a non-empty string",
                             }
                         target = model.strip()
+                        if target not in pool.routes and pool.automatic:
+                            try:
+                                target = pool.request_name(target)
+                            except ValueError:
+                                pass
                         if target not in pool.routes:
                             return 400, {
                                 "ok": False,
@@ -1949,11 +2114,189 @@ class Station:
         self.supervisor.agent_results = results
         return results
 
-    def state_payload(self) -> dict:
+    def _pool_state_overlay(self, inspect_model: str | None = None) -> tuple[dict, dict, dict, dict | None, str]:
+        """Compute unified residency summary plus focused worker server/metrics snapshot for the UI."""
+        pool = self.desktop_pool.pool
+        all_gpus = self.gpu_monitor.all_gpus
+        gpu_by_idx = {
+            int(g["index"]): g
+            for g in all_gpus
+            if g.get("index") is not None
+        }
+        if pool is None:
+            sup = self.supervisor.snapshot()
+            loaded: list[dict] = []
+            if sup.get("state") in ("running", "starting", "sleeping"):
+                mid = sup.get("model_id") or self.active_model_id
+                spec = catalog.get_model(mid, self.library) or {}
+                card = self.current_card()
+                plan = sup.get("plan") if isinstance(sup.get("plan"), dict) else {}
+                loaded.append({
+                    "id": mid,
+                    "model": mid,
+                    "title": spec.get("title") or mid,
+                    "short": spec.get("short") or mid,
+                    "state": sup.get("state"),
+                    "gpus": [int(card["index"])] if card and card.get("index") is not None else [],
+                    "gpu_names": [card.get("short_name") or card.get("name")] if card else [],
+                    "backend": self.effective_backend(card, model_id=mid),
+                    "active": 0,
+                    "waiting": 0,
+                    "requests": 0,
+                    "context": plan.get("context"),
+                    "slots": plan.get("slots"),
+                    "planned_gib": plan.get("needed_gib"),
+                    "load_seconds": None,
+                    "warning": sup.get("error") or None,
+                })
+            residency = {
+                "enabled": False,
+                "transparent": False,
+                "error": self.desktop_pool.error or None,
+                "ram_used_bytes": 0,
+                "ram_limit_bytes": 0,
+                "idle_park_minutes": int(self.config.idle_unload_minutes),
+                "reserve_mib": int(self.config.pool_reserve_mib),
+                "available_count": 0,
+                "loaded": loaded,
+                "parked": [],
+                "focused_model": self.active_model_id,
+            }
+            return residency, sup, self.tracker.snapshot(), self.current_card(), self.active_model_id
+
+        with pool.changed:
+            raw_status = pool.status()
+            models_map = raw_status["models"]
+            loaded_rows: list[dict] = []
+            parked_rows: list[dict] = []
+            for name, row in models_map.items():
+                mid = str(row.get("model") or name)
+                spec = catalog.get_model(mid, self.library) or {}
+                title = str(spec.get("title") or mid)
+                short = str(spec.get("short") or title)
+                gpus = [int(i) for i in (row.get("gpus") or ())]
+                gpu_names = [
+                    str(gpu_by_idx[i].get("short_name") or gpu_by_idx[i].get("name") or f"GPU {i}")
+                    if i in gpu_by_idx else f"GPU {i}"
+                    for i in gpus
+                ]
+                st = str(row.get("state") or "cold")
+                if st in ("running", "starting", "sleeping"):
+                    loaded_rows.append({
+                        "id": name,
+                        "model": mid,
+                        "title": title,
+                        "short": short,
+                        "state": st,
+                        "gpus": gpus,
+                        "gpu_names": gpu_names,
+                        "backend": row.get("backend"),
+                        "active": int(row.get("active") or 0),
+                        "waiting": int(row.get("waiting") or 0),
+                        "requests": int(row.get("requests") or 0),
+                        "context": row.get("context"),
+                        "slots": row.get("slots"),
+                        "planned_gib": row.get("planned_gib"),
+                        "load_seconds": row.get("load_seconds"),
+                        "warning": row.get("warning"),
+                    })
+                elif st in ("ram", "parking") or int(row.get("locked_bytes") or 0) > 0:
+                    parked_rows.append({
+                        "id": name,
+                        "model": mid,
+                        "title": title,
+                        "short": short,
+                        "state": st,
+                        "locked_bytes": int(row.get("locked_bytes") or 0),
+                        "requests": int(row.get("requests") or 0),
+                        "load_seconds": row.get("load_seconds"),
+                        "warning": row.get("warning"),
+                    })
+
+            # Pick the most relevant model for live telemetry inspection:
+            # explicit inspect > actively generating > currently starting > active_model_id if live > most recently used live.
+            focus = ""
+            if inspect_model and inspect_model in pool.live:
+                focus = inspect_model
+            elif inspect_model and inspect_model == pool.starting:
+                focus = inspect_model
+            else:
+                active_live = [n for n, s in pool.live.items() if s.active > 0]
+                if active_live:
+                    focus = active_live[0]
+                elif pool.starting:
+                    focus = pool.starting
+                elif self.active_model_id in pool.live:
+                    focus = self.active_model_id
+                elif pool.live:
+                    focus = max(pool.live, key=lambda n: pool.live[n].last_used)
+
+            residency = {
+                "enabled": True,
+                "transparent": bool(self.desktop_pool.transparent),
+                "ram_used_bytes": int(raw_status.get("ram_bytes") or 0),
+                "ram_limit_bytes": int(raw_status.get("ram_limit") or 0),
+                "idle_park_minutes": int(pool.idle_seconds // 60),
+                "reserve_mib": int(pool.reserve),
+                "available_count": len(models_map),
+                "loaded": loaded_rows,
+                "parked": parked_rows,
+                "focused_model": focus or self.active_model_id,
+            }
+
+            if focus and focus in pool.live:
+                slot = pool.live[focus]
+                session = pool._session(slot)
+                row = models_map.get(focus) or {}
+                sup_snap = dict(session.get("server") or self.supervisor.snapshot())
+                sup_snap["state"] = "starting" if focus == pool.starting else slot.worker.state
+                sup_snap["model_id"] = pool.routes[focus].model if focus in pool.routes else sup_snap.get("model_id")
+                sup_snap["api_model_id"] = focus
+                sup_snap["backend"] = row.get("backend") or getattr(slot.worker.config, "backend", None)
+                sup_snap["gpus"] = list(slot.gpus)
+                if row.get("warning") and not sup_snap.get("error"):
+                    sup_snap["error"] = row["warning"]
+                worker_gpu = gpu_by_idx.get(slot.gpus[0]) if slot.gpus else self.current_card()
+                metrics_snap = session.get("metrics") or self.tracker.snapshot()
+                return residency, sup_snap, metrics_snap, worker_gpu, focus
+
+            if focus and focus == pool.starting:
+                route = pool.routes.get(focus)
+                mid = route.model if route else focus
+                spec = catalog.get_model(mid, self.library) or {}
+                sup_snap = self.supervisor.snapshot()
+                sup_snap["state"] = "starting"
+                sup_snap["model_id"] = mid
+                sup_snap["api_model_id"] = focus
+                sup_snap["family"] = spec.get("family", "")
+                sup_snap["engine"] = spec.get("engine", "")
+                return residency, sup_snap, self.tracker.snapshot(), self.current_card(), focus
+
+            # Standby (no model loaded in VRAM right now): keep live hardware telemetry flowing.
+            sup_snap = self.supervisor.snapshot()
+            metrics_snap = self.tracker.snapshot()
+            last_target = inspect_model if (inspect_model and inspect_model in pool.previous) else (
+                self.active_model_id if self.active_model_id in pool.previous else next(iter(pool.previous), "")
+            )
+            if last_target and last_target in pool.previous:
+                prev_srv = pool.previous[last_target].get("server") or {}
+                if prev_srv.get("log"):
+                    sup_snap["log"] = prev_srv["log"]
+                prev_metrics = pool.previous[last_target].get("metrics") or {}
+                if prev_metrics.get("requests"):
+                    metrics_snap["requests"] = prev_metrics["requests"]
+                if prev_metrics.get("totals"):
+                    metrics_snap["totals"] = prev_metrics["totals"]
+            warn = pool.warnings.get(self.active_model_id)
+            if warn and not sup_snap.get("error"):
+                sup_snap["error"] = warn
+            return residency, sup_snap, metrics_snap, self.current_card(), (self.active_model_id or last_target)
+
+    def state_payload(self, *, inspect_model: str | None = None) -> dict:
         card = self.current_card()
         rec = self.recommendation()
         active_spec = catalog.get_model(self.active_model_id, self.library) or {}
-        sup = self.supervisor.snapshot()
+        residency, sup, metrics_snap, telem_gpu, telem_model = self._pool_state_overlay(inspect_model)
         sup_plan = sup.get("plan") if isinstance(sup.get("plan"), dict) else {}
         guard_applies = (
             (sup.get("engine") == "llama_qwen4" and sup_plan.get("runtime_backend") == "vulkan")
@@ -1970,10 +2313,14 @@ class Station:
             "app_title": APP_TITLE,
             "api_url": self.config.api_base_url,
             "pool_running": pool_active,
+            "pool_transparent": bool(self.desktop_pool.transparent) if pool_active else False,
             "pool_automatic": bool(self.desktop_pool.settings["profile"].get("automatic")),
             "pool_port": self.desktop_pool.port,
             "pool_shared": self.desktop_pool.bound_shared if pool_active else False,
             "pool_error": bool(self.desktop_pool.error),
+            "residency": residency,
+            "telemetry_gpu": telem_gpu,
+            "telemetry_model_id": telem_model,
             "network_url": settings_mod.network_url(self.config),
             "lan_script": str(resource_path("setup-lan.ps1")) if os.name == "nt" else "",
             "api_host": self.config.bind_host,
@@ -1988,7 +2335,7 @@ class Station:
             "vram_guard": vram_guard_snap,
             "gpu_selection": {
                 "auto": (self.gpu_monitor.selection or {}).get("auto", True),
-                "backend": self.effective_backend(card),
+                "backend": sup.get("backend") or self.effective_backend(card),
                 "reason": (self.gpu_monitor.selection or {}).get("reason", ""),
                 "alternate_free_gpu": (self.gpu_monitor.selection or {}).get("alternate_free_gpu"),
             },
@@ -2004,7 +2351,7 @@ class Station:
             "family_order": list(catalog.FAMILY_ORDER),
             "server": sup,
             "setup": self.setup.snapshot(),
-            "metrics": self.tracker.snapshot(),
+            "metrics": metrics_snap,
             "agents": clients.agent_status(self.config, results=getattr(self.supervisor, "agent_results", None)),
             "update": self.updates.snapshot(),
             "engine_updates": self.engine_updates.snapshot(),
@@ -2158,7 +2505,9 @@ def make_http_server(station: Station, on_quit=None) -> ThreadingHTTPServer:
                 loopback = _is_loopback_ip(client_ip)
                 if loopback:
                     station.note_poll()
-                payload = station.state_payload()
+                query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                inspect_model = query.get("inspect", [None])[0]
+                payload = station.state_payload(inspect_model=inspect_model)
                 if not loopback:
                     values = (payload.get("settings") or {}).get("values")
                     if isinstance(values, dict) and "api_key" in values:
@@ -2249,6 +2598,8 @@ def make_http_server(station: Station, on_quit=None) -> ThreadingHTTPServer:
 
             if path == "/api/pool":
                 action = body.get("action")
+                if action == "park":
+                    action = "unload"
                 try:
                     if action in ("save", "start"):
                         station.configure_pool(body.get("settings"), start=action == "start")
@@ -2423,24 +2774,36 @@ def make_http_server(station: Station, on_quit=None) -> ThreadingHTTPServer:
                 self._send_json(200 if ok else 400, {"ok": ok, "message": msg})
                 return
             if path == "/api/stop":
-                ok, msg, is_ext = station.stop_model()
+                try:
+                    cold_flag = _opt_bool(body, "cold", False)
+                except ValueError as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                    return
+                ok, msg, is_ext = station.stop_model(cold=cold_flag)
                 if ok:
                     self._send_json(200, {"ok": True, "message": msg})
                 else:
-                    code = 409 if is_ext else 500
+                    code = 409 if (is_ext or "active" in msg.lower() or "loading" in msg.lower()) else 500
                     err_key = "external_server" if is_ext else "stop_failed"
                     self._send_json(code, {"ok": False, "error": err_key, "message": msg})
                 return
             if path == "/api/metrics/reset":
                 pool = station.desktop_pool.pool
+                station.tracker.reset()
                 if pool:
-                    try:
-                        pool.reset_stats(body.get("name"))
-                    except ValueError as exc:
-                        self._send_json(400, {"ok": False, "error": str(exc)})
-                        return
-                else:
-                    station.tracker.reset()
+                    target_name = body.get("name")
+                    if target_name:
+                        try:
+                            pool.reset_stats(target_name)
+                        except ValueError as exc:
+                            self._send_json(400, {"ok": False, "error": str(exc)})
+                            return
+                    else:
+                        with pool.changed:
+                            for live_name in list(pool.live):
+                                pool.live[live_name].tracker.reset()
+                            pool.previous.clear()
+                            pool.requests.clear()
                 self._send_json(200, {"ok": True})
                 return
             if path == "/api/restart":
@@ -2448,7 +2811,10 @@ def make_http_server(station: Station, on_quit=None) -> ThreadingHTTPServer:
                     was_guard_pending = bool(station.vram_guard.restart_pending)
                     if was_guard_pending:
                         station.vram_guard.restart_pending = False
-                    ok, msg = station.start_model(station.active_model_id, auto_download=False)
+                    if station.desktop_pool.pool is not None and station.desktop_pool.pool.automatic:
+                        ok, msg = station.start_model(station.active_model_id, auto_download=False, force_reload=True)
+                    else:
+                        ok, msg = station.start_model(station.active_model_id, auto_download=False)
                     if was_guard_pending:
                         extra_mib = int(getattr(station.vram_guard, "extra_reserve_mib", 0) or 0)
                         mode_lbl = f"flat VRAM mode (+{extra_mib / 1024:.1f} GiB reserve)" if extra_mib > 0 else "flat VRAM mode"
@@ -2506,6 +2872,19 @@ def make_http_server(station: Station, on_quit=None) -> ThreadingHTTPServer:
                     return
                 if res["needs_rescan"]:
                     station.rescan_library()
+                if any(k in res["changed"] for k in ("pool_ram_gib", "pool_reserve_mib", "idle_unload_minutes")):
+                    station.desktop_pool.update_limits(
+                        ram_gib=station.config.pool_ram_gib,
+                        idle_minutes=station.config.idle_unload_minutes,
+                        reserve_mib=station.config.pool_reserve_mib,
+                    )
+                if any(k in res["changed"] for k in ("lan", "api_host", "api_port")) and station.desktop_pool.pool is not None:
+                    try:
+                        with station._lifecycle_lock:
+                            station.desktop_pool.rebind()
+                    except (OSError, RuntimeError, ValueError) as exc:
+                        self._send_json(400, {"ok": False, "error": str(exc)})
+                        return
                 if "model" in res["changed"] and station.config.model:
                     station.active_model_id = station.config.model
                     station.config.sync_active_model(station.active_model_id)
@@ -2526,15 +2905,23 @@ def make_http_server(station: Station, on_quit=None) -> ThreadingHTTPServer:
                 restart_msg = ""
                 restart_target = res.get("target_model") or station.active_model_id
                 switching_target = bool(restart_target and restart_target != station.active_model_id)
+                auto_pool = station.desktop_pool.pool is not None and station.desktop_pool.pool.automatic
+                target_loaded = bool(auto_pool and restart_target in station.desktop_pool.pool.live)
                 if restart_flag and (
                     switching_target
                     or res["needs_restart"]
-                    or station.supervisor.state in ("stopped", "error")
+                    or (not auto_pool and station.supervisor.state in ("stopped", "error"))
+                    or (auto_pool and not target_loaded)
                 ):
                     with station._lifecycle_lock:
                         if switching_target:
                             ok, restart_msg = station.switch_model(
                                 restart_target, auto_download=True, persist=True, async_start=False,
+                                force_reload=auto_pool and bool(res["needs_restart"]),
+                            )
+                        elif auto_pool:
+                            ok, restart_msg = station.start_model(
+                                station.active_model_id, auto_download=True, force_reload=True,
                             )
                         else:
                             ok, restart_msg = station.start_model(station.active_model_id, auto_download=True)

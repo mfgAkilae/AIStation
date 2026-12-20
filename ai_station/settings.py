@@ -67,13 +67,14 @@ STORAGE_KEYS: frozenset[str] = frozenset({
 APP_KEYS: frozenset[str] = frozenset({
     "autostart", "close_action", "open_window", "check_updates",
     "register_clients", "agents", "station_port",
+    "pool_ram_gib", "pool_reserve_mib",
 })
 
 ALL_EDITABLE_KEYS: frozenset[str] = MODEL_KEYS | STORAGE_KEYS | APP_KEYS
 
 _INT_FIELDS = frozenset({
     "api_port", "station_port", "context_size", "slots", "subagent_context",
-    "ram_cache_gib", "ctx_checkpoints", "checkpoint_min_step", "idle_unload_minutes",
+    "ram_cache_gib", "pool_ram_gib", "pool_reserve_mib", "ctx_checkpoints", "checkpoint_min_step", "idle_unload_minutes",
     "reasoning_budget", "top_k", "draft_tokens", "basalt_conversation_cache_gib", "basalt_route_tail_skip",
     "strata_vram_reserve_mib",
 })
