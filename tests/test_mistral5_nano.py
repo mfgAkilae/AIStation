@@ -64,7 +64,7 @@ def isolated_env():
                         os.environ[k] = v
 
 
-def _make_fake_basalt_runtime(root: Path, *, with_mistral5: bool) -> Path:
+def _make_fake_basalt_runtime(root: Path, *, with_mistral5: bool, with_route_flags: bool = False) -> Path:
     (root / "bin").mkdir(parents=True, exist_ok=True)
     exe_name = "basalt.exe" if os.name == "nt" else "basalt"
     (root / "bin" / exe_name).write_bytes(b"fake-basalt")
@@ -77,10 +77,13 @@ def _make_fake_basalt_runtime(root: Path, *, with_mistral5: bool) -> Path:
         (root / "python" / "python.exe").write_bytes(b"fake-py")
     (root / "data").mkdir(parents=True, exist_ok=True)
     models_list = "['qwen4exp', 'mistral5', 'museglimmer']" if with_mistral5 else "['qwen4exp']"
+    route_models = "['qwen4exp', 'mistral5']" if with_route_flags else "['qwen4exp']"
     flags = (
         "[engine]\n"
         f"kv.flag = {{ type = 'str', models = {models_list} }}\n"
         f"spec.flag = {{ type = 'int', models = {models_list} }}\n"
+        f"route-tail-skip.flag = {{ type = 'custom', models = {route_models} }}\n"
+        f"route-prior.flag = {{ type = 'custom', models = {route_models} }}\n"
         "gpu-mode.flag = { type = 'str' }\n"
         "vram-reserve-mib.flag = { type = 'int' }\n"
         "peer-reserve-mib.flag = { type = 'custom' }\n"
@@ -237,6 +240,45 @@ class Mistral5NanoTests(unittest.TestCase):
             self.assertEqual(cmd2[cmd2.index("--kv") + 1], "fp8")
             self.assertEqual(cmd2[cmd2.index("--spec") + 1], "0")
             self.assertEqual(cmd2[cmd2.index("--vision") + 1], "off")
+
+            # Route flags: omitted when runtime flags.toml lacks mistral5 support, emitted when supported, and never duplicated
+            cfg_route = cfg_mod.Config(
+                model="mistral5-nano-basalt", basalt_kv="int8",
+                basalt_route_tail_skip=6, basalt_route_prior=0.05,
+            )
+            cmd_no_route, _ = basalt_engine.build_command(
+                cfg_route, rt10, pack.parent, Path("basalt_runner.py"),
+                model_id="mistral-5-nano-basalt", model_key="mistral5-nano-basalt",
+                pack_path=pack, gpu_index=0, host_ram_gib=64.0,
+            )
+            self.assertNotIn("--route-tail-skip", cmd_no_route)
+            self.assertNotIn("--route-prior", cmd_no_route)
+
+            rt10_turbo = _make_fake_basalt_runtime(
+                tmp / "engine" / "basalt-0.10.0-loop1", with_mistral5=True, with_route_flags=True,
+            )
+            cmd_route, _ = basalt_engine.build_command(
+                cfg_route, rt10_turbo, pack.parent, Path("basalt_runner.py"),
+                model_id="mistral-5-nano-basalt", model_key="mistral5-nano-basalt",
+                pack_path=pack, gpu_index=0, host_ram_gib=64.0,
+            )
+            self.assertEqual(cmd_route[cmd_route.index("--route-tail-skip") + 1], "6")
+            self.assertEqual(cmd_route[cmd_route.index("--route-prior") + 1], "0.05")
+
+            cfg_override = cfg_mod.Config(
+                model="mistral5-nano-basalt", basalt_kv="int8",
+                basalt_route_tail_skip=6, basalt_route_prior=0.05,
+                extra_args="--route-tail-skip 7 --route-prior 0.1",
+            )
+            cmd_override, _ = basalt_engine.build_command(
+                cfg_override, rt10_turbo, pack.parent, Path("basalt_runner.py"),
+                model_id="mistral-5-nano-basalt", model_key="mistral5-nano-basalt",
+                pack_path=pack, gpu_index=0, host_ram_gib=64.0,
+            )
+            self.assertEqual(cmd_override.count("--route-tail-skip"), 1)
+            self.assertEqual(cmd_override[cmd_override.index("--route-tail-skip") + 1], "7")
+            self.assertEqual(cmd_override.count("--route-prior"), 1)
+            self.assertEqual(cmd_override[cmd_override.index("--route-prior") + 1], "0.1")
 
     def test_basalt_and_llamacpp_provisioning_and_derisked_convert(self) -> None:
         with isolated_env() as tmp:

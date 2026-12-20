@@ -2525,6 +2525,20 @@ def build_command(
             "--vision", "dynamic" if bool(config.vision) else "off",
             "--vram-reserve-mib", str(reserve_arg),
         ])
+        tail_skip = int(getattr(config, "basalt_route_tail_skip", 0) or 0)
+        if (
+            tail_skip in (6, 7)
+            and "--route-tail-skip" not in extra_flags
+            and runtime_supports_flag_for_model(root, "route-tail-skip", "mistral5")
+        ):
+            args.extend(["--route-tail-skip", str(tail_skip)])
+        route_prior = float(getattr(config, "basalt_route_prior", 0.0) or 0.0)
+        if (
+            route_prior > 0.0
+            and "--route-prior" not in extra_flags
+            and runtime_supports_flag_for_model(root, "route-prior", "mistral5")
+        ):
+            args.extend(["--route-prior", f"{route_prior:g}"])
     elif glm5_pack:
         # Basalt 0.7.3-loop2+ runs the CUDA-pinned blk.45 MTP drafter with copies-only VRAM caching,
         # mtp_cache_latents, and 0.80 cumulative confidence cutoff (--spec 3: 19.2 conv / 20.6 prose tok/s exact Top-8).
