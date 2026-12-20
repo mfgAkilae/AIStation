@@ -38,6 +38,7 @@ KEY_ISTA_CYBER_RUMIII = "qwen4-basalt-ista-cyber-rumiii"
 KEY_GLM_STEAM_NVFP4 = "glm-steam-320b-nvfp4"
 KEY_GLM_STEAM_EXL3 = "glm-steam-320b-exl3"
 KEY_GLM_STEAM_EXL3_HYBRID = "glm-steam-320b-exl3-hybrid"
+KEY_BETTA = "betta-30b-v1e-basalt"
 KEY_MUSE_OFFICIAL = "muse-glimmer-basalt"
 KEY_MUSE_UNCENSORED = "muse-glimmer-basalt-uncensored"
 KEY_MUSE_OPENUNCENSORED = "muse-glimmer-basalt-openuncensored"
@@ -66,6 +67,7 @@ GLM5_KEYS = (KEY_GLM_STEAM_NVFP4, KEY_GLM_STEAM_EXL3, KEY_GLM_STEAM_EXL3_HYBRID)
 GLM5_EXL3_KEYS = (KEY_GLM_STEAM_EXL3, KEY_GLM_STEAM_EXL3_HYBRID)
 GLM5_EXL3_HYBRID_KEYS = (KEY_GLM_STEAM_EXL3_HYBRID,)
 MUSE_KEYS = (
+    KEY_BETTA,
     KEY_MUSE_OFFICIAL,
     KEY_MUSE_UNCENSORED,
     KEY_MUSE_OPENUNCENSORED,
@@ -985,6 +987,20 @@ PACKS: dict[str, dict] = {
         "ram_thresh_gib": 56.0,
         "local_build_hint": "Converts automatically via Basalt 0.10.0 tools/convert/convert.py --checkpoint DIR --out PACK.",
     },
+}
+
+BETTA_GGUF = "Betta-30B-v1e-Q8_0.gguf"
+PACKS[KEY_BETTA] = {
+    **PACKS[KEY_MUSE_OFFICIAL],
+    "file": "Betta-30B-v1e-NVFP4.basalt",
+    "repo": "BeaverAI/Betta-30B-v1e-GGUF",
+    "rev": "d126151a7cc3c4219837219aed117a72386be376",
+    "build_mode": "betta_q8",
+    "checkpoint_subdir": "checkpoint-betta-v1e",
+    "checkpoint_files": {
+        BETTA_GGUF: (BETTA_GGUF, 29_612_982_336, "f71956bc63be7bbb97ba5d3d3b1084e7b795be6482540f416cfe05381d35279b"),
+    },
+    "local_build_hint": "Requantizes BeaverAI Q8_0 using the official Muse Glimmer pack for calibration and DFlash-2.",
 }
 
 MEMORY_MODES = ("auto", "ram", "ssd")
@@ -1991,12 +2007,13 @@ def convert_museglimmer_via_basalt_python(
     out_pack: Path,
     *,
     name: str,
+    betta_base: Path | None = None,
     converter_root: Path | None = None,
     progress_cb: Callable[[int, int], None] | None = None,
     cancel_event: threading.Event | None = None,
     log_cb: Callable[[str], None] | None = None,
 ) -> Path:
-    """Run Basalt 0.10.0's `tools/convert/convert.py --checkpoint DIR [--drafter DIR] --out PACK`."""
+    """Build a Muse pack from a checkpoint or Betta GGUF using the Basalt sidecar."""
     tool_root = _resolve_converter_root(runtime_root, converter_root)
     conv = tool_root / "tools" / "convert" / "convert.py"
     if not conv.is_file():
@@ -2014,6 +2031,12 @@ def convert_museglimmer_via_basalt_python(
     ]
     if drafter_dir is not None and drafter_dir.is_dir():
         script_args.extend(["--drafter", str(drafter_dir.resolve())])
+
+    if betta_base is not None:
+        from ..config import resource_path
+        conv = resource_path("engines/betta.py")
+        script_args = [str(tool_root.resolve()), str((checkpoint_dir / BETTA_GGUF).resolve()),
+                       str(betta_base.resolve()), str(tmp_out.resolve()), name]
 
     cmd, env = _converter_subprocess_spec(py_exe, vendor_dir, tool_root, conv, script_args)
 
@@ -2047,7 +2070,9 @@ def convert_museglimmer_via_basalt_python(
                     tail.pop(0)
                 if log_cb:
                     log_cb(msg)
-                if "writing sections" in msg.lower():
+                if msg.startswith("Repacking blk."):
+                    pct = 10 + int(msg.split(".")[1]) * 85 // 52
+                elif "writing sections" in msg.lower():
                     pct = max(pct, 25)
                 elif "gguf" in msg.lower():
                     pct = max(pct, 75)

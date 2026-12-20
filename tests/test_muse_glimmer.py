@@ -113,14 +113,42 @@ def _write_fake_muse_pack(path: Path) -> Path:
 
 
 class MuseGlimmerTests(unittest.TestCase):
+    def test_betta_q8_block_scales_signs_and_nibbles(self):
+        try:
+            import numpy as np
+        except ImportError:
+            self.skipTest("Requires Basalt sidecar NumPy")
+        from ai_station.engines.betta import quantize, SOURCE_SHA256
+        spec = basalt_engine.pack_spec("betta-30b-v1e-basalt")
+        self.assertEqual(spec["checkpoint_files"][basalt_engine.BETTA_GGUF][2], SOURCE_SHA256)
+        blocks = np.zeros(2, dtype=[("d", "<f2"), ("q", "i1", 32)])
+        blocks["d"][0] = -1
+        blocks["q"][0, :4] = [-6, 6, 1, -2]
+        blocks["q"][0, 16] = 12
+        packed, scales = quantize(blocks, 1.0)
+        self.assertEqual(scales.tolist(), [56, 64, 0, 0])
+        self.assertEqual(packed[:2], bytes([0xf7, 0x4a]))
+        self.assertEqual(packed[8], 15)
+        self.assertEqual(packed[16:], bytes(16))
+
+    def test_betta_resolves_official_pack_dependency(self):
+        with isolated_env() as root:
+            cfg = cfg_mod.Config(storage_dir=str(root))
+            with mock.patch.object(basalt_engine, "find_model_file", return_value=None):
+                assets = provision.resolve_model_assets(cfg, "betta", card=RTX_5090)
+            rows = {r["key"]: r for r in assets["files"]}
+            self.assertIn("base_basalt_muse_pack", rows)
+            self.assertEqual(rows["muse_ckpt_" + basalt_engine.BETTA_GGUF]["bytes"], 29_612_982_336)
+            self.assertFalse(assets["installed"])
+
     def test_catalog_models_aliases_sha256_and_geometry(self) -> None:
         self.assertIn("muse", catalog.FAMILIES)
         self.assertIn("muse", catalog.FAMILY_ORDER)
         muse_models = {k: v for k, v in catalog.MODELS.items() if v["family"] == "muse"}
-        self.assertEqual(len(muse_models), 13)
+        self.assertEqual(len(muse_models), 14)
         basalt_muse = [k for k, v in muse_models.items() if v["engine"] == "basalt"]
         llama_muse = [k for k, v in muse_models.items() if v["engine"] == "llama_muse"]
-        self.assertEqual(len(basalt_muse), 4)
+        self.assertEqual(len(basalt_muse), 5)
         self.assertEqual(len(llama_muse), 9)
 
         # Verify every GGUF/drafter/mmproj/LoRA artifact has valid 64-char hex SHA-256 and positive byte count
@@ -139,6 +167,7 @@ class MuseGlimmerTests(unittest.TestCase):
 
         # Aliases
         for alias, target in (
+            ("betta", "betta-30b-v1e-basalt"),
             ("muse", "muse-glimmer-basalt"),
             ("muse-1.5", "muse-glimmer-basalt"),
             ("muse-fast", "muse-glimmer-fast-iq3"),

@@ -1,6 +1,6 @@
 # AI Station — Model Catalog
 
-AI Station includes **98 curated models** across **7 model families** plus automatic discovery of arbitrary **Local GGUFs**.
+AI Station includes **99 curated models** across **7 model families** plus automatic discovery of arbitrary **Local GGUFs**.
 
 ## 1. Qwen4 35B A3B (25 models · 1M Context)
 
@@ -55,12 +55,13 @@ Mistral AI & NVIDIA Nemotron Coalition's 95.2B total / 6.7B active hybrid MoE ar
 | `mistral5-nano-cyber-derisked-iq3` | llama.cpp b13525+ (CUDA / Vulkan / ROCm) | Cybersecurity | Zapdev / Blackfrost Cyber Derisked `UD-IQ3_XXS` (40.0 GB, 68/68 DWM trunk pinned Q8_0) + L40 MTP + Vision | **24–32 GB Non-Blackwell · Cybersecurity** — **Cyber-10 0 refusals**, SecEval-150 94.67%, Pareto-verified DWM protection |
 | `mistral5-nano-cyber-derisked-iq2` | llama.cpp b13525+ (CUDA / Vulkan / ROCm) | Cybersecurity | Zapdev / Blackfrost Cyber Derisked `UD-IQ2_XXS` (28.3 GB, 68/68 DWM trunk pinned Q8_0) + L40 MTP + Vision | **12–32 GB GPUs · Fast Cybersecurity GGUF** — **Cyber-10 0 refusals** verified, fits **100% in 32 GB VRAM** |
 
-## 3. Muse Glimmer 1.5 (13 curated models · Basalt 0.10.0 NVFP4 & llama.cpp · 1M Context · Vision + Video)
+## 3. Muse Glimmer 1.5 (14 curated models · Basalt 0.10.0 NVFP4 & llama.cpp · 1M Context · Vision + Video)
 
 Meta Superintelligence Labs' 30B dense hybrid-attention architecture (52 layers: 39 SWA w=2048 + 13 global layers, 2 KV heads, 1M context, native vision + video, Meta DFlash-2 speculative drafter). Includes 4 hardware-adapted 1-click presets (**Speed**, **Official · 1M**, **Uncensored**, **Security / Red-Team**).
 
 | Model ID | Engine | Category | Quant | Best For |
 | :--- | :--- | :--- | :--- | :--- |
+| `betta-30b-v1e-basalt` | Basalt 0.10.0+ | Standard | [BeaverAI Betta 30B v1e](https://net.beaverai.org/models?model=drummer%2FBetta-30B-v1e) | [Pinned Q8_0 GGUF](https://huggingface.co/BeaverAI/Betta-30B-v1e-GGUF/tree/d126151a7cc3c4219837219aed117a72386be376) requantized locally to NVFP4. Reuses the official Muse pack for scales, tokenizer, vision and DFlash-2. Allow 90 GB for a fresh setup or 50 GB with the base pack. Blackwell required. |
 | `muse-glimmer-basalt` | Basalt 0.10.0+ (`museglimmer`) | Standard | Meta Official ModelOpt NVFP4 (17.4 GB) + DFlash-2 (1.87 GB), 1-click converted to `.basalt` | **16–32 GB Blackwell (RTX 5090 / 5080 / 5070 Ti)** — 100% VRAM 1M ctx on 32 GB (~292 conv / 999 struct tok/s, 10.3K pp16k), Meta hybrid NVFP4 KV (3.7 KiB/pos, ~3.9 GiB @ 1M, KLD 0.0538), near-lossless INT8 KV (6.9 KiB/pos, KLD 0.0493) or FP8 KV (6.5 KiB/pos), host-staged dynamic Vision + Video (`--vision dynamic`, 0 GiB VRAM idle); 16 GB offload via Basalt PR #3363 |
 | `muse-glimmer-basalt-uncensored` | Basalt 0.10.0+ (`museglimmer`) | Uncensored | Bzzimmy Surgical Uncensored NVFP4 + shared DFlash-2 (zero-copy shard 5 + tokenizer reuse) | **16–32 GB Blackwell · Uncensored** — minimal refusal-direction edit preserving Meta 1.5 coding, reasoning & vision |
 | `muse-glimmer-basalt-openuncensored` | Basalt 0.10.0+ (`museglimmer`) | Uncensored | melkorvp OpenUncensored NVFP4 + shared DFlash-2 | **16–32 GB Blackwell · Security / Red-Team & Uncensored** — removes false-positive security/red-team refusals while keeping full 1.5 Terminal-Bench & coding strength |

@@ -2062,6 +2062,22 @@ def _muse_models() -> dict[str, dict]:
         },
     }
 
+    basalt_models[basalt_engine.KEY_BETTA] = {
+        **basalt_models[basalt_engine.KEY_MUSE_OFFICIAL],
+        "category": "standard",
+        "short": "Betta 30B v1e",
+        "title": "BeaverAI Betta 30B v1e · Basalt NVFP4",
+        "badge": "Q8_0 → NVFP4 · DFlash-2",
+        "label": "[Blackwell] Betta 30B v1e · Basalt NVFP4",
+        "api_model_id": "betta-30b-v1e-basalt",
+        "variant": "BeaverAI Betta v1e + Muse Glimmer DFlash-2",
+        "quality_label": "Local NVFP4 requantization of BeaverAI Q8_0",
+        "tagline": "Betta text weights with the official Muse tokenizer, vision tower and DFlash-2 drafter.",
+        "why_choose": "Run Betta on Blackwell using Basalt and the Muse Glimmer context presets.",
+        "best_for": "Betta users with a CUDA Blackwell GPU.",
+        "tradeoff": "Lossy conversion. Allow about 90 GB disk space for a fresh setup or 50 GB with the official pack.",
+    }
+
     gguf_raw: dict[str, dict] = {
         "muse-glimmer-official-q4": {
             "category": "official", "tone": "accent", "short": "Muse 1.5 Official Q4",
@@ -2663,6 +2679,8 @@ MODEL_ALIASES: dict[str, str] = {
     "muse-fable": "muse-glimmer-coder-q4",
     "muse-uncensored": "muse-glimmer-basalt-uncensored",
     "muse-openuncensored": "muse-glimmer-basalt-openuncensored",
+    "betta": "betta-30b-v1e-basalt",
+    "betta-30b-v1e": "betta-30b-v1e-basalt",
     "muse-abliterated": "muse-glimmer-basalt-abliterated",
     "muse-uncensored-q4": "muse-glimmer-uncensored-q4",
     "muse-uncensored-iq3": "muse-glimmer-uncensored-iq3",

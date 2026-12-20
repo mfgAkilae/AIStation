@@ -278,6 +278,10 @@ def resolve_model_assets(
                 "reused_from": "",
             })
         elif is_muse and pack_path is None:
+            if mid == basalt_engine.KEY_BETTA:
+                base = resolve_model_assets(config, basalt_engine.KEY_MUSE_OFFICIAL, library, card=card,
+                                            host_ram_gib=host_ram_gib)
+                files.extend(dict(row, key="base_" + row["key"]) for row in base["files"])
             for fname, (_rem, fsize, _sha) in (spec_pack.get("checkpoint_files") or {}).items():
                 fp = basalt_engine.find_muse_checkpoint_file(own_models, mid, fname)
                 files.append({
@@ -290,7 +294,8 @@ def resolve_model_assets(
                     "path": str(fp) if fp else "",
                     "reused_from": _track_reuse(fp),
                 })
-            for fname, (_rem, fsize, _sha) in (spec_pack.get("drafter_files") or {}).items():
+            draft_files = {} if mid == basalt_engine.KEY_BETTA else spec_pack.get("drafter_files")
+            for fname, (_rem, fsize, _sha) in (draft_files or {}).items():
                 fp = basalt_engine.find_muse_drafter_file(own_models, mid, fname)
                 files.append({
                     "key": f"muse_draft_{fname}",
@@ -304,7 +309,7 @@ def resolve_model_assets(
                 })
             files.append({
                 "key": "basalt_muse_pack",
-                "name": f"{spec_pack['file']} (local convert ~2 min)",
+                "name": f"{spec_pack['file']} (local conversion)",
                 "role": "target",
                 "bytes": 0,
                 "gb": 0.0,
@@ -444,7 +449,7 @@ def resolve_model_assets(
                     })
             files.append({
                 "key": "basalt_ista_pack",
-                "name": f"{spec_pack['file']} (local convert ~2 min)",
+                "name": f"{spec_pack['file']} (local conversion)",
                 "role": "target",
                 "bytes": 0,
                 "gb": 0.0,
@@ -1439,6 +1444,18 @@ def provision_model(
                 log_cb=log,
             )
         elif existing is None and is_muse:
+            betta_base = None
+            if mid == basalt_engine.KEY_BETTA:
+                base_key = basalt_engine.KEY_MUSE_OFFICIAL
+                betta_base = basalt_engine.find_model_file(own_models, base_key, need_loop=False)
+                if betta_base is None:
+                    provision_model(config, base_key, backend, library, card=card, host_ram_gib=host_ram_gib,
+                                    progress_cb=progress_cb, cancel_event=cancel_event, log_cb=log_cb)
+                    betta_base = basalt_engine.find_model_file(own_models, base_key, need_loop=False)
+                if betta_base is None:
+                    raise RuntimeError("Betta requires the official Muse Glimmer Basalt pack")
+                # The base pack already contains the drafter.
+                spec_pack = dict(spec_pack, drafter_files={})
             ckpt_dir = own_models / spec_pack["dir"] / spec_pack.get("checkpoint_subdir", "checkpoint")
             draft_dir = own_models / spec_pack["dir"] / spec_pack.get("drafter_subdir", basalt_engine.MUSE_DRAFTER_SUBDIR)
             ckpt_dir.mkdir(parents=True, exist_ok=True)
@@ -1506,7 +1523,7 @@ def provision_model(
             out_dir.mkdir(parents=True, exist_ok=True)
             out_pack = out_dir / spec_pack["file"]
             log(
-                f"Converting Muse Glimmer 1.5 NVFP4 checkpoint ({ckpt_dir.name})"
+                f"Converting {ckpt_dir.name}"
                 + (f" + DFlash-2 drafter ({resolved_draft_dir.name})" if resolved_draft_dir else "")
                 + f" -> {out_pack.name}"
             )
@@ -1518,6 +1535,7 @@ def provision_model(
                 ckpt_dir,
                 resolved_draft_dir,
                 out_pack,
+                betta_base=betta_base,
                 name=out_pack.stem,
                 converter_root=conv_root,
                 progress_cb=lambda d, t, fn=out_pack.name: emit("model", d, t, f"Converting {fn}"),

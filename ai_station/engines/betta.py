@@ -1,0 +1,139 @@
+"""Betta Q8_0 to Basalt Muse NVFP4. Runs only in the bundled Basalt Python environment."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import struct
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+SOURCE_SHA256 = "f71956bc63be7bbb97ba5d3d3b1084e7b795be6482540f416cfe05381d35279b"
+
+
+def quantize(blocks, scale):
+    """Split Q8_0 blocks into groups of 16, round group scales to UE4M3, then pack E2M1 pairs."""
+    import numpy as np
+
+    q = blocks["q"].reshape(-1, 16)
+    d = np.repeat(blocks["d"].astype(np.float32), 2) / np.float32(scale)
+    peak = np.maximum(q.max(axis=1).astype(np.int16), -q.min(axis=1).astype(np.int16))
+    # Positive E4M3 codes 0..126, including subnormals. 127 is NaN.
+    code = np.arange(127, dtype=np.int32)
+    values = np.ldexp((code % 8 + 8 * (code >= 8)).astype(np.float32), np.maximum(code // 8, 1) - 10)
+    sc = np.searchsorted((values[1:] + values[:-1]) * 0.5, np.abs(d) * peak / 6).astype(np.uint8)
+    ratio = d / values[np.maximum(sc, 1)]
+    # Fixed point lookup avoids seven comparisons per weight. The low nibble comes first.
+    lut = np.searchsorted([.25, .75, 1.25, 1.75, 2.5, 3.5, 5.], np.abs(np.arange(-2048, 2048)) / 256)
+    lut[:2048] |= 8
+    idx = np.rint(q * (ratio * 256)[:, None]).clip(-2048, 2047).astype(np.int16)
+    fp4 = lut.astype(np.uint8)[idx + 2048]
+    return (fp4[:, ::2] | (fp4[:, 1::2] << 4)).tobytes(), sc
+
+
+def matrix_chunks(source, tensors, shape, scale, executor):
+    import numpy as np
+
+    width, rows = shape
+    dtype = np.dtype([("d", "<f2"), ("q", "i1", 32)])
+    scales = np.zeros((rows, width // 16), dtype=np.uint8)
+    pos = 0
+    for tensor in tensors:
+        k, r, *tail = tensor.shape
+        if tensor.type_id != 8 or k != width or any(n != 1 for n in tail) or r % 128 and r != 202048:
+            raise ValueError(f"Unexpected Q8_0 projection: {tensor.name}")
+        blocks = np.memmap(source.path, mode="r", offset=source.data_start + tensor.offset,
+                           dtype=dtype, shape=(r, k // 32))
+        # GGUF interleaves the rotary halves of each 128-wide Q/K head. Basalt reads split halves.
+        def batch(start):
+            part = blocks[start:start + 256]
+            if tensor.name.endswith((".attn_q.weight", ".attn_k.weight")):
+                part = part.reshape(-1, 64, 2, k // 32).transpose(0, 2, 1, 3)
+            return quantize(part, scale)
+
+        for first in range(0, r, 2048):
+            for packed, sc in executor.map(batch, range(first, min(first + 2048, r), 256)):
+                n = len(packed) * 2 // k
+                scales[pos:pos+n] = sc.reshape(n, -1)
+                pos += n
+                yield packed
+    if pos != rows:
+        if (pos, rows) != (202048, 202112):
+            raise ValueError("Unexpected Betta projection height")
+        yield bytes((rows - pos) * width // 2)
+    # NVFP4_PLANES uses 128-row by 4-group scale tiles.
+    yield scales.reshape(rows // 128, 4, 32, -1, 4).transpose(0, 3, 2, 1, 4).tobytes()
+
+
+def build(src, base, out, name):
+    import numpy as np
+    from basalt_ista import GgufShard
+    from model_file import ModelFile, ModelWriter, Stream
+
+    digest = hashlib.sha256()
+    with src.open("rb") as f:
+        for chunk in iter(lambda: f.read(8 << 20), b""):
+            digest.update(chunk)
+    if digest.hexdigest() != SOURCE_SHA256:
+        raise ValueError("Betta Q8_0 checksum mismatch")
+    source = GgufShard(src)
+    tensors = {t.name: t for t in source.tensors}
+    pack = ModelFile(str(base), one_file=True)
+    with base.open("rb") as f, src.open("rb") as gg, ThreadPoolExecutor(max_workers=6) as executor:
+        off, size = pack.section("meta")
+        f.seek(off)
+        meta = json.loads(f.read(size))
+        if meta["arch"] != "museglimmer" or "drafter" not in meta:
+            raise ValueError("Expected the official Muse Glimmer 1.5 pack with DFlash-2")
+        table = meta["tensors"]
+        start = pack.section("gguf")[0]
+
+        def parts():
+            for key, t in table.items():
+                if key.startswith(("v.", "dflash.")) or not key.endswith(".weight"):
+                    yield str(base), start + t["offset"], t["bytes"]
+                elif t["type"] == "BF16":
+                    item = tensors[key]
+                    gg.seek(source.data_start + item.offset)
+                    norm = np.frombuffer(gg.read(item.expected_bytes()), dtype="<f4")
+                    # GGUF folds the centered RMSNorm offset into the four per-layer norms only.
+                    if key.startswith("blk."):
+                        norm = norm - 1
+                    if norm.size != t["shape"][0]:
+                        raise ValueError(f"Invalid norm: {key}")
+                    t["how"] = "betta_bf16"
+                    yield (norm.view("<u4") >> 16).astype("<u2").tobytes()
+                else:
+                    if t["type"] != "NVFP4_PLANES":
+                        raise ValueError(f"Unexpected text tensor: {key}")
+                    keys = [key.replace("attn_qgkv", "attn_" + x) for x in ("q", "gate", "k", "v")] if "attn_qgkv" in key else [key]
+                    f.seek(start + table[key[:-7] + ".scale"]["offset"])
+                    scale = struct.unpack("<f", f.read(4))[0]
+                    t["how"] = "betta_q8_to_nvfp4"
+                    print("Repacking", key, flush=True)
+                    yield Stream(t["bytes"], matrix_chunks(source, [tensors[k] for k in keys], t["shape"], scale, executor))
+
+        writer = ModelWriter(str(out))
+        try:
+            for section in pack.names():
+                if section.startswith("tokenizer/"):
+                    writer.add_file(section, *pack.at(section))
+            offsets = writer.add_parts("gguf", parts())
+            for t, offset in zip(table.values(), offsets):
+                t["offset"] = offset
+            meta["name"] = meta["gguf_kv"]["general.name"] = name
+            meta["sources"].append({"path": src.name, "size": src.stat().st_size, "sha256": digest.hexdigest()})
+            meta["checkpoint"]["nvfp4"] = "Betta v1e Q8_0 text requantized with Muse Glimmer tensor and activation scales"
+            meta["converter"] = {"tool": "AI Station Betta"}
+            meta.pop("license", None)
+            meta["gguf_kv"].pop("general.license", None)
+            writer.add_bytes("meta", json.dumps(meta, separators=(",", ":")).encode())
+            writer.close()
+        finally:
+            writer.f.close()
+
+
+if __name__ == "__main__":
+    sys.path[:0] = [str(Path(__file__).parent), str(Path(sys.argv[1]) / "tools")]
+    build(Path(sys.argv[2]), Path(sys.argv[3]), Path(sys.argv[4]), sys.argv[5])
