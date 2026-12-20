@@ -10,7 +10,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from ai_station import app, hardware, model_pool as mp, pool_control, vram, weight_cache
-from ai_station.engines import qwen4
+from ai_station.engines import llamacpp, qwen4
 from ai_station.config import Config
 from ai_station.weight_cache import WeightCache
 
@@ -23,6 +23,73 @@ CARDS = [
     dict(index=1, uuid="GPU-helper", name="NVIDIA GeForce RTX 3080 Ti", vendor="nvidia",
          mem_free=11000, mem_total=12288),
 ]
+
+
+RADEON = dict(index=2, vendor="amd", name="AMD Radeon RX 6800 XT", mem_total=16384,
+              mem_free=15000, pool_device=True)
+
+
+class MultiVendorTests(unittest.TestCase):
+    def test_inventory_preserves_cuda_indices_and_reindexes_drm(self):
+        with patch.object(hardware, "_query_nvidia", return_value=CARDS), patch.object(
+            hardware, "_query_windows", return_value=[dict(RADEON, index=0)]
+        ), patch.object(hardware, "query_linux_sysfs", return_value=[dict(RADEON, index=0)]):
+            cards = mp.pool_cards()
+        self.assertEqual(list(cards), [0, 1, 2])
+        self.assertEqual(cards[2]["vendor"], "amd")
+        self.assertEqual(mp.placement(mp.Route(GEMMA, (2,)), 512, cards)[0]["mem_free"], 14488)
+        for props in ({"mem_free": None}, {"memory_estimated": True}):
+            with self.assertRaises(RuntimeError):
+                mp.placement(mp.Route(GEMMA, (2,)), 512, {2: dict(RADEON, **props)})
+
+    def test_device_matching_is_unique_and_backend_specific(self):
+        listing = "Vulkan0: NVIDIA GeForce RTX 5090 (32768 MiB)\nVulkan1: AMD Radeon RX 6800 XT (16384 MiB)\n"
+        with patch.object(llamacpp.subprocess, "run") as run:
+            run.return_value = Mock(stdout=listing, stderr="", returncode=0)
+            self.assertEqual(llamacpp.resolve_ggml_device(Path(__file__), RADEON, "vulkan"), "Vulkan1")
+            run.return_value.stdout += "Vulkan2: AMD Radeon RX 6800 XT (16384 MiB)\n"
+            self.assertIsNone(llamacpp.resolve_ggml_device(Path(__file__), RADEON, "vulkan"))
+            self.assertIsNone(llamacpp.resolve_ggml_device(Path(__file__), RADEON, "rocm"))
+
+    def test_amd_catalog_excludes_basalt_and_uses_rocm_fallback(self):
+        from ai_station.gguf_meta import LocalLibrary
+        def check(cfg, mid, backend, library, **kwargs):
+            self.assertNotEqual(mid, MAIN)
+            return {"ready": mid == GEMMA and backend == "rocm", "assets": {}}
+        with patch.object(mp.provision, "check_installation", side_effect=check):
+            routes = mp.installed_routes(Config(), LocalLibrary(), {2: RADEON})
+        self.assertEqual(set(routes), {GEMMA})
+
+    @patch.object(mp.supervisor, "build_launch_spec")
+    def test_amd_runtime_selection_and_isolation(self, build):
+        cfg = Config()
+        build.side_effect = [
+            {"ok": False, "error": "Vulkan unavailable"},
+            dict(ok=True, assets={}, engine="llama_gemma", env={}, cmd=["server", "--device", "ROCm0"],
+                 plan={"needed_gib": 8}),
+        ]
+        launch = mp.prepare(cfg, mp.Route(GEMMA, (2,)), None, [RADEON], 512)
+        self.assertEqual([call.args[2] for call in build.call_args_list], ["vulkan", "rocm"])
+        self.assertEqual(cfg.backend, "rocm")
+        self.assertNotIn("CUDA_VISIBLE_DEVICES", launch["env"])
+        build.side_effect = None
+        build.return_value = dict(ok=True, assets={}, engine="llama_gemma", env={}, cmd=["server"],
+                                  plan={"needed_gib": 8})
+        with self.assertRaisesRegex(RuntimeError, "uniquely"):
+            mp.prepare(Config(), mp.Route(GEMMA, (2,)), None, [RADEON], 512)
+        with self.assertRaisesRegex(RuntimeError, "two NVIDIA"):
+            mp.prepare(Config(), mp.Route(GEMMA, (0, 2)), None, [CARDS[0], RADEON], 512)
+
+    @patch.object(mp.supervisor, "build_launch_spec")
+    def test_strata_hip_pins_single_radeon_and_avoids_llama_flags(self, build):
+        route = mp.Route("qwen4-strata-compact", (2,))
+        build.return_value = dict(ok=True, assets={}, engine="strata", env={}, cmd=["strata-runner"],
+                                  plan={"needed_gib": 12, "strata_backend": "hip"})
+        launch = mp.prepare(Config(), route, None, [RADEON], 512)
+        self.assertEqual(launch["env"]["HIP_VISIBLE_DEVICES"], "0")
+        self.assertEqual(launch["cmd"], ["strata-runner"])
+        with self.assertRaisesRegex(RuntimeError, "does not support"):
+            mp.prepare(Config(), route, None, [dict(RADEON, amd_count=2)], 512)
 
 
 class PlacementTests(unittest.TestCase):
@@ -48,9 +115,9 @@ class PlacementTests(unittest.TestCase):
 
         cfg = Config(backend="vulkan")
         with patch.object(mp.provision, "check_installation", side_effect=check):
-            routes = mp.installed_routes(cfg, lib)
+            routes = mp.installed_routes(cfg, lib, {0: CARDS[0]})
         self.assertEqual(set(routes), {GEMMA, "local:tiny"})
-        self.assertNotIn("qwen4-strata-compact", checked)
+        self.assertNotIn("qwen4-strata-compact", routes)
         self.assertEqual(cfg.backend, "vulkan")
         with self.assertRaises(ValueError):
             mp.parse_profile({"automatic": "yes"}, lib)
@@ -107,11 +174,11 @@ class PlacementTests(unittest.TestCase):
                 mp.parse_profile({"models": {MAIN: row}}, None)
 
     def test_no_fallback_to_unrequested_gpu(self):
-        with patch.object(hardware, "_query_nvidia", return_value=CARDS):
+        with patch.object(hardware, "pool_gpus", return_value=CARDS):
             self.assertRaises(RuntimeError, mp.placement, mp.Route(MAIN, (2,)), 512)
             self.assertRaises(RuntimeError, mp.placement, mp.Route(MAIN, (1,)), 12000)
             self.assertEqual(mp.placement(mp.Route(MAIN, (1,)), 500)[0]["mem_free"], 10500)
-        with patch.object(hardware, "_query_nvidia", return_value=[dict(CARDS[1], mem_free=None)]):
+        with patch.object(hardware, "pool_gpus", return_value=[dict(CARDS[1], mem_free=None)]):
             self.assertRaises(RuntimeError, mp.placement, mp.Route(MAIN, (1,)), 512)
 
     def test_worker_settings_isolated(self):
@@ -201,7 +268,7 @@ class PoolTests(unittest.TestCase):
             (hardware, "host_memory_gib", (64, 32)),
         ]:
             self.patch(obj, attr, return_value=result)
-        self.patch(hardware, "_query_nvidia", return_value=CARDS)
+        self.patch(hardware, "pool_gpus", return_value=CARDS)
         self.patch(mp.supervisor, "Supervisor", side_effect=self.worker)
         self.pin = self.patch(weight_cache, "_pin")
 
@@ -249,7 +316,7 @@ class PoolTests(unittest.TestCase):
 
     def test_automatic_tries_free_gpu_then_supported_split(self):
         pool = self.automatic_pool()
-        with patch.object(hardware, "_query_nvidia", return_value=[dict(CARDS[0], mem_free=1000), CARDS[1]]):
+        with patch.object(hardware, "pool_gpus", return_value=[dict(CARDS[0], mem_free=1000), CARDS[1]]):
             with pool.lease(MAIN):
                 self.assertEqual(pool.live[MAIN].gpus, (1,))
 
@@ -271,7 +338,7 @@ class PoolTests(unittest.TestCase):
             return {"assets": {"target_path": str(self.file)}}
 
         with patch.object(mp, "prepare", side_effect=fits), patch.object(
-                hardware, "_query_nvidia", return_value=CARDS[:1]):
+                hardware, "pool_gpus", return_value=CARDS[:1]):
             with pool.lease(MAIN) as first:
                 with self.assertRaises(mp.PoolConflictError):
                     with pool.lease(GEMMA, timeout=0):

@@ -10,7 +10,7 @@ One unified desktop app and CLI for **Qwen4 35B A3B**, **Mistral 5 Nano**, **Mus
 
 ## Start with your GPU
 
-For on-demand inference, open **Models → Model pool**, enable **Automatically serve all installed CUDA models** and choose **Save & start pool**. Apps use the same OpenAI URL and pick an ID from `/v1/models`. AI Station loads the requested model on a suitable NVIDIA GPU, shares spare VRAM and parks idle weights in RAM when needed. Headless users can run `python run-station.py --model-pool auto`.
+For on-demand inference, open **Models → Model pool**, enable **Automatically serve all supported GPU models** and choose **Save & start pool**. Apps use the same OpenAI URL and pick an ID from `/v1/models`. AI Station loads the requested model on a compatible NVIDIA, AMD or Intel GPU, shares spare VRAM and parks idle weights in RAM when needed. Headless users can run `python run-station.py --model-pool auto`.
 
 **Telemetry** shows GPU placement, parked weights, queued requests and load times. Manual profiles still support custom API names, GPU assignments and per-slot tuning. See the [model pool guide](docs/model-pool.md) for supported engines, memory limits and LAN access.
 

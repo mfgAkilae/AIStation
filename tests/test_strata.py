@@ -473,6 +473,18 @@ class StrataEngineTests(unittest.TestCase):
             self.assertTrue(rc["tokenizer"].replace("\\", "/").endswith("/strata-pack/tokenizer"))
             self.assertTrue(env.get("AI_STATION_STRATA_HF_TOKENIZER", "").replace("\\", "/").endswith("/tokenizer"))
 
+            # The pool gets a private run configuration and plans against measured free VRAM.
+            from ai_station import model_pool
+            route = model_pool.Route(cfg.model, (2,))
+            worker = model_pool.worker_config(cfg, route, root)
+            card = dict(RX_6800_XT_DESKTOP_3GB, index=2, amd_count=1)
+            with mock.patch.object(hardware, "host_memory_gib", return_value=(32, 24)):
+                prepared = model_pool.prepare(worker, route, None, model_pool.placement(route, 512, {2: card}), 512)
+            self.assertEqual(prepared["env"]["HIP_VISIBLE_DEVICES"], "0")
+            self.assertIn(str(worker._pool_run_config_path.resolve()), prepared["cmd"])
+            self.assertNotIn("--idle-unload", prepared["cmd"])
+            self.assertIn(Path(prepared["assets"]["ple_path"]), model_pool.weight_paths(prepared["assets"]))
+
             # Loop T=2 disables MTP and drops --parallel
             cfg_loop = Config(
                 model="qwen4-strata-compact",

@@ -317,6 +317,7 @@ def build_launch_spec(
             gpu_index=gpu_idx,
             prep_paths=prep_paths,
             dflash2_path=Path(assets["dflash2_path"]) if assets.get("dflash2_path") else None,
+            run_config_path=getattr(config, "_pool_run_config_path", None),
             strata_data_root=Path(assets["strata_data_root"]) if assets.get("strata_data_root") else None,
         )
     elif engine == "llama_qwen4":

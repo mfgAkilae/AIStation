@@ -13,6 +13,16 @@ from . import model_pool
 from .config import Config, _atomic_write_json
 
 
+def _validate_devices(routes, cards):
+    available = {c["index"]: c for c in cards if c.get("vendor") in model_pool.GPU_VENDORS}
+    for name, route in routes.items():
+        if not set(route.gpus) <= available.keys():
+            raise ValueError(f"{name}: choose an available NVIDIA, AMD or Intel GPU")
+        if len(route.gpus) > 1 and any(available[i]["vendor"] != "nvidia" for i in route.gpus):
+            raise ValueError(f"{name}: splits require two NVIDIA GPUs")
+    return available
+
+
 class DesktopPool:
     def __init__(self, config: Config):
         self.config = config
@@ -86,8 +96,7 @@ class DesktopPool:
         data["profile"]["models"][name] = row
         routes, _, _ = model_pool.parse_profile(data["profile"], pool.library)
         new = routes[name]
-        if not set(new.gpus) <= {c["index"] for c in cards if c.get("vendor") == "nvidia"}:
-            raise ValueError("Choose an available NVIDIA GPU")
+        _validate_devices({name: new}, cards)
         with pool.changed:
             old = pool.routes[name]
             if pool.starting or pool.waiting[name] or (name in pool.live and pool.live[name].active):
@@ -116,12 +125,9 @@ class DesktopPool:
         if data["port"] == self.config.station_port:
             raise ValueError("Choose a different port from the station dashboard")
         routes, _, _ = model_pool.parse_profile(data["profile"], library)
-        available = {c["index"] for c in cards if c.get("vendor") == "nvidia"}
+        available = _validate_devices(routes, cards)
         if data["profile"].get("automatic") and not available and not start:
-            raise ValueError("Automatic placement requires an NVIDIA GPU")
-        for name, route in routes.items():
-            if not set(route.gpus) <= available:
-                raise ValueError(f"{name}: choose an available NVIDIA GPU")
+            raise ValueError("Automatic placement requires a supported GPU")
         with ExitStack() as stack:
             if start:
                 bind_host = self.config.bind_host

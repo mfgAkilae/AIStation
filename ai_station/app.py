@@ -1090,7 +1090,7 @@ class Station:
                 self._poll_engine(snap, gpu, host)
             pool = getattr(getattr(self, "desktop_pool", None), "pool", None)
             if pool:
-                cards = {c["index"]: c for c in self.gpu_monitor.all_gpus if c.get("vendor") == "nvidia"}
+                cards = {c["index"]: c for c in self.gpu_monitor.all_gpus if c.get("vendor") in model_pool.GPU_VENDORS}
                 for index, slot in pool.poll_targets():
                     try:
                         self._poll_engine(slot.worker.snapshot(), cards.get(index), host,
@@ -1434,6 +1434,7 @@ class Station:
                     "engine": str(item.get("engine") or spec.get("engine") or ""),
                     "api_model_id": name,
                     "underlying_api_model_id": catalog.model_api_id(mid, self.library) if mid else name,
+                    "backend": row.get("backend"),
                     "vision": bool(model_cfg.vision),
                     "gpus": [int(i) for i in (row.get("gpus") or ())],
                     "ram": bool(row.get("ram")),
@@ -1453,6 +1454,7 @@ class Station:
             pool_gpus = [
                 {
                     "index": int(card["index"]),
+                    "vendor": card.get("vendor"),
                     "name": str(card.get("name") or f"GPU {card['index']}"),
                     "short_name": str(card.get("short_name") or card.get("name") or f"GPU {card['index']}"),
                     "mem_used": card.get("mem_used"),
@@ -1460,7 +1462,7 @@ class Station:
                     "mem_free": card.get("mem_free"),
                 }
                 for card in self.gpu_monitor.all_gpus
-                if card.get("vendor") == "nvidia" and card.get("index") is not None
+                if card.get("vendor") in model_pool.GPU_VENDORS and card.get("index") is not None
             ]
             loaded = [n for n, m in pool_models.items() if m["state"] in ("running", "sleeping")]
             loading = [n for n, m in pool_models.items() if m["state"] == "starting"]
@@ -2748,7 +2750,7 @@ def build_parser() -> argparse.ArgumentParser:
         description="AI Station — Unified local AI hub (Qwen4, Qwen3.8, Gemma 4, Inkling 2 Mini & local GGUFs) with hardware-ideal defaults.",
     )
     p.add_argument("--config", help="Path to ai-station.json")
-    p.add_argument("--model-pool", type=Path, help="Serve installed CUDA models on demand (auto) or use a pool JSON profile")
+    p.add_argument("--model-pool", type=Path, help="Serve installed GPU models on demand (auto) or use a pool JSON profile")
     p.add_argument("--model", "--preset", "--weights", dest="model", help="Model ID or alias (e.g. qwen4-basalt, qwen38-gittensor, gemma4-31b-q4xl-32g, iq3-dflash2)")
     p.add_argument("--model-file", help="Run a specific local .gguf file directly")
     p.add_argument("--gpu", dest="gpu_match", help="Select a specific GPU by name substring or index (e.g. '5090', '3080 Ti', '6800')")

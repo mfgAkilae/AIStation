@@ -1,23 +1,37 @@
-# On-demand CUDA model pool
+# On-demand GPU model pool
 
 Each project uses the same OpenAI base URL and sends a different `model`. The pool runs inside AI Station or as a separate headless process.
 
 ## Automatic mode
 
-Install models and their engines in **Models**. Open **Model pool**, stop any running single model, select **Automatically serve all installed CUDA models** and choose **Save & start pool**. Automatic mode is preselected for new pools. Select **Start the pool instead of a single model** to keep using it on startup. Existing profiles keep their current behavior. Turning automatic mode off restores the saved manual rows.
+Install models and their engines in **Models**. Open **Model pool**, stop any running single model, select **Automatically serve all supported GPU models** and choose **Save & start pool**. Automatic mode is preselected for new pools. Select **Start the pool instead of a single model** to keep using it on startup. Existing profiles keep their current behavior. Turning automatic mode off restores the saved manual rows.
 
 For headless use, run `python run-station.py --model-pool auto` or use `{"automatic": true}` as the JSON profile. No GPU list, model rows or RAM budget are required.
 
 1. Request `GET /v1/models` for installed, pool-supported catalog IDs and local GGUF IDs. Discovery loads no weights. The desktop refreshes the list on setup completion and library scans. Restart a headless pool to rescan.
 2. Send the exact ID as `model` in a normal OpenAI request. An engine API name also works when unique or when it matches the station's selected variant. Use exact IDs to disambiguate variants. Manual aliases are inactive in automatic mode. Unknown names never trigger downloads.
-3. On each load the pool tries NVIDIA GPUs in descending order of free VRAM, then supported two-GPU splits. The launch planner checks hardware compatibility, context and free memory at request time. If necessary the pool parks the least recently used idle worker on an eligible GPU and measures again. Active requests and streams retain their workers.
+3. On each load the pool tries GPUs in descending order of free VRAM, then supported two-GPU NVIDIA splits. The launch planner checks hardware compatibility, context and free memory at request time. If necessary the pool parks the least recently used idle worker on an eligible GPU and measures again. Active requests and streams retain their workers.
 4. **Overview** shows resident and parked models. **Manage pool** lists all available IDs. Automatic models inherit saved tuning. The default RAM limit is half of system RAM with 8 GiB headroom. **Memory limits and idle timeout** lets you adjust the defaults. Parking retains weight files only. A reload rebuilds the KV cache and may fall back to disk.
 
-Only the CUDA engines supported by the pool participate. Strata, q27 and non-CUDA runtimes remain available in single-model mode. With LAN sharing enabled, every authorized client can request every discovered model, including local GGUFs. Use manual mode for a restricted list.
+With LAN sharing enabled, every authorized client can request every discovered model, including local GGUFs. Use manual mode for a restricted list.
+
+## GPU and engine support
+
+Different workers can run concurrently on different vendors. A single model can span two GPUs only on supported NVIDIA splits. The pool uses the same RAM budget and idle rules for all vendors.
+
+| GPU | Installed backends the pool can use |
+|---|---|
+| NVIDIA | CUDA llama.cpp, supported Basalt models and Strata CUDA |
+| AMD | Vulkan or ROCm llama.cpp, Strata HIP on supported Radeon cards |
+| Intel | Vulkan llama.cpp with measured VRAM and a matching engine device |
+
+Use **Setup** in Models to install the appropriate engine. AMD llama.cpp tries Vulkan first unless ROCm is preferred, then checks the other runtime if planning fails. Non-ISTA Qwen4 llama.cpp profiles and Basalt remain CUDA-only. Betta's Basalt pack requires NVIDIA Blackwell. q27 remains available in single-model mode.
+
+**GPUs & RAM** reports the selected device and runtime. The pool uses NVIDIA UUIDs for CUDA. For Vulkan and ROCm it requires a unique matching device from the engine's device list. If names are ambiguous or free VRAM cannot be measured, placement fails instead of assigning the wrong GPU. Strata HIP currently requires a single AMD adapter. A mixed NVIDIA and AMD host can run both engines independently. Check the station's GPU indices after hardware changes.
 
 ## Manual profiles
 
-Clear **Automatically serve all installed CUDA models** to manage individual routes.
+Clear **Automatically serve all supported GPU models** to manage individual routes.
 
 
 1. Install the models in **Models**, then open **Model pool** or find it with Ctrl+K. Choose **Add model** for each additional project. Give each row a unique API name, such as `main` or `helper`.
@@ -50,7 +64,7 @@ From an installed model in **Models**, choose **Add to pool** to create a row, o
 
 ## Headless manual profiles
 
-1. Install the engines and models through AI Station. Use `python run-station.py --list-models` for curated IDs and `python run-station.py --scan` for local GGUF IDs. Check GPU indices with `nvidia-smi -L`.
+1. Install the engines and models through AI Station. Use `python run-station.py --list-models` for curated IDs and `python run-station.py --scan` for local GGUF IDs. Check GPU indices in AI Station.
 2. Copy [model-pool.example.json](../model-pool.example.json) to `pool.json` and edit the routes. Use a RAM budget suitable for your machine. The example assumes a large host with an RTX 5090 at index 0 and a 3080 Ti at index 1.
 3. Run `python run-station.py --model-pool pool.json --api-port 8003` from the checkout. Point clients to `http://127.0.0.1:8003/v1`. To reuse port 8003, first stop the existing inference server. Ctrl+C stops the pool and releases its workers and RAM locks. Restart to apply profile changes.
 
@@ -87,7 +101,7 @@ From an installed model in **Models**, choose **Add to pool** to create a row, o
 ```
 
 - `main` uses GPU 0 exclusively. `helper` uses GPU 1 and can serve requests while `main` runs. The pool maps indices to NVIDIA UUIDs for each launch. Check indices again after hardware changes.
-- `shared` takes both GPUs. Gemma and generic local GGUFs use a llama.cpp layer split weighted by available VRAM. Basalt MXFP8 and GLM use peer mode with the primary GPU first and hot experts on the peer. They still need a supported primary card. Single-card routes also support Basalt NVFP4, Inkling and CUDA llama.cpp Qwen4. Unsupported placements fail. Strata, q27 and non-CUDA runtimes remain available in the normal station.
+- `shared` takes both GPUs. Gemma and generic local GGUFs use a llama.cpp layer split weighted by available VRAM. Basalt MXFP8 and GLM use peer mode with the primary GPU first and hot experts on the peer. They still need a supported primary card. Single-card routes also support Basalt NVFP4, Inkling and CUDA llama.cpp Qwen4. Unsupported placements fail.
 - In fixed mode, each GPU serves one pool model at a time. Multiple requests for the same model share the engine. A conflicting request waits up to 120 seconds for active requests, including streams, then returns HTTP 503 if still busy. The pool serializes starts and rechecks free VRAM after stopping idle conflicts. A failed switch can leave the prior model unloaded. Configure client timeouts to allow for engine startup.
 - `reserve_mib` leaves extra room per GPU (default 512, minimum 256) in addition to the planner's headroom. Unknown capacity and insufficient VRAM block launch. Estimates and driver telemetry cannot prevent external processes from taking memory after admission. The pool uses per-model tuning, enforces auto-fit and ignores extra arguments, extra environment settings and engine idle timers.
 - `ram: true` locks read-only mappings of the weight files when displaced or unloaded. The next launch can reuse the same physical pages through buffered or memory-mapped I/O. Basalt uses RAM placement for supported packs. The engine starts again and recreates its KV cache. This does not preserve conversations or guarantee zero disk I/O if the runtime uses direct reads. The pool never copies, rewrites or removes models.

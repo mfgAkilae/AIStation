@@ -487,7 +487,14 @@ def resolve_ggml_device(server_bin: Path, card: dict | None, backend: str) -> st
         result = subprocess.run([str(server_bin), "--list-devices"], capture_output=True, text=True, timeout=8, creationflags=NO_WINDOW, env=env)
     except (OSError, subprocess.TimeoutExpired):
         return None
-    return match_ggml_device(parse_ggml_devices((result.stdout or "") + "\n" + (result.stderr or "")), card["name"], backend)
+    devices = parse_ggml_devices((result.stdout or "") + "\n" + (result.stderr or ""))
+    if card.get("pool_device"):
+        # A fuzzy match can assign a worker to the wrong GPU on a mixed host.
+        prefixes = ("vulkan",) if backend == "vulkan" else ("rocm", "hip")
+        matches = [dev for dev, desc in devices if dev.lower().startswith(prefixes)
+                   and desc.casefold().split(" (", 1)[0].strip() == card["name"].casefold().strip()]
+        return matches[0] if len(matches) == 1 and not result.returncode else None
+    return match_ggml_device(devices, card["name"], backend)
 
 
 def _flatten_libs_next_to_server(server: Path, root: Path) -> None:

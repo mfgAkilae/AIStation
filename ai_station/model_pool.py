@@ -1,4 +1,4 @@
-"""Headless OpenAI endpoint with fixed or dynamic CUDA placements and on-demand engine lifetimes."""
+"""Headless OpenAI endpoint with fixed or dynamic GPU placements and on-demand engine lifetimes."""
 
 from __future__ import annotations
 
@@ -21,11 +21,12 @@ from pathlib import Path
 
 from . import catalog, hardware, metrics, provision, supervisor
 from .config import Config, LOCAL_HOST, MAX_IDLE_UNLOAD_MINUTES, MAX_SLOTS, MIN_FIT_CONTEXT, NATIVE_MAX_CONTEXT, catalog_scan
-from .engines import basalt
+from .engines import basalt, qwen4, strata
 from .weight_cache import PinCancelled, WeightCache
 
 LOG = logging.getLogger(__name__)
-SUPPORTED_ENGINES = ("llama_local", "llama_gemma", "llama_inkling", "llama_muse", "llama_mistral5", "llama_qwen4", "basalt")
+GPU_VENDORS = hardware.POOL_VENDORS
+SUPPORTED_ENGINES = ("llama_local", "llama_gemma", "llama_inkling", "llama_muse", "llama_mistral5", "llama_qwen4", "basalt", "strata")
 
 
 class _GpuAllocationError(RuntimeError):
@@ -108,7 +109,7 @@ def parse_profile(data: dict, library) -> tuple[dict[str, Route], int, int]:
         gpus = row.get("gpus")
         if (not isinstance(gpus, list) or not 1 <= len(gpus) <= 2
                 or any(type(i) is not int or i < 0 for i in gpus) or len(set(gpus)) != len(gpus)):
-            raise ValueError(f"{name}: specify one or two distinct NVIDIA GPU indices")
+            raise ValueError(f"{name}: specify one or two distinct GPU indices")
         ram = row.get("ram", False)
         if type(ram) is not bool or (ram and not budget and not dynamic):
             raise ValueError(f"{name}: ram must be boolean and requires a positive ram_gib budget")
@@ -133,24 +134,51 @@ def parse_profile(data: dict, library) -> tuple[dict[str, Route], int, int]:
     return routes, budget, reserve
 
 
+def backends(model: str, engine: str, card: dict, preferred: str) -> tuple[str, ...]:
+    vendor = card.get("vendor")
+    if engine == "strata":
+        pkg = strata.select_engine_package(card)
+        if not pkg or (pkg["backend"] == "hip" and card.get("amd_count", 1) != 1):
+            return ()
+        return (pkg["backend"],)
+    if vendor == "nvidia":
+        return ("cuda",)
+    if engine == "basalt" or (engine == "llama_qwen4" and not qwen4.is_ista_profile(model)):
+        return ()
+    if vendor == "amd":
+        return ("rocm", "vulkan") if preferred == "rocm" else ("vulkan", "rocm")
+    return ("vulkan",) if vendor == "intel" else ()
+
+
+def pool_cards() -> dict[int, dict]:
+    rows = hardware.pool_gpus()
+    amd_count = sum(r.get("vendor") == "amd" for r in rows)
+    return {r["index"]: dict(r, amd_count=amd_count, pool_device=True) for r in rows}
+
+
 @catalog_scan()
-def installed_routes(config: Config, library) -> dict[str, Route]:
-    """Expose installed CUDA models by stable catalog ID, independent of current free VRAM."""
+def installed_routes(config: Config, library, cards: dict[int, dict]) -> dict[str, Route]:
+    """Expose installed models with a compatible local runtime, regardless of current free VRAM."""
     routes = {}
     total, _ = hardware.host_memory_gib()
     for mid in [*catalog.MODELS, *(m["id"] for m in library.models)]:
         spec = catalog.get_model(mid, library)
         if not spec or spec["engine"] not in SUPPORTED_ENGINES:
             continue
-        cfg = config.for_model(mid)
-        cfg.backend = "cuda"
-        try:
-            check = provision.check_installation(cfg, mid, "cuda", library, host_ram_gib=total)
-        except (OSError, ValueError, RuntimeError) as exc:
-            LOG.warning("Skipping unavailable pool model %s: %s", mid, exc)
-            continue
-        if check["ready"] and check["assets"].get("runtime_backend", "cuda") == "cuda":
-            routes[mid] = Route(mid, ())
+        for card in cards.values():
+            cfg = config.for_model(mid)
+            for backend in backends(mid, spec["engine"], card, cfg.backend):
+                cfg.backend = backend
+                try:
+                    check = provision.check_installation(cfg, mid, backend, library, card=card, host_ram_gib=total)
+                except (OSError, ValueError, RuntimeError) as exc:
+                    LOG.warning("Skipping unavailable %s runtime for %s: %s", backend, mid, exc)
+                    continue
+                if check["ready"] and check["assets"].get("runtime_backend", backend) == backend:
+                    routes[mid] = Route(mid, ())
+                    break
+            if mid in routes:
+                break
     return routes
 
 
@@ -168,7 +196,7 @@ def worker_config(config: Config, route: Route, root: Path, *, dynamic: bool = F
         cfg.context_size = route.context_size
     if route.slots is not None:
         cfg.slots = route.slots
-    cfg.backend = "cuda"
+    cfg._preferred_backend = cfg.backend
     cfg.lan = False
     cfg.api_host = LOCAL_HOST
     cfg.register_clients = False
@@ -178,6 +206,7 @@ def worker_config(config: Config, route: Route, root: Path, *, dynamic: bool = F
         sock.bind((LOCAL_HOST, 0))
         cfg.api_port = sock.getsockname()[1]
     cfg._pool_key_path = root / f"{cfg.api_port}.key"
+    cfg._pool_run_config_path = root / f"strata-{cfg.api_port}.json"
     cfg.second_gpu = len(route.gpus) == 2
     cfg.idle_unload_minutes = 0
     cfg.fit_context = True
@@ -189,11 +218,12 @@ def worker_config(config: Config, route: Route, root: Path, *, dynamic: bool = F
 
 def placement(route: Route, reserve: int, rows: dict | None = None) -> list[dict]:
     if rows is None:
-        rows = {r["index"]: r for r in hardware._query_nvidia(with_uuid=True)}
+        rows = pool_cards()
     cards = []
     for index in route.gpus:
         row = rows.get(index)
-        if not row or not str(row.get("uuid", "")).startswith("GPU-") or not row.get("mem_total"):
+        if (not row or not row.get("mem_total") or row.get("memory_estimated")
+                or (row.get("vendor") == "nvidia" and not str(row.get("uuid", "")).startswith("GPU-"))):
             raise RuntimeError(f"Missing telemetry for GPU {index}")
         free = (row.get("mem_free") or 0) - reserve
         if free <= 0:
@@ -207,21 +237,48 @@ def _has_flag(cmd: list[str], *flags: str) -> bool:
 
 
 def prepare(cfg: Config, route: Route, library, cards: list[dict], reserve: int) -> dict:
+    if len(cards) > 1 and any(c.get("vendor") != "nvidia" for c in cards):
+        raise RuntimeError("Split placement requires two NVIDIA GPUs")
+    engine = catalog.engine_of(route.model, library)
+    errors = []
+    for backend in backends(route.model, engine, cards[0], getattr(cfg, "_preferred_backend", cfg.backend)):
+        cfg.backend = backend
+        try:
+            return _prepare_backend(cfg, route, library, cards, reserve)
+        except RuntimeError as exc:
+            errors.append(f"{backend}: {exc}")
+    raise RuntimeError(" / ".join(errors) or f"{engine} does not support this GPU placement")
+
+
+def _prepare_backend(cfg: Config, route: Route, library, cards: list[dict], reserve: int) -> dict:
     total, avail = hardware.host_memory_gib()
     split = len(cards) == 2
     launch = supervisor.build_launch_spec(
-        cfg, route.model, "cuda", cards[0], second_card=cards[1] if split else None,
+        cfg, route.model, cfg.backend, cards[0], second_card=cards[1] if split else None,
         host_ram_gib=total, avail_ram_gib=avail, library=library, require_split=split,
     )
     if not launch["ok"]:
         raise RuntimeError(launch["error"])
     plan = launch["plan"]
     cmd = launch["cmd"]
-    if launch["assets"].get("runtime_backend", "cuda") != "cuda" or "CUDA_VISIBLE_DEVICES" not in launch["env"]:
-        raise RuntimeError("Engine does not support isolated CUDA placement")
-    # CUDA device order may differ from nvidia-smi, in particular on heterogeneous hosts.
-    launch["env"]["CUDA_VISIBLE_DEVICES"] = ",".join(c["uuid"] for c in cards)
-    if launch["engine"] == "basalt":
+    if launch["assets"].get("runtime_backend", cfg.backend) != cfg.backend:
+        raise RuntimeError("Runtime backend differs from the planned device")
+    if cfg.backend == "cuda":
+        if "CUDA_VISIBLE_DEVICES" not in launch["env"]:
+            raise RuntimeError("Engine does not support isolated CUDA placement")
+        launch["env"]["CUDA_VISIBLE_DEVICES"] = ",".join(c["uuid"] for c in cards)
+    elif cfg.backend == "hip":
+        if launch["engine"] != "strata" or plan.get("strata_backend") != "hip":
+            raise RuntimeError("Expected a Strata HIP worker")
+        launch["env"]["HIP_VISIBLE_DEVICES"] = "0"
+    else:
+        device = cmd[cmd.index("--device") + 1] if "--device" in cmd else ""
+        prefixes = ("vulkan",) if cfg.backend == "vulkan" else ("rocm", "hip")
+        if not device.lower().startswith(prefixes):
+            raise RuntimeError("Could not uniquely match GPU in llama.cpp device list")
+    if launch["engine"] == "strata":
+        capacity = cards[0]["mem_free"]
+    elif launch["engine"] == "basalt":
         is_muse = basalt.is_museglimmer(route.model)
         if split and not is_muse and "--peer-reserve-mib" not in cmd:
             raise RuntimeError("Installed Basalt runtime lacks peer support")
@@ -249,7 +306,7 @@ def prepare(cfg: Config, route: Route, library, cards: list[dict], reserve: int)
                 cmd += ["--fit", "off"]
         # On Windows, buffered reads avoid millions of 4 KiB mmap soft faults on load
         # and multi-second PTE teardown when terminating a swapped-out llama-server worker.
-        if (os.name == "nt" and launch["engine"] in ("llama_local", "llama_gemma", "llama_inkling", "llama_muse", "llama_mistral5")
+        if (cfg.backend == "cuda" and os.name == "nt" and launch["engine"] in ("llama_local", "llama_gemma", "llama_inkling", "llama_muse", "llama_mistral5")
                 and not _has_flag(cmd, "--load-mode", "-lm")):
             cmd += ["--load-mode", "none"]
     needed = float(plan["needed_gib"]) * 1024
@@ -259,8 +316,13 @@ def prepare(cfg: Config, route: Route, library, cards: list[dict], reserve: int)
 
 
 def weight_paths(assets: dict) -> tuple[Path, ...]:
-    paths = [assets.get(k) for k in ("target_path", "drafter_path", "mmproj_path", "lora_path")]
+    paths = [assets.get(k) for k in (
+        "target_path", "drafter_path", "mmproj_path", "lora_path", "ple_path",
+        "mtp_path", "loop_path", "dflash2_path", "vision_path",
+    )]
     paths.extend((assets.get("file_paths") or {}).values())
+    prep = assets.get("prep_paths") or {}
+    paths.extend(prep.get(k) for k in ("gguf", "mmproj"))
     return tuple(dict.fromkeys(Path(p) for p in paths if p))
 
 
@@ -283,11 +345,12 @@ class Pool:
         self.automatic = profile.get("automatic", False)
         self.dynamic = self.automatic or profile.get("dynamic", False)
         if self.automatic:
-            if not hardware._query_nvidia(with_uuid=True):
-                raise ValueError("Automatic placement requires an NVIDIA GPU")
-            self.routes = installed_routes(config, self.library)
+            cards = pool_cards()
+            if not cards:
+                raise ValueError("Automatic placement requires a supported GPU")
+            self.routes = installed_routes(config, self.library, cards)
             if not self.routes:
-                raise ValueError("Install a supported CUDA model and its engine first")
+                raise ValueError("Install a supported model and its engine first")
         self.idle_seconds = 60 * profile.get("idle_minutes", 0)
         self.root = root
         self.cache = WeightCache(budget)
@@ -314,7 +377,7 @@ class Pool:
 
     def refresh_library(self, library) -> None:
         """Publish a new catalog atomically. Keep leased and parked routes addressable."""
-        routes = installed_routes(self.config, library)
+        routes = installed_routes(self.config, library, pool_cards())
         with self.changed:
             if self.closing.is_set():
                 return
@@ -413,6 +476,7 @@ class Pool:
                 cached = self.cache.entries.get(name)
                 result[name] = {
                     "model": route.model, "gpus": self._gpus(name),
+                    "backend": getattr(slot.worker.config, "backend", None) if slot else None,
                     "ram": self.dynamic or route.ram,
                     "state": ("starting" if name == self.starting else
                               slot.worker.state if slot else "ram" if cached else
@@ -706,14 +770,15 @@ class Pool:
             candidates.extend(replace(route, gpus=(i,)) for i in devices if i not in route.gpus)
         retry_until = 0.0
         while not self.closing.is_set():
-            rows = {r["index"]: r for r in hardware._query_nvidia(with_uuid=True)}
+            rows = pool_cards()
             if self.automatic:
                 devices = sorted(rows, key=lambda i: rows[i].get("mem_free") or 0, reverse=True)
                 if not devices:
-                    raise RuntimeError("Missing NVIDIA GPU telemetry")
+                    raise RuntimeError("Missing GPU telemetry")
                 candidates = [replace(route, gpus=(i,)) for i in devices]
                 if supports_split(route.model, catalog.engine_of(route.model, self.library)):
-                    candidates.extend(replace(route, gpus=(i, j)) for i in devices for j in devices if i != j)
+                    cuda = [i for i in devices if rows[i].get("vendor") == "nvidia"]
+                    candidates.extend(replace(route, gpus=(i, j)) for i in cuda for j in cuda if i != j)
             errors = []
             victims = []
             busy = False
@@ -805,7 +870,7 @@ class Pool:
         self.live[name] = slot
         try:
             ok, message = worker.start(
-                route.model, "cuda", cards[0], all_gpus=cards, library=self.library,
+                route.model, cfg.backend, cards[0], all_gpus=cards, library=self.library,
                 prepared_launch=launch, skip_port_probe=True, on_state_change=self._notify_changed,
             )
             if not ok:

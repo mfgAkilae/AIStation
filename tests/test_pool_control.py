@@ -41,7 +41,7 @@ class DesktopPoolTests(unittest.TestCase):
         self.assertTrue(control.settings["profile"]["automatic"])
         self.data["profile"]["automatic"] = True
         routes = {"local:tiny": mp.Route("local:tiny", ())}
-        with patch.object(mp.hardware, "_query_nvidia", return_value=self.cards), patch.object(
+        with patch.object(mp.hardware, "pool_gpus", return_value=self.cards), patch.object(
                 mp, "installed_routes", return_value=routes):
             control.configure(self.data, None, self.cards, start=True)
         with urlopen(f"http://127.0.0.1:{control.port}/v1/models", timeout=2) as res:

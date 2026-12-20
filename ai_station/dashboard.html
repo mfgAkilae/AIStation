@@ -1702,7 +1702,7 @@
     <div class="dlg-body">
       <div id="poolEditor" class="hidden">
         <div class="s-card">
-          <label><input type="checkbox" id="poolAutomatic"> Automatically serve all installed CUDA models</label>
+          <label><input type="checkbox" id="poolAutomatic"> Automatically serve all supported GPU models</label>
           <p class="pool-note" id="poolAutomaticHelp">Use an ID from <code>/v1/models</code>. AI Station picks the GPU on each load and parks idle models in RAM when space is needed. Active requests keep their models.</p>
           <p class="pool-note hidden" id="poolLanWarning">LAN sharing is on. Clients can request every supported model, including local GGUFs.</p>
         </div>
@@ -4418,9 +4418,9 @@
       const sample = poolSample?.telemetry;
       if (!sample?.name || sample.name !== monitorName) return null;
       const s = poolSample.status.models[sample.name];
-      const gpu = d.all_gpus.find(g => g.vendor === "nvidia" && g.index === s.gpus[0]);
+      const gpu = d.all_gpus.find(g => g.index === s.gpus[0]);
       const server = {...sample.server, state:s.state, model_id:s.model, api_model_id:sample.name};
-      return {...d, server, gpu, gpu_selection:{backend:"cuda"}, active_model_id:s.model,
+      return {...d, server, gpu, gpu_selection:{backend:s.backend || "auto"}, active_model_id:s.model,
         active_model:{short:sample.name}, api_url:poolURL(d.pool_port, Boolean(d.pool_shared)),
         metrics:sample.metrics || {sampled_at:Date.now()/1000, history:[]}};
     }
@@ -4463,7 +4463,7 @@
           <button class="btn sm" data-inspect="${esc(name)}">${esc(name)}</button><div class="pool-note">${esc(title)}</div></td>
           <td><span class="pill ${s.state==="running" ? "good" : "accent"}">${esc(poolStateLabel(s.state))}</span>
           ${s.warning ? `<div style="color:var(--warn);white-space:normal">${esc(s.warning)}</div>` : ""}</td>
-          <td>${esc(s.gpus.map(poolGPU).join(" + ") || "Auto")}</td>
+          <td>${esc(poolPlacement(s))}</td>
           <td>${actual}<div class="pool-note">${s.context ? (actual === slotSummary(route) ? "Effective" : "Target "+slotSummary(route)) : "Target"}</div></td>
           <td>${s.requests}<div class="pool-note">${s.active} active · ${s.waiting} waiting</div></td>
           <td>${s.load_seconds == null ? "—" : fmtSec(s.load_seconds)}</td>
@@ -4471,14 +4471,14 @@
       }).join(""));
       poolPanelContent("poolTimeline", telemetry.events.map(e => `<div><time class="pool-note">${clockText(e.time)}</time>
         <b>${esc(e.name)}</b><span>${esc(e.message)}</span></div>`).join("") || "Waiting for a model to load.");
-      poolPanelContent("poolDevices", d.all_gpus.filter(g=>g.vendor==="nvidia").map(g=>{
+      poolPanelContent("poolDevices", d.all_gpus.filter(isPoolGPU).map(g=>{
         const owners = rows.filter(([,s])=>["running","starting"].includes(s.state) && s.gpus.includes(g.index)).map(([n])=>n);
         return poolKpi(g.short_name || g.name, g.mem_free == null ? "Unavailable" : (g.mem_free/1024).toFixed(1)+" GiB free",
           (owners.join(", ") || "No pool model")+" · "+(g.util ?? "—")+"% GPU", g.mem_total ? 100*g.mem_used/g.mem_total : null);
       }).join("") + poolKpi("Parked weights",status.ram_limit ? (status.ram_bytes/2**30).toFixed(2)+" / "+status.ram_limit/2**30+" GiB" : "Off",
         (d.host?.ram_avail_gib ?? "—")+" GiB host RAM available",status.ram_limit ? 100*status.ram_bytes/status.ram_limit : null));
       poolPanelContent("poolMemoryRows",rows.map(([name,s])=>`<tr><td>${esc(name)}</td>
-        <td>${esc(s.gpus.map(poolGPU).join(" + ") || "Auto")}</td><td>${s.planned_gib ? s.planned_gib+" GiB" : "—"}</td>
+        <td>${esc(poolPlacement(s))}</td><td>${s.planned_gib ? s.planned_gib+" GiB" : "—"}</td>
         <td>${poolSize(s.locked_bytes)}</td><td>${status.dynamic ? "Auto" : s.ram ? "Yes" : "No"}</td></tr>`).join(""));
     }
 
@@ -4532,7 +4532,9 @@
     // ---- Command Palette (Ctrl+K / ⌘K) ----
     const poolDialog = $("poolDialog");
     let poolOptions = [], poolBusy = false, poolPolling = false, poolEpoch = 0;
-    const poolCards = () => (state.data?.all_gpus || []).filter(g => g.vendor === "nvidia");
+    const isPoolGPU = g => ["nvidia","amd","intel"].includes(g.vendor);
+    const poolCards = () => (state.data?.all_gpus || []).filter(isPoolGPU);
+    const poolPlacement = s => [s.gpus.map(poolGPU).join(" + ") || "Auto", s.backend?.toUpperCase()].filter(Boolean).join(" · ");
     const poolGPU = i => poolCards().find(g => g.index === i)?.short_name || poolCards().find(g => g.index === i)?.name || `GPU ${i} unavailable`;
     const poolURL = (port, shared = Boolean(state.data?.shared)) => {
       if (shared && state.data?.network_url) {
@@ -4572,7 +4574,7 @@
         input.parentElement.classList.toggle("hidden", dynamic);
       }
       $("poolMemory").classList.toggle("hidden", !dynamic && !ram);
-      $("poolHint").textContent = !cards.length ? "No NVIDIA GPU detected." :
+      $("poolHint").textContent = !cards.length ? "No supported GPU detected." :
         automatic ? "Available models are detected at startup and on library rescan." :
         !rows.length ? "Choose an installed model to get started." : "Use installed models. Set up missing models in the library first.";
       $("poolStart").disabled = poolBusy || single || (!automatic && !rows.length) || !cards.length || state.data?.mock;
@@ -4586,7 +4588,7 @@
       const cards = poolCards(), target = String(preferred ?? "");
       gpu.replaceChildren(...cards.map(g => new Option(poolGPU(g.index),g.index)));
       if (poolOptions.find(o => o.id === model)?.split) {
-        for (const a of cards) for (const b of cards) if (a.index !== b.index)
+        for (const a of cards) for (const b of cards) if (a.vendor === "nvidia" && b.vendor === "nvidia" && a.index !== b.index)
           gpu.add(new Option("Split · "+poolGPU(a.index)+" + "+poolGPU(b.index),a.index+","+b.index));
       }
       gpu.value = target;
@@ -4780,7 +4782,7 @@
         const route = stats.automatic ? s : data.settings.profile.models[name];
         const title = poolOptions.find(o => o.id === s.model)?.title || s.model;
         return `<div class="pool-live-row"><div><strong>${esc(name)}</strong>
-          <div class="pool-note">${esc(title)} · ${esc(s.gpus.map(poolGPU).join(" + ") || "Auto")} · ${s.context ? ctxLabel(s.context)+" · "+s.slots+"×" : slotSummary(route)}</div></div>
+          <div class="pool-note">${esc(title)} · ${esc(poolPlacement(s))} · ${s.context ? ctxLabel(s.context)+" · "+s.slots+"×" : slotSummary(route)}</div></div>
           <span class="pill ${s.state === "running" ? "good" : "accent"}">${esc(names[s.state] || s.state)}${s.active ? " · "+s.active+" active" : ""}</span>
           <div class="actions">${poolButtons(name,s)}</div>
           ${s.warning ? `<small>${esc(s.warning)}</small>` : ""}</div>`;

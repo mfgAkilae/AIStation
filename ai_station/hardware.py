@@ -661,6 +661,7 @@ def _query_windows(timeout: float = 12.0) -> list[dict]:
         if sized and any(row.get("mem_free") is not None for row in sized):
             for row in sized:
                 if row.get("mem_free") is None:
+                    row["memory_estimated"] = True
                     row["mem_used"] = 0.0
                     row["mem_free"] = float(row["mem_total"])
             return rows
@@ -743,7 +744,7 @@ def query_linux_sysfs(drm_root: Path = Path("/sys/class/drm")) -> list[dict]:
     return rows
 
 
-def _merge_windows_rows(nv_rows: list[dict], win_rows: list[dict]) -> list[dict]:
+def _merge_gpu_rows(nv_rows: list[dict], win_rows: list[dict]) -> list[dict]:
     merged: list[dict] = list(nv_rows)
     nv_names = {r["name"].lower() for r in nv_rows}
     next_idx = max((r["index"] for r in nv_rows), default=-1) + 1
@@ -768,8 +769,23 @@ def query_once(match: str = "", timeout: float = 12.0, include_all: bool = False
             win_rows = _query_windows(timeout=timeout)
         except Exception:
             win_rows = []
-        return _merge_windows_rows(nv_rows, win_rows)
-    return _query_nvidia(timeout=min(timeout, 5.0)) + query_linux_sysfs()
+        return _merge_gpu_rows(nv_rows, win_rows)
+    return _merge_gpu_rows(_query_nvidia(timeout=min(timeout, 5.0)), query_linux_sysfs())
+
+
+POOL_VENDORS = ("nvidia", "amd", "intel")
+
+
+def pool_gpus() -> list[dict]:
+    """Use dashboard indices, including on mixed hosts where DRM and CUDA both start at zero."""
+    nv = _query_nvidia(with_uuid=True)
+    try:
+        other = _query_windows() if os.name == "nt" else query_linux_sysfs()
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        other = []
+    rows = _merge_gpu_rows(nv, other)
+    return [r for r in rows if r.get("vendor") in POOL_VENDORS
+            and (r.get("vendor") != "nvidia" or r.get("uuid"))]
 
 
 def annotate_gpus(
@@ -1046,7 +1062,7 @@ class GpuMonitor:
             nv_rows = [r for r in rows if r.get("vendor") == "nvidia"]
             if nv_rows:
                 non_nv = [dict(g) for g in prev_all if g.get("vendor") != "nvidia"]
-                rows = _merge_windows_rows(nv_rows, non_nv)
+                rows = _merge_gpu_rows(nv_rows, non_nv)
                 nvidia_only = True
             elif any(g.get("vendor") == "nvidia" for g in prev_all):
                 rows = []
