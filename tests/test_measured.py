@@ -107,7 +107,8 @@ class MeasuredTests(unittest.TestCase):
 
         def probe(worker, cancel, size, number=0):
             prompts.append(number)
-            return dict(visible=[1, 9, 2][number // 100], ttft=1, decode=128, outputs=100)
+            # The cold request right after a load is slow and must not count.
+            return dict(visible=50 if number == 99 else [1, 9, 2][number // 100], ttft=1, decode=128, outputs=100)
         slot = SimpleNamespace(worker=None, gpus=(0,))
         with patch.object(m, "probe", side_effect=probe), patch.object(b, "check", return_value=True), \
                 patch.object(b, "Sensors") as sensors:
@@ -115,6 +116,7 @@ class MeasuredTests(unittest.TestCase):
             result = m.screen(slot, {}, {"context": 8192, "slots": 2}, SimpleNamespace(station=None, cancel=None))
         self.assertEqual((result["latency"], result["samples"]), (3, 3))
         self.assertEqual(result["latency_spread"], round(8/3, 4))
+        self.assertEqual(prompts[0], 99)
         self.assertEqual(len(prompts), len(set(prompts)))
         self.assertTrue(result["parallel"])
 
