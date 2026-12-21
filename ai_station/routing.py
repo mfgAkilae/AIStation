@@ -10,7 +10,7 @@ import sqlite3
 import time
 import threading
 
-from . import benchmark, catalog, hardware, quality
+from . import adaptive, agentbench, benchmark, catalog, hardware, quality
 
 ALIASES = {
     "station/auto": "Automatic workload selection",
@@ -130,6 +130,8 @@ def capabilities(pool):
             else:
                 row = next((r for r in rows if r["model"] == route.model and r["slots"] == slots
                             and (not build or r["build"] == build)), None)
+            agent_row = next((r for r in rows if r.get("agent") and r["model"] == name and
+                              (not build or r["build"] == build) and (not gpu or r["gpu"] == gpu)), None)
             used = slot.active + pool.waiting[name] if slot else 0
             available = max(0, slots - used) if slot else 0
             helpers = max(0, helper_capacity(slot.plan, cfg, slots) - used) if slot else 0
@@ -141,6 +143,8 @@ def capabilities(pool):
                                reasoning=bool(compat["reasoning"] and cfg.reasoning_mode != "off"),
                                tools=row["checks"].get("tools") if row else None,
                                quality=row.get("quality") if row else None,
+                               agent=agentbench.rating(agent_row["agent"] if agent_row else None),
+                               localbench=pool.router.challenge.get(name),
                                benchmark_build=row["build"] if row else None,
                                benchmark_gpu=row["gpu"] if row else None))
         virtual = []
@@ -179,6 +183,7 @@ class Workload:
     affinity: bytes | None
     output: int
     structured: bool = False
+    role: str = ""
 
     def quality_groups(self):
         yield self.kind
@@ -232,7 +237,7 @@ def workload(body, session=None):
     if fmt is None and isinstance(body.get("text"), dict):
         fmt = body["text"].get("format")
     structured = isinstance(fmt, dict) and fmt.get("type") in ("json_object", "json_schema")
-    return Workload(kind, size + images*1024 + output, tools, affinity, output, structured)
+    return Workload(kind, size + images*1024 + output, tools, affinity, output, structured, adaptive.role(kind, last[-4096:]))
 
 
 def can_see(engine, assets, cfg, cmd):
@@ -258,6 +263,11 @@ def measured(rows, name, gpu, build, slots, context):
         if row["slots"] == slots:
             matches.setdefault(row["size"], row)
     best = min(matches.values(), key=lambda row: abs(row["size"]-context), default=None)
+    if best and not best.get("agent"):
+        fields = ("model", "gpu", "slots", "engine", "build", "config", "context")
+        prior = next((r for r in rows if r.get("agent") and all(r.get(k) == best.get(k) for k in fields)), None)
+        if prior:
+            best = dict(best, agent=prior["agent"])
     if best and not best.get("quality"):
         keys = ("model", "gpu", "slots", "engine", "build", "config", "context")
         prior = next((r for r in rows if r.get("quality") and
@@ -301,7 +311,9 @@ def cost(task, spec, row, active, slots, load):
 
 class Router:
     def __init__(self):
-        self.decisions = deque(maxlen=50)
+        self.decisions = deque(maxlen=200)
+        self.demand = adaptive.Demand()
+        self.challenge = {}
         self.sticky = OrderedDict()
         self.cooldown = {}
         self._sampling = threading.Lock()
@@ -354,6 +366,7 @@ class Router:
 
         now = time.monotonic()
         sticky, expires = self.sticky.get(task.affinity, (None, 0))
+        role = task.role or task.kind
         choices = []
         alias = alias or "station/" + task.kind
         policy = profile(alias, pool.config.routing_profiles.get(alias))
@@ -363,7 +376,7 @@ class Router:
         helper = alias == "station/subagent"
         target = placement["target"]
         if report is not None:
-            report.update(alias=alias, workload=task.kind, context=task.context,
+            report.update(alias=alias, workload=task.kind, role=role, context=task.context,
                           priority=policy["priority"], placement=placement, required_gpu=pinned, candidates=[])
         if pinned and target is None:
             return []
@@ -385,7 +398,8 @@ class Router:
             if helper and cfg.main_first:
                 context = plan.get("subagent_context") or cfg.subagent_context or context
             if context and context < task.context:
-                continue
+                if not plan.get("adaptive_context") or (spec.get("context") or task.context) < task.context:
+                    continue
             worker_slots = max(1, plan.get("slots") or cfg.slots or 1)
             slots = helper_capacity(plan, cfg, worker_slots) if helper and live else worker_slots
             active = (slot.active if live else 0) + pool.waiting[name]
@@ -393,6 +407,9 @@ class Router:
             devices = [target] if pinned else list(cards)
             if live and slot.gpus:
                 devices = [slot.gpus[0]]
+            # Correctness can inform a cold start on another device. Never transfer its timings.
+            prior = next((r for r in rows if r.get("agent") and r["model"] == name
+                          and (not live or r["build"] == slot.worker.engine_label)), None)
             options = []
             target_reason = "incompatible GPU or benchmark result"
             for index in devices:
@@ -428,6 +445,20 @@ class Router:
                     seconds += gpu["util"]/10
                 reasons = ["resident" if live else "parked" if name in pool.cache.entries else "cold",
                            f"{active}/{slots} slots busy", "measured" if row else "estimated"]
+                agent = (row or {}).get("agent")
+                same_setup = bool(agent)
+                if not agent and prior and role in adaptive.SIGNALS:
+                    if not row or all(row.get(k) == prior.get(k) for k in ("engine", "build", "config")):
+                        agent = prior["agent"]
+                        reasons.append("Agent accuracy from another setup")
+                seconds = adaptive.adjust(seconds, role, self.challenge.get(name), agent, reasons, same_setup=same_setup)
+                weak = role in adaptive.SIGNALS and agentbench.rating(agent)["label"] == "Unsuitable"
+                if weak:
+                    reasons.append("Agent unsuitable")
+                reliability = self.demand.factor(name, role)
+                if reliability > 1:
+                    reasons.append("Recent transport failures")
+                    seconds *= reliability
                 if offload is not None:
                     reasons.append(f"ISTA fits with {offload} expert layers on CPU")
                 if desktop:
@@ -455,9 +486,9 @@ class Router:
                 elif index == target:
                     reasons.append("automatic profile GPU")
                 integrated = not live and not hardware.is_discrete(gpu)
-                options.append(((undersized, tight, integrated, busy, index != target, seconds, -free, index), reasons))
+                options.append(((undersized, tight, integrated, busy, index != target, seconds, -free, index), reasons, weak))
             if options:
-                best, reasons = min(options)
+                best, reasons, weak = min(options)
                 seconds, _, idx = best[-3:]
                 if not live and not pinned and idx != target:
                     reasons.append("alternate GPU: " + target_reason)
@@ -488,7 +519,7 @@ class Router:
                     capacity = 2
                 elif tight and not pinned and desktop_reserve(cards.get(target)):
                     capacity = 2
-                key = (cooling, capacity, not pin, preference, seconds, name)
+                key = (cooling, capacity, not pin, weak, preference, seconds, name)
                 choices.append((key, name, idx, reasons))
         ranked = sorted(choices)[:3]
         if helper and ranked and preferred and ranked[0][1] != preferred[0]:

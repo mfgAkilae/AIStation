@@ -78,6 +78,8 @@ If the usual helper would need a different GPU, Auto can first try a smaller per
 
 Use `GET /v1/capabilities` to check `gpus[].display_active`, `gpus[].desktop_reserve_mib`, `models[].free_slots` and `models[].free_helper_slots`. Slot counts are snapshots. The scheduler checks availability again before admission.
 
+See [adaptive routing](adaptive-routing.md) for automatic slot and context sizing, agent qualifications, LocalBench imports, and optional inference peers.
+
 ### Discovery and diagnostics
 
 ```sh
@@ -88,7 +90,7 @@ curl http://127.0.0.1:8003/v1/routing
 Use the same authorization as for model discovery. Neither request loads weights.
 
 - `/v1/capabilities` returns `models` with context, slots, state, vision, reasoning, tool-call evidence and optional quality results. Check `live` to distinguish an active worker from configured limits. A `null` tools result means there is no scored observation. Check `benchmark_build` and `benchmark_gpu` before comparing measurements. The `virtual` array reports each profile and aggregate capabilities. Its context is the largest candidate limit. Actual placement depends on available memory and the request.
-- `/v1/routing` returns the pending `queue` (priority 0, 1 or 2 for background, normal or high) and the latest 50 virtual routing attempts, newest first. **Telemetry → Routing decisions & queue** shows the shortlist, ranking factors, estimated cost, selected model, actual GPUs and outcome. Each fallback attempt gets its own entry. The in-memory history excludes prompts, outputs and session keys and resets with the pool.
+- `/v1/routing` returns the pending `queue` (priority 0, 1 or 2 for background, normal or high) and the latest 200 virtual routing attempts, newest first. **Telemetry → Routing decisions & queue** shows the shortlist, ranking factors, estimated cost, selected model, actual GPUs and outcome. Each fallback attempt gets its own entry. The in-memory history excludes prompts, outputs and session keys and resets with the pool.
 
 Select **Quality** under **Optimize** to run 12 extra synthetic checks at the 4K benchmark setting. Full runs include them in each 4K trial. A group needs at least two scored results to influence ranking. Incomplete probes are unscored. Existing history works without the new scores.
 

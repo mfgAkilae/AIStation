@@ -8,6 +8,12 @@ One unified desktop app and CLI for **Qwen4 35B A3B**, **Mistral 5 Nano**, **Mus
 
 ---
 
+## Adaptive routing
+
+Use `station/auto` in an OpenAI-compatible client, or choose `station/subagent` for separate helper requests. Open **Routing** to inspect live GPU memory, desktop headroom, worker slots, queued requests, recent routing decisions and local qualifications. Expand a decision for its shortlist and ranking signals.
+
+**Optimize → Agent** runs six isolated tasks after the quick checks. Idle qualification checks loaded models in the background. The dashboard can also use existing LocalBench Challenge 2.1 results and send requests to explicitly configured inference peers. See [agent evaluation, LocalBench and multiple hosts](docs/adaptive-routing.md).
+
 ## Start with your GPU
 
 Open **Overview** and keep **GPU: Auto (Best)** or select a specific GPU. AI Station picks a model and engine, tunes the launch settings, and checks the plan against available VRAM. If the first choice does not fit, it checks smaller alternatives. **Preset details** explains the choice. Use **Auto**, **Fastest**, **Multi Agent**, **Cybersecurity** or **Creative Writing** to preview a preset for the selected GPU. Fastest prioritizes single-session speed. Multi Agent requires two slots. The preview shows the model, context, slots and estimated VRAM. Only the start button applies settings or downloads a model.

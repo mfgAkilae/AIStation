@@ -11,7 +11,7 @@ import sqlite3
 import threading
 import time
 
-from . import benchmark_checks, catalog, hardware, quality
+from . import agentbench, benchmark_checks, catalog, hardware, quality
 from .config import LOCAL_HOST
 
 LOG = logging.getLogger(__name__)
@@ -358,6 +358,10 @@ class Optimizer:
         self.skipped = []
         self.pending = set()
         self.recheck = False
+        self.qualify = True
+        self.idle_run = False
+        self.examined = set()
+        self.next_check = time.monotonic() + 120
 
     @property
     def path(self):
@@ -382,7 +386,7 @@ class Optimizer:
         with self.lock:
             return dict(running=self.running, progress=self.progress, errors=list(self.failures), skipped=list(self.skipped),
                         catalog=catalog_rows, issues=list(self.issues), batch=self.batch, finished=self.finished,
-                        suite=self.suite,
+                        suite=self.suite, qualify=self.qualify,
                         recheck=self.recheck, pending=sorted(self.pending), models=names, history=rows, gpu=gpu,
                         fast=best(rows, gpu, names), multi=best(rows, gpu, names, True))
 
@@ -392,6 +396,11 @@ class Optimizer:
             self.recheck = body["enabled"]
             if not self.recheck:
                 self.pending.clear()
+            return
+        if action == "qualify" and type(body.get("enabled")) is bool:
+            self.qualify = body["enabled"]
+            if not self.qualify and self.idle_run:
+                self.cancel.set()
             return
         if action == "cancel":
             self.cancel.set()
@@ -408,9 +417,11 @@ class Optimizer:
             raise ValueError("Unknown benchmark action")
         if type(body.get("quality", False)) is not bool:
             raise ValueError("Invalid quality option")
-        self.start(body.get("models"), body.get("full", False), body.get("quality", False))
+        if type(body.get("agent", False)) is not bool:
+            raise ValueError("Invalid agent option")
+        self.start(body.get("models"), body.get("full", False), body.get("quality", False), body.get("agent", False))
 
-    def start(self, names, full, extended=False):
+    def start(self, names, full, extended=False, agent=False, idle=False):
         pool = self.station.desktop_pool.pool
         if not pool or not pool.automatic:
             raise ValueError("Start the automatic model pool first.")
@@ -427,7 +438,8 @@ class Optimizer:
             self.failures = []
             self.issues = []
             self.batch = list(dict.fromkeys(names))
-            self.suite = "full" if full else "quality" if extended else "quick"
+            self.suite = "full" if full else "agent" if agent else "quality" if extended else "quick"
+            self.idle_run = idle
             self.finished = 0
             self.skipped = []
             self.progress = "Preparing"
@@ -443,6 +455,25 @@ class Optimizer:
             self.pending.update(r["model"] for r in history(self.path) if r["size"] == SIZES[0])
 
     def check_idle(self, pool):
+        if self.qualify and pool.automatic and not self.running and time.monotonic() >= self.next_check:
+            self.next_check = time.monotonic() + 30
+            with pool.changed:
+                ready = [(n, s.worker.engine_label) for n, s in pool.live.items()
+                         if s.worker.state == "running" and time.perf_counter()-s.last_used >= 120
+                         and (n, s.worker.engine_label) not in self.examined]
+                if pool.starting or pool._queue or any(s.active for s in pool.live.values()):
+                    return
+            if ready:
+                try:
+                    rows = history(self.path)
+                    for name, build in ready:
+                        if not any(r.get("agent") and r["model"] == name and r["build"] == build for r in rows):
+                            self.start([name], False, agent=True, idle=True)
+                            self.examined.add((name, build))
+                            return
+                        self.examined.add((name, build))
+                except (sqlite3.Error, OSError, ValueError):
+                    return
         if not self.pending or self.running or not pool.automatic:
             return
         with pool.changed:
@@ -483,7 +514,9 @@ class Optimizer:
                 try:
                     card = self.station.current_card()
                     preferred = (card["index"],) if card else None
-                    with pool.lease(name, timeout=10, preferred_gpus=preferred, priority="background") as worker:
+                    lease = pool.lease_resident(name, self.cancel) if self.idle_run else pool.lease(
+                        name, timeout=10, preferred_gpus=preferred, priority="background")
+                    with lease as worker:
                         slot = pool.live[name]
                         for size in SIZES if full else SIZES[:1]:
                             if self.cancel.is_set():
@@ -506,6 +539,9 @@ class Optimizer:
                 self.finished = i
             self.progress = "Completed with errors" if self.failures else "Completed"
         except Cancelled:
+            if self.idle_run:
+                self.examined = {key for key in self.examined if key[0] not in names}
+                self.next_check = time.monotonic() + 120
             self.progress = "Cancelled"
         except Exception:
             LOG.exception("Benchmark stopped")
@@ -537,5 +573,12 @@ class Optimizer:
         if size == SIZES[0] and extended:
             self.progress = f"{name} · Quality suite · {slots} slot(s)"
             row["quality"] = quality.run(worker, self.cancel)
+        if size == SIZES[0] and self.suite == "agent":
+            def progress(task):
+                self.progress = f"{name} · Agent · {task}"
+                if self.idle_run and (not self.qualify or pool._queue or slot.active > 1):
+                    raise Cancelled
+            row["agent"] = agentbench.run(worker, self.cancel, progress)
+            row["agent"]["rating"] = agentbench.rating(row["agent"])
         row["comparison"] = changes(row, history(self.path))
         save(self.path, row)

@@ -22,7 +22,7 @@ from dataclasses import dataclass, field, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from . import catalog, hardware, metrics, provision, routing, supervisor
+from . import adaptive, catalog, hardware, metrics, peers, provision, routing, supervisor
 from .config import Config, LOCAL_HOST, MAX_IDLE_UNLOAD_MINUTES, MAX_SLOTS, MIN_FIT_CONTEXT, NATIVE_MAX_CONTEXT, catalog_scan
 from .engines import basalt, qwen4, strata
 from .weight_cache import PinCancelled, WeightCache
@@ -461,6 +461,10 @@ class Pool:
         self._ticket = 0
         self.requests = Counter()
         self.router = routing.Router()
+        self.router.challenge = adaptive.localbench(config)
+        self._sizing = {}
+        self._idle_cancel = None
+        self.peers = peers.load(config, routing.ALIASES) if self.automatic else {}
         if self.automatic:
             self.router.update_devices(cards)
         self.load_times: dict[str, float] = {}
@@ -634,10 +638,17 @@ class Pool:
             cards = [self._model_card_locked(n) for n in ordered]
             if self.automatic and ordered:
                 cards.extend(routing.card(n, self.created_at) for n in routing.ALIASES if n not in self.routes)
+            cards.extend(self.peer_card(p) for p in self.peers.values())
             return cards
+
+    def peer_card(self, peer):
+        return dict(id=peer.alias, name=peer.model, object="model", created=self.created_at,
+                    owned_by="ai-station", context_length=peer.context, ai_station={"peer": True})
 
     def model_card(self, raw_name: str) -> dict | None:
         with self.changed:
+            if raw_name in self.peers:
+                return self.peer_card(self.peers[raw_name])
             if self.automatic and self.routes and raw_name in routing.ALIASES and raw_name not in self.routes:
                 return routing.card(raw_name, self.created_at)
             name, _ = self._resolve_request_locked(raw_name)
@@ -758,7 +769,16 @@ class Pool:
         with self.changed:
             queue = [dict(model=name, priority=priority, seconds=round(time.monotonic()-since, 1))
                      for name, priority, since in self._queue.values()]
-            return dict(decisions=list(self.router.decisions), queue=queue)
+            demand = self.router.demand
+            return dict(decisions=list(self.router.decisions), queue=queue,
+                        peers=[p.snapshot() for p in self.peers.values()],
+                        active=[dict(item, seconds=round(time.monotonic()-item["since"], 1))
+                                for item in demand.running.values()],
+                        devices=[{k: gpu.get(k) for k in ("index", "name", "mem_total", "mem_free", "display_active", "util")}
+                                 for gpu in self.router._devices[1].values()],
+                        residents=[dict(model=name, gpus=s.gpus, active=s.active, slots=s.plan.get("slots") or 1,
+                                        context=s.plan.get("context"), state=s.worker.state,
+                                        waiting=self.waiting[name]) for name, s in self.live.items()])
 
     def status(self) -> dict:
         with self.changed:
@@ -1152,7 +1172,7 @@ class Pool:
                 self.changed.wait(0.05)
                 continue
             if victims:
-                victim = min(victims, key=lambda n: self.live[n].last_used) if self.automatic else victims[0]
+                victim = min(victims, key=lambda n: self.live[n].last_used + self.router.demand.retention(n)) if self.automatic else victims[0]
                 self._event(victim, f"Making room for {name}")
                 stopped[victim] = self._stop(victim)
                 retry_until = time.monotonic() + 3
@@ -1202,8 +1222,19 @@ class Pool:
             raise RuntimeError("Pool is stopping")
         cfg = worker_config(self.config, route, self.root, dynamic=self.dynamic, preserve_extras=self._preserve_extras)
         if self.dynamic:
-            cards, launch = self._dynamic_plan(name, cfg, stopped, preferred_gpus=preferred_gpus,
-                                               required_gpu=required_gpu)
+            shape = self._sizing.get(name)
+            if shape and shape[0] > 1:
+                cfg.slots = shape[0]
+                cfg.context_size = shape[1] or cfg.context_size
+            try:
+                cards, launch = self._dynamic_plan(name, cfg, stopped, preferred_gpus=preferred_gpus,
+                                                   required_gpu=required_gpu)
+            except RuntimeError:
+                if not shape or shape[0] == 1:
+                    raise
+                cfg = worker_config(self.config, route, self.root, dynamic=True, preserve_extras=self._preserve_extras)
+                cards, launch = self._dynamic_plan(name, cfg, stopped, preferred_gpus=preferred_gpus,
+                                                   required_gpu=required_gpu)
             if name in self.live:
                 # Migration was deferred until the target plan succeeded.
                 stopped[name] = self._stop(name)
@@ -1243,6 +1274,8 @@ class Pool:
         except BaseException:
             self._stop(name)
             raise
+        if self._sizing.get(name, (1, 0))[1] and cfg.slots > 1:
+            slot.plan["adaptive_context"] = True
         slot.last_used = time.perf_counter()
         # Keep unchanged pinned mappings across reloads (they share physical pages with the OS cache)
         # so the next eviction avoids re-locking tens of GiB.
@@ -1395,14 +1428,55 @@ class Pool:
         return min(contenders, key=order) == ticket
 
     @contextmanager
+    def lease_resident(self, name, cancel):
+        """Automatic checks may only borrow an already idle resident."""
+        with self.changed:
+            slot = self.live.get(name)
+            if (not slot or self.closing.is_set() or self.starting or self._queue
+                    or any(s.active for s in self.live.values()) or slot.worker.state != "running"):
+                raise PoolConflictError("active_generations", "Pool is busy")
+            slot.active += 1
+            self._idle_cancel = cancel
+        try:
+            yield slot.worker
+        finally:
+            with self.changed:
+                self._idle_cancel = None
+                slot.active -= 1
+                self.changed.notify_all()
+
+    def _auto_shape(self, name, context):
+        route = self.routes[name]
+        if not context or not self.automatic or route.slots:
+            return None
+        cfg = self.config.for_model(route.model)
+        if cfg.slots != 1 or "slots" in cfg.model_settings.get(route.model, {}) or cfg.main_first:
+            return None
+        slot = self.live.get(name)
+        demand = self.router.demand
+        demand.observe(name, (slot.active if slot else 0) + self.waiting[name], context)
+        slots, size = demand.shape(name, slot_limit(route.model, catalog.engine_of(route.model, self.library)))
+        if cfg.context_size:
+            size = 0
+        if slot:
+            if slot.active or (time.monotonic() - demand.changed.get(name, -1000) < 120
+                               and context <= (slot.plan.get("context") or context)):
+                return None
+            if (slot.plan.get("slots") or 1) == slots and (slot.plan.get("context") or context) >= context:
+                return None
+        return slots, size
+
+    @contextmanager
     def lease(self, name: str, timeout: float = 120, *, preferred_gpus: tuple[int, ...] | None = None,
-              priority: str = "normal", required_gpu: str | None = None, helper: bool = False):
+              priority: str = "normal", required_gpu: str | None = None, helper: bool = False, demand_context: int = 0):
         # Inference and streaming run outside the condition. Never preempt a lease.
         deadline = time.monotonic() + timeout
         level = routing.PRIORITIES[priority]
         with self.changed:
             if name not in self.routes:
                 raise ValueError(f"Unknown pool model: {name}")
+            if self._idle_cancel is not None:
+                self._idle_cancel.set()
             self._ticket += 1
             ticket = self._ticket
             self._queue[ticket] = (name, level, time.monotonic())
@@ -1413,7 +1487,8 @@ class Pool:
                         raise RuntimeError("Pool is stopping")
                     slot = self.live.get(name)
                     live = slot and slot.worker.state == "running" and self.starting != name
-                    if live and required_gpu and slot.device_ids != (required_gpu,):
+                    shape = self._auto_shape(name, demand_context) if not self.starting else None
+                    if live and (shape or (required_gpu and slot.device_ids != (required_gpu,))):
                         live = False
                     if live:
                         capacity = slot.plan.get("slots") or slot.worker.config.slots or 1
@@ -1424,9 +1499,16 @@ class Pool:
                     elif (not self.starting and (not self.automatic or self._has_turn(ticket, True))
                           and not any(self.live[n].active for n in self._conflicts(name))):
                         self.starting = name
+                        if shape:
+                            self._sizing[name] = shape
+                            if slot or shape[0] > 1:
+                                self.router.demand.changed[name] = time.monotonic()
                         try:
-                            slot = self._run_reserved_start(name, queued=True, preferred_gpus=preferred_gpus,
-                                                            required_gpu=required_gpu)
+                            try:
+                                slot = self._run_reserved_start(name, queued=True, preferred_gpus=preferred_gpus,
+                                                                required_gpu=required_gpu)
+                            finally:
+                                self._sizing.pop(name, None)
                             break
                         except PoolConflictError:
                             if not self.dynamic:
@@ -1688,6 +1770,11 @@ def handler_for(pool: Pool):
                     return
 
                 raw_model = body.get("model")
+                if is_openai and isinstance(raw_model, str) and raw_model in pool.peers:
+                    if _OPENAI_POST_PATHS[path] != "/v1/chat/completions":
+                        raise ValueError("Peer models support chat completions only")
+                    self.route_virtual(body, "/v1/chat/completions")
+                    return
                 if (is_openai and pool.automatic and isinstance(raw_model, str)
                         and raw_model in routing.ALIASES and raw_model not in pool.routes):
                     target = _OPENAI_POST_PATHS[path]
@@ -1742,18 +1829,75 @@ def handler_for(pool: Pool):
                 self.reply(503, {"error": {"message": msg}})
 
         def route_virtual(self, body, target):
-            task = routing.workload(body, self.headers.get("X-Station-Session"))
+            explicit = body["model"] in pool.peers
+            task = routing.workload(dict(body, model="station/auto") if explicit else body,
+                                    self.headers.get("X-Station-Session"))
+            self.response_started = False
+            self.request_id = secrets.token_hex(6)
+            self.started = time.monotonic()
+            demand = pool.router.demand
+            with pool.changed:
+                demand.running[self.request_id] = dict(alias=body["model"], role=task.role,
+                                                       since=self.started, model=None)
+            try:
+                if explicit:
+                    report = dict(alias=body["model"], workload=task.kind, role=task.role, priority="normal",
+                                  context=task.context, candidates=[], request_id=self.request_id)
+                    if not self.try_peer(pool.peers[body["model"]], body, task, report):
+                        raise RuntimeError("Peer unavailable, busy or incompatible")
+                else:
+                    self.route_local(body, target, task)
+            finally:
+                with pool.changed:
+                    demand.running.pop(self.request_id, None)
+
+        def try_peer(self, peer, body, task, report):
+            if task.kind == "vision" or task.context > peer.context:
+                return False
+            with pool.changed:
+                if peer.snapshot()["state"] != "available":
+                    return False
+                peer.active += 1
+            report = dict(report, peer_model=peer.model)
+            try:
+                self.forward(None, "POST", "/v1/chat/completions", json.dumps(dict(body, model=peer.model)).encode(),
+                             routed=(task, peer.alias, report), peer=peer)
+                return True
+            except (OSError, ValueError, RuntimeError, http.client.HTTPException):
+                if self.response_started:
+                    self.close_connection = True
+                    return True
+                with pool.changed:
+                    peer.retry_at = time.monotonic()+30
+                    pool.router.record(report, "Peer unavailable", peer.alias)
+                return False
+            finally:
+                with pool.changed:
+                    peer.active -= 1
+
+        def route_local(self, body, target, task):
             cards = pool.router.devices()
             rows = routing.evidence(pool.config)
             with pool.changed:
-                report = {}
+                report = dict(request_id=self.request_id)
                 choices = pool.router.rank(pool, task, cards, rows, alias=body["model"], report=report)
                 if report["required_gpu"] and report["placement"]["target"] is None:
                     pool.router.record(report, "Pinned GPU unavailable")
                     raise RuntimeError("Pinned GPU unavailable. Choose Auto or change the routing profile GPU.")
-                if not choices:
-                    pool.router.record(report, "No compatible candidates")
+                policy = routing.profile(body["model"], pool.config.routing_profiles.get(body["model"]))
+                overflow = []
+                if target == "/v1/chat/completions" and not report["required_gpu"] and policy["fallback"]:
+                    overflow = sorted((p for p in pool.peers.values() if body["model"] in p.aliases),
+                                      key=lambda p: p.active/p.capacity)
+                busy = bool(choices) and all(
+                    name in pool.live and pool.live[name].active + pool.waiting[name] >=
+                    (pool.live[name].plan.get("slots") or pool.live[name].worker.config.slots or 1)
+                    for name, _ in choices)
+            if (busy or not choices) and any(self.try_peer(p, body, task, report) for p in overflow):
+                return
             if not choices:
+                with pool.changed:
+                    pool.router.record(report, "No compatible candidates")
                 raise ValueError("No compatible installed model. Check context, vision, tools and benchmark results.")
             self.response_started = False
             for attempt, (name, index) in enumerate(choices, 1):
@@ -1764,7 +1908,7 @@ def handler_for(pool: Pool):
                     timeout = 120 if attempt == len(choices) else 1
                     with pool.lease(name, timeout=timeout, preferred_gpus=order,
                                     priority=report["priority"], required_gpu=report["required_gpu"],
-                                    helper=body["model"] == "station/subagent") as worker:
+                                    helper=body["model"] == "station/subagent", demand_context=task.context) as worker:
                         slot = pool.live[name]
                         if task.kind == "vision" and not slot.vision:
                             with pool.changed:
@@ -1799,6 +1943,7 @@ def handler_for(pool: Pool):
                     with pool.changed:
                         if not report["required_gpu"] or worker is not None:
                             pool.router.failed(name)
+                            pool.router.demand.outcomes.append((name, task.role, False))
                         pool.router.record(report, "Pinned GPU load failed" if report["required_gpu"] and worker is None
                                            else "Worker failed", name)
                         pool._event(name, "Routing failed before response. Trying a fallback")
@@ -1809,6 +1954,8 @@ def handler_for(pool: Pool):
                                 pool._stop(name)
                             except (OSError, RuntimeError):
                                 LOG.warning("Could not stop failed worker %s", name)
+            if not busy and any(self.try_peer(p, body, task, report) for p in overflow):
+                return
             with pool.changed:
                 pool.router.record(report, "No available worker")
             if report["required_gpu"]:
@@ -1824,23 +1971,25 @@ def handler_for(pool: Pool):
             *,
             head_only: bool = False,
             routed: tuple[routing.Workload, str, dict] | None = None,
+            peer=None,
         ) -> None:
-            conn = http.client.HTTPConnection(LOCAL_HOST, cfg.api_port, timeout=self.timeout)
+            if routed:
+                task, name, report = routed
+                with pool.changed:
+                    pool.router.demand.running[self.request_id]["model"] = name
+            conn = peer.connect() if peer else http.client.HTTPConnection(LOCAL_HOST, cfg.api_port, timeout=self.timeout)
             try:
-                headers = {"Authorization": f"Bearer {cfg.api_key}"}
+                key = (os.getenv(peer.key_env) if peer.key_env else None) if peer else cfg.api_key
+                headers = {"Authorization": f"Bearer {key}"} if key else {}
                 if body is not None:
                     headers["Content-Type"] = "application/json"
                 conn.request(method, target_path, body, headers)
                 with conn.getresponse() as result:
                     if routed:
-                        task, name, report = routed
-                        if result.status >= 500:
+                        if result.status >= 500 or (peer and result.status in (401, 403, 429)):
                             raise RuntimeError("Upstream engine error")
                         self.response_started = True
-                        with pool.changed:
-                            pool.router.record(report, f"HTTP {result.status}", name, pool.live[name].gpus)
-                            if 200 <= result.status < 300:
-                                pool.router.success(task, name)
+                        gpus = () if peer else pool.live[name].gpus
                     self.send_response(result.status)
                     if routed:
                         self.send_header("X-Station-Model", urllib.parse.quote(name, safe=":-._"))
@@ -1849,12 +1998,25 @@ def handler_for(pool: Pool):
                     self.end_headers()
                     if head_only:
                         return
+                    complete = False
                     try:
                         while chunk := result.read1(65536):
                             self.wfile.write(chunk)
+                        complete = not result.length
                     except (OSError, http.client.HTTPException):
                         # The response has started. Never inject a second HTTP header into an SSE stream.
                         self.close_connection = True
+                    finally:
+                        if routed:
+                            with pool.changed:
+                                report["seconds"] = round(time.monotonic()-self.started, 3)
+                                ok = complete and 200 <= result.status < 300
+                                outcome = f"HTTP {result.status}" if complete else "Interrupted"
+                                pool.router.record(report, outcome, name, gpus)
+                                if ok and not peer:
+                                    pool.router.success(task, name)
+                                if ok or not complete:
+                                    pool.router.demand.outcomes.append((name, task.role, ok))
             finally:
                 conn.close()
 

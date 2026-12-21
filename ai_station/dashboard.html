@@ -1079,6 +1079,25 @@
     #benchProgress { white-space:pre-line; color:var(--data); }
     #benchGpu {overflow-wrap:anywhere;}
     #viewBench .actions {max-width:100%;flex-wrap:wrap;}
+    #viewRouting {font-variant-numeric:tabular-nums;overflow-wrap:anywhere;}
+    #viewRouting h2 {font-size:16px;margin:0;}
+    #viewRouting .panel {padding:20px;min-width:0;}
+    #viewRouting small {font-size:12px;color:var(--muted);}
+    .rt-head,.rt-line,.rt-list summary {display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;}
+    .rt-line,.rt-list summary {padding:12px 0;border-top:1px solid var(--border);font-size:13px;}
+    .rt-line b,.rt-list summary b {flex:1;min-width:120px;}
+    .rt-list summary {cursor:pointer;}
+    .rt-list summary:before {content:"›";color:var(--data);font-size:18px;}
+    .rt-list details[open] summary:before {transform:rotate(90deg);}
+    .rt-list details p {font-size:13px;color:var(--muted);margin:0 12px 12px 21px;}
+    .rt-list {margin-top:14px;max-height:430px;overflow:auto;}
+    #rtDevices {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(320px,100%),1fr));gap:16px;}
+    #rtDevices .panel {display:flex;flex-direction:column;gap:10px;}
+    .rt-badge {font-size:12px;font-weight:600;background:color-mix(in srgb,currentColor 9%,transparent);padding:4px 9px;border-radius:20px;}
+    .rt-track {height:7px;overflow:hidden;border-radius:8px;background:var(--border);}
+    .rt-track i {display:block;height:100%;border-radius:8px;background:var(--data);}
+    #rtFilter {font:inherit;font-size:13px;min-width:0;max-width:100%;padding:8px 10px;color:var(--text);background:var(--bg2);border:1px solid var(--border2);border-radius:8px;}
+    @media(max-width:620px){.nav-tabs{overflow-x:auto;justify-content:flex-start;gap:2px;}.nav-tab{white-space:nowrap;}.rt-line,.rt-list summary{gap:7px;}}
   </style>
 </head>
 <body>
@@ -1107,6 +1126,7 @@
       <button class="nav-tab" role="tab" aria-selected="false" data-view="telemetry" id="tabTelemetry">
         <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12h5l3-9 4 18 3-9h5"/></svg>Telemetry<span class="tab-live-dot" id="tabLiveDot"></span>
       </button>
+      <button class="nav-tab" role="tab" aria-selected="false" data-view="routing" id="tabRouting">Routing</button>
       <button class="nav-tab" role="tab" aria-selected="false" data-view="bench" id="tabBench">Optimize</button>
     </div>
 
@@ -1449,6 +1469,17 @@
       </div>
     </section>
 
+    <section id="viewRouting" class="hidden monitor-section">
+      <div class="rt-head"><h1>Live routing</h1><small id="rtState" role="status">Connecting…</small></div>
+      <div id="rtDevices"></div>
+      <section class="panel"><div class="rt-head"><h2>Requests</h2><small id="rtCounts"></small></div>
+        <div class="rt-list" id="rtActive"></div></section>
+      <section class="panel"><div class="rt-head"><h2>Routing history</h2>
+        <input id="rtFilter" type="search" aria-label="Filter routing history" placeholder="Model, role or outcome"></div>
+        <div id="rtHistory" class="rt-list"></div></section>
+      <section class="panel"><div class="rt-head"><h2>Model qualification</h2><button class="btn" id="rtBench">Open Optimize</button></div>
+        <div id="rtRatings" class="rt-list"></div></section>
+    </section>
     <section id="viewBench" class="hidden monitor-section">
       <div class="page-head">
         <h1>Optimize hardware</h1>
@@ -1479,8 +1510,10 @@
           <fieldset id="bmModes"><legend>Test suite</legend>
             <label><input type="radio" name="bmMode" value="quick" checked><span><b>Quick</b><small>4K speed, latency and core checks</small></span></label>
             <label><input type="radio" name="bmMode" value="quality"><span><b>Quality</b><small>Quick plus 12 coding, logic, JSON and tool tests</small></span></label>
+            <label><input type="radio" name="bmMode" value="agent"><span><b>Agent</b><small>Quick plus 6 project, tool and long-session tasks</small></span></label>
             <label><input type="radio" name="bmMode" value="full"><span><b>Full suite</b><small>Quality, 32K and 128K when supported, plus a slot reload</small></span></label>
           </fieldset>
+          <label class="bm-recheck"><input id="benchQualify" type="checkbox" checked>Qualify loaded models after 2 idle minutes this session</label>
           <label class="bm-recheck"><input id="benchRecheck" type="checkbox">Recheck updated engines when idle this session</label>
           <div class="bm-bottom">
             <div class="bm-summary"><div><small>Selected models</small><b id="bmSelectedCount">0</b></div>
@@ -2475,6 +2508,11 @@
       }).join("");
       const delta = ["decode","prefill","ttft","vram"].filter(k => c[k] != null)
         .map(k => k + " " + (c[k] > 0 ? "+" : "") + rate(c[k], "%")).join(" · ");
+      const agent = r.agent?.rating;
+      const agentDetails = agent ? '<p><strong>Agent · '+esc(agent.label)+' · '+agent.passed+'/'+agent.scored+
+        ' scored · '+rate(agent.seconds," s per success")+'</strong></p><div class="bm-checks">'+
+        Object.entries(r.agent.tasks).map(([k,t])=>'<span>'+esc(k)+(t.passed==null?" —":t.passed?" ✓":" ✗")+
+          " · "+rate(t.seconds," s")+"</span>").join("")+'</div>' : "";
       const passed = outcomes.filter(Boolean).length;
       return `<details data-key="${esc(r.time)}"><summary>
         <span class="bm-id"><b title="${esc(r.model)}">${esc(bmName(r.model))}</b><small>${esc(r.build)} · ${fmtCtx(r.size)} · ${r.slots} slot(s) · ${new Date(r.time*1000).toLocaleDateString()}</small></span>
@@ -2483,7 +2521,7 @@
         <span class="bm-secondary" style="color:var(--${alerts || passed<scored ? "warn" : scored ? "good" : "muted"})">${scored ? passed+"/"+scored+" checks" : "Unscored"}${alerts?" · Review":""}</span></summary>
         <strong>${esc(r.model)}</strong><p>${score} · ${rate(r.decode," t/s")} · TTFT ${rate(r.ttft," s")}${alerts}</p>
         <p>${new Date(r.time*1000).toLocaleString()} · ${esc(r.gpu)} · ${esc(r.engine)} · ${fmtCtx(r.context)} context · ${esc(r.config)}</p>
-        <div class="bm-checks">${tests}</div>${quality}
+        <div class="bm-checks">${tests}</div>${quality}${agentDetails}
         <p>Input ${rate(r.inputs)} · Effective prefill ${rate(r.prefill," t/s")} · Visible ${rate(r.visible," s")} · Repeat TTFT ${rate(r.warm_ttft," s")} · Repeat cached ${rate(r.warm_cached)}
         · Draft acceptance ${rate(r.acceptance,"%")} · Parallel ${rate(r.parallel_tps," t/s")}</p>
         <p>Peak VRAM ${rate(r.vram," MiB")} · Minimum free per GPU ${rate(r.free," MiB")} · ${rate(r.efficiency," tokens/J")}</p>
@@ -2638,6 +2676,7 @@
         $("benchCancel").classList.toggle("hidden",!d.running);
         $("bmModes").disabled=d.running;
         $("benchRecheck").checked=d.recheck;
+        $("benchQualify").checked=!!d.qualify;
         bmStatus(d);
         if (!prev || !d.running || !prev.running || prev.history[0]?.time!==d.history[0]?.time || prev.gpu!==d.gpu ||
             JSON.stringify(prev.catalog)!==JSON.stringify(d.catalog)) {
@@ -2658,10 +2697,11 @@
       }
       const mode=document.querySelector('input[name="bmMode"]:checked').value;
       $("benchRun").disabled=$("bmRetry").disabled=true;
-      benchAction("run",{models,full:mode==="full",quality:mode==="quality"}).finally(()=>$("bmRetry").disabled=false);
+      benchAction("run",{models,full:mode==="full",quality:mode==="quality",agent:mode==="agent"}).finally(()=>$("bmRetry").disabled=false);
     }
     $("bmModes").onchange=e=>bmSetSuite(e.target.value);
     $("benchRefresh").onclick=refreshBench;
+    $("benchQualify").onchange=e=>benchAction("qualify",{enabled:e.target.checked});
     $("benchRecheck").onchange=e=>benchAction("recheck",{enabled:e.target.checked});
     $("benchCancel").onclick=()=>benchAction("cancel");
     $("benchRun").onclick=()=>bmRun([...bmSelection]);
@@ -2677,10 +2717,80 @@
     $("bmSort").onchange=()=>{bmLimit=12;bmHistory();};
     $("bmMore").onclick=()=>{bmLimit+=20;bmHistory();};
 
+    let rtTimer, rtData, rtSeq=0;
+    function rtBadge(label,tone="data") {
+      return '<span class="rt-badge" style="color:var(--'+tone+')">'+esc(label)+'</span>';
+    }
+    function rtList(id,html) {
+      const box=$(id);
+      if (box.dataset.html===html) return;
+      const expanded=new Set([...box.querySelectorAll("details[open]")].map(e=>e.dataset.id));
+      const y=box.scrollTop;
+      box.dataset.html=html;
+      box.innerHTML=html;
+      for(const row of box.querySelectorAll("details")) row.open=expanded.has(row.dataset.id);
+      box.scrollTop=y;
+    }
+    function rtHistory() {
+      const q=$("rtFilter").value.trim().toLowerCase();
+      const items=(rtData?.decisions||[]).filter(r=>[r.selected,r.role,r.alias,r.outcome].join(" ").toLowerCase().includes(q));
+      rtList("rtHistory",items.map(r=>{
+        const where=r.gpus?.length?" · GPU "+r.gpus.join("+"):"";
+        const when=new Date(r.time*1000).toLocaleTimeString();
+        return '<details data-id="'+esc(r.time)+'"><summary><small>'+when+'</small><b>'+esc(r.alias)+' → '+esc(r.peer_model||r.selected||"—")+where+
+          '</b>'+rtBadge(r.role||r.workload)+'<small>'+(r.seconds!=null?r.seconds+' s · ':"")+esc(r.outcome)+'</small></summary>'+
+          '<p>'+esc(r.placement?.reason||"Configured inference peer")+' · ~'+r.context+' tokens · '+esc(r.priority)+' priority · attempt '+(r.attempt||1)+'</p>'+
+          (r.candidates||[]).map(c=>'<p><b>'+esc(c.model)+'</b> · GPU '+c.gpu+' · cost '+c.cost+' · '+esc(c.reasons.join(" · "))+'</p>').join("")+'</details>';
+      }).join("")||'<small>'+(q?"No matching requests.":"Use a station/ alias to see routing decisions here.")+'</small>');
+    }
+    function renderLiveRoutes(d) {
+      rtData=d;
+      $("rtState").textContent=d.automatic?"Live · updated "+new Date().toLocaleTimeString():"Start the automatic model pool to use routing.";
+      const residents=d.residents||[], active=d.active||[], queue=d.queue||[];
+      const hardware=(d.devices||[]).map(g=>{
+        const models=residents.filter(m=>m.gpus.includes(g.index));
+        const total=g.mem_total, used=total-g.mem_free, known=total>0&&g.mem_free!=null;
+        const percent=known?Math.min(100,Math.max(0,100*used/total)):0;
+        return '<article class="panel"><div class="rt-head"><small>GPU '+g.index+'</small>'+
+          rtBadge(g.display_active?"Desktop · 1 GiB reserve":g.display_active==null?"Display unknown":"Compute")+'</div><h2>'+esc(g.name)+'</h2>'+
+          '<div class="rt-head"><small>'+(known?(used/1024).toFixed(1)+' / '+(total/1024).toFixed(1)+' GiB VRAM':"VRAM unavailable")+
+          '</small><small>'+(g.util==null?"":g.util+"% utilization")+'</small></div>'+
+          '<div class="rt-track"><i style="width:'+percent+'%"></i></div>'+
+          (models.map(m=>'<div class="rt-line"><b>'+esc(m.model)+'</b><small>'+fmtCtx(m.context)+' · '+m.active+'/'+m.slots+' slots in use</small></div>').join("")||'<small>No resident worker</small>')+'</article>';
+      });
+      const hosts=(d.peers||[]).map(p=>'<article class="panel"><div class="rt-head"><small>Remote host</small>'+rtBadge(p.state)+'</div><h2>'+
+        esc(p.id)+'</h2><div class="rt-line"><b>'+esc(p.model)+'</b><small>'+p.active+'/'+p.slots+' slots in use</small></div><small>'+
+        (p.overflow.length?'Overflow · '+esc(p.overflow.join(", ")):"Explicit requests only")+'</small></article>');
+      rtList("rtDevices",hardware.concat(hosts).join(""));
+      $("rtCounts").textContent=active.length+" routed · "+queue.length+" waiting in pool";
+      rtList("rtActive",active.map(a=>'<div class="rt-line">'+rtBadge(a.role)+'<b>'+esc(a.alias)+' → '+esc(a.model||"Selecting worker")+'</b><small>'+a.seconds+' s</small></div>').join("")+
+        queue.map(a=>'<div class="rt-line">'+rtBadge("Queued","warn")+'<b>'+esc(a.model)+'</b><small>'+a.seconds+' s</small></div>').join("")||'<small>No requests in flight.</small>');
+      rtHistory();
+      const models=[...(d.models||[])].sort((a,b)=>(b.agent?.passed||0)-(a.agent?.passed||0)||(b.localbench?.core||0)-(a.localbench?.core||0));
+      rtList("rtRatings",models.map(m=>{
+        const a=m.agent||{label:"Untested"};
+        return '<div class="rt-line"><b>'+esc(m.id)+'</b><small>'+(m.localbench?"LocalBench Core "+m.localbench.core+"% · ":"")+
+          (a.scored?a.passed+"/"+a.scored+" scored"+(a.seconds!=null?" · "+a.seconds+" s / success":""):"")+'</small>'+
+          rtBadge(a.label,({Recommended:"good",Limited:"warn",Unsuitable:"bad"})[a.label]||"muted")+'</div>';
+      }).join("")||'<small>No installed models.</small>');
+    }
+    async function refreshLiveRoutes() {
+      clearTimeout(rtTimer);
+      const seq=++rtSeq;
+      if(state.view!=="routing") return;
+      try {
+        const d=await api("/api/routing");
+        if(seq===rtSeq&&state.view==="routing") renderLiveRoutes(d);
+      } catch(e) { $("rtState").textContent=e.message; }
+      if(seq===rtSeq&&state.view==="routing") rtTimer=setTimeout(refreshLiveRoutes,2000);
+    }
+    $("rtFilter").oninput=rtHistory;
+    $("rtBench").onclick=()=>setView("bench");
     const tabs = Array.from(document.querySelectorAll(".nav-tab"));
     function setView(v) {
       state.view = v;
       if (v === "bench") refreshBench();
+      if (v === "routing") refreshLiveRoutes();
       if (v === "telemetry") refreshDecisions();
       for (const tab of tabs) {
         const on = tab.dataset.view === v;

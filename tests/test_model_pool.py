@@ -336,6 +336,175 @@ class PoolTests(unittest.TestCase):
         self.assertFalse(pool.live)
         return pool
 
+    def test_adaptive_reload_waits_for_idle_and_preserves_settings(self):
+        pool = self.automatic_pool()
+        with pool.lease(MAIN) as original:
+            pool.live[MAIN].plan.update(slots=1, context=32768)
+            with self.assertRaises(mp.PoolConflictError), pool.lease(MAIN, timeout=0, demand_context=1000):
+                self.fail("An active worker cannot be resized")
+            original.stop.assert_not_called()
+        with pool.lease(MAIN, demand_context=1500) as parallel:
+            self.assertIsNot(parallel, original)
+            self.assertEqual((parallel.config.slots, parallel.config.context_size), (2, 8192))
+            pool.live[MAIN].plan.update(slots=2, context=8192)
+        with pool.lease(MAIN, demand_context=12000) as expanded:
+            self.assertEqual(expanded.config.context_size, 16384)
+        self.assertEqual((pool.config.slots, pool.config.context_size), (1, 0))
+        pool.config.model_settings[MAIN] = {"slots": 2}
+        self.assertIsNone(pool._auto_shape(MAIN, 5000))
+
+    def test_sizing_uses_target_model_instead_of_selected_model_slots(self):
+        pool = self.automatic_pool()
+        pool.config.model = GEMMA
+        pool.config.slots = 8
+        pool.config.model_settings[MAIN] = {"context_size": 16384}
+        pool.waiting[MAIN] = 2
+        self.assertEqual(pool._auto_shape(MAIN, 1024), (2, 0))
+        self.assertIsNone(pool._auto_shape(GEMMA, 1024))
+        pool.waiting[MAIN] = 0
+
+    def test_idle_qualification_checks_build_once_and_honors_opt_out(self):
+        from ai_station import benchmark
+        pool = self.automatic_pool()
+        optimizer = benchmark.Optimizer(Mock(config=pool.config))
+        with pool.lease(MAIN) as worker:
+            worker.engine_label = "engine-1"
+        pool.live[MAIN].last_used = time.perf_counter() - 150
+        with patch.object(benchmark, "history", return_value=[]), patch.object(optimizer, "start") as start:
+            optimizer.next_check = 0
+            optimizer.check_idle(pool)
+            start.assert_called_once_with([MAIN], False, agent=True, idle=True)
+            optimizer.next_check = 0
+            optimizer.check_idle(pool)
+            optimizer.action(dict(action="qualify", enabled=False))
+            worker.engine_label = "engine-2"
+            optimizer.next_check = 0
+            optimizer.check_idle(pool)
+            start.assert_called_once()
+
+    def test_only_idle_resident_can_be_qualified_and_demand_cancels(self):
+        pool = self.automatic_pool()
+        cancel = threading.Event()
+        with self.assertRaises(mp.PoolConflictError), pool.lease_resident(MAIN, cancel):
+            self.fail("Resident-only checks cannot cold load")
+        with pool.lease(MAIN):
+            with self.assertRaises(mp.PoolConflictError), pool.lease_resident(MAIN, cancel):
+                self.fail("Active workers are protected")
+        with pool.lease_resident(MAIN, cancel):
+            with self.assertRaises(mp.PoolConflictError), pool.lease(MAIN, timeout=0):
+                self.fail("Only one slot")
+            self.assertTrue(cancel.is_set())
+        self.assertFalse(pool.live[MAIN].active)
+
+    def test_peer_stream_overflow_and_restricted_profiles(self):
+        pool = self.automatic_pool()
+        calls = []
+
+        class Backend(mp.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                calls.append((json.loads(self.rfile.read(int(self.headers["Content-Length"]))),
+                              self.headers.get("Authorization")))
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                self.wfile.write(b"data: hello\n\ndata: [DONE]\n\n")
+
+        with mp.ThreadingHTTPServer(("127.0.0.1", 0), Backend) as peer, \
+                mp.ThreadingHTTPServer(("127.0.0.1", 0), mp.handler_for(pool)) as api:
+            for server in (peer, api):
+                threading.Thread(target=server.serve_forever, daemon=True).start()
+            try:
+                entry = dict(name="lab", origin=f"http://127.0.0.1:{peer.server_port}",
+                             model="external", overflow=["station/auto"])
+                pool.peers = mp.peers.parse([entry], mp.routing.ALIASES)
+                pool.config.api_key = "client-only"
+                alias = "station/host/lab"
+                self.assertIn(alias, [m["id"] for m in pool.model_cards()])
+
+                def request(model):
+                    from contextlib import closing
+                    with closing(http.client.HTTPConnection("127.0.0.1", api.server_port, timeout=4)) as conn:
+                        body = dict(model=model, messages=[dict(role="user", content="secret prompt")], stream=True)
+                        conn.request("POST", "/v1/chat/completions", json.dumps(body),
+                                     {"Authorization": "Bearer client-only"})
+                        res = conn.getresponse()
+                        return res.status, res.read()
+
+                self.assertEqual(request(alias), (200, b"data: hello\n\ndata: [DONE]\n\n"))
+                pool.routes.clear()
+                self.assertEqual(request("station/auto")[0], 200)
+                pool.config.routing_profiles["station/auto"] = dict(models=[MAIN], fallback=False)
+                self.assertEqual(request("station/auto")[0], 400)
+                self.assertEqual([x[0]["model"] for x in calls], ["external", "external"])
+                self.assertTrue(all(x[1] is None for x in calls))
+                self.assertNotIn("secret prompt", json.dumps(pool.routing_status()))
+                self.assertEqual(pool.peers[alias].active, 0)
+            finally:
+                api.shutdown()
+                peer.shutdown()
+
+    def test_localbench_and_qualifications_change_order_without_overriding_pin(self):
+        pool = self.automatic_pool()
+        alias = "station/auto"
+        cards = mp.pool_cards()
+        pool.config.routing_profiles[alias] = dict(gpu=mp.routing.gpu_id(cards[0]))
+        task = mp.routing.workload(dict(model=alias, messages=[dict(content="review this code")]))
+        pool.router.challenge = {MAIN: dict(rates={"Code": 98}), GEMMA: dict(rates={"Code": 12})}
+        report = {}
+        with pool.changed:
+            self.assertEqual(pool.router.rank(pool, task, cards, [], alias=alias, report=report)[0], (MAIN, 0))
+            self.assertTrue(any("LocalBench review" in x for x in report["candidates"][0]["reasons"]))
+            row = dict(model=MAIN, gpu=hardware.gpu_key(cards[0]), size=4096, build="trial", slots=1,
+                       quality={"groups": {}}, checks={}, agent={"tasks": {
+                           name: dict(passed=False, seconds=2) for name in ("review", "repair", "tools", "tests")}})
+            self.assertEqual(pool.router.rank(pool, task, cards, [row], alias=alias)[0], (GEMMA, 0))
+
+    def test_peer_failure_before_headers_uses_local_worker_once(self):
+        pool = self.automatic_pool()
+        alias = "station/fast"
+        pool.routes = {MAIN: pool.routes[MAIN]}
+        pool.peers = mp.peers.parse([dict(name="lab", origin="https://lab.invalid", model="remote",
+                                         overflow=[alias])], mp.routing.ALIASES)
+        seen = []
+
+        class Backend(mp.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                seen.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"{}")
+
+        with mp.ThreadingHTTPServer(("127.0.0.1", 0), Backend) as backend, \
+                mp.ThreadingHTTPServer(("127.0.0.1", 0), mp.handler_for(pool)) as api:
+            for server in (backend, api):
+                threading.Thread(target=server.serve_forever, daemon=True).start()
+            conn = http.client.HTTPConnection("127.0.0.1", api.server_port, timeout=5)
+            try:
+                with pool.lease(MAIN) as worker:
+                    worker.config.api_port = backend.server_port
+                    # Release the occupied slot when the peer connection fails.
+                    def offline():
+                        with pool.changed:
+                            pool.live[MAIN].plan.update(slots=2)
+                        raise ConnectionError
+                    with patch.object(mp.peers.Peer, "connect", side_effect=offline) as connect:
+                        conn.request("POST", "/v1/chat/completions", json.dumps({"model": alias, "messages": []}))
+                        self.assertEqual(conn.getresponse().read(), b"{}")
+                        connect.assert_called_once()
+                self.assertEqual(len(seen), 1)
+                self.assertEqual(pool.peers["station/host/lab"].snapshot()["state"], "cooldown")
+                self.assertEqual(pool.router.decisions[0]["selected"], MAIN)
+            finally:
+                conn.close()
+                api.shutdown()
+                backend.shutdown()
+
     def test_auto_helper_uses_spare_main_slot_before_loading_another_model(self):
         pool = self.automatic_pool()
         alias = "station/subagent"
