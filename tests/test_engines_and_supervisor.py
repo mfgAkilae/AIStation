@@ -803,6 +803,17 @@ class EngineCommandTests(unittest.TestCase):
                 p2.kill()
                 p2.wait(timeout=5)
 
+    def test_llama_exit_names_the_loader_error(self) -> None:
+        sup = Supervisor(Config())
+        log = ["0.00.157.767 I srv  llama_server: initializing ...",
+               "0.00.256.872 E gguf_init_from_file: failed to open GGUF file 'b.gguf' (No such file or directory)",
+               "0.00.264.941 E llama_model_load: error loading model: llama_model_loader: failed to load GGUF split from b.gguf",
+               "0.00.264.969 E srv    load_model: failed to load model, 'a.gguf'"]
+        self.assertEqual(sup._diagnose(1, log)[0],
+                         "Server exited with code 1: llama_model_loader: failed to load GGUF split from b.gguf")
+        self.assertIn("failed to open GGUF file", sup._diagnose(1, log[:2])[0])
+        self.assertTrue(sup._diagnose(1, log[:1])[0].endswith("code 1"))
+
     def test_exit_tracking_ends_with_the_process_or_the_time_limit(self) -> None:
         self.addCleanup(sup_mod._exits.clear)
         sup_mod._exits.clear()

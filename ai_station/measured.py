@@ -16,8 +16,9 @@ from .config import Config, KV_CACHE_CHOICES, NATIVE_MAX_CONTEXT
 
 GOALS = ("Interactive", "Coding", "Multi Agent", "Long Context", "Desktop Friendly")
 CONTEXTS = (8192, 32768, 131072, 524288, 1048576)
-# Results from other methods stay on disk but no longer apply. Version 1 took single samples.
-METHOD = 2
+# Results from other methods stay on disk but no longer apply. Version 1 took single samples,
+# version 2 trusted a single launch.
+METHOD = 3
 SAMPLES = 3
 MARGIN = .05
 # Growing sessions would need a reload, so a smaller context has to pay for itself.
@@ -258,6 +259,23 @@ def improves(row, base, profile):
     return gain > needed
 
 
+def merge(row, other, favor):
+    """Combine two launches of one setup. They differ more than repeated requests in either one.
+
+    The unchanged launch keeps its better numbers and a challenger its worse ones.
+    """
+    better = max if favor else min
+    if (other["latency"] < row["latency"]) == favor:
+        row.update({k: other[k] for k in ("latency", "latency_spread", "decode")})
+    if row.get("parallel") and other.get("parallel") and (other["parallel"] > row["parallel"]) == favor:
+        row.update({k: other[k] for k in ("parallel", "parallel_spread")})
+    if row.get("free") is not None and other.get("free") is not None:
+        row["free"] = better(row["free"], other["free"])
+    row["quality"] = better(row["quality"], other["quality"])
+    row["ok"] = better(row["ok"], other["ok"])
+    row["launches"] = 2
+
+
 def select(rows, profile, base=None):
     def rank(r):
         latency = r["latency"]
@@ -490,15 +508,24 @@ def compare(pool, name, device, opt, options, work):
                 raise
             failed.append(dict(patch=patch, reason=b.issue_message(exc)))
         work["tried"].append(patch)
-    progress("Comparing configurations")
     base = next(r for r in rows if not r["patch"])
+    if base["ok"] and "launches" not in base and any(
+            (select(rows, profile, base) or base) is not base for profile in GOALS):
+        # The unchanged launch always runs first. Do not let one slow start decide.
+        progress("Measuring the unchanged launch again")
+        with pool.tuning_trial(name, device, {}, opt.cancel) as (slot, key, shape):
+            if key != scope_key:
+                raise b.Cancelled
+            merge(base, screen(slot, {}, shape, opt), True)
+    progress("Comparing configurations")
     baseline = dict(base["validation"], quality=base["quality"])
     winners = {}
     for profile in GOALS:
         available = [r for r in rows if r["ok"]]
         while available:
             # Once the unchanged launch is ruled out, any validated setup is an improvement.
-            row = select(available, profile, base if any(r is base for r in available) else None)
+            rival = base if any(r is base for r in available) else None
+            row = select(available, profile, rival)
             if not row:
                 break
             progress(f"Validating {profile}")
@@ -507,6 +534,10 @@ def compare(pool, name, device, opt, options, work):
                     with pool.tuning_trial(name, device, row["patch"], opt.cancel, expected=row["shape"]) as (slot, key, shape):
                         if key != scope_key:
                             raise b.Cancelled
+                        if row is not base and "launches" not in row:
+                            merge(row, screen(slot, row["patch"], shape, opt), False)
+                            if select(available, profile, rival) is not row:
+                                continue
                         if profile == "Long Context":
                             long = probe(slot.worker, opt.cancel, row["context"]-2048)
                             if (long["inputs"] or 0) < .7*row["context"]:

@@ -2655,7 +2655,7 @@
             '<small>'+esc(kept+(options?" · "+options:""))+'</small></span><span>'+esc(metric+(spread==null||goal==="Long Context"||goal==="Desktop Friendly"?"":" ±"+(50*spread).toFixed(1)+"%"))+'<small>Agent '+a.agent.passed+'/'+a.agent.scored+esc(lb)+'</small></span></div>';
         }).join("");
         const trials=r.trials.map(t=>'<small>'+esc(JSON.stringify(t.patch)==="{}"?"Baseline":JSON.stringify(t.patch))+
-          ' · '+Number(t.decode).toFixed(1)+' t/s · '+t.latency+' s'+(t.samples?" (median of "+t.samples+")":"")+' · '+t.quality+'/4 checks'+(t.ok?"":" · Rejected")+'</small>').join("");
+          ' · '+Number(t.decode).toFixed(1)+' t/s · '+t.latency+' s'+(t.samples?" (median of "+t.samples+(t.launches?", "+t.launches+" launches":"")+")":"")+' · '+t.quality+'/4 checks'+(t.ok?"":" · Rejected")+'</small>').join("");
         const failed=r.failed.map(f=>'<small>'+esc(JSON.stringify(f.patch))+' · '+esc(f.reason)+'</small>').join("");
         return '<details '+(i===0?"open":"")+'><summary><b>'+esc(bmName(r.scope.model))+'</b> · '+esc(r.scope.gpu)+' · '+
           esc(r.scope.build)+' · '+new Date(r.time*1000).toLocaleString()+'</summary>'+

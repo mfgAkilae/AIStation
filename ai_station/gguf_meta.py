@@ -35,6 +35,7 @@ _SCALAR_FMT: dict[int, tuple[str, int]] = {
 }
 
 _WANTED_EXACT: frozenset[str] = frozenset({
+    "split.no",
     "general.architecture",
     "general.type",
     "general.name",
@@ -658,6 +659,7 @@ def inspect_gguf(path: Path | str, *, include_generic: bool = True) -> dict | No
             "mtime": st.st_mtime,
             "version": version,
             "n_tensors": n_tensors,
+            "split_no": int(kv.get("split.no") or 0),
             "architecture": arch,
             "model_family": model_family,
             "role": role,
@@ -734,6 +736,25 @@ def local_model_id(path: Path | str) -> str:
     slug = re.sub(r"[^a-z0-9]+", "-", Path(resolved).stem.lower()).strip("-")[:42]
     digest = hashlib.sha1(resolved.lower().encode("utf-8")).hexdigest()[:6]
     return f"local:{slug}-{digest}"
+
+
+_SHARD_RE = re.compile(r"(.+)-(\d{5})-of-(\d{5})\.gguf", re.I)
+
+
+def standalone(meta: dict) -> bool:
+    """A split model loads from its first part and needs every other part beside it.
+
+    Curated models may combine single parts themselves. They still find them by file name.
+    """
+    if meta.get("split_no"):
+        return False
+    shard = _SHARD_RE.fullmatch(meta["filename"])
+    if not shard:
+        return True
+    stem, number, count = shard.groups()
+    folder = Path(meta["folder"])
+    return int(number) == 1 and all(
+        (folder / f"{stem}-{n:05d}-of-{count}.gguf").is_file() for n in range(2, int(count) + 1))
 
 
 def _walk_gguf_files(root: Path, max_depth: int = 4) -> list[Path]:
@@ -889,7 +910,8 @@ def scan_local_library(
         lib.by_filename.setdefault(meta["filename"].lower(), []).append(meta)
         role = meta.get("role")
         if role == "target":
-            lib.targets.append(meta)
+            if standalone(meta):
+                lib.targets.append(meta)
         elif role in ("drafter_mtp", "drafter_dflash", "drafter_dspark"):
             lib.drafters.append(meta)
         elif role == "mmproj":

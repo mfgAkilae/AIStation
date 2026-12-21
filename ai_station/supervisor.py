@@ -73,6 +73,8 @@ _CLI_ERROR_RE = re.compile(
     r"(?:(?:^|\b)(?:server\.py|strata-q4-lite|llama-server|basalt)(?:\.exe)?:\s*error:|\[(?:server|engine)\]\s*error:)\s*(.+)",
     re.I,
 )
+# llama.cpp log lines: time, level, component, message.
+_LLAMA_ERROR_RE = re.compile(r"^[\d.]+ E .*?error loading model: (.+)|^[\d.]+ E (?:\S+ +)?(\S.*)")
 
 
 def write_api_key_file(config: Config) -> None:
@@ -980,6 +982,11 @@ class Supervisor:
             if m:
                 cli_detail = m.group(1).strip()
                 break
+        if not cli_detail:
+            # The loader names the cause. Later lines only repeat that loading failed.
+            errors = [m for m in map(_LLAMA_ERROR_RE.match, recent) if m]
+            cause = next((m.group(1) for m in errors if m.group(1)), errors[0].group(2) if errors else "")
+            cli_detail = cause.strip()
         if returncode is not None:
             if cli_detail:
                 return f"Server exited with code {returncode}: {cli_detail[:220]}", hint
