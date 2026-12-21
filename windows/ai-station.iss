@@ -1,12 +1,12 @@
 ; Inno Setup 6 installer script for AI Station (per-user, no admin rights required).
 ; Invoked by build-exe.ps1 -Release with:
-;   iscc /DMyAppVersion=2.1.1 /DMyAppFileVersion=2.1.1.0 /DMySourceDir=... /DMyIconFile=... /DMyOutputDir=... /DMyOutputBaseFilename=AI-Station-Setup-2.1.1 windows\ai-station.iss
+;   iscc /DMyAppVersion=2.1.2 /DMyAppFileVersion=2.1.2.0 /DMySourceDir=... /DMyIconFile=... /DMyOutputDir=... /DMyOutputBaseFilename=AI-Station-Setup-2.1.2 windows\ai-station.iss
 
 #ifndef MyAppVersion
-  #define MyAppVersion "2.1.1"
+  #define MyAppVersion "2.1.2"
 #endif
 #ifndef MyAppFileVersion
-  #define MyAppFileVersion "2.1.1.0"
+  #define MyAppFileVersion "2.1.2.0"
 #endif
 #ifndef MySourceDir
   #define MySourceDir "..\dist\AI-Station"
