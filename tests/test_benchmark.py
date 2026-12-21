@@ -19,6 +19,44 @@ def sample(**changes):
 
 
 class Benchmarks(unittest.TestCase):
+    def test_optimizer_reports_failed_stage_and_retry_batch(self):
+        from ai_station.model_pool import PoolConflictError
+
+        pool = SimpleNamespace(automatic=True, changed=threading.Condition(),
+                               routes={"small": SimpleNamespace(model="small")}, live={}, starting=None,
+                               library=None, closing=threading.Event())
+        station = SimpleNamespace(desktop_pool=SimpleNamespace(pool=pool), current_card=lambda: None,
+                                  config=Config())
+
+        def busy(*args, **kwargs):
+            raise PoolConflictError("model_loading", "private path")
+
+        pool.lease = busy
+        optimizer = b.Optimizer(station)
+        with patch.object(b.threading, "Thread") as thread:
+            optimizer.start(["small", "small"], False, True)
+            thread.call_args.kwargs["target"](*thread.call_args.kwargs["args"])
+        with patch.object(b, "history", return_value=[]), patch.object(
+                b.catalog, "get_model", return_value=dict(title="Small", engine="llama_local", quant_badge="Q4")):
+            data = optimizer.snapshot()
+        self.assertEqual(data["batch"], ["small"])
+        self.assertEqual(data["suite"], "quality")
+        self.assertEqual(data["finished"], 1)
+        self.assertFalse(data["running"])
+        self.assertEqual(data["catalog"]["small"], dict(title="Small", engine="llama.cpp", quant="Q4", live=False))
+        self.assertEqual(data["issues"][0]["stage"], "Load")
+        self.assertIn("GPU busy", data["issues"][0]["message"])
+        self.assertNotIn("private path", str(data))
+
+    def test_benchmark_errors_are_actionable_and_redacted(self):
+        for exc, hint in [(RuntimeError("Plan needs 7288 MiB VRAM"), "VRAM"),
+                          (RuntimeError("context too short"), "Context"),
+                          (TimeoutError(), "timed out"),
+                          (RuntimeError("private path"), "Worker unavailable")]:
+            with self.subTest(hint=hint):
+                self.assertIn(hint, b.issue_message(exc))
+                self.assertNotIn("private path", b.issue_message(exc))
+
     def test_scoped_history_and_regressions(self):
         with tempfile.TemporaryDirectory() as root:
             path = Path(root) / "bench.db"

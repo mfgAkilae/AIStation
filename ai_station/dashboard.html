@@ -993,11 +993,92 @@
     .api-id-btn:hover { color: var(--text); border-color: var(--border2); }
     .bench-box { padding: 18px; overflow-wrap: anywhere; }
     .bench-box p { color: var(--muted); line-height: 1.6; margin: 8px 0; }
-    #benchModels { display:grid; grid-template-columns: repeat(auto-fit,minmax(min(320px,100%),1fr)); gap:8px; max-height:220px; overflow:auto; padding: 8px 0; }
+    #viewBench { --bm-tint: color-mix(in srgb,var(--data) 9%,var(--panel)); font-variant-numeric:tabular-nums; }
+    #viewBench h2 { font-size:17px; margin:0; letter-spacing:-.25px; }
+    #viewBench h2 span { font-size:12px; color:var(--muted); font-weight:500; margin-left:5px; }
+    #viewBench small { display:block; font-size:12px; line-height:1.55; color:var(--muted); }
+    #viewBench :focus-visible { outline:2px solid var(--data); outline-offset:2px; }
+    #viewBench :is(select,input[type=search]) { background:var(--bg2); border:1px solid var(--border2); border-radius:8px; padding:9px 12px; color:var(--text); font:inherit; font-size:13px; min-width:0; }
+    #viewBench :is(input[type=checkbox],input[type=radio]) { width:16px;height:16px;flex-shrink:0;margin:0;accent-color:var(--data);cursor:pointer; }
+    #viewBench .panel { padding:20px; }
+    #benchGpu { color:var(--muted);font-size:13px; }
+    .bm-grid { display:grid; grid-template-columns:minmax(0,1fr) clamp(315px,29%,410px); gap:16px; }
+    .bm-head,.bm-tools,.bm-filter,.bm-recheck,.bm-card { display:flex; align-items:center; gap:10px; }
+    .bm-head { justify-content:space-between; flex-wrap:wrap; gap:6px; }
+    .bm-link { border:0;background:none;color:var(--data);padding:6px 9px;border-radius:6px;font-size:13px;font-weight:600; }
+    .bm-link:hover,.bm-link[aria-pressed=true] { background:var(--bm-tint); }
+    .bm-link:disabled { color:var(--dim); cursor:default; }
+    .bm-filter { margin:13px 0; }
+    .bm-search { flex:1; position:relative; min-width:0; }
+    #viewBench .bm-search input {width:100%;padding-left:35px;}
+    .bm-search svg,.bm-icon svg { width:18px;height:18px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round; }
+    .bm-search svg { position:absolute; left:11px; top:50%; transform:translateY(-50%);color:var(--dim); }
+    .bm-row { display:grid;grid-template-columns:16px minmax(0,1fr) 88px 96px;align-items:center;gap:14px;padding:0 12px;min-height:54px;border-bottom:1px solid var(--border); }
+    .bm-columns { min-height:34px;background:var(--panel2);border-radius:7px 7px 0 0;color:var(--muted);font-size:12px;font-weight:600;padding-right:24px; }
+    #benchModels { height:324px; overflow:auto;scrollbar-gutter:stable;scrollbar-color:var(--border2) transparent; }
+    .bm-library label.bm-row { cursor:pointer; }
+    .bm-row:has(:checked) { background:var(--bm-tint); }
+    .bm-row:hover,.bm-row:focus-within { background:var(--panel3); }
+    .bm-id { display:block;min-width:0;text-align:left; }
+    .bm-id b,.bm-id small { display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis; }
+    .bm-id b { font-size:14px;font-weight:600; }
+    #viewBench .bm-search input::placeholder {color:var(--dim);opacity:1;}
+    .bm-summary {border-top:1px solid var(--border);padding-top:12px;display:grid;grid-template-columns:1fr 1fr;gap:12px;}
+    .bm-summary b {font-weight:600;display:block;margin-top:3px;}
+    .bm-summary b:last-child {overflow-wrap:anywhere;}
+    .bm-runtime {font-size:12px;color:var(--muted);}
+    .bm-speed {text-align:right;font-size:12px;}
+    .bm-speed i {display:block;height:4px;background:var(--panel3);border-radius:6px;overflow:hidden;margin-top:4px;}
+    .bm-speed i::after {content:"";display:block;width:var(--portion);height:100%;background:var(--good);border-radius:6px;}
+    .bm-setup,.bm-bottom,#bmModes { display:flex; flex-direction:column; gap:12px; }
+    #bmModes { border:0;margin:0;padding:0;gap:8px; }
+    #bmModes legend { position:absolute;clip-path:inset(50%);width:1px;height:1px;overflow:hidden; }
+    #bmModes label { display:flex;gap:12px;align-items:center;cursor:pointer;padding:11px 13px;border:1px solid var(--border2);border-radius:9px; }
+    #bmModes label:has(:checked) { border-color:var(--data);background:var(--bm-tint); }
+    #bmModes label:hover {border-color:var(--data);}
+    .bm-bottom {margin-top:auto;gap:9px;}
+    #viewBench .bm-bottom .btn {min-height:42px;font-size:14px;}
+    .bm-recheck {color:var(--muted);font-size:13px;cursor:pointer;}
+    #bmStatus {overflow-wrap:anywhere;}
+    #bmStatus[data-error=true] {border-color:color-mix(in srgb,var(--warn) 52%,var(--border));}
+    #bmStatus[data-error=true] strong {color:var(--warn);}
+    #bmMeter {width:100%;accent-color:var(--data);height:8px;margin-top:10px;}
+    #bmIssues summary {color:var(--muted);cursor:pointer;padding-top:6px;}
+    .bm-issue {display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.35fr);gap:10px;padding:10px 0;border-top:1px solid var(--border);font-size:13px;}
+    .bm-issue span {color:var(--muted);}
+    #benchBest {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px;}
+    .bm-card {gap:14px;}
+    .bm-card .bm-id {flex:1;}
+    .bm-icon {border-radius:10px;display:grid;place-items:center;flex:none;width:38px;height:38px;background:var(--bm-tint);color:var(--data);}
+    .bm-card:first-child .bm-icon {background:color-mix(in srgb,var(--good) 10%,var(--panel));color:var(--good);}
+    .bm-card strong {font-size:18px;letter-spacing:-.5px;}
+    .bm-card .bm-id b {margin:3px 0;}
+    #benchRows {margin:14px 0;overflow-wrap:anywhere;}
+    #benchRows summary {cursor:pointer;display:grid;align-items:center;grid-template-columns: minmax(0,1fr) 118px 108px 142px 16px;gap:15px;min-height:62px;border-top:1px solid var(--border);font-size:13px;}
+    #benchRows summary::after {content:"";width:7px;height:7px;border:solid var(--dim);border-width:0 1.5px 1.5px 0;transform:rotate(45deg);}
+    #benchRows details[open] summary::after {transform:rotate(225deg);}
+    #benchRows details[open] {background:var(--bg2);padding:0 14px 12px;border-radius:8px;}
+    #benchRows summary:hover {color:var(--data);}
+    #benchRows p {color:var(--muted);line-height:1.65;font-size:13px;margin:9px 0;}
+    .bm-checks {display:flex;flex-wrap:wrap;gap:6px;margin:10px 0;}
+    .bm-checks span {border:1px solid var(--border);padding:4px 8px;border-radius:6px;font-size:12px;}
+    .bm-empty {text-align:center;padding:32px 12px;color:var(--muted);}
+    @media(max-width:1000px){.bm-grid,#benchBest {grid-template-columns:1fr;} #benchModels {height:270px;}}
+    @media(max-width:680px){
+      #viewBench .panel {padding:14px;} .bm-row {grid-template-columns:16px minmax(0,1fr) 80px;gap:8px;padding:0 6px;}
+      .bm-runtime,.bm-icon {display:none;} .bm-card {flex-wrap:wrap;} .bm-card .bm-id {flex:1 1 175px;}
+      #benchRows summary {grid-template-columns:minmax(0,1fr) auto 12px;gap:10px;}
+      #benchRows summary .bm-secondary {display:none;}
+      #viewBench .bm-id b {white-space:normal;overflow-wrap:anywhere;line-height:1.35;}
+      #benchModels .bm-row {padding-block:9px;} #benchRows summary {padding-block:10px;}
+      .bm-issue {grid-template-columns:1fr;} .bm-filter {flex-wrap:wrap;} .bm-search {flex-basis:190px;}
+      #viewBench select {max-width:100%;} .bm-head {row-gap:10px;}
+    }
     .bench-options { display:flex; flex-wrap:wrap; gap:16px; margin:12px 0; }
     .bench-options .btn { white-space: normal; height:auto; overflow-wrap:anywhere; }
     #benchProgress { white-space:pre-line; color:var(--data); }
-    #benchRows summary { cursor:pointer; padding:12px 0; border-top:1px solid var(--border); }
+    #benchGpu {overflow-wrap:anywhere;}
+    #viewBench .actions {max-width:100%;flex-wrap:wrap;}
   </style>
 </head>
 <body>
@@ -1372,32 +1453,58 @@
       <div class="page-head">
         <h1>Optimize hardware</h1>
         <div class="actions">
+          <span id="benchGpu"></span>
           <button class="btn" id="benchRefresh">Refresh</button>
-          <button class="btn danger hidden" id="benchCancel">Cancel</button>
-          <button class="btn primary" id="benchRun" disabled>Run benchmark</button>
         </div>
       </div>
-      <div class="panel bench-box">
-        <div class="panel-title">Installed models</div>
-        <p>Choose models to compare using synthetic requests. Runs can park idle models. The full suite also reloads models to test another slot count.</p>
-        <div id="benchModels"></div>
-        <div class="bench-options">
-          <label><input id="benchQuality" type="checkbox"> Quality suite · 12 extra tests at 4K</label>
-          <label><input id="benchFull" type="checkbox"> Full suite · ~4K, 32K, 128K, slot trial and quality suite</label>
-          <label><input id="benchRecheck" type="checkbox"> Recheck updated engines when idle this session</label>
+      <div class="bm-grid">
+        <section class="panel bm-library">
+          <div class="bm-head"><h2>Model selection <span id="bmCount"></span></h2>
+            <div class="bm-tools"><button class="bm-link" id="bmChosen" aria-pressed="false">Selected · 0</button>
+              <button class="bm-link" id="bmClear">Clear</button></div>
+          </div>
+          <div class="bm-filter">
+            <label class="bm-search"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg>
+            <input id="bmSearch" type="search" aria-label="Search installed models" placeholder="Search by name, ID or quantization"></label>
+            <select id="bmEngine" aria-label="Filter by engine"><option value="">All engines</option></select>
+          </div>
+          <div class="bm-row bm-columns">
+            <input type="checkbox" id="bmAll" aria-label="Select all matching models">
+            <span>Model</span><span class="bm-runtime">Engine</span><span class="bm-speed">Last 4K · t/s</span>
+          </div>
+          <div id="benchModels" role="group" aria-label="Installed models"></div>
+        </section>
+        <section class="panel bm-setup">
+          <h2>Benchmark setup</h2>
+          <fieldset id="bmModes"><legend>Test suite</legend>
+            <label><input type="radio" name="bmMode" value="quick" checked><span><b>Quick</b><small>4K speed, latency and core checks</small></span></label>
+            <label><input type="radio" name="bmMode" value="quality"><span><b>Quality</b><small>Quick plus 12 coding, logic, JSON and tool tests</small></span></label>
+            <label><input type="radio" name="bmMode" value="full"><span><b>Full suite</b><small>Quality, 32K and 128K when supported, plus a slot reload</small></span></label>
+          </fieldset>
+          <label class="bm-recheck"><input id="benchRecheck" type="checkbox">Recheck updated engines when idle this session</label>
+          <div class="bm-bottom">
+            <div class="bm-summary"><div><small>Selected models</small><b id="bmSelectedCount">0</b></div>
+              <div><small>Context tests</small><b id="bmSizes">4K</b></div></div>
+            <small>Runs use synthetic requests and can park idle models.</small>
+            <button class="btn primary" id="benchRun" disabled>Run benchmark</button>
+            <button class="btn danger hidden" id="benchCancel">Cancel benchmark</button></div>
+        </section>
+      </div>
+      <div id="bmStatus" class="panel hidden">
+        <div class="bm-head"><strong id="benchProgress" role="status"></strong>
+          <button class="btn hidden" id="bmRetry">Retry failed</button></div>
+        <progress id="bmMeter" aria-label="Benchmark progress"></progress>
+        <div id="bmIssues"></div>
+      </div>
+      <section id="benchBest" aria-label="Measured presets"></section>
+      <section class="panel bm-history">
+        <div class="bm-head"><h2>Local history <span id="bmTotal"></span></h2>
+          <select id="bmSort" aria-label="Sort history"><option value="time">Newest first</option><option value="decode">Highest throughput</option><option value="ttft">Lowest latency</option></select>
         </div>
-        <div role="status" id="benchProgress"></div>
-      </div>
-      <div class="panel bench-box">
-        <div class="panel-title">Measured presets</div>
-        <p>Ranked by estimated time for a 128-token answer or throughput with two clients on the selected GPU. Saving replaces that preset’s tuning. Start it from Overview.</p>
-        <div id="benchBest" class="bench-options"></div>
-      </div>
-      <div class="panel bench-box">
-        <div class="panel-title">Local history</div>
-        <p>Expand a result for checks and changes against a previous engine build. Reasoning tests a book-order puzzle. A dash means unscored. Rates use reported token counts. GPU memory and power include other processes.</p>
         <div id="benchRows"></div>
-      </div>
+        <button id="bmMore" class="bm-link hidden">Show more results</button>
+        <small>Expand a result for checks and build comparisons. A dash means unscored. GPU readings include other processes.</small>
+      </section>
     </section>
     <section id="viewTelemetry" class="hidden">
       <div class="page-head">
@@ -2344,7 +2451,7 @@
           toast("Measured preset saved", "good");
         }
       } catch (e) { toast(e.message, "bad"); }
-      refreshBench();
+      await refreshBench();
     }
     function benchResult(r) {
       const rate = (v, unit = "") => v == null ? "—" : esc(v) + unit;
@@ -2357,8 +2464,9 @@
         + (unknown ? " · " + unknown + " unscored" : "");
       const tests = Object.entries(r.checks).map(([k,v]) => {
         const note = r.check_notes?.[k];
-        return esc(k) + (v == null ? " —" : v ? " ✓" : " ✗") + (note ? " (" + esc(note) + ")" : "");
-      }).join(" · ");
+        const color = v == null ? "muted" : v ? "good" : "bad";
+        return '<span style="color:var(--'+color+')">'+esc(k) + (v == null ? " —" : v ? " ✓" : " ✗") + (note ? " (" + esc(note) + ")" : "")+"</span>";
+      }).join("");
       const quality = Object.entries(r.quality?.groups || {}).map(([group, values]) => {
         const scores = Object.values(values).filter(v => v != null);
         const tests = Object.entries(values).map(([k,v]) => esc(k) + (v == null ? " —" : v ? " ✓" : " ✗"));
@@ -2367,14 +2475,140 @@
       }).join("");
       const delta = ["decode","prefill","ttft","vram"].filter(k => c[k] != null)
         .map(k => k + " " + (c[k] > 0 ? "+" : "") + rate(c[k], "%")).join(" · ");
-      return `<details><summary><strong>${esc(r.model)}</strong> · ${esc(r.build)} · ${fmtCtx(r.size)} · ${r.slots} slot(s)
-        · ${rate(r.decode," t/s")} · TTFT ${rate(r.ttft," s")} · ${score}${alerts}</summary>
+      const passed = outcomes.filter(Boolean).length;
+      return `<details data-key="${esc(r.time)}"><summary>
+        <span class="bm-id"><b title="${esc(r.model)}">${esc(bmName(r.model))}</b><small>${esc(r.build)} · ${fmtCtx(r.size)} · ${r.slots} slot(s) · ${new Date(r.time*1000).toLocaleDateString()}</small></span>
+        <b>${rate(r.decode," t/s")}</b>
+        <span class="bm-secondary">TTFT ${rate(r.ttft," s")}</span>
+        <span class="bm-secondary" style="color:var(--${alerts || passed<scored ? "warn" : scored ? "good" : "muted"})">${scored ? passed+"/"+scored+" checks" : "Unscored"}${alerts?" · Review":""}</span></summary>
+        <strong>${esc(r.model)}</strong><p>${score} · ${rate(r.decode," t/s")} · TTFT ${rate(r.ttft," s")}${alerts}</p>
         <p>${new Date(r.time*1000).toLocaleString()} · ${esc(r.gpu)} · ${esc(r.engine)} · ${fmtCtx(r.context)} context · ${esc(r.config)}</p>
-        <p>${tests}</p>${quality}
+        <div class="bm-checks">${tests}</div>${quality}
         <p>Input ${rate(r.inputs)} · Effective prefill ${rate(r.prefill," t/s")} · Visible ${rate(r.visible," s")} · Repeat TTFT ${rate(r.warm_ttft," s")} · Repeat cached ${rate(r.warm_cached)}
         · Draft acceptance ${rate(r.acceptance,"%")} · Parallel ${rate(r.parallel_tps," t/s")}</p>
         <p>Peak VRAM ${rate(r.vram," MiB")} · Minimum free per GPU ${rate(r.free," MiB")} · ${rate(r.efficiency," tokens/J")}</p>
         ${c.from ? "<p>vs " + esc(c.from) + " · " + delta + (alerts ? " · Review Settings → Engine Updates for rollback." : "") + "</p>" : ""}</details>`;
+    }
+    let bmData, bmLimit = 12;
+    const bmSelection = new Set();
+    function bmName(id) {
+      const row = bmData.catalog?.[id];
+      return row?.title || id;
+    }
+    function bmFiltered() {
+      const terms = $("bmSearch").value.toLowerCase().trim().split(/\s+/);
+      const engine = $("bmEngine").value;
+      const selected = $("bmChosen").getAttribute("aria-pressed") === "true";
+      return bmData.models.filter(id => {
+        const m = bmData.catalog?.[id] || {};
+        const text = [id,m.title,m.engine,m.quant].join(" ").toLowerCase();
+        return (!engine || engine === m.engine) && (!selected || bmSelection.has(id)) && terms.every(t => text.includes(t));
+      });
+    }
+    function bmControls() {
+      const ids = bmFiltered(), count = bmSelection.size;
+      const checked = ids.filter(id => bmSelection.has(id)).length;
+      $("bmSelectedCount").textContent=count;
+      $("bmCount").textContent = ids.length + " of " + bmData.models.length;
+      $("bmChosen").textContent = "Selected · " + count;
+      $("bmClear").disabled = !count || bmData.running;
+      $("bmAll").disabled = !ids.length || bmData.running;
+      $("bmAll").checked = !!checked && checked === ids.length;
+      $("bmAll").indeterminate = !!checked && checked < ids.length;
+      $("benchRun").disabled = bmData.running || !count;
+      $("benchRun").textContent = count ? "Run benchmark · " + count + (count === 1 ? " model" : " models") : "Select models to run";
+    }
+    function bmLibrary() {
+      if (!bmData) return;
+      const measured = new Map();
+      for (const r of bmData.history) {
+        if (r.size===4096 && r.gpu===bmData.gpu && !measured.has(r.model)) measured.set(r.model,r.decode);
+      }
+      const top = Math.max(1,...measured.values());
+      const box = $("benchModels"), offset = box.scrollTop;
+      const ids = bmFiltered();
+      box.innerHTML = ids.map(id => {
+        const m = bmData.catalog?.[id] || {}, v = measured.get(id);
+        const info = [m.live ? "Running" : "",m.quant, id.startsWith("local:") ? "Local GGUF" : ""].filter(Boolean).join(" · ");
+        return `<label class="bm-row" title="${esc(id)}">
+          <input type="checkbox" value="${esc(id)}" ${bmSelection.has(id)?"checked":""} ${bmData.running?"disabled":""}>
+          <span class="bm-id"><b>${esc(bmName(id))}</b><small>${esc(info || id)}</small></span>
+          <span class="bm-runtime">${esc(m.engine || "—")}</span>
+          <span class="bm-speed">${v==null?"—":Number(v).toFixed(1)+'<i style="--portion:'+100*v/top+'%"></i>'}</span>
+        </label>`;
+      }).join("") || (bmData.models.length ? '<div class="bm-empty">No matches. <button class="bm-link" id="bmReset">Reset filters</button></div>' :
+        '<div class="bm-empty">Install a model and its engine, then enable automatic placement.</div>');
+      if ($("bmReset")) $("bmReset").onclick = bmResetFilters;
+      box.scrollTop = offset;
+      bmControls();
+    }
+    function bmResetFilters() {
+      $("bmSearch").value = $("bmEngine").value = "";
+      $("bmChosen").setAttribute("aria-pressed","false");
+      bmLibrary();
+    }
+    function bmHistory() {
+      if (!bmData) return;
+      const rows = [...bmData.history], sort = $("bmSort").value;
+      rows.sort((a,b) => sort === "ttft" ? (a.ttft ?? Infinity)-(b.ttft ?? Infinity) : (b[sort] ?? -1)-(a[sort] ?? -1));
+      const box = $("benchRows");
+      const open = new Set([...box.querySelectorAll("details[open]")].map(el => el.dataset.key));
+      box.innerHTML = rows.slice(0,bmLimit).map(benchResult).join("") || '<div class="bm-empty">Run your first benchmark to compare results here.</div>';
+      for(const row of box.querySelectorAll("details")) row.open=open.has(row.dataset.key);
+      $("bmTotal").textContent = rows.length + " runs";
+      $("bmMore").classList.toggle("hidden",rows.length<=bmLimit);
+    }
+    function bmPresets() {
+      const box = $("benchBest");
+      box.replaceChildren();
+      for(const [key,label,icon] of [["fast","Fastest","M13 2 4 14h7l-1 8 10-13h-8z"],["multi","Multi Agent","m12 3 10 5-10 5L2 8z M2 12l10 5 10-5 M2 16l10 5 10-5"]]) {
+        const r = bmData[key];
+        if (!r) continue;
+        const metric = key==="fast" ? (r.ttft + 128/r.decode).toFixed(2)+" s / 128 tokens" : Number(r.parallel_tps).toFixed(1)+" t/s parallel";
+        const el=document.createElement("article");
+        el.className="panel bm-card";
+        el.innerHTML=`<span class="bm-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="${icon}"/></svg></span>
+          <span class="bm-id"><strong>${label}</strong><b title="${esc(r.model)}">${esc(bmName(r.model))}</b><small>${metric} · ${r.slots} slot(s)</small></span>
+          <button class="btn" aria-label="Save ${label} preset" title="Replace this preset’s tuning for Overview">Save preset</button>`;
+        const btn = el.querySelector("button");
+        btn.disabled=bmData.running;
+        btn.onclick=()=>benchAction(key,{time:r.time});
+        box.append(el);
+      }
+      box.classList.toggle("hidden",!box.childElementCount);
+      box.style.gridTemplateColumns=box.childElementCount===1 ? "minmax(0,1fr)" : "";
+    }
+    function bmSetSuite(suite) {
+      const mode=Array.from($("bmModes").querySelectorAll("input")).find(r=>r.value===suite);
+      if (mode) {
+        mode.checked=true;
+        $("bmSizes").textContent=suite==="full" ? "4K · 32K · 128K" : "4K";
+      }
+    }
+    function bmStatus(d) {
+      const issues=d.issues || [], n=issues.length, total=d.batch?.length || 0;
+      const failed=[...new Set(issues.map(x=>x.model))].filter(id=>d.models.includes(id));
+      $("bmStatus").classList.toggle("hidden",!d.running && !total && !d.errors.length && !d.skipped.length && d.progress==="Ready");
+      $("bmStatus").dataset.error=!!d.errors.length;
+      $("benchProgress").textContent=d.progress + (total ? " · "+d.finished+"/"+total+" models processed" : "");
+      $("bmMeter").classList.toggle("hidden",!d.running);
+      $("bmMeter").max=total || 1;
+      $("bmMeter").value=d.finished || 0;
+      $("bmRetry").classList.toggle("hidden",!failed.length || d.running);
+      $("bmRetry").textContent="Retry failed ("+failed.length+")";
+      $("bmRetry").onclick=()=>{
+        bmSetSuite(d.suite);
+        bmRun(failed,true);
+      };
+      const details=$("bmIssues");
+      const signature=JSON.stringify([issues,d.errors,d.skipped]);
+      if (details.dataset.key===signature) return;
+      details.dataset.key=signature;
+      const messages = issues.map(x=>`<div class="bm-issue"><b title="${esc(x.model)}">${esc(bmName(x.model))} · ${esc(x.stage)}</b><span>${esc(x.message)}</span></div>`).join("");
+      const extra=[...(n ? [] : d.errors),...d.skipped];
+      details.innerHTML = n || extra.length ? `<details ${details.querySelector("details")?.open || n===1 ? "open":""}>
+        <summary>${d.errors.length} errors · ${d.skipped.length} skipped · Show details</summary>${messages}
+        ${extra.map(x=>"<p>"+esc(x)+"</p>").join("")}</details>` : "";
     }
     async function refreshBench() {
       const seq = ++benchSeq;
@@ -2382,45 +2616,66 @@
       if (state.view !== "bench") return;
       try {
         const d = await api("/api/benchmark");
-        if (seq !== benchSeq) return;
-        const models = $("benchModels");
-        if (models.dataset.ids !== JSON.stringify(d.models)) {
-          models.dataset.ids = JSON.stringify(d.models);
-          models.innerHTML = d.models.map(m => `<label><input type="checkbox" value="${esc(m)}"> ${esc(m)}</label>`).join("")
-            || "Install a model and its engine in Models to begin. Requires automatic GPU placement.";
+        if (seq !== benchSeq || state.view !== "bench") return;
+        const prev = bmData;
+        bmData=d;
+        if (d.running && !prev?.running && d.batch) {
+          bmSetSuite(d.suite);
+          bmSelection.clear();
+          d.batch.forEach(id=>bmSelection.add(id));
         }
-        $("benchRun").disabled = d.running || !d.models.length;
-        $("benchCancel").classList.toggle("hidden", !d.running);
-        $("benchProgress").textContent = [d.progress, ...d.errors, ...d.skipped].join("\n");
-        $("benchRecheck").checked = d.recheck;
-        $("benchBest").replaceChildren();
-        for (const [key,label] of [["fast","Fastest"],["multi","Multi Agent"]]) {
-          const r = d[key];
-          if (!r) continue;
-          const btn = document.createElement("button");
-          btn.className = "btn";
-          btn.disabled = d.running;
-          btn.textContent = "Save " + label + " · " + r.model + " · " + r.slots + " slot(s)";
-          btn.onclick = () => benchAction(key, {time:r.time});
-          $("benchBest").append(btn);
+        for(const id of bmSelection) if (!d.models.includes(id)) bmSelection.delete(id);
+        const engines=[...new Set(Object.values(d.catalog||{}).map(m=>m.engine).filter(Boolean))].sort();
+        const filter=$("bmEngine");
+        if (filter.dataset.options!==JSON.stringify(engines)) {
+          const old=filter.value;
+          filter.dataset.options=JSON.stringify(engines);
+          filter.replaceChildren(new Option("All engines",""),...engines.map(x=>new Option(x,x)));
+          if (engines.includes(old)) filter.value=old;
         }
-        if (!$("benchBest").childElementCount) $("benchBest").textContent = "No qualifying 4K run on this GPU yet.";
-        if ($("benchRows").dataset.latest !== String(d.history[0]?.time)) {
-          $("benchRows").dataset.latest = String(d.history[0]?.time);
-          $("benchRows").innerHTML = d.history.map(benchResult).join("") || "No results yet.";
+        $("benchGpu").textContent=d.gpu ? "GPU " + d.gpu.replace("|"," · ") : "Automatic GPU";
+        $("benchRun").classList.toggle("hidden",d.running);
+        $("benchCancel").classList.toggle("hidden",!d.running);
+        $("bmModes").disabled=d.running;
+        $("benchRecheck").checked=d.recheck;
+        bmStatus(d);
+        if (!prev || !d.running || !prev.running || prev.history[0]?.time!==d.history[0]?.time || prev.gpu!==d.gpu ||
+            JSON.stringify(prev.catalog)!==JSON.stringify(d.catalog)) {
+          bmLibrary();bmPresets();bmHistory();
         }
-        if (d.running) benchTimer = setTimeout(refreshBench, 1500);
-      } catch (e) { $("benchProgress").textContent = e.message; }
+        if (d.running) benchTimer=setTimeout(refreshBench,1500);
+      } catch(e) {
+        $("bmStatus").classList.remove("hidden");
+        $("benchProgress").textContent=e.message;
+        if (bmData) bmControls();
+      }
     }
-    $("benchRefresh").onclick = refreshBench;
-    $("benchRecheck").onchange = e => benchAction("recheck", {enabled:e.target.checked});
-    $("benchCancel").onclick = () => benchAction("cancel");
-    $("benchRun").onclick = () => {
-      const models = [...$("benchModels").querySelectorAll("input:checked")].map(el => el.value);
-      if (!models.length) return toast("Select at least one model");
-      $("benchRun").disabled = true;
-      benchAction("run", {models,full:$("benchFull").checked,quality:$("benchQuality").checked});
+    function bmRun(models,retry=false) {
+      if (!models.length || bmData?.running) return;
+      if (retry) {
+        bmSelection.clear();models.forEach(id=>bmSelection.add(id));
+        bmResetFilters();
+      }
+      const mode=document.querySelector('input[name="bmMode"]:checked').value;
+      $("benchRun").disabled=$("bmRetry").disabled=true;
+      benchAction("run",{models,full:mode==="full",quality:mode==="quality"}).finally(()=>$("bmRetry").disabled=false);
+    }
+    $("bmModes").onchange=e=>bmSetSuite(e.target.value);
+    $("benchRefresh").onclick=refreshBench;
+    $("benchRecheck").onchange=e=>benchAction("recheck",{enabled:e.target.checked});
+    $("benchCancel").onclick=()=>benchAction("cancel");
+    $("benchRun").onclick=()=>bmRun([...bmSelection]);
+    $("bmSearch").oninput=$("bmEngine").onchange=bmLibrary;
+    $("bmClear").onclick=()=>{bmSelection.clear();bmResetFilters();};
+    $("bmChosen").onclick=()=>{const btn=$("bmChosen");btn.setAttribute("aria-pressed",btn.getAttribute("aria-pressed")!=="true");bmLibrary();};
+    $("bmAll").onchange=e=>{for(const id of bmFiltered()) e.target.checked ? bmSelection.add(id) : bmSelection.delete(id);bmLibrary();};
+    $("benchModels").onchange=e=>{
+      if(!e.target.matches('input[type="checkbox"]')) return;
+      e.target.checked ? bmSelection.add(e.target.value) : bmSelection.delete(e.target.value);
+      if($("bmChosen").getAttribute("aria-pressed")==="true") bmLibrary(); else bmControls();
     };
+    $("bmSort").onchange=()=>{bmLimit=12;bmHistory();};
+    $("bmMore").onclick=()=>{bmLimit+=20;bmHistory();};
 
     const tabs = Array.from(document.querySelectorAll(".nav-tab"));
     function setView(v) {

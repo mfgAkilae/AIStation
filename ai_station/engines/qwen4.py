@@ -669,12 +669,12 @@ def plan_ista(
     warnings: list[str] = []
 
     if card is not None and free_gib < 4.5:
-        err = f"Only {free_gib:.1f} GiB free VRAM; ISTA GSQ-RCO needs at least ~5.5 GiB free VRAM."
+        err = f"Only {free_gib:.1f} GiB free VRAM; ISTA GSQ-RCO needs at least 4.5 GiB after reserves."
         return {
             "ok": False, "model_id": key, "family": "qwen4", "engine": "llama_qwen4",
             "context": 0, "slots": 1, "kv_k": "q4_0", "kv_v": "q4_0", "kv_label": "Q4_0",
             "kv_downgraded": False, "fixed_gib": round(prof["gpu_gib"], 1), "kv_gib": 0.0,
-            "needed_gib": 5.5, "free_gib": round(free_gib, 2), "cpu_layers": EXPERT_LAYERS,
+            "needed_gib": 4.5, "free_gib": round(free_gib, 2), "cpu_layers": EXPERT_LAYERS,
             "spec_type": "none", "split": False, "notes": notes, "warnings": [err], "error": err,
         }
 
@@ -1037,6 +1037,7 @@ def plan_ista(
         "fixed_gib": round(max(trunk_min_gib, used_vram_gib - kv_gib), 2),
         "kv_gib": round(kv_gib, 2),
         "needed_gib": round(used_vram_gib + os_reserve_gib, 1),
+        "needed_mib": math.ceil((used_vram_gib + os_reserve_gib) * 1024 - 1e-6),
         "free_gib": round(free_gib, 2),
         "cpu_layers": cpu_layers,
         "offload_mib": round(sol["offload_mib"], 1),

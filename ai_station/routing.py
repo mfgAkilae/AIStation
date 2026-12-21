@@ -350,6 +350,7 @@ class Router:
     def rank(self, pool, task, cards, rows, *, alias=None, report=None):
         """Called under the pool condition, after sampling devices and SQLite outside it."""
         from .model_pool import backends
+        from .engines import qwen4
 
         now = time.monotonic()
         sticky, expires = self.sticky.get(task.affinity, (None, 0))
@@ -408,7 +409,18 @@ class Router:
                 free = (gpu or {}).get("mem_free") or 0
                 needed = footprint_mib(spec)
                 desktop = desktop_reserve(gpu)
-                tight = not live and free < needed + pool.reserve + desktop
+                budget = free - pool.reserve - desktop
+                tight = not live and budget < needed
+                offload = None
+                if (tight and gpu.get("vendor") == "nvidia" and qwen4.is_ista_profile(route.model)
+                        and budget >= 4.5 * 1024):
+                    # ISTA can move experts into host RAM. The catalog tier alone
+                    # overstates the GPU minimum, especially on desktop cards.
+                    estimate = qwen4.plan_ista(cfg, route.model, dict(gpu, mem_free=budget))
+                    if (estimate["ok"] and estimate["needed_mib"] <= budget
+                            and estimate["context"] >= task.context):
+                        tight = False
+                        offload = estimate["cpu_layers"]
                 undersized = tight and (gpu.get("mem_total") or 0) < needed
                 if tight:
                     seconds += 20
@@ -416,6 +428,8 @@ class Router:
                     seconds += gpu["util"]/10
                 reasons = ["resident" if live else "parked" if name in pool.cache.entries else "cold",
                            f"{active}/{slots} slots busy", "measured" if row else "estimated"]
+                if offload is not None:
+                    reasons.append(f"ISTA fits with {offload} expert layers on CPU")
                 if desktop:
                     reasons.append(f"desktop GPU · {desktop} MiB extra reserve")
                 if row and row.get("quality"):

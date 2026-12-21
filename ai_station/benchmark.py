@@ -11,7 +11,7 @@ import sqlite3
 import threading
 import time
 
-from . import benchmark_checks, hardware, quality
+from . import benchmark_checks, catalog, hardware, quality
 from .config import LOCAL_HOST
 
 LOG = logging.getLogger(__name__)
@@ -312,6 +312,25 @@ class Sensors:
                     efficiency=round(tokens/joules, 3) if tokens and joules else None)
 
 
+def issue_message(exc):
+    """Return user actions without exposing raw engine output or local paths."""
+    from .model_pool import PoolConflictError
+    reason = str(exc).lower()
+    if isinstance(exc, PoolConflictError) or "pool is busy" in reason:
+        return "GPU busy. Wait for active requests and model loads to finish, then retry."
+    if "vram" in reason or "out of memory" in reason:
+        return "Insufficient VRAM. Free GPU memory or reduce the context or slot count."
+    if "context" in reason:
+        return "Context limit reached. Increase the model context or use the Quick test."
+    if "requires" in reason or "does not support" in reason:
+        return "Incompatible GPU or runtime. Check the engine requirements in Models."
+    if isinstance(exc, TimeoutError):
+        return "The worker timed out. Check the running engine in Telemetry."
+    if isinstance(exc, Inconclusive):
+        return "Incomplete engine response. Check API support and retry."
+    return "Worker unavailable. Check the engine and model files in Models and the log in Telemetry."
+
+
 class Optimizer:
     def __init__(self, station):
         self.station = station
@@ -320,6 +339,10 @@ class Optimizer:
         self.running = False
         self.progress = "Ready"
         self.failures = []
+        self.issues = []
+        self.batch = []
+        self.suite = "quick"
+        self.finished = 0
         self.skipped = []
         self.pending = set()
         self.recheck = False
@@ -331,14 +354,23 @@ class Optimizer:
     def snapshot(self):
         pool = self.station.desktop_pool.pool
         names = []
+        catalog_rows = {}
         if pool and pool.automatic:
             with pool.changed:
                 names = sorted(pool.routes)
+                for name in names:
+                    spec = catalog.get_model(pool.routes[name].model, pool.library) or {}
+                    engine = spec.get("engine") or ""
+                    catalog_rows[name] = dict(title=spec.get("title") or name, quant=spec.get("quant_badge"),
+                                              engine="llama.cpp" if engine.startswith("llama") else engine.title(),
+                                              live=name in pool.live and pool.live[name].worker.state == "running")
         card = self.station.current_card()
         gpu = hardware.gpu_key(card) if card else ""
         rows = history(self.path)
         with self.lock:
             return dict(running=self.running, progress=self.progress, errors=list(self.failures), skipped=list(self.skipped),
+                        catalog=catalog_rows, issues=list(self.issues), batch=self.batch, finished=self.finished,
+                        suite=self.suite,
                         recheck=self.recheck, pending=sorted(self.pending), models=names, history=rows, gpu=gpu,
                         fast=best(rows, gpu, names), multi=best(rows, gpu, names, True))
 
@@ -381,10 +413,14 @@ class Optimizer:
             self.running = True
             self.cancel.clear()
             self.failures = []
+            self.issues = []
+            self.batch = list(dict.fromkeys(names))
+            self.suite = "full" if full else "quality" if extended else "quick"
+            self.finished = 0
             self.skipped = []
             self.progress = "Preparing"
             self.pending.difference_update(names)
-        threading.Thread(target=self.run, args=(pool, list(dict.fromkeys(names)), full, extended or full),
+        threading.Thread(target=self.run, args=(pool, self.batch, full, extended or full),
                          name="benchmark", daemon=True).start()
 
     def after_update(self):
@@ -419,16 +455,23 @@ class Optimizer:
                     pass
                 return
 
+    def record_issue(self, name, stage, exc):
+        detail = issue_message(exc)
+        with self.lock:
+            self.issues.append(dict(model=name, stage=stage, message=detail))
+            self.failures.append(f"{name} · {stage} · {detail}")
+
     def run(self, pool, names, full, extended=False):
         try:
             for i, name in enumerate(names, 1):
                 if self.cancel.is_set() or pool.closing.is_set():
                     raise Cancelled
+                stage = "Load"
                 self.progress = f"{i}/{len(names)} · Loading {name}"
                 try:
                     card = self.station.current_card()
                     preferred = (card["index"],) if card else None
-                    with pool.lease(name, timeout=1, preferred_gpus=preferred, priority="background") as worker:
+                    with pool.lease(name, timeout=10, preferred_gpus=preferred, priority="background") as worker:
                         slot = pool.live[name]
                         for size in SIZES if full else SIZES[:1]:
                             if self.cancel.is_set():
@@ -436,17 +479,19 @@ class Optimizer:
                             self.progress = f"{i}/{len(names)} · {name} · {size//1024}K"
                             try:
                                 self.trial(pool, name, slot, worker, size, extended)
-                            except ERRORS as exc:
-                                self.failures.append(f"{name} · {size//1024}K · {type(exc).__name__} (check context and API support)")
+                            except (RuntimeError,) + ERRORS as exc:
+                                self.record_issue(name, f"{size//1024}K test", exc)
                     if full and not self.cancel.is_set():
                         from .model_pool import slot_limit
                         other = 2 if (slot.plan.get("slots") or 1) == 1 else 1
                         if other <= slot_limit(name, worker.engine):
-                            self.progress = f"{i}/{len(names)} · {name} · {other} slot trial"
+                            stage = f"{other} slot trial"
+                            self.progress = f"{i}/{len(names)} · {name} · {stage}"
                             with pool.trial_slots(name, other, preferred) as alternate:
                                 self.trial(pool, name, pool.live[name], alternate, SIZES[0], extended)
                 except (RuntimeError,) + ERRORS as exc:
-                    self.failures.append(f"{name} · {type(exc).__name__} during load")
+                    self.record_issue(name, stage, exc)
+                self.finished = i
             self.progress = "Completed with errors" if self.failures else "Completed"
         except Cancelled:
             self.progress = "Cancelled"

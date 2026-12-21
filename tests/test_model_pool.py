@@ -380,7 +380,7 @@ class PoolTests(unittest.TestCase):
         pool.routes = {m: mp.Route(m, ()) for m in (usual, small)}
         pool.config.routing_profiles[alias] = dict(models=[usual])
         cards = mp.pool_cards()
-        cards[1].update(mem_free=7000, display_active=True)
+        cards[1].update(mem_free=6000, display_active=True)
         task = mp.routing.workload({"model": alias})
         original = mp.catalog.get_model
 
@@ -397,17 +397,19 @@ class PoolTests(unittest.TestCase):
         cards[1]["display_active"] = False
         self.assertEqual(rank()[0], (usual, 1))
         cards[1]["display_active"] = True
+        cards[1]["mem_free"] = 6350
+        self.assertEqual(rank()[0], (usual, 1))
         cards[1]["mem_free"] = 9500
         self.assertEqual(rank()[0], (usual, 1))
-        cards[1]["mem_free"] = 7000
+        cards[1]["mem_free"] = 6000
         pool.config.routing_profiles[alias]["fallback"] = False
         self.assertEqual(rank(), [(usual, 0)])
         with patch.object(mp, "pool_cards", return_value=cards), patch.object(
                 mp, "prepare", return_value={"assets": {"target_path": str(self.file)}}) as plan:
             with pool.lease(usual, preferred_gpus=(1,)):
                 actual = plan.call_args.args[3][0]
-                self.assertEqual(actual["mem_free"], 7000 - pool.reserve - 1024)
-                self.assertEqual(cards[1]["mem_free"], 7000)
+                self.assertEqual(actual["mem_free"], 6000 - pool.reserve - 1024)
+                self.assertEqual(cards[1]["mem_free"], 6000)
 
     def test_auto_gpu_roles_are_stable_but_yield_to_pressure(self):
         pool = self.automatic_pool()

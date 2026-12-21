@@ -379,7 +379,7 @@ def _prepare_backend(cfg: Config, route: Route, library, cards: list[dict], rese
         if (cfg.backend == "cuda" and os.name == "nt" and launch["engine"] in ("llama_local", "llama_gemma", "llama_inkling", "llama_muse", "llama_mistral5")
                 and not _has_flag(cmd, "--load-mode", "-lm")):
             cmd += ["--load-mode", "none"]
-    needed = float(plan["needed_gib"]) * 1024
+    needed = plan.get("needed_mib") or float(plan["needed_gib"]) * 1024
     if not 0 < needed <= capacity:
         raise RuntimeError(f"Plan needs {needed:.0f} MiB VRAM, only {capacity:.0f} MiB available after reserve")
     return launch
