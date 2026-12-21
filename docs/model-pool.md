@@ -56,6 +56,18 @@ Compatibility checks apply first. A recent failure can demote a preferred model,
 
 In the automatic pool, waiting requests compete for a free worker slot or the next model load. Requests for independent running workers can proceed in parallel. Priority defaults to `normal` for main requests and `background` for `station/subagent` and direct helper aliases. Assign `high` to favor an interactive profile. The queue is FIFO within each priority and promotes waiters one level every 15 seconds. Active streams and model loads finish uninterrupted. Manual pools keep engine-managed concurrency.
 
+### GPU assignment
+
+All six profiles start in **Auto**. Existing settings keep their model order, fallback and priority. Clients continue to send the same virtual IDs. No benchmark or profile edit is required.
+
+- With one GPU, all profiles share it. With several, the five main profiles target the GPU with the most VRAM. `station/subagent` targets the next largest to leave room for interactive work. Equal capacities use the lower index first. This target stays stable across fluctuations in free memory.
+- A running model stays where it is. For a new load, Auto considers backend compatibility, benchmark failures, estimated memory needs including the reserve, active requests and GPU utilization. A suitable idle GPU can take over when the target is busy or short on memory. The planner verifies current capacity at launch and can use supported splits.
+- To require one device, select a profile under **Settings → API & Agents → Automatic model routing**, change **GPU assignment**, then click **Save profile now**. Every fallback model must use that GPU alone. An existing worker on another GPU can move after active requests finish. If the device is missing or no worker can load there, the request fails. Choose **Auto** and save to remove just the pin. **Reset profile** clears all preferences for that ID.
+
+For example, with a 32 GiB RTX 5090 and a 12 GiB RTX 3080 Ti, Auto targets the 5090 for coding and the 3080 Ti for helpers. It can still serve a helper on the 5090 if its weights or context will not fit on the 3080 Ti.
+
+`GET /v1/capabilities` lists `gpus` and each virtual profile's `placement` with `mode`, `target` (GPU index or null) and `reason`. For manual configuration use the opaque `id` from `gpus` as the profile's `gpu` value. Omit the field or set it to `"auto"` for automatic placement. NVIDIA device IDs follow the GPU UUID across index changes. Other backends use vendor, name and index, so check the selection after hardware changes. Under **Telemetry → Routing decisions & queue** or in `GET /v1/routing`, compare `placement.target` with the actual `gpus` and inspect the candidate reasons.
+
 ### Discovery and diagnostics
 
 ```sh

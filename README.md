@@ -30,6 +30,8 @@ Use `station/auto`, `station/fast`, `station/coding`, `station/reasoning`, `stat
 
 Under **Settings → API & Agents**, set up to three preferred models per virtual ID, allow or restrict fallback, and assign a queue priority. AI Station registers the virtual IDs with enabled OpenCode and Pi integrations, including those used by T3 Code. Use `GET /v1/capabilities` for model limits and benchmark evidence. Inspect the last 50 routing attempts and the current queue under **Telemetry → Routing decisions & queue** or via `GET /v1/routing`.
 
+**GPU assignment** defaults to **Auto** for new and existing profiles. AI Station prefers the largest GPU by VRAM for main requests and a second GPU for `station/subagent` when available. It can reuse a running worker or change placement when capacity, load or compatibility requires it. To enforce a single GPU, choose it in **Settings → API & Agents → Automatic model routing** and save the profile. See [GPU assignment](docs/model-pool.md#gpu-assignment) for fallback behavior.
+
 ## Benchmark and optimize
 
 Open **Optimize** with automatic placement active. Select installed models and run a local benchmark. The short run sends synthetic streaming requests at roughly 4K input tokens twice, tests JSON, a tool call, multi-turn recall, code tracing, a reasoning puzzle, visible output and repetition, and measures two concurrent requests when there are enough slots. No tool is executed. **Full suite** adds ~32K and ~128K recall when context allows, then reloads the model for a 4K trial with one or two slots. This can park idle workers and leaves the temporary worker stopped. Cancel takes effect between loads, requests and stream events.

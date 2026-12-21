@@ -1281,7 +1281,7 @@ class Station:
             if pool:
                 cards = {c["index"]: c for c in self.gpu_monitor.all_gpus if c.get("vendor") in model_pool.GPU_VENDORS}
                 if pool.automatic:
-                    pool.router.update_devices(cards)
+                    pool.router.update_devices(cards, telemetry=True)
                 self.optimizer.check_idle(pool)
                 for index, slot in pool.poll_targets():
                     slot_gpu = cards.get(index)
@@ -2137,8 +2137,12 @@ class Station:
         pool = self.desktop_pool.pool
         if not pool or not pool.automatic:
             return dict(automatic=False, profiles=routing.profiles(self.config), models=[], decisions=[], queue=[])
+        devices = pool.router.devices()
         snapshot = routing.capabilities(pool)
         return dict(automatic=True, profiles=routing.profiles(self.config), models=snapshot["models"],
+                    gpus=snapshot["gpus"], placements={v["id"]: v["placement"] for v in snapshot["virtual"]},
+                    auto_placements={alias: routing.assignment(alias, {}, devices)
+                                     for alias in routing.ALIASES},
                     **pool.routing_status())
 
     def save_routing_profile(self, alias, data):
@@ -2149,6 +2153,11 @@ class Station:
             pool = self.desktop_pool.pool
             if not pool or not pool.automatic:
                 raise ValueError("Start the automatic model pool first")
+            if "gpu" in policy:
+                devices = model_pool.pool_cards()
+                if routing.assignment(alias, policy, devices)["target"] is None:
+                    raise ValueError("Selected GPU is unavailable. Choose Auto or an available GPU.")
+                pool.router.update_devices(devices)
             with pool.changed:
                 if any(m not in pool.routes for m in policy["models"]):
                     raise ValueError("Select installed models only")

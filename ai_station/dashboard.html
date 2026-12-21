@@ -2101,6 +2101,11 @@
                 <div class="field"><label for="allowOther">Fallback</label><select id="allowOther">
                   <option value="yes">Allow other compatible models</option><option value="no">Only listed models</option>
                 </select></div>
+                <div class="field" style="grid-column:1/-1">
+                  <label for="profileGpu">GPU assignment</label>
+                  <select id="profileGpu" aria-describedby="profileGpuHint"></select>
+                  <small id="profileGpuHint"></small>
+                </div>
               </div>
               <p id="routeCapabilities"></p>
               <div class="bench-options">
@@ -4991,10 +4996,36 @@
         (m.tools == null ? " · Tools untested" : m.tools ? " · Tool check passed" : " · Tool check failed")
       ).join(" / ") || "Automatic ranking uses benchmark results, available slots and GPU load.";
     }
+    function gpuHint() {
+      const field = $("profileGpu");
+      const hint = $("profileGpuHint");
+      if (field.value === "auto") {
+        const home = routeData.auto_placements?.[$("profileAlias").value];
+        hint.textContent = home ? home.reason + ". Auto reuses running models and can switch GPUs for capacity, load or compatibility." : "Automatic GPU selection";
+      } else {
+        hint.textContent = (routeData.gpus || []).some(g => g.id === field.value)
+          ? "Only this GPU will be used, including for fallback models. Requests can fail if it cannot run the model."
+          : "Pinned GPU unavailable. Choose Auto or another GPU to resume routing.";
+      }
+    }
     function editRoute() {
       if (!routeData) return;
       const p = routeData.profiles[$("profileAlias").value];
       if (!p) return;
+      const gpus = routeData.gpus || [];
+      const home = routeData.auto_placements?.[$("profileAlias").value];
+      const gpu = $("profileGpu");
+      const gpuName = g => "GPU " + g.index + " · " + g.name;
+      const recommended = gpus.find(g => g.index === home?.target);
+      gpu.replaceChildren(new Option(recommended ? "Auto · " + gpuName(recommended) : "Auto", "auto"));
+      for (const g of gpus) {
+        const memory = g.total_mib ? " · " + (g.total_mib / 1024).toFixed(1) + " GiB" : "";
+        gpu.add(new Option(gpuName(g) + memory, g.id));
+      }
+      if (p.gpu && !gpus.some(g => g.id === p.gpu)) gpu.add(new Option("Unavailable GPU", p.gpu));
+      gpu.value = p.gpu || "auto";
+      gpu.onchange = gpuHint;
+      gpuHint();
       $("profilePriority").value = p.priority;
       $("allowOther").value = p.fallback ? "yes" : "no";
       for (const [i, field] of profileFields.entries()) {
@@ -5012,7 +5043,8 @@
       const alias = $("profileAlias").value;
       const payload = action === "reset" ? {} : {
         models:profileFields.map(field => field.value).filter(Boolean),
-        priority:$("profilePriority").value, fallback:$("allowOther").value === "yes"
+        priority:$("profilePriority").value, fallback:$("allowOther").value === "yes",
+        gpu:$("profileGpu").value || "auto"
       };
       $("saveRoute").disabled = $("resetRoute").disabled = $("profileAlias").disabled = true;
       try {
@@ -5047,12 +5079,16 @@
           box.dataset.latest = latest;
           box.innerHTML = d.decisions.map(r => {
             const gpu = r.gpus.length ? " · GPU " + r.gpus.join("+") : "";
+            const placement = r.placement;
+            const requested = placement ? (placement.mode === "manual" ? "Pinned" : "Auto") +
+              (placement.target == null ? " · unavailable" : " · target GPU " + placement.target) +
+              " · " + esc(placement.reason) : "";
             const items = r.candidates.map(c =>
               "<li>" + esc(c.model) + " · GPU " + c.gpu + " · cost " + c.cost + " · " + esc(c.reasons.join(", ")) + "</li>").join("");
             return "<details><summary>" + new Date(r.time*1000).toLocaleTimeString() + " · " + esc(r.alias) +
               " → " + esc(r.selected || "—") + gpu + " · " + esc(r.outcome) + "</summary><p>" +
               esc(r.workload) + " · " + esc(r.priority) + " · ~" + r.context + " tokens · attempt " + (r.attempt || "—") +
-              "</p><ol>" + items + "</ol></details>";
+              "</p><p>" + requested + "</p><ol>" + items + "</ol></details>";
           }).join("") || "No virtual requests yet.";
         }
       } catch(e) { $("routingQueue").textContent = e.message; }

@@ -417,6 +417,7 @@ class Resident:
     gpus: tuple[int, ...] = ()
     last_used: float = field(default_factory=time.perf_counter)
     vision: bool = False
+    device_ids: tuple[str, ...] = ()
 
 
 class Pool:
@@ -1064,6 +1065,7 @@ class Pool:
         stopped: dict[str, Resident],
         *,
         preferred_gpus: tuple[int, ...] | None = None,
+        required_gpu: str | None = None,
     ) -> tuple:
         """Prefer a live fit. Only consider eviction on devices that could run this model."""
         route = self.routes[name]
@@ -1074,7 +1076,14 @@ class Pool:
         retry_until = 0.0
         while not self.closing.is_set():
             rows = pool_cards()
-            if self.automatic:
+            if required_gpu:
+                # Resolve against the fresh launch inventory on every retry. A manual
+                # pin never widens to another GPU, including a two-device split.
+                indices = [i for i, card in rows.items() if routing.gpu_id(card) == required_gpu]
+                if len(indices) != 1:
+                    raise RuntimeError("Pinned GPU unavailable")
+                tiers = [[replace(route, gpus=tuple(indices))]]
+            elif self.automatic:
                 devices = sorted(rows, key=lambda i: rows[i].get("mem_free") or 0, reverse=True)
                 if not devices:
                     raise RuntimeError("Missing GPU telemetry")
@@ -1162,10 +1171,11 @@ class Pool:
                     raise
                 self.changed.wait(0.05)
 
-    def _start(self, name: str, stopped: dict[str, Resident], *, preferred_gpus: tuple[int, ...] | None = None) -> Resident:
+    def _start(self, name: str, stopped: dict[str, Resident], *,
+                preferred_gpus: tuple[int, ...] | None = None, required_gpu: str | None = None) -> Resident:
         while True:
             try:
-                return self._launch(name, stopped, preferred_gpus=preferred_gpus)
+                return self._launch(name, stopped, preferred_gpus=preferred_gpus, required_gpu=required_gpu)
             except _GpuAllocationError as exc:
                 # The engine exceeded its estimate. Each retry must free a real worker.
                 devices = set(exc.gpus)
@@ -1180,7 +1190,8 @@ class Pool:
                 self._event(victim, f"Retrying {name} after a GPU allocation failure")
                 stopped[victim] = self._stop(victim)
 
-    def _launch(self, name: str, stopped: dict[str, Resident], *, preferred_gpus: tuple[int, ...] | None = None) -> Resident:
+    def _launch(self, name: str, stopped: dict[str, Resident], *,
+                preferred_gpus: tuple[int, ...] | None = None, required_gpu: str | None = None) -> Resident:
         route = self.routes[name]
         # Avoid competing with an unfinished background VirtualLock for the model about to load.
         self._cancel_park(name, wait=True)
@@ -1188,7 +1199,11 @@ class Pool:
             raise RuntimeError("Pool is stopping")
         cfg = worker_config(self.config, route, self.root, dynamic=self.dynamic, preserve_extras=self._preserve_extras)
         if self.dynamic:
-            cards, launch = self._dynamic_plan(name, cfg, stopped, preferred_gpus=preferred_gpus)
+            cards, launch = self._dynamic_plan(name, cfg, stopped, preferred_gpus=preferred_gpus,
+                                               required_gpu=required_gpu)
+            if name in self.live:
+                # Migration was deferred until the target plan succeeded.
+                stopped[name] = self._stop(name)
         else:
             cards, launch = self._fixed_plan(route, cfg, bool(stopped))
         tracker = metrics.Tracker()
@@ -1201,7 +1216,8 @@ class Pool:
                 if card.get("mem_free") is not None:
                     self._gpu_free_before[gkey] = float(card["mem_free"]) + float(self.reserve)
         slot = Resident(worker, weight_paths(launch["assets"]), tracker=tracker, plan=launch.get("plan", {}),
-                        gpus=gpu_indices, vision=routing.can_see(
+                        gpus=gpu_indices, device_ids=tuple(routing.gpu_id(c) for c in cards),
+                        vision=routing.can_see(
                             launch.get("engine"), launch["assets"], cfg, launch.get("cmd", [])))
         self.live[name] = slot
         try:
@@ -1238,16 +1254,21 @@ class Pool:
         *,
         queued: bool = False,
         preferred_gpus: tuple[int, ...] | None = None,
+        required_gpu: str | None = None,
     ) -> Resident:
         """Execute a start whose `self.starting == name` reservation is already held."""
         stopped: dict[str, Resident] = {}
         notify = True
         try:
             for n in self._conflicts(name):
+                if required_gpu and required_gpu not in self.live[n].device_ids:
+                    continue
                 stopped[n] = self._stop(n)
             started = time.monotonic()
             self._event(name, "Loading parked weights" if name in self.cache.entries else "Starting engine")
-            if preferred_gpus is not None:
+            if required_gpu:
+                slot = self._start(name, stopped, required_gpu=required_gpu)
+            elif preferred_gpus is not None:
                 slot = self._start(name, stopped, preferred_gpus=preferred_gpus)
             else:
                 slot = self._start(name, stopped)
@@ -1371,7 +1392,7 @@ class Pool:
 
     @contextmanager
     def lease(self, name: str, timeout: float = 120, *, preferred_gpus: tuple[int, ...] | None = None,
-              priority: str = "normal"):
+              priority: str = "normal", required_gpu: str | None = None):
         # Inference and streaming run outside the condition. Never preempt a lease.
         deadline = time.monotonic() + timeout
         level = routing.PRIORITIES[priority]
@@ -1388,6 +1409,8 @@ class Pool:
                         raise RuntimeError("Pool is stopping")
                     slot = self.live.get(name)
                     live = slot and slot.worker.state == "running" and self.starting != name
+                    if live and required_gpu and slot.device_ids != (required_gpu,):
+                        live = False
                     if live:
                         capacity = slot.plan.get("slots") or slot.worker.config.slots or 1
                         if not self.automatic or (slot.active < capacity and self._has_turn(ticket, False)):
@@ -1396,7 +1419,8 @@ class Pool:
                           and not any(self.live[n].active for n in self._conflicts(name))):
                         self.starting = name
                         try:
-                            slot = self._run_reserved_start(name, queued=True, preferred_gpus=preferred_gpus)
+                            slot = self._run_reserved_start(name, queued=True, preferred_gpus=preferred_gpus,
+                                                            required_gpu=required_gpu)
                             break
                         except PoolConflictError:
                             if not self.dynamic:
@@ -1568,6 +1592,7 @@ def handler_for(pool: Pool):
                 self.reply(200, pool.routing_status(), head_only=head_only)
                 return
             if path == "/v1/capabilities":
+                pool.router.devices()
                 self.reply(200, routing.capabilities(pool), head_only=head_only)
                 return
             if path in ("/v1/models", "/models"):
@@ -1717,6 +1742,9 @@ def handler_for(pool: Pool):
             with pool.changed:
                 report = {}
                 choices = pool.router.rank(pool, task, cards, rows, alias=body["model"], report=report)
+                if report["required_gpu"] and report["placement"]["target"] is None:
+                    pool.router.record(report, "Pinned GPU unavailable")
+                    raise RuntimeError("Pinned GPU unavailable. Choose Auto or change the routing profile GPU.")
                 if not choices:
                     pool.router.record(report, "No compatible candidates")
             if not choices:
@@ -1729,7 +1757,7 @@ def handler_for(pool: Pool):
                     order = (index, *(i for i in cards if i != index))
                     timeout = 120 if attempt == len(choices) else 1
                     with pool.lease(name, timeout=timeout, preferred_gpus=order,
-                                    priority=report["priority"]) as worker:
+                                    priority=report["priority"], required_gpu=report["required_gpu"]) as worker:
                         slot = pool.live[name]
                         if task.kind == "vision" and not slot.vision:
                             with pool.changed:
@@ -1762,8 +1790,10 @@ def handler_for(pool: Pool):
                         self.close_connection = True
                         return
                     with pool.changed:
-                        pool.router.failed(name)
-                        pool.router.record(report, "Worker failed", name)
+                        if not report["required_gpu"] or worker is not None:
+                            pool.router.failed(name)
+                        pool.router.record(report, "Pinned GPU load failed" if report["required_gpu"] and worker is None
+                                           else "Worker failed", name)
                         pool._event(name, "Routing failed before response. Trying a fallback")
                         slot = pool.live.get(name)
                         if (worker is not None and slot and slot.worker is worker and not slot.active
@@ -1774,6 +1804,8 @@ def handler_for(pool: Pool):
                                 LOG.warning("Could not stop failed worker %s", name)
             with pool.changed:
                 pool.router.record(report, "No available worker")
+            if report["required_gpu"]:
+                raise RuntimeError("No worker available on the pinned GPU. Check capacity or select Auto.")
             raise RuntimeError("No routed worker was available. Check pool events or specify an exact model ID.")
 
         def forward(

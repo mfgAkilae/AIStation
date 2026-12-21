@@ -58,8 +58,10 @@ class DesktopPoolTests(unittest.TestCase):
         station = app.Station(self.cfg)
         self.addCleanup(station.shutdown)
         mid = "qwen4-basalt"
-        with patch.object(mp.hardware, "pool_gpus", return_value=self.cards), patch.object(
-                mp, "installed_routes", return_value={mid: mp.Route(mid, ())}):
+        inventory = patch.object(mp.hardware, "pool_gpus", return_value=self.cards)
+        inventory.start()
+        self.addCleanup(inventory.stop)
+        with patch.object(mp, "installed_routes", return_value={mid: mp.Route(mid, ())}):
             station.desktop_pool.start_transparent(station.library, self.cards)
         with app.make_http_server(station) as httpd:
             threading.Thread(target=httpd.serve_forever, daemon=True).start()
@@ -80,7 +82,19 @@ class DesktopPoolTests(unittest.TestCase):
                 for bad in ({"models": ["unknown"]}, {"models": [mid, mid]}, {"priority": "urgent"},
                             {"fallback": False}, {"models": "abc"}, {"fallback": 0}):
                     self.assertEqual(_req(url, {"alias": alias, "profile": bad})[0], 400)
-                self.assertEqual(json.loads(_req(url)[1])["profiles"][alias], policy)
+                state = json.loads(_req(url)[1])
+                self.assertEqual(state["profiles"][alias], policy)
+                self.assertEqual(state["placements"][alias]["mode"], "auto")
+                self.assertEqual(state["auto_placements"][alias]["target"], 0)
+                for bad_gpu in (True, 0, "0", "gpu-" + "0"*20, None, []):
+                    self.assertEqual(_req(url, {"alias": alias, "profile": dict(policy, gpu=bad_gpu)})[0], 400)
+                pinned = dict(policy, gpu=caps["gpus"][0]["id"])
+                status, raw = _req(url, {"alias": alias, "profile": pinned})
+                self.assertEqual(status, 200)
+                self.assertEqual(json.loads(raw)["placements"][alias]["mode"], "manual")
+                self.assertEqual(load_config(self.cfg.config_path).routing_profiles[alias], pinned)
+                self.assertEqual(_req(url, {"alias": alias, "profile": dict(policy, gpu="auto")})[0], 200)
+                self.assertEqual(load_config(self.cfg.config_path).routing_profiles[alias], policy)
                 self.assertEqual(_req(url, {"alias": alias, "profile": {}})[0], 200)
                 self.assertEqual(load_config(self.cfg.config_path).routing_profiles, {})
             finally:

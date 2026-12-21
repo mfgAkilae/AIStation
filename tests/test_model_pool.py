@@ -336,6 +336,125 @@ class PoolTests(unittest.TestCase):
         self.assertFalse(pool.live)
         return pool
 
+    def test_auto_gpu_roles_are_stable_but_yield_to_pressure(self):
+        pool = self.automatic_pool()
+        # A small helper fits both cards. More free memory alone does not move it.
+        tiny = "qwen4-ista-iq2s"
+        pool.routes[tiny] = mp.Route(tiny, ())
+        cards = mp.pool_cards()
+        def target(alias):
+            pool.config.routing_profiles[alias] = dict(models=[tiny], fallback=False)
+            task = mp.routing.workload({"model": alias})
+            with pool.changed:
+                return pool.router.rank(pool, task, cards, [])[0][1]
+
+        helper = "station/subagent"
+        self.assertEqual(target(helper), 1)
+        cards[0]["mem_free"] = 9000
+        self.assertEqual(target("station/coding"), 0)
+        cards[1]["util"] = 95
+        self.assertEqual(target(helper), 0)
+        cards[1].update(util=5, mem_free=1000)
+        self.assertEqual(target(helper), 0)
+        cards[1]["mem_free"] = 11000
+        with pool.lease(GEMMA, preferred_gpus=(1,)):
+            self.assertEqual(target(helper), 0)
+        self.assertEqual(target(helper), 1)
+        with pool.lease(tiny, preferred_gpus=(0,)):
+            self.assertEqual(target(helper), 0)
+        self.assertEqual(mp.routing.assignment(helper, {}, {0: cards[0]})["target"], 0)
+
+    def test_manual_pin_waits_for_stream_and_moves_only_idle_worker(self):
+        pool = self.automatic_pool()
+        pin = mp.routing.gpu_id(CARDS[1])
+        with pool.lease(MAIN) as original:
+            self.assertEqual(pool.live[MAIN].gpus, (0,))
+            with self.assertRaises(mp.PoolConflictError), pool.lease(MAIN, required_gpu=pin, timeout=0):
+                self.fail("An active stream owns this worker")
+            original.stop.assert_not_called()
+        with patch.object(mp, "prepare", side_effect=RuntimeError("does not fit")) as plan:
+            with self.assertRaisesRegex(RuntimeError, "does not fit"), pool.lease(MAIN, required_gpu=pin):
+                self.fail("Must not widen a pin to another device or a split")
+            self.assertEqual([call.args[1].gpus for call in plan.call_args_list], [(1,)])
+            original.stop.assert_not_called()
+        with pool.lease(MAIN, required_gpu=pin) as moved:
+            self.assertIsNot(original, moved)
+            self.assertEqual(pool.live[MAIN].gpus, (1,))
+        with pool.lease(MAIN, required_gpu=pin) as same:
+            self.assertIs(moved, same)
+        original.stop.assert_called_once()
+
+    def test_manual_pin_survives_telemetry_and_index_changes(self):
+        pool = self.automatic_pool()
+        pin = mp.routing.gpu_id(CARDS[1])
+        alias = "station/coding"
+        pool.config.routing_profiles[alias] = {"gpu": pin}
+        telemetry = mp.pool_cards()
+        for row in telemetry.values():
+            row.pop("uuid")
+        pool.router.update_devices(telemetry, telemetry=True)
+        task = mp.routing.workload({"model": alias})
+        with pool.changed:
+            choices = pool.router.rank(pool, task, pool.router.devices(), [])
+            self.assertEqual({i for _, i in choices}, {1})
+        swapped = [dict(CARDS[1], index=0), dict(CARDS[0], index=1)]
+        with patch.object(hardware, "pool_gpus", return_value=swapped):
+            with pool.lease(MAIN, required_gpu=pin):
+                self.assertEqual(pool.live[MAIN].gpus, (0,))
+                self.assertEqual(pool.live[MAIN].device_ids, (pin,))
+        with patch.object(hardware, "pool_gpus", return_value=[CARDS[0]]):
+            with self.assertRaisesRegex(RuntimeError, "Pinned GPU unavailable"), pool.lease(GEMMA, required_gpu=pin):
+                self.fail("A disconnected device must not be substituted")
+
+    def test_http_fallback_models_cannot_escape_pin(self):
+        pool = self.automatic_pool()
+        alias = "station/auto"
+        pool.config.routing_profiles[alias] = dict(gpu=mp.routing.gpu_id(CARDS[1]), models=[MAIN])
+        attempted = []
+
+        def cannot_fit(cfg, route, *args):
+            attempted.append((route.model, route.gpus))
+            raise RuntimeError("Insufficient VRAM")
+
+        with mp.ThreadingHTTPServer(("127.0.0.1", 0), mp.handler_for(pool)) as api:
+            threading.Thread(target=api.serve_forever, daemon=True).start()
+            conn = http.client.HTTPConnection("127.0.0.1", api.server_port, timeout=5)
+            try:
+                with patch.object(mp, "prepare", side_effect=cannot_fit):
+                    conn.request("POST", "/v1/chat/completions", json.dumps({"model": alias, "messages": []}))
+                    response = conn.getresponse()
+                    self.assertEqual(response.status, 503)
+                    self.assertIn(b"pinned GPU", response.read())
+                self.assertEqual(attempted, [(MAIN, (1,)), (GEMMA, (1,))])
+                self.assertFalse(pool.router.cooldown)
+                self.assertFalse(pool.live)
+            finally:
+                conn.close()
+                api.shutdown()
+
+    def test_missing_pin_is_visible_and_rejected_over_http(self):
+        pool = self.automatic_pool()
+        alias = "station/auto"
+        pool.config.routing_profiles[alias] = {"gpu": mp.routing.gpu_id(dict(CARDS[0], uuid="GPU-gone"))}
+        with mp.ThreadingHTTPServer(("127.0.0.1", 0), mp.handler_for(pool)) as api:
+            threading.Thread(target=api.serve_forever, daemon=True).start()
+            conn = http.client.HTTPConnection("127.0.0.1", api.server_port, timeout=5)
+            try:
+                conn.request("GET", "/v1/capabilities")
+                caps = json.loads(conn.getresponse().read())
+                row = next(v for v in caps["virtual"] if v["id"] == alias)
+                self.assertEqual(row["candidates"], 0)
+                self.assertIsNone(row["placement"]["target"])
+                conn.request("POST", "/v1/chat/completions", json.dumps({"model": alias, "messages": []}))
+                response = conn.getresponse()
+                self.assertEqual(response.status, 503)
+                self.assertIn(b"Pinned GPU unavailable", response.read())
+                self.assertFalse(pool.live)
+                self.assertEqual(pool.router.decisions[0]["placement"]["mode"], "manual")
+            finally:
+                conn.close()
+                api.shutdown()
+
     def test_priority_queue_preserves_live_stream_and_fifo(self):
         pool = self.automatic_pool()
         order = []
@@ -500,6 +619,9 @@ class PoolTests(unittest.TestCase):
                 decision = history["decisions"][0]
                 self.assertEqual((decision["alias"], decision["selected"], decision["attempt"]),
                                  ("station/auto", GEMMA, 2))
+                self.assertEqual(decision["placement"]["mode"], "auto")
+                self.assertEqual(decision["placement"]["target"], 0)
+                self.assertEqual(decision["gpus"], [0])
                 self.assertNotIn("messages", json.dumps(decision))
                 self.assertEqual(pool.router.decisions[1]["outcome"], "Worker failed")
                 for probe, status, expected in (("client_error", 400, b""), ("incomplete", 200, b"part")):

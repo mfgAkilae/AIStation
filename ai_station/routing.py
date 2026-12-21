@@ -31,7 +31,7 @@ def profile(alias, data=None):
     default = "background" if alias == "station/subagent" else "normal"
     if data is None:
         data = {}
-    if not isinstance(data, dict) or set(data) - {"models", "fallback", "priority"}:
+    if not isinstance(data, dict) or set(data) - {"models", "fallback", "priority", "gpu"}:
         raise ValueError("Invalid routing profile")
     models = data.get("models", [])
     priority = data.get("priority", default)
@@ -44,11 +44,42 @@ def profile(alias, data=None):
         raise ValueError("Restricted profiles need at least one model")
     if not isinstance(priority, str) or priority not in PRIORITIES:
         raise ValueError("Invalid priority")
-    return {"models": list(models), "fallback": fallback, "priority": priority}
+    result = {"models": list(models), "fallback": fallback, "priority": priority}
+    gpu = data.get("gpu", "auto")
+    if gpu != "auto":
+        if not isinstance(gpu, str) or not re.fullmatch(r"gpu-[0-9a-f]{20}", gpu):
+            raise ValueError("Choose Auto or a GPU from the device list")
+        result["gpu"] = gpu
+    return result
 
 
 def profiles(config):
     return {alias: profile(alias, config.routing_profiles.get(alias)) for alias in ALIASES}
+
+
+def gpu_id(card):
+    """Stable across CUDA index changes. Other backends expose only name and index."""
+    identity = card.get("uuid") or f"{card.get('vendor')}:{hardware.gpu_key(card)}"
+    return "gpu-" + hashlib.sha256(identity.encode()).hexdigest()[:20]
+
+
+def gpu_inventory(cards):
+    return [dict(id=gpu_id(c), index=i, name=c.get("name") or f"GPU {i}",
+                 total_mib=c.get("mem_total"), free_mib=c.get("mem_free"))
+            for i, c in sorted(cards.items())]
+
+
+def assignment(alias, policy, cards):
+    """Choose a stable home device. Per-model feasibility and pressure are checked separately."""
+    if policy.get("gpu"):
+        index = next((i for i, c in cards.items() if gpu_id(c) == policy["gpu"]), None)
+        return dict(mode="manual", target=index, reason="Pinned GPU" if index is not None else "Pinned GPU unavailable")
+    order = sorted(cards, key=lambda i: (-(cards[i].get("mem_total") or 0), i))
+    if not order:
+        return dict(mode="auto", target=None, reason="No GPU available")
+    if alias == "station/subagent" and len(order) > 1:
+        return dict(mode="auto", target=order[1], reason="Keep the primary GPU free for main requests")
+    return dict(mode="auto", target=order[0], reason="Largest VRAM capacity" if len(order) > 1 else "Only GPU")
 
 
 def capabilities(pool):
@@ -56,6 +87,7 @@ def capabilities(pool):
     from .clients import family_compat
     rows = evidence(pool.config)
     with pool.changed:
+        devices = pool.router._devices[1]
         result = []
         for name, route in pool.routes.items():
             item = pool._model_card_locked(name)
@@ -68,7 +100,6 @@ def capabilities(pool):
             slots = slots or cfg.slots or 1
             compat = family_compat(spec.get("family", "local"), local_meta=spec.get("local_meta"))
             build = slot.worker.engine_label if slot else None
-            devices = pool.router._devices[1]
             gpu = " + ".join(hardware.gpu_key(devices[i]) for i in slot.gpus if i in devices) if slot else None
             if gpu:
                 row = measured(rows, route.model, gpu, build, slots, 4096)
@@ -87,15 +118,21 @@ def capabilities(pool):
         virtual = []
         if pool.automatic:
             for alias, policy in profiles(pool.config).items():
+                placement = assignment(alias, policy, devices)
                 eligible = [r for r in result if (policy["fallback"] or r["id"] in policy["models"])
                             and (alias != "station/vision" or r["vision"])]
-                virtual.append(dict(id=alias, **policy, candidates=len(eligible),
+                if "gpu" in policy:
+                    from .model_pool import backends
+                    card = devices.get(placement["target"])
+                    eligible = [r for r in eligible if card and backends(
+                        r["model"], r["engine"], card, pool.config.for_model(r["model"]).backend)]
+                virtual.append(dict(id=alias, **policy, placement=placement, candidates=len(eligible),
                                     context=max((r["context"] or 0 for r in eligible), default=0),
                                     vision=any(r["vision"] for r in eligible),
                                     reasoning=any(r["reasoning"] for r in eligible),
                                     tools=True if any(r["tools"] for r in eligible) else
                                     False if eligible and all(r["tools"] is False for r in eligible) else None))
-        return {"models": result, "virtual": virtual}
+        return {"models": result, "virtual": virtual, "gpus": gpu_inventory(devices)}
 
 
 def card(name, created):
@@ -242,9 +279,15 @@ class Router:
         self._sampling = threading.Lock()
         self._devices = (0, {})
 
-    def update_devices(self, cards):
-        if cards:
-            self._devices = (time.monotonic(), cards)
+    def update_devices(self, cards, *, telemetry=False):
+        if telemetry:
+            # Dashboard samples omit UUIDs. Do not lose the pool inventory's device identity.
+            previous = self._devices[1]
+            if cards.keys() != previous.keys() or any(
+                    hardware.gpu_key(c) != hardware.gpu_key(previous[i]) for i, c in cards.items()):
+                return
+            cards = {i: {**previous[i], **c} for i, c in cards.items()}
+        self._devices = (time.monotonic(), cards)
 
     def devices(self):
         from .model_pool import pool_cards
@@ -283,15 +326,22 @@ class Router:
         alias = alias or "station/" + task.kind
         policy = profile(alias, pool.config.routing_profiles.get(alias))
         preferred = policy["models"]
+        placement = assignment(alias, policy, cards)
+        pinned = policy.get("gpu")
+        target = placement["target"]
         if report is not None:
             report.update(alias=alias, workload=task.kind, context=task.context,
-                          priority=policy["priority"], candidates=[])
+                          priority=policy["priority"], placement=placement, required_gpu=pinned, candidates=[])
+        if pinned and target is None:
+            return []
         for name, route in pool.routes.items():
             if name not in preferred and not policy["fallback"]:
                 continue
             spec = catalog.get_model(route.model, pool.library) or {}
             slot = pool.live.get(name)
             live = slot and slot.worker.state == "running" and pool.starting != name
+            if live and pinned and slot.device_ids != (pinned,):
+                live = False
             plan = slot.plan if live else {}
             cfg = slot.worker.config if live else pool.config.for_model(route.model)
             if task.kind == "vision" and "image" not in pool._model_card_locked(name)["architecture"]["input_modalities"]:
@@ -306,8 +356,11 @@ class Router:
             slots = max(1, plan.get("slots") or cfg.slots or 1)
             active = (slot.active if live else 0) + pool.waiting[name]
             load = 0 if live else pool.load_times.get(name, 6 if name in pool.cache.entries else 15)
-            devices = [slot.gpus[0]] if live and slot.gpus else list(cards)
+            devices = [target] if pinned else list(cards)
+            if live and slot.gpus:
+                devices = [slot.gpus[0]]
             options = []
+            target_reason = "incompatible GPU or benchmark result"
             for index in devices:
                 gpu = cards.get(index)
                 if not live and (not gpu or not backends(route.model, spec.get("engine"), gpu, cfg.backend)):
@@ -321,7 +374,9 @@ class Router:
                 seconds = cost(task, spec, row, active, slots, load)
                 free = (gpu or {}).get("mem_free") or 0
                 needed = (spec.get("min_vram_gib") or 0)*1024
-                if not live and free < needed + pool.reserve:
+                tight = not live and free < needed + pool.reserve
+                undersized = tight and (gpu.get("mem_total") or 0) < needed
+                if tight:
                     seconds += 20
                 if gpu and gpu.get("util") is not None:
                     seconds += gpu["util"]/10
@@ -334,9 +389,27 @@ class Router:
                             reasons.append(f"{group} quality {score:.0%}")
                 if active >= slots:
                     reasons.append("queued")
-                options.append((seconds, -free, index, reasons))
+                # Keep the home GPU stable across small sampling fluctuations. Allow a
+                # cold request to use another card if the home device is under pressure.
+                busy = not live and (((gpu or {}).get("util") or 0) >= 90 or
+                                     any(s.active and index in s.gpus for s in pool.live.values()))
+                if index == target:
+                    if tight:
+                        target_reason = "limited VRAM on target"
+                    elif busy:
+                        target_reason = "target GPU busy"
+                if pinned:
+                    reasons.append("manual GPU pin")
+                elif live:
+                    reasons.append("reuse loaded GPU")
+                elif index == target:
+                    reasons.append("automatic profile GPU")
+                options.append(((undersized, tight, busy, index != target, seconds, -free, index), reasons))
             if options:
-                seconds, _, idx, reasons = min(options)
+                best, reasons = min(options)
+                seconds, _, idx = best[-3:]
+                if not live and not pinned and idx != target:
+                    reasons.append("alternate GPU: " + target_reason)
                 pin = sticky == name and expires > now
                 cooling = self.cooldown.get(name, 0) > now
                 preference = preferred.index(name) if name in preferred else len(preferred)
