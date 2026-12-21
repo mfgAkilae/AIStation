@@ -799,7 +799,7 @@ def plan_fit(
     notes: list[str] = []
     warnings: list[str] = []
 
-    # ---- 1. Basalt (Qwen4 NVFP4 / MXFP8 / ISTA, Muse Glimmer 1.5 NVFP4 & GLM-5.3 / Steam 320B) ----
+    # ---- 1. Basalt (Qwen4 NVFP4 / MXFP8 / ISTA, Muse Glimmer 1.5 NVFP4, GLM-5.3 Flash & Steam 320B) ----
     if engine == "basalt":
         is_muse = basalt_engine.is_museglimmer(mid)
         if is_muse:
@@ -1152,7 +1152,7 @@ def plan_fit(
                 need_total, need_free, need_lbl, variant_lbl = 180.0, 165.0, "168", "NVFP4"
             if host_ram_gib > 0 and host_ram_gib < need_total:
                 warnings.append(
-                    f"GLM-Steam 320B {variant_lbl} needs ~{need_lbl} GiB host RAM for routed experts (detected {host_ram_gib:.0f} GiB total)."
+                    f"{basalt_engine.glm5_name(mid)} {variant_lbl} needs ~{need_lbl} GiB host RAM for routed experts (detected {host_ram_gib:.0f} GiB total)."
                 )
             elif avail_ram_gib > 0 and avail_ram_gib < need_free:
                 warnings.append(
@@ -1205,6 +1205,8 @@ def plan_fit(
                 notes.append("320B A18B MoE: ~6.6 GiB Q5_K/Q6_K dense + hot EXL3 experts cached in VRAM, 81.9 GiB routed experts in host RAM (EXL3 v8: top 84/288 at 3–4 bpw, cold 2.0 bpw; AVX2 CPU path; requires Basalt 0.9.0-loop2+)")
             elif is_glm5_exl3:
                 notes.append("320B A18B MoE: ~6.6 GiB Q5_K/Q6_K dense + hot EXL3 experts cached in VRAM, 107.6 GiB routed experts in host RAM (fits under Windows 50% pin cap on 256 GB RAM; AVX2 CPU path)")
+            elif mid == basalt_engine.KEY_GLM_FLASH_NVFP4:
+                notes.append("320B A18B MoE: Q8_0 dense layers + hot NVFP4 experts cached in VRAM, 159.5 GiB routed experts in host RAM")
             else:
                 notes.append("320B A18B MoE: ~6.0 GiB Q5_K/Q6_K dense + hot NVFP4 experts cached in VRAM, 159.5 GiB routed experts in host RAM")
             notes.append("GLM5-Next allocates internal KDA/MLA caches in FP32; keep --max-context at 32K–64K on 32 GB GPUs to maximize VRAM expert residency.")

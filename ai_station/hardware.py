@@ -258,7 +258,7 @@ def recommend_for_hardware(
             "mistral5": "mistral5-nano-basalt" if (host_ram_gib <= 0 or host_ram_gib >= 56.0) else "mistral5-nano-fast-iq2",
             "muse": "muse-glimmer-basalt",
             "glm5": (
-                "glm-steam-320b-nvfp4"
+                "glm-5.3-flash-nvfp4"
                 if (host_ram_gib <= 0 or host_ram_gib >= 180.0)
                 else (
                     "glm-steam-320b-exl3"

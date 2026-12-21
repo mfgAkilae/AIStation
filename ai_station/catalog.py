@@ -38,7 +38,7 @@ FAMILIES: dict[str, dict] = {
     },
     "glm5": {
         "id": "glm5",
-        "label": "GLM-5.3 / Steam 320B",
+        "label": "GLM-5.3 Flash / Steam 320B",
         "short": "GLM-5",
         "engine_label": "Basalt 0.8.0 (Blackwell NVFP4 + RAM Expert Tier)",
         "tagline": "320B MoE (18B active, KDA + Sparse MLA + mHC) running on RTX 5090 + 192+ GB RAM via native Basalt 0.8.0.",
@@ -1824,6 +1824,35 @@ def _inkling_models() -> dict[str, dict]:
 
 def _glm5_models() -> dict[str, dict]:
     return {
+        basalt_engine.KEY_GLM_FLASH_NVFP4: {
+            "family": "glm5",
+            "engine": "basalt",
+            "category": "official",
+            "tone": "accent",
+            "short": "GLM-5.3 Flash NVFP4",
+            "title": "GLM-5.3 Flash 320B A18B · Basalt NVFP4",
+            "quant_badge": "BASALT NVFP4",
+            "badge": "Official · RTX 5090 + 192 GB RAM",
+            "label": "[32 GB Blackwell + 192+ GB RAM] GLM-5.3 Flash Basalt NVFP4 (original Z.ai model, NVIDIA NVFP4 experts + MTP)",
+            "tier": "32gb",
+            "min_vram_gib": 28,
+            "blackwell_required": True,
+            "recommended_ram_gib": 192,
+            "api_model_id": "glm-5.3-flash",
+            "context": 1_048_576,
+            "max_slots": 1,
+            "bytes": basalt_engine.GLM_FLASH_SIZE,
+            "vram_gib": 28.0,
+            "variant": "Z.ai GLM-5.3-Flash NVFP4",
+            "quality_label": "NVIDIA ModelOpt NVFP4 experts + Q8_0/F32 dense + MTP · 91.5% top-1 agreement with BF16",
+            "tagline": (
+                "Z.ai's original GLM-5.3-Flash (320B MoE, 18B active) on Basalt: dense layers and the most used experts "
+                "in VRAM, 159.5 GiB of routed experts in host RAM."
+            ),
+            "why_choose": "The unmodified model for coding, reasoning and tool use, as a ready-made download.",
+            "best_for": "RTX 5090 workstations with 192-256 GB host RAM.",
+            "tradeoff": "182.6 GB download and about 168 GiB of free host RAM. One slot, text only.",
+        },
         "glm-steam-320b-nvfp4": {
             "family": "glm5",
             "engine": "basalt",
@@ -2635,8 +2664,10 @@ MODEL_ALIASES: dict[str, str] = {
     "basalt-nvidia-nvfp4": "qwen4-basalt-nvidia-nvfp4",
     "glm-steam": "glm-steam-320b-nvfp4",
     "glm-steam-320b": "glm-steam-320b-nvfp4",
-    "glm5": "glm-steam-320b-nvfp4",
-    "glm-5.3": "glm-steam-320b-nvfp4",
+    "glm5": "glm-5.3-flash-nvfp4",
+    "glm-5.3": "glm-5.3-flash-nvfp4",
+    "glm-5.3-flash": "glm-5.3-flash-nvfp4",
+    "glm5-flash": "glm-5.3-flash-nvfp4",
     "steam": "glm-steam-320b-nvfp4",
     "glm-steam-exl3": "glm-steam-320b-exl3",
     "glm5-exl3": "glm-steam-320b-exl3",

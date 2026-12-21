@@ -242,6 +242,8 @@ def compute_autotune(
             is_glm5_hybrid_b = basalt_engine.is_glm5_exl3_hybrid(mid)
             q_lbl = "EXL3 Hybrid 3.14/2.0" if is_glm5_hybrid_b else ("EXL3 3.14bpw" if is_glm5_exl3_b else "NVFP4")
             exp_gib = "81.9" if is_glm5_hybrid_b else ("107.6" if is_glm5_exl3_b else "159.5")
+            glm_name = basalt_engine.glm5_name(mid)
+            dense = "Q8_0 dense layers" if mid == basalt_engine.KEY_GLM_FLASH_NVFP4 else "~6.0 GiB Q5_K/Q6_K dense"
             patch["basalt_kv"] = "auto"
             patch["basalt_route_tail_skip"] = 0
             patch["basalt_route_prior"] = 0.0
@@ -254,25 +256,25 @@ def compute_autotune(
                     )
                 else:
                     reasons.append(
-                        f"Keeping GLM-Steam 320B on Solo {hardware.short_name(card)} (2nd GPU {hardware.short_name(sec)} left opt-in): "
+                        f"Keeping {glm_name} on Solo {hardware.short_name(card)} (2nd GPU {hardware.short_name(sec)} left opt-in): "
                         "on Windows/WDDM, multi-GPU shared mapping halves CUDA host-VMM pinning (185 → 90 GiB) and slows decode."
                     )
             if eff_mode == "max_speed":
                 patch["context_size"] = 32_768
                 reasons.append(
-                    f"Max Speed on Basalt GLM-Steam 320B {q_lbl}: 32K KDA/MLA context (FP32 internal) + Q5_K/Q6_K dense (~6.0 GiB) + "
+                    f"Max Speed on Basalt {glm_name} {q_lbl}: 32K KDA/MLA context (FP32 internal) + {dense} + "
                     f"pinned blk.45 MTP (--spec 3) for exact Top-8 {q_lbl} decode (opt-in --route-tail-skip 7 / --route-prior in GLM-5 settings)."
                 )
             elif eff_mode == "max_context":
                 patch["context_size"] = 262_144
                 reasons.append(
-                    f"Max Context on Basalt GLM-Steam 320B {q_lbl}: 256K KDA/MLA context with ~6.0 GiB Q5_K/Q6_K dense + "
+                    f"Max Context on Basalt {glm_name} {q_lbl}: 256K KDA/MLA context with {dense} + "
                     f"pinned blk.45 MTP (--spec 3) in VRAM and {exp_gib} GiB routed experts in host RAM."
                 )
             else:
                 patch["context_size"] = 65_536
                 reasons.append(
-                    f"Balanced on Basalt GLM-Steam 320B {q_lbl}: 64K KDA/MLA context, ~6.0 GiB Q5_K/Q6_K dense + "
+                    f"Balanced on Basalt {glm_name} {q_lbl}: 64K KDA/MLA context, {dense} + "
                     f"copies-only {q_lbl} VRAM cache + pinned blk.45 MTP (--spec 3), {exp_gib} GiB routed experts in host RAM ({host_ram_gib:.0f} GiB RAM), 1 slot."
                 )
         elif is_mxfp8:
@@ -572,6 +574,7 @@ INKLING_DEFAULT_PROFILE_IDS: tuple[str, ...] = (
 )
 
 GLM5_DEFAULT_PROFILE_IDS: tuple[str, ...] = (
+    "glm5_flash",
     "glm5_speed",
     "glm5_peer",
     "glm5_balanced",
@@ -1709,7 +1712,7 @@ def build_glm5_profiles(
     library: LocalLibrary | None = None,
     plat: str | None = None,
 ) -> list[dict]:
-    """Build 4 hardware-adapted 1-click GLM-5.3 / Steam 320B default profiles for 32 GB Blackwell + 96+ GB RAM hosts."""
+    """Build 5 hardware-adapted 1-click GLM-5.3 Flash / Steam 320B default profiles for 32 GB Blackwell + 96+ GB RAM hosts."""
     h = host or {}
     host_ram_gib = float(h.get("ram_total_gib") or 0.0)
     avail_ram_gib = float(h.get("ram_avail_gib") or 0.0)
@@ -1752,7 +1755,7 @@ def build_glm5_profiles(
             "basalt_route_prior": 0.0,
         }
 
-    rec_id = "glm5_speed" if (0.0 < host_ram_gib < 120.0) else "glm5_balanced"
+    rec_id = "glm5_speed" if 0.0 < host_ram_gib < 120.0 else "glm5_balanced" if 0.0 < host_ram_gib < 180.0 else "glm5_flash"
     peer_badge = "2× GPU · 32K" if peer_ready else ("Free GPU 1 · 32K" if sec_nvidia is not None else "Needs 2nd GPU")
     peer_detail = (
         f"EXL3 Hybrid 3.14/2.0 split across {hardware.short_name(card)} + {peer_name} (--gpu 0,1 --gpu-mode peer, "
@@ -1761,6 +1764,17 @@ def build_glm5_profiles(
         else "Offloads extra EXL3 Hybrid experts onto a 2nd Ampere/Ada NVIDIA GPU (--gpu 0,1 --gpu-mode peer, 32K ctx). Requires Basalt 0.9.0-loop2+."
     )
     defs = [
+        {
+            "id": "glm5_flash",
+            "name": "GLM-5.3 Flash",
+            "badge": "Official · 64K",
+            "model_id": basalt_engine.KEY_GLM_FLASH_NVFP4,
+            "detail": (
+                "Z.ai's original model with NVIDIA's NVFP4 experts (182.6 GB download). "
+                "64K context, exact Top-8 routing, about 168 GiB of free RAM."
+            ),
+            "patch": _glm_patch("balanced", ctx=65_536, spec=True, second_gpu=False),
+        },
         {
             "id": "glm5_speed",
             "name": "Hybrid Speed",

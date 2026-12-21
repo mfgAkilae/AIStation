@@ -35,6 +35,7 @@ KEY_CYBER_RUMIII = "qwen4-basalt-cyber-rumiii"
 KEY_ISTA_CYBER_REZRAF = "qwen4-basalt-ista-cyber-rezraf"
 KEY_ISTA_CYBER_SERGIOGMN = "qwen4-basalt-ista-cyber-sergiogmn"
 KEY_ISTA_CYBER_RUMIII = "qwen4-basalt-ista-cyber-rumiii"
+KEY_GLM_FLASH_NVFP4 = "glm-5.3-flash-nvfp4"
 KEY_GLM_STEAM_NVFP4 = "glm-steam-320b-nvfp4"
 KEY_GLM_STEAM_EXL3 = "glm-steam-320b-exl3"
 KEY_GLM_STEAM_EXL3_HYBRID = "glm-steam-320b-exl3-hybrid"
@@ -63,7 +64,7 @@ CYBER_KEYS = (
     KEY_ISTA_CYBER_SERGIOGMN,
     KEY_ISTA_CYBER_RUMIII,
 )
-GLM5_KEYS = (KEY_GLM_STEAM_NVFP4, KEY_GLM_STEAM_EXL3, KEY_GLM_STEAM_EXL3_HYBRID)
+GLM5_KEYS = (KEY_GLM_FLASH_NVFP4, KEY_GLM_STEAM_NVFP4, KEY_GLM_STEAM_EXL3, KEY_GLM_STEAM_EXL3_HYBRID)
 GLM5_EXL3_KEYS = (KEY_GLM_STEAM_EXL3, KEY_GLM_STEAM_EXL3_HYBRID)
 GLM5_EXL3_HYBRID_KEYS = (KEY_GLM_STEAM_EXL3_HYBRID,)
 MUSE_KEYS = (
@@ -256,7 +257,14 @@ CYBER_RUMIII_BF16_FILES: dict[str, tuple[str, int, str]] = {
     ),
 }
 
-# Locally converted GLM-5.3-Flash / GLM-Steam-320B-A18B-v2 NVFP4 native Basalt 0.7.3 pack:
+# Original GLM-5.3-Flash: NVIDIA ModelOpt NVFP4 routed experts (159.5 GiB) + Q8_0/F32 dense and MTP drafter.
+# Basalt's own GLM-5.3-Flash guide measures this build (top-1 91.49% against BF16).
+GLM_FLASH_PACK = "GLM-5.3-Flash-NVFP4.basalt"
+GLM_FLASH_SIZE = 182_628_126_866
+GLM_FLASH_SHA256 = "5f0935a73cf6064a1b73963f6637012efac6beeaff0fdda47d82d4dff99194c3"
+GLM_FLASH_REPO = "jabbatheduck/GLM-5.3-Flash-NVFP4-Basalt"
+GLM_FLASH_REV = "e917cafd66da39a5e306e38c6dea4c5efde6ff97"
+# Locally converted GLM-Steam-320B-A18B-v2 NVFP4 native Basalt 0.7.3 pack:
 # Q5_K/Q6_K dense (~6.0 GiB VRAM) + calibrated NVFP4 routed experts (159.5 GiB in RAM + copies-only VRAM cache) + NVFP4 MTP.
 GLM_STEAM_PACK = "GLM-Steam-320B-A18B-v2-NVFP4.basalt"
 GLM_STEAM_DIR = "TheDrummer"
@@ -719,6 +727,27 @@ PACKS: dict[str, dict] = {
         "est_vram_gib": 18.5,
         "ram_thresh_gib": 36.0,
     },
+    KEY_GLM_FLASH_NVFP4: {
+        "file": GLM_FLASH_PACK,
+        "size": GLM_FLASH_SIZE,
+        "sha256": GLM_FLASH_SHA256,
+        "repo": GLM_FLASH_REPO,
+        "rev": GLM_FLASH_REV,
+        "dir": "GLM-5.3-Flash-Basalt",
+        "legacy_sizes": (),
+        "legacy_dirs": ("GLM-5.3-Flash-NVFP4-Basalt", "GLM-5.3-Flash"),
+        "ram_min_gib": 168.0,
+        "legacy_ram_min_gib": 168.0,
+        "placement_ram_gib": {"ram": 168.0, "ssd": 168.0},
+        "vram_reserve_mib": 1920,
+        "default_kv": "fp16",
+        "default_context": 65_536,
+        "default_drafter": "mtp",
+        "min_total_mib": 28_000,
+        "min_free_mib": 12_000,
+        "est_vram_gib": 28.0,
+        "ram_thresh_gib": 192.0,
+    },
     KEY_GLM_STEAM_NVFP4: {
         "file": GLM_STEAM_PACK,
         "size": GLM_STEAM_EST_SIZE,
@@ -1069,6 +1098,11 @@ def is_local_nvfp4_splice(model_id: str | None) -> bool:
 
 def is_glm5(model_id: str | None) -> bool:
     return str(model_id or "").strip().lower() in GLM5_KEYS
+
+
+def glm5_name(model_id: str | None) -> str:
+    """The original model and TheDrummer's fine-tune share one architecture, but not one name."""
+    return "GLM-5.3 Flash" if str(model_id or "").strip().lower() == KEY_GLM_FLASH_NVFP4 else "GLM-Steam 320B"
 
 
 def is_glm5_exl3(model_id: str | None) -> bool:
