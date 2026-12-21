@@ -99,6 +99,33 @@ class Benchmarks(unittest.TestCase):
                 b.request(worker, stop, [])
         self.assertTrue(b.repeated("I should consider this. " * 8))
 
+    def test_stream_budget_respects_context_and_reasoning(self):
+        for ctx, mode, limit in [(16384, "on", 1536), (4096, "auto", 384), (16384, "off", 384)]:
+            worker = SimpleNamespace(config=Config(reasoning_mode=mode), plan={"context": ctx})
+            with self.subTest(ctx=ctx, mode=mode), patch.object(b, "request") as request, \
+                    patch.object(b, "check", return_value=True), patch.object(b, "Sensors") as sensors:
+                sensors.metrics.return_value = {}
+                request.side_effect = lambda *a, **k: dict(outputs=limit, stream=None, answer=None, no_loop=None,
+                                                          ttft=0.1, cached=0)
+                row = b.measure(worker, threading.Event(), 4096, False, sensors)
+                self.assertEqual([c.kwargs["max_tokens"] for c in request.call_args_list], [limit, limit])
+                self.assertEqual(row["stream_limit"], limit)
+                self.assertIn(str(limit), row["check_notes"]["stream"])
+        self.assertEqual(b.changes(sample(stream_limit=1536), [sample(build="b1")]), {})
+
+    def test_reasoning_exhausting_stream_limit_is_not_a_failed_check(self):
+        worker = SimpleNamespace(config=Config(), api_model_id="test", plan={})
+        with patch.object(b.http.client, "HTTPConnection") as conn:
+            response = conn.return_value.getresponse.return_value.__enter__.return_value
+            response.status = 200
+            response.__iter__.return_value = [
+                b'data: {"choices":[{"delta":{"reasoning_content":"wait"},"finish_reason":"length"}]}',
+                b'data: [DONE]']
+            row = b.request(worker, threading.Event(), [], stream=True)
+            self.assertIsNone(row["stream"])
+            self.assertIsNone(row["answer"])
+            self.assertNotIn("wait", json.dumps(row))
+
     def test_answer_grading_requires_an_unambiguous_result(self):
         cases = {
             "reasoning": (

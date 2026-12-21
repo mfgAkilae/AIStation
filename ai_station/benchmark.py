@@ -64,6 +64,7 @@ def changes(row, previous):
     """Compare like-for-like workloads across builds, including regressions in checks."""
     keys = ("suite", "model", "gpu", "config", "engine", "size", "slots", "context")
     old = next((r for r in previous if all(r.get(k) == row.get(k) for k in keys)
+                and r.get("stream_limit", 384) == row.get("stream_limit", 384)
                 and r["build"] != row["build"]), None)
     if not old:
         return {}
@@ -129,7 +130,8 @@ class Inconclusive(ValueError):
 def request(worker, cancelled, messages, **options):
     from .model_pool import _reserve_gemma_answer
 
-    body = dict(model=worker.api_model_id, messages=messages, temperature=0, max_tokens=384)
+    limit = 384 if worker.config.reasoning_mode == "off" else 1024
+    body = dict(model=worker.api_model_id, messages=messages, temperature=0, max_tokens=limit)
     body.update(options)
     _reserve_gemma_answer(worker.plan, body)
     cfg = worker.config
@@ -137,7 +139,7 @@ def request(worker, cancelled, messages, **options):
     first = visible = None
     content = reasoning = ""
     usage = {}
-    finished = False
+    finished = truncated = False
     if cancelled.is_set():
         raise Cancelled
     with closing(http.client.HTTPConnection(LOCAL_HOST, cfg.api_port, timeout=180)) as conn:
@@ -181,18 +183,20 @@ def request(worker, cancelled, messages, **options):
                         visible = time.monotonic()
                     if choice.get("finish_reason") in ("error", "content_filter"):
                         raise Inconclusive("Stream interrupted")
+                    truncated |= choice.get("finish_reason") == "length"
                     finished |= bool(choice.get("finish_reason"))
     end = time.monotonic()
     n = usage.get("completion_tokens") or 0
     inputs = usage.get("prompt_tokens") or 0
     cached = (usage.get("prompt_tokens_details") or {}).get("cached_tokens")
+    exhausted = finished and not content.strip() and (truncated or n >= body["max_tokens"])
     return dict(ttft=round(first-start, 4) if first else None,
                 visible=round(visible-start, 4) if visible else None,
                 seconds=end-start, inputs=inputs, outputs=n, cached=cached,
                 decode=round((n-1)/(end-first), 2) if first and end > first and n > 1 else None,
                 prefill=round((inputs-(cached or 0))/(first-start), 2) if inputs and first and first > start else None,
                 answer=benchmark_checks.recalled(content) if content.strip() and finished else None,
-                stream=finished and bool(content.strip()),
+                stream=None if exhausted else finished and bool(content.strip()),
                 no_loop=loop_check(content, reasoning, finished))
 
 
@@ -241,17 +245,25 @@ def measure(worker, cancel, size, parallel, sensors):
     context = worker.plan.get("context") or worker.config.context_size
     target = min(size, context - 512) if context else size
     messages = [user(prompt(target))]
+    # Reasoning and visible output share the completion budget. Keep the same
+    # input across engines and leave 128 tokens for the chat template.
+    limit = 384 if worker.config.reasoning_mode == "off" else 1536
+    if context:
+        limit = min(limit, context - target - 128)
 
     def stream():
-        return request(worker, cancel, messages, stream=True, stream_options={"include_usage": True})
+        return request(worker, cancel, messages, max_tokens=limit, stream=True, stream_options={"include_usage": True})
 
     with sensors:
         row = stream()
     row.update(sensors.metrics(row["outputs"]))
     row["checks"] = {key: row.pop(key) for key in ("stream", "answer", "no_loop")}
     row["grading"] = GRADING
+    row["stream_limit"] = limit
     notes = row["check_notes"] = {}
-    if not row["checks"]["stream"]:
+    if row["checks"]["stream"] is None:
+        notes["stream"] = f"Output limit reached before a visible answer ({limit} tokens)"
+    elif not row["checks"]["stream"]:
         notes["stream"] = "Missing visible output or incomplete stream"
     warm = stream()
     row.update(warm_ttft=warm["ttft"], warm_cached=warm["cached"])
