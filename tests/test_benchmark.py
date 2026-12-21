@@ -9,7 +9,7 @@ from types import SimpleNamespace
 
 from ai_station import app, benchmark as b
 from ai_station.config import Config
-from tests.isolation import isolated_env
+from tests.isolation import isolate, isolated_env
 
 
 def sample(**changes):
@@ -20,6 +20,9 @@ def sample(**changes):
 
 
 class Benchmarks(unittest.TestCase):
+    def setUp(self):
+        isolate(self)
+
     def test_optimizer_reports_failed_stage_and_retry_batch(self):
         from ai_station.model_pool import PoolConflictError
 
@@ -48,6 +51,7 @@ class Benchmarks(unittest.TestCase):
         self.assertEqual(data["issues"][0]["stage"], "Load")
         self.assertIn("GPU busy", data["issues"][0]["message"])
         self.assertNotIn("private path", str(data))
+        self.assertTrue(optimizer.path.is_relative_to(tempfile.gettempdir()))
 
     def test_benchmark_errors_are_actionable_and_redacted(self):
         for exc, hint in [(RuntimeError("Plan needs 7288 MiB VRAM"), "VRAM"),
