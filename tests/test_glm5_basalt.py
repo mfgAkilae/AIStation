@@ -34,7 +34,9 @@ class Glm5BasaltTest(unittest.TestCase):
     def test_catalog_and_aliases(self):
         self.assertIn("glm5", catalog.FAMILIES)
         self.assertIn("glm5", catalog.FAMILY_ORDER)
-        for alias in ("glm-steam", "glm-steam-320b", "glm5", "glm-5.3", "steam", "glm-steam-320b-nvfp4"):
+        for alias in ("glm5", "glm-5.3", "glm-5.3-flash", "glm5-flash", "glm-5.3-flash-nvfp4"):
+            self.assertEqual(catalog.resolve_model_id(alias), "glm-5.3-flash-nvfp4")
+        for alias in ("glm-steam", "glm-steam-320b", "steam", "glm-steam-320b-nvfp4"):
             self.assertEqual(catalog.resolve_model_id(alias), "glm-steam-320b-nvfp4")
         spec = catalog.get_model("glm-steam-320b-nvfp4")
         self.assertIsNotNone(spec)
@@ -42,6 +44,27 @@ class Glm5BasaltTest(unittest.TestCase):
         self.assertEqual(spec["engine"], "basalt")
         self.assertEqual(spec["max_slots"], 1)
         self.assertTrue(basalt_engine.is_glm5("glm-steam-320b-nvfp4"))
+
+    def test_original_flash_is_a_verified_download_with_its_own_name(self):
+        mid = "glm-5.3-flash-nvfp4"
+        spec = catalog.get_model(mid)
+        self.assertEqual((spec["category"], spec["family"], spec["api_model_id"]), ("official", "glm5", "glm-5.3-flash"))
+        pack = basalt_engine.pack_spec(mid)
+        self.assertRegex(pack["sha256"], "^[0-9a-f]{64}$")
+        self.assertRegex(pack["rev"], "^[0-9a-f]{40}$")
+        self.assertEqual(pack["size"], spec["bytes"])
+        self.assertTrue(basalt_engine.is_glm5(mid))
+        self.assertFalse(basalt_engine.is_glm5_exl3(mid))
+        cfg = cfg_mod.Config(model=mid)
+        plan = vram.plan_fit(cfg, mid, RTX_5090, host_ram_gib=128.0, avail_ram_gib=100.0)
+        text = " ".join(plan["warnings"] + plan["notes"])
+        self.assertIn("GLM-5.3 Flash NVFP4 needs", text)
+        self.assertNotIn("Steam", text)
+        for mode in ("balanced", "max_speed", "max_context"):
+            tuned = autotune.compute_autotune(cfg, mid, RTX_5090, host={"ram_gib": 248.0, "ram_avail_gib": 200.0},
+                                              all_gpus=[RTX_5090, RTX_3080_TI], mode=mode)
+            self.assertIn("GLM-5.3 Flash", str(tuned))
+            self.assertNotIn("Steam", str(tuned))
 
     def test_vram_plan_and_ram_warnings(self):
         cfg = cfg_mod.Config(model="glm-steam-320b-nvfp4", slots=4, basalt_kv="nvfp4", basalt_loop="t2")
@@ -117,7 +140,7 @@ class Glm5BasaltTest(unittest.TestCase):
         self.assertEqual(prof["reasoning_levels"], ["none", "high"])
 
         rec = hardware.recommend_for_hardware(RTX_5090, host_ram_gib=248.0)
-        self.assertEqual(rec["family_picks"].get("glm5"), "glm-steam-320b-nvfp4")
+        self.assertEqual(rec["family_picks"].get("glm5"), "glm-5.3-flash-nvfp4")
 
     def test_glm5_peer_gpu_profile_and_opt_in_tail_skip(self):
         cfg = cfg_mod.Config(
@@ -571,7 +594,10 @@ class Glm5BasaltTest(unittest.TestCase):
         self.assertIn("+ Peer", profs["glm5_peer"]["summary"])
 
         self.assertEqual(profs["glm5_balanced"]["model_id"], "glm-steam-320b-exl3")
-        self.assertTrue(profs["glm5_balanced"]["recommended"])
+        self.assertEqual([p["id"] for p in profs.values() if p["recommended"]], ["glm5_flash"])
+        self.assertEqual(profs["glm5_flash"]["model_id"], "glm-5.3-flash-nvfp4")
+        profs_128 = autotune.build_glm5_profiles(cfg_mod.Config(), RTX_5090, host={"ram_total_gib": 128.0})
+        self.assertEqual([p["id"] for p in profs_128 if p["recommended"]], ["glm5_balanced"])
         self.assertEqual(profs["glm5_balanced"]["patch"]["context_size"], 65_536)
 
         self.assertEqual(profs["glm5_precision"]["model_id"], "glm-steam-320b-nvfp4")
@@ -629,9 +655,9 @@ class Glm5BasaltTest(unittest.TestCase):
                 html = urllib.request.urlopen(f"{base}/").read().decode("utf-8")
                 self.assertIn("profileTabGlm5", html)
                 pres = json.loads(urllib.request.urlopen(f"{base}/api/presets").read().decode("utf-8"))
-                self.assertEqual(len(pres["glm5_profiles"]), 4)
+                self.assertEqual(len(pres["glm5_profiles"]), 5)
                 st = json.loads(urllib.request.urlopen(f"{base}/api/state").read().decode("utf-8"))
-                self.assertEqual(len(st["glm5_profiles"]), 4)
+                self.assertEqual(len(st["glm5_profiles"]), 5)
                 req = urllib.request.Request(
                     f"{base}/api/preset",
                     data=json.dumps({"preset": "glm5_precision", "load": False, "auto_download": False}).encode("utf-8"),
