@@ -14,6 +14,7 @@ from ai_station import app, hardware, model_pool as mp, pool_control, vram, weig
 from ai_station.engines import llamacpp, qwen4
 from ai_station.config import Config
 from ai_station.weight_cache import WeightCache
+from tests.isolation import isolate
 
 
 MAIN = "qwen4-basalt"
@@ -270,6 +271,7 @@ class PlacementTests(unittest.TestCase):
 
 class PoolTests(unittest.TestCase):
     def setUp(self):
+        isolate(self)
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         root = Path(temp.name)

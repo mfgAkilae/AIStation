@@ -12,6 +12,13 @@ from unittest import mock
 from ai_station import github_account
 
 
+def isolate(case) -> None:
+    """Keep one test away from the settings and benchmark database of a real installation."""
+    env = isolated_env()
+    env.__enter__()
+    case.addCleanup(env.__exit__, None, None, None)
+
+
 @contextmanager
 def isolated_env():
     """Redirect HOME / USERPROFILE / LOCALAPPDATA / APPDATA / XDG_* to a fresh temporary directory."""
