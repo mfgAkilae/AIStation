@@ -4991,7 +4991,9 @@
     function describeChoices() {
       const chosen = profileFields.map(field => routeData?.models.find(m => m.id === field.value)).filter(Boolean);
       $("routeCapabilities").textContent = chosen.map(m =>
-        m.id + " · " + fmtCtx(m.context) + " · " + m.slots + " slot(s) · " +
+        m.id + " · " + fmtCtx(m.context) + " · " +
+        (m.live ? ($("profileAlias").value === "station/subagent" ? m.free_helper_slots + " helper slot(s) free"
+          : m.free_slots + "/" + m.slots + " slots free") : m.slots + " slot(s)") + " · " +
         (m.vision ? "Vision" : "Text") + (m.reasoning ? " · Reasoning" : "") +
         (m.tools == null ? " · Tools untested" : m.tools ? " · Tool check passed" : " · Tool check failed")
       ).join(" / ") || "Automatic ranking uses benchmark results, available slots and GPU load.";
@@ -5001,7 +5003,10 @@
       const hint = $("profileGpuHint");
       if (field.value === "auto") {
         const home = routeData.auto_placements?.[$("profileAlias").value];
-        hint.textContent = home ? home.reason + ". Auto reuses running models and can switch GPUs for capacity, load or compatibility." : "Automatic GPU selection";
+        const detail = $("profileAlias").value === "station/subagent"
+          ? "Helpers prefer free slots on compatible running models and can use a smaller model when VRAM is tight."
+          : "Auto reuses running models and can switch GPUs for capacity, load or compatibility.";
+        hint.textContent = home ? home.reason + ". " + detail : "Automatic GPU selection";
       } else {
         hint.textContent = (routeData.gpus || []).some(g => g.id === field.value)
           ? "Only this GPU will be used, including for fallback models. Requests can fail if it cannot run the model."
@@ -5015,7 +5020,8 @@
       const gpus = routeData.gpus || [];
       const home = routeData.auto_placements?.[$("profileAlias").value];
       const gpu = $("profileGpu");
-      const gpuName = g => "GPU " + g.index + " · " + g.name;
+      const gpuName = g => "GPU " + g.index + " · " + g.name +
+        (g.display_active ? " · Desktop (+" + g.desktop_reserve_mib + " MiB reserve)" : "");
       const recommended = gpus.find(g => g.index === home?.target);
       gpu.replaceChildren(new Option(recommended ? "Auto · " + gpuName(recommended) : "Auto", "auto"));
       for (const g of gpus) {

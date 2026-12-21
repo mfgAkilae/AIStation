@@ -32,6 +32,8 @@ Under **Settings → API & Agents**, set up to three preferred models per virtua
 
 **GPU assignment** defaults to **Auto** for new and existing profiles. AI Station prefers the largest GPU by VRAM for main requests and a second GPU for `station/subagent` when available. It can reuse a running worker or change placement when capacity, load or compatibility requires it. To enforce a single GPU, choose it in **Settings → API & Agents → Automatic model routing** and save the profile. See [GPU assignment](docs/model-pool.md#gpu-assignment) for fallback behavior.
 
+For `station/subagent`, Auto first looks for a compatible running model with a spare slot and enough context. When a new load is needed, it can pick a smaller permitted model to stay within the target GPU's budget. The automatic pool leaves an additional 1 GiB free on GPUs driving a display. The client starts each helper request.
+
 ## Benchmark and optimize
 
 Open **Optimize** with automatic placement active. Select installed models and run a local benchmark. The short run sends synthetic streaming requests at roughly 4K input tokens twice, tests JSON, a tool call, multi-turn recall, code tracing, a reasoning puzzle, visible output and repetition, and measures two concurrent requests when there are enough slots. No tool is executed. **Full suite** adds ~32K and ~128K recall when context allows, then reloads the model for a 4K trial with one or two slots. This can park idle workers and leaves the temporary worker stopped. Cancel takes effect between loads, requests and stream events.

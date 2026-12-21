@@ -60,13 +60,23 @@ In the automatic pool, waiting requests compete for a free worker slot or the ne
 
 All six profiles start in **Auto**. Existing settings keep their model order, fallback and priority. Clients continue to send the same virtual IDs. No benchmark or profile edit is required.
 
-- With one GPU, all profiles share it. With several, the five main profiles target the GPU with the most VRAM. `station/subagent` targets the next largest to leave room for interactive work. Equal capacities use the lower index first. This target stays stable across fluctuations in free memory.
+- With one GPU, all profiles share it. With several, Auto prefers discrete cards. The five main profiles target the GPU with the most VRAM, preferring a GPU without an active display on ties. `station/subagent` prefers a secondary GPU without an active display when possible. This target stays stable across fluctuations in free memory.
 - A running model stays where it is. For a new load, Auto considers backend compatibility, benchmark failures, estimated memory needs including the reserve, active requests and GPU utilization. A suitable idle GPU can take over when the target is busy or short on memory. The planner verifies current capacity at launch and can use supported splits.
 - To require one device, select a profile under **Settings → API & Agents → Automatic model routing**, change **GPU assignment**, then click **Save profile now**. Every fallback model must use that GPU alone. An existing worker on another GPU can move after active requests finish. If the device is missing or no worker can load there, the request fails. Choose **Auto** and save to remove just the pin. **Reset profile** clears all preferences for that ID.
 
 For example, with a 32 GiB RTX 5090 and a 12 GiB RTX 3080 Ti, Auto targets the 5090 for coding and the 3080 Ti for helpers. It can still serve a helper on the 5090 if its weights or context will not fit on the 3080 Ti.
 
 `GET /v1/capabilities` lists `gpus` and each virtual profile's `placement` with `mode`, `target` (GPU index or null) and `reason`. For manual configuration use the opaque `id` from `gpus` as the profile's `gpu` value. Omit the field or set it to `"auto"` for automatic placement. NVIDIA device IDs follow the GPU UUID across index changes. Other backends use vendor, name and index, so check the selection after hardware changes. Under **Telemetry → Routing decisions & queue** or in `GET /v1/routing`, compare `placement.target` with the actual `gpus` and inspect the candidate reasons.
+
+### Desktop memory and shared helper slots
+
+The client or orchestrator chooses when to start a subagent. Send its separate request to `station/subagent`. A worker with multiple slots can run both requests concurrently. A busy single slot can serve them sequentially. Every request needs its own context. The router checks the helper context limit, main-first reservation, queue and free slots before preferring a compatible running worker. Profile restrictions and manual GPU pins still apply.
+
+For new loads, the automatic pool accounts for current VRAM usage, the configured reserve and an additional 1,024 MiB per GPU with an active display. Display telemetry comes from NVIDIA drivers, Windows DXGI or Linux DRM connectors when available. Unknown status leaves the standard reserve in place. The budget is checked again during placement. It does not impose a hard OS memory limit or evict an active worker when desktop usage changes.
+
+If the usual helper would need a different GPU, Auto can first try a smaller permitted model that fits the target. It estimates required memory from the catalog VRAM floor or local GGUF weight bytes plus 512 MiB. The engine plan determines whether a model actually fits. To limit quality trade-offs, select trusted helper models and **Only listed models**. Model fallback never changes a manual GPU pin.
+
+Use `GET /v1/capabilities` to check `gpus[].display_active`, `gpus[].desktop_reserve_mib`, `models[].free_slots` and `models[].free_helper_slots`. Slot counts are snapshots. The scheduler checks availability again before admission.
 
 ### Discovery and diagnostics
 

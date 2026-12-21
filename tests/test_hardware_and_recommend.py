@@ -89,6 +89,30 @@ class HardwareRecommendTests(unittest.TestCase):
         self.assertEqual(sel_3080["card"]["name"], "NVIDIA GeForce RTX 3080 Ti")
         self.assertEqual(sel_3080["recommended_model"], "qwen4-ista-iq2s")
 
+    def test_display_telemetry_preserves_uuid_and_older_driver_fallback(self):
+        from unittest.mock import Mock, patch
+
+        line = "1, NVIDIA GeForce RTX 3080 Ti, 4, 4200, 12288, 8088, 24, 350, 42, 0, 210, 405, 4, 16, N/A"
+        with patch.object(hardware.subprocess, "run", return_value=Mock(
+                returncode=0, stdout=line + ", Enabled, GPU-one")):
+            card = hardware._query_nvidia(with_uuid=True)[0]
+            self.assertTrue(card["display_active"])
+            self.assertEqual(card["uuid"], "GPU-one")
+        with patch.object(hardware.subprocess, "run", side_effect=[
+                Mock(returncode=1, stdout="display_active unsupported", stderr=""),
+                Mock(returncode=0, stdout=line + ", GPU-one")]):
+            card = hardware._query_nvidia(with_uuid=True)[0]
+            self.assertIsNone(card["display_active"])
+            self.assertEqual(card["uuid"], "GPU-one")
+            matched = hardware._merge_gpu_rows([card], [dict(card, index=0, display_active=True)])
+            self.assertTrue(matched[0]["display_active"])
+            self.assertEqual(matched[0]["index"], 1)
+            asleep = dict(card, display_active=False)
+            attached = hardware._merge_gpu_rows([asleep], [dict(card, index=0, display_active=True)])
+            self.assertTrue(attached[0]["display_active"])
+            self.assertTrue(attached[0]["desktop_attached"])
+            self.assertFalse(asleep["display_active"])
+
     def test_nvidia_and_windows_and_sysfs_parsers(self) -> None:
         nv = hardware.parse_nvidia_line("0, NVIDIA GeForce RTX 5090, 12, 2400, 32607, 30207, 45.2, 575.0, 42, 30")
         self.assertIsNotNone(nv)
@@ -117,6 +141,12 @@ class HardwareRecommendTests(unittest.TestCase):
             sysfs = hardware.query_linux_sysfs(Path(tmp))
             self.assertEqual(len(sysfs), 1)
             self.assertIn("6800 XT", sysfs[0]["name"])
+            self.assertIsNone(sysfs[0]["display_active"])
+            connector = Path(tmp) / "card0-DP-1"
+            connector.mkdir()
+            for state in ("enabled", "disabled"):
+                (connector / "enabled").write_text(state)
+                self.assertEqual(hardware.query_linux_sysfs(Path(tmp))[0]["display_active"], state == "enabled")
 
     def test_gpu_monitor_never_latches_onto_fallback_gpu_or_wddm_index_collision(self) -> None:
         from unittest import mock

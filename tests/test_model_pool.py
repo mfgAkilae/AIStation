@@ -336,6 +336,79 @@ class PoolTests(unittest.TestCase):
         self.assertFalse(pool.live)
         return pool
 
+    def test_auto_helper_uses_spare_main_slot_before_loading_another_model(self):
+        pool = self.automatic_pool()
+        alias = "station/subagent"
+        pool.config.routing_profiles[alias] = dict(models=[GEMMA])
+        task = mp.routing.workload({"model": alias, "max_tokens": 256})
+        report = {}
+
+        def rank():
+            with pool.changed:
+                return pool.router.rank(pool, task, mp.pool_cards(), [], report=report)
+
+        with pool.lease(MAIN) as worker:
+            slot = pool.live[MAIN]
+            worker.config.main_first = True
+            slot.plan.update(slots=2, context=8192, subagent_context=2048, subagent_fits=True)
+            self.assertEqual(rank()[0], (MAIN, 0))
+            self.assertIn("reuse free subagent slot", report["candidates"][0]["reasons"])
+            self.assertEqual(mp.routing.capabilities(pool)["models"][0]["free_helper_slots"], 1)
+            with pool.lease(MAIN, timeout=0, helper=True) as helper:
+                self.assertIs(worker, helper)
+                self.assertEqual(slot.active, 2)
+                self.assertEqual(rank()[0][0], GEMMA)
+            slot.plan["subagent_fits"] = False
+            self.assertEqual(mp.routing.capabilities(pool)["models"][0]["free_helper_slots"], 0)
+            self.assertEqual(rank()[0][0], GEMMA)
+            with self.assertRaises(mp.PoolConflictError), pool.lease(MAIN, timeout=0, helper=True):
+                self.fail("A free slot alone cannot guarantee an independent context")
+            slot.plan["subagent_fits"] = True
+            slot.plan["subagent_context"] = 128
+            self.assertNotIn(MAIN, [name for name, _ in rank()])
+            slot.plan["subagent_context"] = 2048
+            pool.config.routing_profiles[alias]["fallback"] = False
+            self.assertEqual([name for name, _ in rank()], [GEMMA])
+            pool.config.routing_profiles[alias] = dict(gpu=mp.routing.gpu_id(CARDS[1]))
+            self.assertTrue(all(index == 1 for _, index in rank()))
+
+    def test_desktop_pressure_selects_small_helper_and_preserves_reserve(self):
+        pool = self.automatic_pool()
+        alias = "station/subagent"
+        usual = "qwen4-ista-iq2s"
+        small = "local:tiny"
+        pool.routes = {m: mp.Route(m, ()) for m in (usual, small)}
+        pool.config.routing_profiles[alias] = dict(models=[usual])
+        cards = mp.pool_cards()
+        cards[1].update(mem_free=7000, display_active=True)
+        task = mp.routing.workload({"model": alias})
+        original = mp.catalog.get_model
+
+        def spec(name, *args):
+            if name == small:
+                return dict(engine="llama_local", bytes=512 * 2**20, context=32768)
+            return original(name, *args)
+
+        def rank():
+            with pool.changed, patch.object(mp.catalog, "get_model", side_effect=spec):
+                return pool.router.rank(pool, task, cards, [])
+
+        self.assertEqual(rank()[0], (small, 1))
+        cards[1]["display_active"] = False
+        self.assertEqual(rank()[0], (usual, 1))
+        cards[1]["display_active"] = True
+        cards[1]["mem_free"] = 9500
+        self.assertEqual(rank()[0], (usual, 1))
+        cards[1]["mem_free"] = 7000
+        pool.config.routing_profiles[alias]["fallback"] = False
+        self.assertEqual(rank(), [(usual, 0)])
+        with patch.object(mp, "pool_cards", return_value=cards), patch.object(
+                mp, "prepare", return_value={"assets": {"target_path": str(self.file)}}) as plan:
+            with pool.lease(usual, preferred_gpus=(1,)):
+                actual = plan.call_args.args[3][0]
+                self.assertEqual(actual["mem_free"], 7000 - pool.reserve - 1024)
+                self.assertEqual(cards[1]["mem_free"], 7000)
+
     def test_auto_gpu_roles_are_stable_but_yield_to_pressure(self):
         pool = self.automatic_pool()
         # A small helper fits both cards. More free memory alone does not move it.

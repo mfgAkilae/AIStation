@@ -337,6 +337,35 @@ def _struct_dict(value: ctypes.Structure) -> dict:
     return {name: getattr(value, name) for name, _ in value._fields_}
 
 
+class _OutputDesc(ctypes.Structure):
+    _fields_ = [
+        ("DeviceName", ctypes.c_wchar * 32), ("DesktopCoordinates", ctypes.c_long * 4),
+        ("AttachedToDesktop", ctypes.c_int), ("Rotation", ctypes.c_int), ("Monitor", ctypes.c_void_p),
+    ]
+
+
+def _desktop_output(adapter: ctypes.c_void_p) -> bool | None:
+    """Check all DXGI outputs. An unavailable display query is not evidence of a headless GPU."""
+    enum = _vtable_call(adapter, 7, ctypes.c_long, ctypes.c_uint, ctypes.POINTER(ctypes.c_void_p))
+    known = True
+    for index in range(32):
+        output = ctypes.c_void_p()
+        status = enum(adapter, index, ctypes.byref(output))
+        if status & 0xFFFFFFFF == 0x887A0002:  # DXGI_ERROR_NOT_FOUND
+            return False if known else None
+        if status or not output:
+            return None
+        try:
+            desc = _OutputDesc()
+            if _vtable_call(output, 7, ctypes.c_long, ctypes.POINTER(_OutputDesc))(output, ctypes.byref(desc)):
+                known = False
+            elif desc.AttachedToDesktop:
+                return True
+        finally:
+            _vtable_call(output, 2, ctypes.c_ulong)(output)
+    return None
+
+
 def _process_budget_mib(adapter: ctypes.c_void_p) -> float | None:
     """Dedicated VRAM Windows lets one process hold on this adapter (IDXGIAdapter3::QueryVideoMemoryInfo).
 
@@ -390,6 +419,7 @@ def enumerate_adapters() -> list[dict]:
                     "device_id": int(desc.DeviceId),
                     "mem_total": round(desc.DedicatedVideoMemory / (1024.0 * 1024.0)),
                     "mem_budget": budget,
+                    "display_active": _desktop_output(adapter),
                     "luid": (int(desc.AdapterLuid.HighPart), int(desc.AdapterLuid.LowPart)),
                 })
             finally:
@@ -806,6 +836,7 @@ class WddmSampler:
                     "mem_free": max(0.0, mem_total - mem_used) if (mem_total > 0 and mem_used is not None) else None,
                     "mem_shared": counters["shared"].get(key),
                     "mem_budget": adapter.get("mem_budget"),
+                    "display_active": adapter.get("display_active"),
                     "power": None, "power_limit": None, "temp": None, "fan": None,
                     "driver": reg.get("driver"),
                     "source": "windows-wddm",

@@ -505,9 +505,10 @@ def _nvidia_smi_exe() -> str:
 
 
 def _query_nvidia(timeout: float = 5.0, *, with_uuid: bool = False) -> list[dict]:
-    for fields in (_NV_FIELDS, _NV_FIELDS[:-1]):
-        if with_uuid:
-            fields = (*fields, "uuid")
+    fields = (*_NV_FIELDS, "display_active")
+    if with_uuid:
+        fields = (*fields, "uuid")
+    while True:
         try:
             result = subprocess.run(
                 [_nvidia_smi_exe(), f"--query-gpu={','.join(fields)}", "--format=csv,noheader,nounits"],
@@ -519,16 +520,25 @@ def _query_nvidia(timeout: float = 5.0, *, with_uuid: bool = False) -> list[dict
             rows = []
             for line in result.stdout.splitlines():
                 data, _, uuid = line.rpartition(",") if with_uuid else (line, "", "")
+                display = None
+                if "display_active" in fields:
+                    sample, sep, status = data.rpartition(",")
+                    if sep and data.count(",") >= len(fields) - int(with_uuid) - 1:
+                        data = sample
+                        display = {"enabled": True, "disabled": False}.get(status.strip().lower())
                 row = parse_nvidia_line(data)
                 if row:
+                    row["display_active"] = display
                     if with_uuid:
                         row["uuid"] = uuid.strip()
                     rows.append(row)
             return rows
-        # An older driver may reject the optional PCI subsystem field.
-        if "pci.sub_device_id" not in (result.stdout + result.stderr):
-            break
-    return []
+        # Driver support for optional telemetry varies. Keep UUID last for pool queries.
+        error = result.stdout + result.stderr
+        rejected = next((f for f in ("pci.sub_device_id", "display_active") if f in fields and f in error), None)
+        if not rejected:
+            return []
+        fields = tuple(f for f in fields if f != rejected)
 
 
 def _guess_vendor(name: str) -> str:
@@ -729,9 +739,11 @@ def query_linux_sysfs(drm_root: Path = Path("/sys/class/drm")) -> list[dict]:
                 if pl_raw and power_limit is None:
                     power_limit = round(int(pl_raw) / 1_000_000.0, 1)
         idx = int(card.name.replace("card", "")) if card.name.replace("card", "").isdigit() else len(rows)
+        connectors = [_read_text(path) for path in drm_root.glob(f"{card.name}-*/enabled")]
         rows.append({
             "index": idx,
             "name": product,
+            "display_active": any(state == "enabled" for state in connectors) if any(connectors) else None,
             "vendor": "amd" if vendor_id == "0x1002" else _guess_vendor(product),
             "util": util,
             "mem_used": mem_used,
@@ -745,8 +757,18 @@ def query_linux_sysfs(drm_root: Path = Path("/sys/class/drm")) -> list[dict]:
 
 
 def _merge_gpu_rows(nv_rows: list[dict], win_rows: list[dict]) -> list[dict]:
-    merged: list[dict] = list(nv_rows)
+    merged: list[dict] = [dict(row) for row in nv_rows]
     nv_names = {r["name"].lower() for r in nv_rows}
+    # The driver can report an inactive display while Windows still owns a
+    # desktop output. Match by name because DXGI and CUDA indices can differ.
+    for gpu in merged:
+        matches = [r for r in win_rows if r["name"].lower() == gpu["name"].lower()]
+        if matches:
+            attached = any(r.get("display_active") for r in matches)
+            gpu["desktop_attached"] = attached
+            if attached or (gpu.get("display_active") is None and
+                            all(r.get("display_active") is False for r in matches)):
+                gpu["display_active"] = attached
     next_idx = max((r["index"] for r in nv_rows), default=-1) + 1
     for row in win_rows:
         if row["name"].lower() in nv_names or (row.get("vendor") == "nvidia" and nv_rows):
@@ -1062,6 +1084,10 @@ class GpuMonitor:
             nv_rows = [r for r in rows if r.get("vendor") == "nvidia"]
             if nv_rows:
                 non_nv = [dict(g) for g in prev_all if g.get("vendor") != "nvidia"]
+                attached = {gpu_key(g) for g in prev_all if g.get("desktop_attached")}
+                for gpu in nv_rows:
+                    if gpu_key(gpu) in attached:
+                        gpu.update(desktop_attached=True, display_active=True)
                 rows = _merge_gpu_rows(nv_rows, non_nv)
                 nvidia_only = True
             elif any(g.get("vendor") == "nvidia" for g in prev_all):

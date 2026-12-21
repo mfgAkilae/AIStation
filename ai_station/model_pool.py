@@ -295,7 +295,7 @@ def placement(route: Route, reserve: int, rows: dict | None = None) -> list[dict
         if (not row or not row.get("mem_total") or row.get("memory_estimated")
                 or (row.get("vendor") == "nvidia" and not str(row.get("uuid", "")).startswith("GPU-"))):
             raise RuntimeError(f"Missing telemetry for GPU {index}")
-        free = (row.get("mem_free") or 0) - reserve
+        free = (row.get("mem_free") or 0) - reserve - row.get("desktop_reserve_mib", 0)
         if free <= 0:
             raise RuntimeError(f"GPU {index} has insufficient free VRAM after reserve")
         cards.append(dict(row, mem_free=free))
@@ -354,10 +354,10 @@ def _prepare_backend(cfg: Config, route: Route, library, cards: list[dict], rese
             raise RuntimeError("Installed Basalt runtime lacks peer support")
         if split and is_muse and "--gpu-mode" not in cmd:
             raise RuntimeError("Installed Basalt runtime lacks split support")
-        for flag in ("--vram-reserve-mib", "--peer-reserve-mib"):
+        for card, flag in zip(cards, ("--vram-reserve-mib", "--peer-reserve-mib")):
             if flag in cmd:
                 i = cmd.index(flag) + 1
-                cmd[i] = str(max(int(cmd[i]), reserve))
+                cmd[i] = str(max(int(cmd[i]), reserve + card.get("desktop_reserve_mib", 0)))
         # Basalt plans for adaptive expert residency on the primary alone, except dense Muse split.
         capacity = sum(c["mem_free"] for c in cards) if (split and is_muse) else cards[0]["mem_free"]
     else:
@@ -366,7 +366,7 @@ def _prepare_backend(cfg: Config, route: Route, library, cards: list[dict], rese
                 raise RuntimeError("Insufficient per-device VRAM for layer split")
             capacity = sum(c["mem_free"] for c in cards)
             i = cmd.index("--fit-target") + 1
-            cmd[i] = str(int(cmd[i]) + reserve)
+            cmd[i] = str(int(cmd[i]) + reserve + max(c.get("desktop_reserve_mib", 0) for c in cards))
             # Force layer distribution even when the primary alone would suffice.
             cmd += ["--tensor-split", ",".join(str(int(c["mem_free"]) - 768) for c in cards)]
         else:
@@ -1076,6 +1076,9 @@ class Pool:
         retry_until = 0.0
         while not self.closing.is_set():
             rows = pool_cards()
+            if self.automatic:
+                rows = {i: dict(card, desktop_reserve_mib=routing.desktop_reserve(card))
+                        for i, card in rows.items()}
             if required_gpu:
                 # Resolve against the fresh launch inventory on every retry. A manual
                 # pin never widens to another GPU, including a two-device split.
@@ -1214,7 +1217,8 @@ class Pool:
             gkey = hardware.gpu_key(card)
             if gkey and gkey not in self._gpu_free_before and not any(idx in s.gpus for s in self.live.values()):
                 if card.get("mem_free") is not None:
-                    self._gpu_free_before[gkey] = float(card["mem_free"]) + float(self.reserve)
+                    self._gpu_free_before[gkey] = (float(card["mem_free"]) + self.reserve
+                                                   + card.get("desktop_reserve_mib", 0))
         slot = Resident(worker, weight_paths(launch["assets"]), tracker=tracker, plan=launch.get("plan", {}),
                         gpus=gpu_indices, device_ids=tuple(routing.gpu_id(c) for c in cards),
                         vision=routing.can_see(
@@ -1392,7 +1396,7 @@ class Pool:
 
     @contextmanager
     def lease(self, name: str, timeout: float = 120, *, preferred_gpus: tuple[int, ...] | None = None,
-              priority: str = "normal", required_gpu: str | None = None):
+              priority: str = "normal", required_gpu: str | None = None, helper: bool = False):
         # Inference and streaming run outside the condition. Never preempt a lease.
         deadline = time.monotonic() + timeout
         level = routing.PRIORITIES[priority]
@@ -1413,6 +1417,8 @@ class Pool:
                         live = False
                     if live:
                         capacity = slot.plan.get("slots") or slot.worker.config.slots or 1
+                        if helper:
+                            capacity = routing.helper_capacity(slot.plan, slot.worker.config, capacity)
                         if not self.automatic or (slot.active < capacity and self._has_turn(ticket, False)):
                             break
                     elif (not self.starting and (not self.automatic or self._has_turn(ticket, True))
@@ -1707,7 +1713,7 @@ def handler_for(pool: Pool):
                     pool.unload(name, body.get("cold") is True)
                     self.reply(200, pool.status())
                     return
-                with pool.lease(name, priority="background" if is_subagent else "normal") as worker:
+                with pool.lease(name, priority="background" if is_subagent else "normal", helper=is_subagent) as worker:
                     if path == "/pool/load":
                         self.reply(200, pool.status())
                         return
@@ -1757,7 +1763,8 @@ def handler_for(pool: Pool):
                     order = (index, *(i for i in cards if i != index))
                     timeout = 120 if attempt == len(choices) else 1
                     with pool.lease(name, timeout=timeout, preferred_gpus=order,
-                                    priority=report["priority"], required_gpu=report["required_gpu"]) as worker:
+                                    priority=report["priority"], required_gpu=report["required_gpu"],
+                                    helper=body["model"] == "station/subagent") as worker:
                         slot = pool.live[name]
                         if task.kind == "vision" and not slot.vision:
                             with pool.changed:
@@ -1769,7 +1776,7 @@ def handler_for(pool: Pool):
                             continue
                         payload = dict(body, model=worker.api_model_id)
                         sub_ctx = slot.plan.get("subagent_context")
-                        if task.kind == "subagent" and worker.config.main_first and sub_ctx:
+                        if body["model"] == "station/subagent" and worker.config.main_first and sub_ctx:
                             if sub_ctx < task.context:
                                 continue
                             payload["model"] = catalog.subagent_api_id(pool.routes[name].model, pool.library)

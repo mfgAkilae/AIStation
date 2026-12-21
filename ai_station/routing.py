@@ -63,9 +63,30 @@ def gpu_id(card):
     return "gpu-" + hashlib.sha256(identity.encode()).hexdigest()[:20]
 
 
+def desktop_reserve(card):
+    """Extra headroom for compositor and application spikes, beyond current usage."""
+    return 1024 if card and card.get("display_active") else 0
+
+
+def helper_capacity(plan, cfg, slots):
+    """Do not promise concurrent helper contexts the worker could not reserve."""
+    if cfg.main_first and plan.get("subagent_fits") is False:
+        return 1
+    return slots
+
+
+def footprint_mib(spec):
+    """Catalog VRAM floors include offload. Local GGUFs only expose weight size."""
+    if spec.get("min_vram_gib"):
+        return spec["min_vram_gib"] * 1024
+    size = spec.get("bytes") or 0
+    return size / 2**20 + 512 if size else 0
+
+
 def gpu_inventory(cards):
     return [dict(id=gpu_id(c), index=i, name=c.get("name") or f"GPU {i}",
-                 total_mib=c.get("mem_total"), free_mib=c.get("mem_free"))
+                 total_mib=c.get("mem_total"), free_mib=c.get("mem_free"),
+                 display_active=c.get("display_active"), desktop_reserve_mib=desktop_reserve(c))
             for i, c in sorted(cards.items())]
 
 
@@ -74,12 +95,15 @@ def assignment(alias, policy, cards):
     if policy.get("gpu"):
         index = next((i for i, c in cards.items() if gpu_id(c) == policy["gpu"]), None)
         return dict(mode="manual", target=index, reason="Pinned GPU" if index is not None else "Pinned GPU unavailable")
-    order = sorted(cards, key=lambda i: (-(cards[i].get("mem_total") or 0), i))
+    discrete = [i for i, card in cards.items() if hardware.is_discrete(card)]
+    order = sorted(discrete or cards, key=lambda i: (-(cards[i].get("mem_total") or 0),
+                                                     bool(cards[i].get("display_active")), i))
     if not order:
         return dict(mode="auto", target=None, reason="No GPU available")
     if alias == "station/subagent" and len(order) > 1:
-        return dict(mode="auto", target=order[1], reason="Keep the primary GPU free for main requests")
-    return dict(mode="auto", target=order[0], reason="Largest VRAM capacity" if len(order) > 1 else "Only GPU")
+        secondary = next((i for i in order[1:] if not cards[i].get("display_active")), order[1])
+        return dict(mode="auto", target=secondary, reason="Keep the primary GPU free for main requests")
+    return dict(mode="auto", target=order[0], reason="Largest VRAM capacity" if len(order) > 1 else "Primary GPU")
 
 
 def capabilities(pool):
@@ -106,8 +130,12 @@ def capabilities(pool):
             else:
                 row = next((r for r in rows if r["model"] == route.model and r["slots"] == slots
                             and (not build or r["build"] == build)), None)
+            used = slot.active + pool.waiting[name] if slot else 0
+            available = max(0, slots - used) if slot else 0
+            helpers = max(0, helper_capacity(slot.plan, cfg, slots) - used) if slot else 0
             result.append(dict(id=name, model=route.model, engine=spec.get("engine"),
-                               state=item["ai_station"]["state"], slots=slots,
+                               state=item["ai_station"]["state"], slots=slots, free_slots=available,
+                               free_helper_slots=helpers,
                                context=item.get("context_length"), live=bool(slot),
                                vision=slot.vision if slot else "image" in item["architecture"]["input_modalities"],
                                reasoning=bool(compat["reasoning"] and cfg.reasoning_mode != "off"),
@@ -287,6 +315,9 @@ class Router:
                     hardware.gpu_key(c) != hardware.gpu_key(previous[i]) for i, c in cards.items()):
                 return
             cards = {i: {**previous[i], **c} for i, c in cards.items()}
+            for i, card in cards.items():
+                if card.get("display_active") is None:
+                    card["display_active"] = previous[i].get("display_active")
         self._devices = (time.monotonic(), cards)
 
     def devices(self):
@@ -328,6 +359,7 @@ class Router:
         preferred = policy["models"]
         placement = assignment(alias, policy, cards)
         pinned = policy.get("gpu")
+        helper = alias == "station/subagent"
         target = placement["target"]
         if report is not None:
             report.update(alias=alias, workload=task.kind, context=task.context,
@@ -349,11 +381,12 @@ class Router:
             if task.kind == "reasoning" and cfg.reasoning_mode == "off":
                 continue
             context = plan.get("context") or cfg.context_size or spec.get("context")
-            if task.kind == "subagent" and cfg.main_first:
+            if helper and cfg.main_first:
                 context = plan.get("subagent_context") or cfg.subagent_context or context
             if context and context < task.context:
                 continue
-            slots = max(1, plan.get("slots") or cfg.slots or 1)
+            worker_slots = max(1, plan.get("slots") or cfg.slots or 1)
+            slots = helper_capacity(plan, cfg, worker_slots) if helper and live else worker_slots
             active = (slot.active if live else 0) + pool.waiting[name]
             load = 0 if live else pool.load_times.get(name, 6 if name in pool.cache.entries else 15)
             devices = [target] if pinned else list(cards)
@@ -367,14 +400,15 @@ class Router:
                     continue
                 key = " + ".join(hardware.gpu_key(cards[i]) for i in slot.gpus if i in cards) if live else hardware.gpu_key(gpu)
                 build = slot.worker.engine_label if live else None
-                row = measured(rows, name, key, build, slots, task.context)
+                row = measured(rows, name, key, build, worker_slots, task.context)
                 if row and (row["checks"].get("no_loop") is False or row["checks"].get("answer") is False
                             or task.tools and row["checks"].get("tools") is False):
                     continue
                 seconds = cost(task, spec, row, active, slots, load)
                 free = (gpu or {}).get("mem_free") or 0
-                needed = (spec.get("min_vram_gib") or 0)*1024
-                tight = not live and free < needed + pool.reserve
+                needed = footprint_mib(spec)
+                desktop = desktop_reserve(gpu)
+                tight = not live and free < needed + pool.reserve + desktop
                 undersized = tight and (gpu.get("mem_total") or 0) < needed
                 if tight:
                     seconds += 20
@@ -382,6 +416,8 @@ class Router:
                     seconds += gpu["util"]/10
                 reasons = ["resident" if live else "parked" if name in pool.cache.entries else "cold",
                            f"{active}/{slots} slots busy", "measured" if row else "estimated"]
+                if desktop:
+                    reasons.append(f"desktop GPU · {desktop} MiB extra reserve")
                 if row and row.get("quality"):
                     for group in task.quality_groups():
                         score = quality.score(row, group)
@@ -404,7 +440,8 @@ class Router:
                     reasons.append("reuse loaded GPU")
                 elif index == target:
                     reasons.append("automatic profile GPU")
-                options.append(((undersized, tight, busy, index != target, seconds, -free, index), reasons))
+                integrated = not live and not hardware.is_discrete(gpu)
+                options.append(((undersized, tight, integrated, busy, index != target, seconds, -free, index), reasons))
             if options:
                 best, reasons = min(options)
                 seconds, _, idx = best[-3:]
@@ -419,10 +456,32 @@ class Router:
                     reasons.insert(0, "session affinity")
                 if cooling:
                     reasons.insert(0, "failure cooldown")
-                key = (cooling, not pin, preference, seconds, name)
+                # For helpers prefer a spare slot over a new load. If a cold model
+                # would spill off the target, try a fitting model there first.
+                saturated = live and active >= slots
+                share = helper and live and slots > 1 and not saturated
+                if share:
+                    reasons.insert(0, "reuse free subagent slot")
+                tight = best[1]
+                if tight:
+                    reasons.append("estimated VRAM exceeds free budget")
+                capacity = 1
+                if share:
+                    capacity = 0
+                elif helper and (saturated or tight):
+                    capacity = 3
+                elif helper and not live and idx != target:
+                    capacity = 2
+                elif tight and not pinned and desktop_reserve(cards.get(target)):
+                    capacity = 2
+                key = (cooling, capacity, not pin, preference, seconds, name)
                 choices.append((key, name, idx, reasons))
         ranked = sorted(choices)[:3]
+        if helper and ranked and preferred and ranked[0][1] != preferred[0]:
+            key, _, idx, reasons = ranked[0]
+            if key[1] == 1 and idx == target and "cold" in reasons:
+                reasons.append("helper fits target GPU budget")
         if report is not None:
-            report["candidates"] = [dict(model=name, gpu=idx, cost=round(key[3], 3), reasons=reasons)
+            report["candidates"] = [dict(model=name, gpu=idx, cost=round(key[-2], 3), reasons=reasons)
                                     for key, name, idx, reasons in ranked]
         return [(name, idx) for _, name, idx, _ in ranked]
