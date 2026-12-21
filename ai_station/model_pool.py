@@ -1300,6 +1300,33 @@ class Pool:
         return "loading", done, errors
 
     @contextmanager
+    def trial_slots(self, name: str, slots: int, preferred_gpus):
+        """Reserve a temporary slot configuration without changing the saved route."""
+        with self.changed:
+            if not self.automatic or self.closing.is_set() or self.starting or any(s.active for s in self.live.values()):
+                raise RuntimeError("Pool is busy")
+            route = self.routes[name]
+            self.starting = name
+            self.routes[name] = replace(route, slots=slots)
+            try:
+                slot = self._run_reserved_start(name, preferred_gpus=preferred_gpus)
+            finally:
+                self.routes[name] = route
+            # Keep normal leases off the temporary worker until it has stopped.
+            self.starting = name
+            slot.active += 1
+        try:
+            yield slot.worker
+        finally:
+            with self.changed:
+                slot.active -= 1
+                try:
+                    self._stop(name)
+                finally:
+                    self.starting = None
+                    self.changed.notify_all()
+
+    @contextmanager
     def lease(self, name: str, timeout: float = 120, *, preferred_gpus: tuple[int, ...] | None = None):
         # Serialize admission through readiness. Inference and streaming run outside the lock.
         deadline = time.monotonic() + timeout

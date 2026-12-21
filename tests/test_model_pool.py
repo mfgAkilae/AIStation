@@ -335,6 +335,20 @@ class PoolTests(unittest.TestCase):
         self.assertFalse(pool.live)
         return pool
 
+    def test_slot_trial_is_temporary_and_refuses_active_requests(self):
+        pool = self.automatic_pool()
+        with pool.lease(MAIN):
+            with self.assertRaises(RuntimeError), pool.trial_slots(MAIN, 2, (0,)):
+                self.fail("An active worker must be preserved")
+        with self.assertRaisesRegex(ValueError, "cancel"), pool.trial_slots(MAIN, 2, (0,)) as worker:
+            self.assertEqual(worker.config.slots, 2)
+            self.assertIsNone(pool.routes[MAIN].slots)
+            with self.assertRaises(LookupError), pool.lease_running(MAIN):
+                self.fail("Trial worker leaked")
+            raise ValueError("cancel")
+        self.assertNotIn(MAIN, pool.live)
+        self.assertIsNone(pool.starting)
+
     def test_automatic_tries_free_gpu_then_supported_split(self):
         pool = self.automatic_pool()
         with patch.object(hardware, "pool_gpus", return_value=[dict(CARDS[0], mem_free=1000), CARDS[1]]):

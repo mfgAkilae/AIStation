@@ -991,6 +991,13 @@
       border-radius: 6px; padding: 1px 7px; font: 500 11px var(--font-mono);
     }
     .api-id-btn:hover { color: var(--text); border-color: var(--border2); }
+    .bench-box { padding: 18px; overflow-wrap: anywhere; }
+    .bench-box p { color: var(--muted); line-height: 1.6; margin: 8px 0; }
+    #benchModels { display:grid; grid-template-columns: repeat(auto-fit,minmax(min(320px,100%),1fr)); gap:8px; max-height:220px; overflow:auto; padding: 8px 0; }
+    .bench-options { display:flex; flex-wrap:wrap; gap:16px; margin:12px 0; }
+    .bench-options .btn { white-space: normal; height:auto; overflow-wrap:anywhere; }
+    #benchProgress { white-space:pre-line; color:var(--data); }
+    #benchRows summary { cursor:pointer; padding:12px 0; border-top:1px solid var(--border); }
   </style>
 </head>
 <body>
@@ -1019,6 +1026,7 @@
       <button class="nav-tab" role="tab" aria-selected="false" data-view="telemetry" id="tabTelemetry">
         <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12h5l3-9 4 18 3-9h5"/></svg>Telemetry<span class="tab-live-dot" id="tabLiveDot"></span>
       </button>
+      <button class="nav-tab" role="tab" aria-selected="false" data-view="bench" id="tabBench">Optimize</button>
     </div>
 
     <div class="spacer"></div>
@@ -1360,6 +1368,36 @@
       </div>
     </section>
 
+    <section id="viewBench" class="hidden monitor-section">
+      <div class="page-head">
+        <h1>Optimize hardware</h1>
+        <div class="actions">
+          <button class="btn" id="benchRefresh">Refresh</button>
+          <button class="btn danger hidden" id="benchCancel">Cancel</button>
+          <button class="btn primary" id="benchRun" disabled>Run benchmark</button>
+        </div>
+      </div>
+      <div class="panel bench-box">
+        <div class="panel-title">Installed models</div>
+        <p>Choose models to compare using synthetic requests. Runs can park idle models. The full suite also reloads models to test another slot count.</p>
+        <div id="benchModels"></div>
+        <div class="bench-options">
+          <label><input id="benchFull" type="checkbox"> Full suite · ~4K, 32K, 128K and slot trial</label>
+          <label><input id="benchRecheck" type="checkbox"> Recheck updated engines when idle this session</label>
+        </div>
+        <div role="status" id="benchProgress"></div>
+      </div>
+      <div class="panel bench-box">
+        <div class="panel-title">Measured presets</div>
+        <p>Ranked by estimated time for a 128-token answer or throughput with two clients on the selected GPU. Saving replaces that preset’s tuning. Start it from Overview.</p>
+        <div id="benchBest" class="bench-options"></div>
+      </div>
+      <div class="panel bench-box">
+        <div class="panel-title">Local history</div>
+        <p>Expand a result for checks and changes against a previous engine build. Rates use reported token counts. GPU memory and power include other processes.</p>
+        <div id="benchRows"></div>
+      </div>
+    </section>
     <section id="viewTelemetry" class="hidden">
       <div class="page-head">
         <h1>Telemetry</h1>
@@ -2260,9 +2298,84 @@
       return data;
     }
 
+    let benchTimer, benchSeq = 0;
+    async function benchAction(action, args = {}) {
+      try {
+        await api("/api/benchmark", {method:"POST", headers:{"Content-Type":"application/json"},
+          body:JSON.stringify({action,...args})});
+        if (action === "fast" || action === "multi") {
+          presetKey = "";
+          toast("Measured preset saved", "good");
+        }
+      } catch (e) { toast(e.message, "bad"); }
+      refreshBench();
+    }
+    function benchResult(r) {
+      const rate = (v, unit = "") => v == null ? "—" : esc(v) + unit;
+      const c = r.comparison || {};
+      const alerts = c.alerts?.length ? " · Regression: " + esc(c.alerts.join(", ")) : "";
+      const tests = Object.entries(r.checks).map(([k,v]) => esc(k) + (v ? " ✓" : " ✗")).join(" · ");
+      const delta = ["decode","prefill","ttft","vram"].filter(k => c[k] != null)
+        .map(k => k + " " + (c[k] > 0 ? "+" : "") + rate(c[k], "%")).join(" · ");
+      return `<details><summary><strong>${esc(r.model)}</strong> · ${esc(r.build)} · ${fmtCtx(r.size)} · ${r.slots} slot(s)
+        · ${rate(r.decode," t/s")} · TTFT ${rate(r.ttft," s")} · ${Object.values(r.checks).filter(Boolean).length}/6 checks${alerts}</summary>
+        <p>${new Date(r.time*1000).toLocaleString()} · ${esc(r.gpu)} · ${esc(r.engine)} · ${fmtCtx(r.context)} context · ${esc(r.config)}</p>
+        <p>${tests}</p>
+        <p>Input ${rate(r.inputs)} · Effective prefill ${rate(r.prefill," t/s")} · Visible ${rate(r.visible," s")} · Repeat TTFT ${rate(r.warm_ttft," s")} · Repeat cached ${rate(r.warm_cached)}
+        · Draft acceptance ${rate(r.acceptance,"%")} · Parallel ${rate(r.parallel_tps," t/s")}</p>
+        <p>Peak VRAM ${rate(r.vram," MiB")} · Minimum free per GPU ${rate(r.free," MiB")} · ${rate(r.efficiency," tokens/J")}</p>
+        ${c.from ? "<p>vs " + esc(c.from) + " · " + delta + (alerts ? " · Review Settings → Engine Updates for rollback." : "") + "</p>" : ""}</details>`;
+    }
+    async function refreshBench() {
+      const seq = ++benchSeq;
+      clearTimeout(benchTimer);
+      if (state.view !== "bench") return;
+      try {
+        const d = await api("/api/benchmark");
+        if (seq !== benchSeq) return;
+        const models = $("benchModels");
+        if (models.dataset.ids !== JSON.stringify(d.models)) {
+          models.dataset.ids = JSON.stringify(d.models);
+          models.innerHTML = d.models.map(m => `<label><input type="checkbox" value="${esc(m)}"> ${esc(m)}</label>`).join("")
+            || "Install a model and its engine in Models to begin. Requires automatic GPU placement.";
+        }
+        $("benchRun").disabled = d.running || !d.models.length;
+        $("benchCancel").classList.toggle("hidden", !d.running);
+        $("benchProgress").textContent = [d.progress, ...d.errors, ...d.skipped].join("\n");
+        $("benchRecheck").checked = d.recheck;
+        $("benchBest").replaceChildren();
+        for (const [key,label] of [["fast","Fastest"],["multi","Multi Agent"]]) {
+          const r = d[key];
+          if (!r) continue;
+          const btn = document.createElement("button");
+          btn.className = "btn";
+          btn.disabled = d.running;
+          btn.textContent = "Save " + label + " · " + r.model + " · " + r.slots + " slot(s)";
+          btn.onclick = () => benchAction(key, {time:r.time});
+          $("benchBest").append(btn);
+        }
+        if (!$("benchBest").childElementCount) $("benchBest").textContent = "No qualifying 4K run on this GPU yet.";
+        if ($("benchRows").dataset.latest !== String(d.history[0]?.time)) {
+          $("benchRows").dataset.latest = String(d.history[0]?.time);
+          $("benchRows").innerHTML = d.history.map(benchResult).join("") || "No results yet.";
+        }
+        if (d.running) benchTimer = setTimeout(refreshBench, 1500);
+      } catch (e) { $("benchProgress").textContent = e.message; }
+    }
+    $("benchRefresh").onclick = refreshBench;
+    $("benchRecheck").onchange = e => benchAction("recheck", {enabled:e.target.checked});
+    $("benchCancel").onclick = () => benchAction("cancel");
+    $("benchRun").onclick = () => {
+      const models = [...$("benchModels").querySelectorAll("input:checked")].map(el => el.value);
+      if (!models.length) return toast("Select at least one model");
+      $("benchRun").disabled = true;
+      benchAction("run", {models,full:$("benchFull").checked});
+    };
+
     const tabs = Array.from(document.querySelectorAll(".nav-tab"));
     function setView(v) {
       state.view = v;
+      if (v === "bench") refreshBench();
       for (const tab of tabs) {
         const on = tab.dataset.view === v;
         $(tab.id.replace("tab", "view")).classList.toggle("hidden", !on);

@@ -42,6 +42,7 @@ from . import (
     pool_control,
     mock as mock_mod,
     engine_updates,
+    benchmark,
     provision,
     settings as settings_mod,
     setup as setup_mod,
@@ -283,6 +284,7 @@ class Station:
         self.vram_guard = vram_guard.VramGuard()
         self.library = config.scan_library()
         self.desktop_pool = pool_control.DesktopPool(config)
+        self.optimizer = benchmark.Optimizer(self)
         self.setup = setup_mod.SetupManager(config)
         self.github = github_account.GitHubAccount(persist=not config.mock)
         self.engine_updates = engine_updates.EngineUpdates(
@@ -448,6 +450,7 @@ class Station:
         if pool and pool.automatic:
             try:
                 pool.refresh_library(self.library)
+                self.optimizer.after_update()
             except Exception:
                 LOG.exception("Failed to refresh model routes after engine update")
 
@@ -617,7 +620,9 @@ class Station:
             return {"ok": False, "error": "No GPU memory detected. Check the driver or choose a model manually."}
         if card.get("t") and card["t"] < self._stopped_at:
             return {"ok": False, "pending": True, "error": "Refreshing available GPU memory…"}
-        if set(tuning) - {"model", "slots", "context_size"}:
+        if set(tuning) - {"model", "slots", "context_size", "measured"} or (
+            "measured" in tuning and (tuning["measured"] is not True or "model" not in tuning)
+        ):
             return {"ok": False, "error": "Unsupported preset setting"}
         if "model" in tuning and (not isinstance(tuning["model"], str) or not catalog.get_model(tuning["model"], self.library)):
             return {"ok": False, "error": "Model unavailable. Choose another model or reset this preset."}
@@ -674,7 +679,9 @@ class Station:
             candidates = [tuning["model"]]
         first_error = ""
         for mid in dict.fromkeys(filter(None, candidates)):
-            if profile and mid == profile["model_id"]:
+            if tuning.get("measured"):
+                tuned = {"patch": {}, "mode_label": "Measured · saved model settings"}
+            elif profile and mid == profile["model_id"]:
                 tuned = {"patch": dict(profile["patch"]), "mode_label": profile["name"]}
             else:
                 fast = preset_id == "gpu_fast" or (
@@ -1270,6 +1277,7 @@ class Station:
             pool = getattr(getattr(self, "desktop_pool", None), "pool", None)
             if pool:
                 cards = {c["index"]: c for c in self.gpu_monitor.all_gpus if c.get("vendor") in model_pool.GPU_VENDORS}
+                self.optimizer.check_idle(pool)
                 for index, slot in pool.poll_targets():
                     slot_gpu = cards.get(index)
                     slot_seq = slot.tracker.history_seq
@@ -1462,6 +1470,7 @@ class Station:
 
     def shutdown(self, keep_model: bool = False) -> None:
         self._stop.set()
+        self.optimizer.cancel.set()
         with self._lifecycle_lock:
             self.desktop_pool.stop(shutdown=True)
         self.setup.cancel()
@@ -2542,6 +2551,9 @@ def make_http_server(station: Station, on_quit=None) -> ThreadingHTTPServer:
                     payload["github"] = None
                 self._send_json(200, payload)
                 return
+            if path == "/api/benchmark":
+                self._send_json(200, station.optimizer.snapshot())
+                return
             if path == "/api/pool":
                 query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query, keep_blank_values=True)
                 payload = station.desktop_pool.snapshot(query.get("telemetry", [None])[0])
@@ -2622,6 +2634,15 @@ def make_http_server(station: Station, on_quit=None) -> ThreadingHTTPServer:
                 return
 
             unauth_remote = self._is_unauth_remote()
+
+            if path == "/api/benchmark":
+                try:
+                    station.optimizer.action(body)
+                except (ValueError, OSError) as exc:
+                    self._send_json(400, {"error": str(exc)})
+                    return
+                self._send_json(200, {"ok": True})
+                return
 
             if path == "/api/pool":
                 action = body.get("action")
