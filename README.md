@@ -28,11 +28,15 @@ Choose **Start preset** to save tuning for that model and start it. The button s
 
 Use `station/auto`, `station/fast`, `station/coding`, `station/reasoning`, `station/subagent` or `station/vision` in the OpenAI API with automatic placement. Copy IDs from **Settings → API & Agents**. The router combines local benchmark results with available GPUs, context, slots and worker load. See the [routing guide](docs/model-pool.md#automatic-routing) for affinity, fallback and capability limits.
 
+Under **Settings → API & Agents**, set up to three preferred models per virtual ID, allow or restrict fallback, and assign a queue priority. AI Station registers the virtual IDs with enabled OpenCode and Pi integrations, including those used by T3 Code. Use `GET /v1/capabilities` for model limits and benchmark evidence. Inspect the last 50 routing attempts and the current queue under **Telemetry → Routing decisions & queue** or via `GET /v1/routing`.
+
 ## Benchmark and optimize
 
 Open **Optimize** with automatic placement active. Select installed models and run a local benchmark. The short run sends synthetic streaming requests at roughly 4K input tokens twice, tests JSON, a tool call, multi-turn recall, code tracing, a reasoning puzzle, visible output and repetition, and measures two concurrent requests when there are enough slots. No tool is executed. **Full suite** adds ~32K and ~128K recall when context allows, then reloads the model for a 4K trial with one or two slots. This can park idle workers and leaves the temporary worker stopped. Cancel takes effect between loads, requests and stream events.
 
 In **Local history**, ✓ means passed, ✗ means a failed check, and — means unscored. Reasoning tests the order of four books. It does not report whether thinking is enabled. Reasoning, code tracing and multi-turn recall accept an unambiguous answer line with formatting or a separate explanation. JSON and tool use require the requested structure and types. The loop check looks for sustained repetition at the end of the response.
+
+Select **Quality suite** for 12 additional probes in the 4K run. **Full suite** includes them in its 4K trials. Expand a history entry to inspect the four code-tracing tasks, four reasoning problems, two JSON checks and two tool calls. AI Station never executes generated code or tools. Results are small, local signals for routing and comparing engine builds.
 
 Incomplete probes and request errors are unscored. Earlier versions did not distinguish these cases from wrong answers. Their failed checks appear as unscored and no longer penalize routing. Run the models again for fresh scores. Stored history remains unchanged.
 

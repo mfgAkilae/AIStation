@@ -36,6 +36,42 @@ With a configured API key, supply the usual Bearer header. The response header `
 
 The router ranks installed candidates by recent benchmark evidence, compatible GPUs, memory, GPU utilization, queue depth, available slots, residency and prior load times. The placement planner still checks current capacity. With no measurements, hardware and catalog estimates apply. Run **Optimize** after changing model settings or engines. The router can try up to three candidates on admission failures, failed connections or upstream 5xx before response headers. A failed idle worker can be stopped and reloaded on demand. Failed candidates lose priority for 30 seconds. Client errors and streams that have started are never replayed.
 
+### Profiles and priorities
+
+Open **Settings → API & Agents → Automatic model routing** while automatic placement is active. Pick a virtual ID and up to three installed models in order, then click **Save profile now**. Changes apply to new requests and clear session affinity. **Reset profile** restores automatic selection for that ID. A restricted profile requires at least one model. For example, the following settings let coding requests use only the two listed models. Replace the example IDs with installed IDs from `GET /v1/models`.
+
+```json
+{
+  "routing_profiles": {
+    "station/coding": {
+      "models": ["my-coder", "my-backup"],
+      "fallback": false,
+      "priority": "high"
+    }
+  }
+}
+```
+
+Compatibility checks apply first. A recent failure can demote a preferred model, and a healthy session match takes precedence over model order. With fallback enabled, other compatible models can fill unused places in the three-candidate shortlist. With fallback disabled, the router stays within the list even when none can serve the request.
+
+In the automatic pool, waiting requests compete for a free worker slot or the next model load. Requests for independent running workers can proceed in parallel. Priority defaults to `normal` for main requests and `background` for `station/subagent` and direct helper aliases. Assign `high` to favor an interactive profile. The queue is FIFO within each priority and promotes waiters one level every 15 seconds. Active streams and model loads finish uninterrupted. Manual pools keep engine-managed concurrency.
+
+### Discovery and diagnostics
+
+```sh
+curl http://127.0.0.1:8003/v1/capabilities
+curl http://127.0.0.1:8003/v1/routing
+```
+
+Use the same authorization as for model discovery. Neither request loads weights.
+
+- `/v1/capabilities` returns `models` with context, slots, state, vision, reasoning, tool-call evidence and optional quality results. Check `live` to distinguish an active worker from configured limits. A `null` tools result means there is no scored observation. Check `benchmark_build` and `benchmark_gpu` before comparing measurements. The `virtual` array reports each profile and aggregate capabilities. Its context is the largest candidate limit. Actual placement depends on available memory and the request.
+- `/v1/routing` returns the pending `queue` (priority 0, 1 or 2 for background, normal or high) and the latest 50 virtual routing attempts, newest first. **Telemetry → Routing decisions & queue** shows the shortlist, ranking factors, estimated cost, selected model, actual GPUs and outcome. Each fallback attempt gets its own entry. The in-memory history excludes prompts, outputs and session keys and resets with the pool.
+
+Select **Quality suite** under **Optimize** to run 12 extra synthetic checks at the 4K benchmark setting. Full runs include them in each 4K trial. A group needs at least two scored results to influence ranking. Incomplete probes are unscored. Existing history works without the new scores.
+
+With client registration enabled, the automatic pool adds all six virtual IDs to the selected OpenCode and Pi configurations. T3 Code uses these adapters. The T3 Code selection updates an existing Pi installation. Select Pi explicitly to create its configuration. Reload clients that cache their model list.
+
 ## GPU and engine support
 
 Different workers can run concurrently on different vendors. A single model can span two GPUs only on supported NVIDIA splits. The same RAM budget and idle parking rules apply across all vendors.

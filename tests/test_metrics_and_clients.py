@@ -773,6 +773,28 @@ basalt_decode_gaps_over_bar_total 0
         vscode_dir.mkdir(parents=True, exist_ok=True)
         return t3_dir, oc_file, pi_file, dsh_dir, vscode_dir
 
+    def test_route_registration_in_t3_backends_is_opt_in_and_idempotent(self):
+        from ai_station.routing import ALIASES
+        with isolated_env() as root:
+            t3, oc, pi, _, _ = self._setup_agent_dirs(root)
+            aliases = [dict(id=alias, context=65536, reasoning=True, vision=True) for alias in ALIASES]
+            kwargs = dict(opencode_file=oc, pi_file=pi, t3_dir=t3, aliases=aliases)
+            clients.sync_agents(Config(agents=[]), "qwen4-basalt", 65536, **kwargs)
+            self.assertFalse(oc.exists() or pi.exists())
+            cfg = Config(agents=["t3code"])
+            for _ in range(2):
+                result = clients.sync_agents(cfg, "qwen4-basalt", 65536, **kwargs)
+                self.assertTrue(result[0]["ok"])
+            models = json.loads(oc.read_text())["provider"]["ai-station"]["models"]
+            self.assertTrue(set(ALIASES) <= models.keys())
+            self.assertNotIn("variants", models["station/coding"])
+            self.assertTrue(models["station/vision"]["attachment"])
+            entries = json.loads(pi.read_text())["providers"]["ai-station"]["models"]
+            self.assertEqual(len(entries), 7)
+            self.assertEqual([m["id"] for m in entries[1:]], list(ALIASES))
+            self.assertFalse(entries[1]["compat"]["supportsReasoningEffort"])
+            self.assertFalse((t3 / "userdata" / "providers.json").exists())
+
     def test_coding_agents_strictly_opt_in(self) -> None:
         with isolated_env() as root:
             cfg_empty = Config(agents=[])

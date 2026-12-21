@@ -19,25 +19,26 @@ def _unique_object(pairs):
     return obj
 
 
-def _decode(value):
+def decode(value):
     try:
         return json.loads(value, object_pairs_hook=_unique_object)
     except (ValueError, TypeError, RecursionError):
         return None
 
 
-def _tool_call(msg):
+def tool_call(msg, name, expected):
     calls = msg.get("tool_calls")
     if not isinstance(calls, list) or len(calls) != 1 or not isinstance(calls[0], dict):
         return False
     call = calls[0]
     func = call.get("function")
-    if call.get("type", "function") != "function" or not isinstance(func, dict) or func.get("name") != "lookup":
+    if call.get("type", "function") != "function" or not isinstance(func, dict) or func.get("name") != name:
         return False
     args = func.get("arguments")
     if isinstance(args, str):
-        args = _decode(args)
-    return isinstance(args, dict) and type(args.get("id")) is int and args == {"id": 17}
+        args = decode(args)
+    return (isinstance(args, dict) and args == expected
+            and all(type(args[key]) is type(value) for key, value in expected.items()))
 
 
 # Match a complete answer line, never an arbitrary substring in an explanation.
@@ -47,12 +48,12 @@ _NUMBER = r"(?<!\w)\d+(?!\w)"
 _LIST = r"\[[^\[\]]*\]"
 
 
-def _plain(text):
+def unfence(text):
     return re.sub(r"(?m)^[ \t]*(?:~~~|\x60{3})(?:json|python)?[ \t]*$", "", text, flags=re.I).strip()
 
 
 def _answer_line(text, pattern):
-    text = _plain(text)
+    text = unfence(text)
     candidates = []
     for line in text.splitlines():
         # Strip wrappers at the edges only, retaining the contents of lists.
@@ -70,17 +71,17 @@ def _code_list(value):
 def correct(name, msg):
     """JSON and tools test machine-readable contracts. Other probes test the value."""
     if name == "tools":
-        return _tool_call(msg)
+        return tool_call(msg, "lookup", {"id": 17})
     text = msg.get("content")
     if not isinstance(text, str) or not text.strip():
         return False
     if name == "json":
-        obj = _decode(text)
+        obj = decode(text)
         return isinstance(obj, dict) and set(obj) == {"ok"} and obj["ok"] is True
     if name == "coding":
         # A wrapped result may span several lines. Reject competing answers.
         arrays = re.findall(_LIST, text)
-        if not arrays or not all(_code_list(_decode(item)) for item in arrays):
+        if not arrays or not all(_code_list(decode(item)) for item in arrays):
             return False
         return bool(_answer_line(re.sub(_LIST, "[result]", text), _LIST))
     if name == "reasoning":
@@ -93,5 +94,5 @@ def correct(name, msg):
 
 def recalled(text):
     """The stream prompt asks for the key first, followed by a count."""
-    line = _plain(text).lstrip(" \t*\x60_\"'")
+    line = unfence(text).lstrip(" \t*\x60_\"'")
     return bool(re.match(_LABEL + r"[*\x60_\"']*ORBIT(?!\w)[*\x60_\"']*(?:[ \t]*[.,:;!\-–—]?[ \t]*(?:$|\n|1\b))", line, re.I))

@@ -543,6 +543,7 @@ class Config:
     extra_args: str = ""
     extra_env: str = ""
     preset_tuning: dict[str, dict] = field(default_factory=dict)
+    routing_profiles: dict[str, dict] = field(default_factory=dict)
     model_settings: dict[str, dict] = field(default_factory=dict)
     mock: bool = False
     config_path: str = ""
@@ -1063,6 +1064,12 @@ def load_config(explicit_path: str | None = None, overrides: dict | None = None)
                 )
             except OSError:
                 pass
+    if "routing_profiles" in file_values:
+        from .routing import profile
+        raw_profiles = file_values["routing_profiles"]
+        if not isinstance(raw_profiles, dict):
+            raise ValueError("Invalid routing profiles")
+        config.routing_profiles = {key: profile(key, value) for key, value in raw_profiles.items()}
     tuning = file_values.get("preset_tuning", {})
     if isinstance(tuning, dict):
         config.preset_tuning = {key: value for key, value in tuning.items() if isinstance(value, dict)}

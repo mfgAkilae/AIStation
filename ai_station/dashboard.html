@@ -1382,7 +1382,8 @@
         <p>Choose models to compare using synthetic requests. Runs can park idle models. The full suite also reloads models to test another slot count.</p>
         <div id="benchModels"></div>
         <div class="bench-options">
-          <label><input id="benchFull" type="checkbox"> Full suite · ~4K, 32K, 128K and slot trial</label>
+          <label><input id="benchQuality" type="checkbox"> Quality suite · 12 extra tests at 4K</label>
+          <label><input id="benchFull" type="checkbox"> Full suite · ~4K, 32K, 128K, slot trial and quality suite</label>
           <label><input id="benchRecheck" type="checkbox"> Recheck updated engines when idle this session</label>
         </div>
         <div role="status" id="benchProgress"></div>
@@ -1414,6 +1415,12 @@
         </div>
       </div>
       <!-- Live Activity Ribbon -->
+      <details class="panel bench-box" id="routingPanel">
+        <summary style="cursor:pointer">Routing decisions &amp; queue</summary>
+        <p id="routingQueue" role="status"></p>
+        <p>Last 50 attempts. Expand a row to compare eligible candidates. Lower cost ranks first within the same preference and affinity tier.</p>
+        <div id="routingLog" style="max-height:320px;overflow:auto;line-height:1.9"></div>
+      </details>
       <div class="telem-ribbon">
         <strong id="kpiModel" style="font-size:15px">—</strong>
         <div class="telem-models hidden" id="telemModelTabs" role="group" aria-label="Loaded models"></div>
@@ -2083,6 +2090,24 @@
             <div class="s-card">
               <p>Use a virtual model ID in a chat request to let the automatic pool choose an installed model. Optimize adds local evidence. Exact model IDs keep their usual behavior.</p>
               <div id="routeIds" class="bench-options"></div>
+              <div class="form-grid">
+                <div class="field"><label for="profileAlias">Routing profile</label><select id="profileAlias"></select></div>
+                <div class="field"><label for="profilePriority">Queue priority</label><select id="profilePriority">
+                  <option value="high">High</option><option value="normal">Normal</option><option value="background">Background</option>
+                </select></div>
+                <div class="field"><label for="routeFirst">First choice</label><select id="routeFirst"></select></div>
+                <div class="field"><label for="routeSecond">Second choice</label><select id="routeSecond"></select></div>
+                <div class="field"><label for="routeThird">Third choice</label><select id="routeThird"></select></div>
+                <div class="field"><label for="allowOther">Fallback</label><select id="allowOther">
+                  <option value="yes">Allow other compatible models</option><option value="no">Only listed models</option>
+                </select></div>
+              </div>
+              <p id="routeCapabilities"></p>
+              <div class="bench-options">
+                <button class="btn primary sm" type="button" id="saveRoute">Save profile now</button>
+                <button class="btn sm" type="button" id="resetRoute">Reset profile</button>
+              </div>
+              <span id="routeStatus" role="status"></span>
               <p>Click an ID to copy it. Use the same X-Station-Session header for follow-ups. X-Station-Model identifies the selected worker in the response.</p>
             </div>
             <div class="s-section-head"><h3>OpenAI API &amp; Network</h3></div>
@@ -2329,12 +2354,18 @@
         const note = r.check_notes?.[k];
         return esc(k) + (v == null ? " —" : v ? " ✓" : " ✗") + (note ? " (" + esc(note) + ")" : "");
       }).join(" · ");
+      const quality = Object.entries(r.quality?.groups || {}).map(([group, values]) => {
+        const scores = Object.values(values).filter(v => v != null);
+        const tests = Object.entries(values).map(([k,v]) => esc(k) + (v == null ? " —" : v ? " ✓" : " ✗"));
+        return "<p><strong>" + esc(group) + " " + scores.filter(Boolean).length + "/" + scores.length +
+               "</strong> · " + tests.join(" · ") + "</p>";
+      }).join("");
       const delta = ["decode","prefill","ttft","vram"].filter(k => c[k] != null)
         .map(k => k + " " + (c[k] > 0 ? "+" : "") + rate(c[k], "%")).join(" · ");
       return `<details><summary><strong>${esc(r.model)}</strong> · ${esc(r.build)} · ${fmtCtx(r.size)} · ${r.slots} slot(s)
         · ${rate(r.decode," t/s")} · TTFT ${rate(r.ttft," s")} · ${score}${alerts}</summary>
         <p>${new Date(r.time*1000).toLocaleString()} · ${esc(r.gpu)} · ${esc(r.engine)} · ${fmtCtx(r.context)} context · ${esc(r.config)}</p>
-        <p>${tests}</p>
+        <p>${tests}</p>${quality}
         <p>Input ${rate(r.inputs)} · Effective prefill ${rate(r.prefill," t/s")} · Visible ${rate(r.visible," s")} · Repeat TTFT ${rate(r.warm_ttft," s")} · Repeat cached ${rate(r.warm_cached)}
         · Draft acceptance ${rate(r.acceptance,"%")} · Parallel ${rate(r.parallel_tps," t/s")}</p>
         <p>Peak VRAM ${rate(r.vram," MiB")} · Minimum free per GPU ${rate(r.free," MiB")} · ${rate(r.efficiency," tokens/J")}</p>
@@ -2383,13 +2414,14 @@
       const models = [...$("benchModels").querySelectorAll("input:checked")].map(el => el.value);
       if (!models.length) return toast("Select at least one model");
       $("benchRun").disabled = true;
-      benchAction("run", {models,full:$("benchFull").checked});
+      benchAction("run", {models,full:$("benchFull").checked,quality:$("benchQuality").checked});
     };
 
     const tabs = Array.from(document.querySelectorAll(".nav-tab"));
     function setView(v) {
       state.view = v;
       if (v === "bench") refreshBench();
+      if (v === "telemetry") refreshDecisions();
       for (const tab of tabs) {
         const on = tab.dataset.view === v;
         $(tab.id.replace("tab", "view")).classList.toggle("hidden", !on);
@@ -4949,6 +4981,86 @@
       } catch (e) { toast("Reset failed: " + e.message, "bad"); }
     };
 
+    const profileFields = ["routeFirst","routeSecond","routeThird"].map($);
+    let routeData;
+    function describeChoices() {
+      const chosen = profileFields.map(field => routeData?.models.find(m => m.id === field.value)).filter(Boolean);
+      $("routeCapabilities").textContent = chosen.map(m =>
+        m.id + " · " + fmtCtx(m.context) + " · " + m.slots + " slot(s) · " +
+        (m.vision ? "Vision" : "Text") + (m.reasoning ? " · Reasoning" : "") +
+        (m.tools == null ? " · Tools untested" : m.tools ? " · Tool check passed" : " · Tool check failed")
+      ).join(" / ") || "Automatic ranking uses benchmark results, available slots and GPU load.";
+    }
+    function editRoute() {
+      if (!routeData) return;
+      const p = routeData.profiles[$("profileAlias").value];
+      if (!p) return;
+      $("profilePriority").value = p.priority;
+      $("allowOther").value = p.fallback ? "yes" : "no";
+      for (const [i, field] of profileFields.entries()) {
+        field.replaceChildren(new Option("Automatic", ""));
+        for (const m of routeData.models) field.add(new Option(m.id, m.id));
+        const value = p.models[i] || "";
+        if (value && !routeData.models.some(m => m.id === value)) field.add(new Option(value + " (unavailable)", value));
+        field.value = value;
+        field.onchange = describeChoices;
+      }
+      describeChoices();
+      $("routeStatus").textContent = routeData.automatic ? "Changes apply immediately when saved." : "Automatic pool required.";
+    }
+    async function refreshRoutes(action) {
+      const alias = $("profileAlias").value;
+      const payload = action === "reset" ? {} : {
+        models:profileFields.map(field => field.value).filter(Boolean),
+        priority:$("profilePriority").value, fallback:$("allowOther").value === "yes"
+      };
+      $("saveRoute").disabled = $("resetRoute").disabled = $("profileAlias").disabled = true;
+      try {
+        routeData = await api("/api/routing", action ? {method:"POST",
+          headers:{"Content-Type":"application/json"}, body:JSON.stringify({alias,profile:payload})} : undefined);
+        $("profileAlias").replaceChildren(...Object.keys(routeData.profiles).map(id => new Option(id,id)));
+        if (alias) $("profileAlias").value = alias;
+        editRoute();
+        if (action) $("routeStatus").textContent = "Profile saved.";
+      } catch (e) { $("routeStatus").textContent = e.message; }
+      finally {
+        $("profileAlias").disabled = false;
+        $("saveRoute").disabled = $("resetRoute").disabled = !routeData?.automatic;
+      }
+    }
+    $("profileAlias").onchange = editRoute;
+    $("saveRoute").onclick = () => refreshRoutes("save");
+    $("resetRoute").onclick = () => refreshRoutes("reset");
+
+    let routingTimer;
+    async function refreshDecisions() {
+      clearTimeout(routingTimer);
+      if (state.view !== "telemetry" || !$("routingPanel").open) return;
+      try {
+        const d = await api("/api/routing");
+        $("routingQueue").textContent = d.queue.length ? d.queue.map(q =>
+          q.model + " · " + ["Background","Normal","High"][q.priority] + " · " + q.seconds + " s").join(" / ")
+          : "No requests waiting";
+        const box = $("routingLog");
+        const latest = String(d.decisions[0]?.time);
+        if (box.dataset.latest !== latest) {
+          box.dataset.latest = latest;
+          box.innerHTML = d.decisions.map(r => {
+            const gpu = r.gpus.length ? " · GPU " + r.gpus.join("+") : "";
+            const items = r.candidates.map(c =>
+              "<li>" + esc(c.model) + " · GPU " + c.gpu + " · cost " + c.cost + " · " + esc(c.reasons.join(", ")) + "</li>").join("");
+            return "<details><summary>" + new Date(r.time*1000).toLocaleTimeString() + " · " + esc(r.alias) +
+              " → " + esc(r.selected || "—") + gpu + " · " + esc(r.outcome) + "</summary><p>" +
+              esc(r.workload) + " · " + esc(r.priority) + " · ~" + r.context + " tokens · attempt " + (r.attempt || "—") +
+              "</p><ol>" + items + "</ol></details>";
+          }).join("") || "No virtual requests yet.";
+        }
+      } catch(e) { $("routingQueue").textContent = e.message; }
+      clearTimeout(routingTimer);
+      routingTimer = setTimeout(refreshDecisions, 2500);
+    }
+    $("routingPanel").ontoggle = refreshDecisions;
+
     for (const id of ["auto","fast","coding","reasoning","subagent","vision"]) {
       const btn = document.createElement("button");
       btn.type = "button";
@@ -5241,6 +5353,7 @@
     }
 
     function switchSettingsTab(tab) {
+      if (tab === "api") refreshRoutes();
       $("settingsTabs").querySelectorAll(".dlg-nav-btn").forEach((b) => {
         const on = b.dataset.stab === tab;
         b.classList.toggle("active", on);

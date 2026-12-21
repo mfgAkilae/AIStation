@@ -11,7 +11,7 @@ import sqlite3
 import threading
 import time
 
-from . import benchmark_checks, hardware
+from . import benchmark_checks, hardware, quality
 from .config import LOCAL_HOST
 
 LOG = logging.getLogger(__name__)
@@ -77,6 +77,10 @@ def changes(row, previous):
     if old.get("grading") == row.get("grading"):
         result["alerts"].extend(k for k, passed in old["checks"].items()
                                 if passed and row["checks"].get(k) is False)
+    for group in ("coding", "reasoning", "tools", "json"):
+        before, after = quality.score(old, group), quality.score(row, group)
+        if before is not None and after is not None and after < before:
+            result["alerts"].append(f"{group} quality")
     return result
 
 
@@ -358,9 +362,11 @@ class Optimizer:
             return
         if action != "run" or type(body.get("full", False)) is not bool:
             raise ValueError("Unknown benchmark action")
-        self.start(body.get("models"), body.get("full", False))
+        if type(body.get("quality", False)) is not bool:
+            raise ValueError("Invalid quality option")
+        self.start(body.get("models"), body.get("full", False), body.get("quality", False))
 
-    def start(self, names, full):
+    def start(self, names, full, extended=False):
         pool = self.station.desktop_pool.pool
         if not pool or not pool.automatic:
             raise ValueError("Start the automatic model pool first.")
@@ -378,7 +384,7 @@ class Optimizer:
             self.skipped = []
             self.progress = "Preparing"
             self.pending.difference_update(names)
-        threading.Thread(target=self.run, args=(pool, list(dict.fromkeys(names)), full),
+        threading.Thread(target=self.run, args=(pool, list(dict.fromkeys(names)), full, extended or full),
                          name="benchmark", daemon=True).start()
 
     def after_update(self):
@@ -413,7 +419,7 @@ class Optimizer:
                     pass
                 return
 
-    def run(self, pool, names, full):
+    def run(self, pool, names, full, extended=False):
         try:
             for i, name in enumerate(names, 1):
                 if self.cancel.is_set() or pool.closing.is_set():
@@ -422,14 +428,14 @@ class Optimizer:
                 try:
                     card = self.station.current_card()
                     preferred = (card["index"],) if card else None
-                    with pool.lease(name, timeout=1, preferred_gpus=preferred) as worker:
+                    with pool.lease(name, timeout=1, preferred_gpus=preferred, priority="background") as worker:
                         slot = pool.live[name]
                         for size in SIZES if full else SIZES[:1]:
                             if self.cancel.is_set():
                                 raise Cancelled
                             self.progress = f"{i}/{len(names)} · {name} · {size//1024}K"
                             try:
-                                self.trial(pool, name, slot, worker, size)
+                                self.trial(pool, name, slot, worker, size, extended)
                             except ERRORS as exc:
                                 self.failures.append(f"{name} · {size//1024}K · {type(exc).__name__} (check context and API support)")
                     if full and not self.cancel.is_set():
@@ -438,7 +444,7 @@ class Optimizer:
                         if other <= slot_limit(name, worker.engine):
                             self.progress = f"{i}/{len(names)} · {name} · {other} slot trial"
                             with pool.trial_slots(name, other, preferred) as alternate:
-                                self.trial(pool, name, pool.live[name], alternate, SIZES[0])
+                                self.trial(pool, name, pool.live[name], alternate, SIZES[0], extended)
                 except (RuntimeError,) + ERRORS as exc:
                     self.failures.append(f"{name} · {type(exc).__name__} during load")
             self.progress = "Completed with errors" if self.failures else "Completed"
@@ -451,7 +457,7 @@ class Optimizer:
             with self.lock:
                 self.running = False
 
-    def trial(self, pool, name, slot, worker, size):
+    def trial(self, pool, name, slot, worker, size, extended=False):
         cards = {c["index"]: c for c in self.station.gpu_monitor.all_gpus}
         gpu = " + ".join(hardware.gpu_key(cards[i]) for i in slot.gpus)
         plan = slot.plan
@@ -471,5 +477,8 @@ class Optimizer:
                    context=ctx, slots=slots, size=size, build=worker.engine_label,
                    engine=f"{worker.engine}/{worker.config.backend}",
                    acceptance=round(100*accepted/drafted, 1) if 0 <= accepted <= drafted and drafted else None)
+        if size == SIZES[0] and extended:
+            self.progress = f"{name} · Quality suite · {slots} slot(s)"
+            row["quality"] = quality.run(worker, self.cancel)
         row["comparison"] = changes(row, history(self.path))
         save(self.path, row)

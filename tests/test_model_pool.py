@@ -4,6 +4,7 @@ import http.client
 import json
 import tempfile
 import threading
+import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -335,6 +336,62 @@ class PoolTests(unittest.TestCase):
         self.assertFalse(pool.live)
         return pool
 
+    def test_priority_queue_preserves_live_stream_and_fifo(self):
+        pool = self.automatic_pool()
+        order = []
+
+        def consume(label, priority):
+            with pool.lease(MAIN, timeout=5, priority=priority):
+                order.append(label)
+
+        with ThreadPoolExecutor(max_workers=4) as executor:
+            jobs = []
+            with pool.lease(MAIN):
+                for label, priority in (("helper", "background"), ("a", "normal"), ("b", "normal"), ("top", "high")):
+                    jobs.append(executor.submit(consume, label, priority))
+                    with pool.changed:
+                        self.assertTrue(pool.changed.wait_for(lambda: pool.waiting[MAIN] == len(jobs), 1))
+                self.assertEqual(order, [])
+                with self.assertRaises(mp.PoolConflictError), pool.lease(MAIN, timeout=0):
+                    self.fail("No slots free")
+            for future in jobs:
+                future.result(timeout=6)
+        self.assertEqual(order, ["top", "a", "b", "helper"])
+        self.assertFalse(pool._queue)
+        self.assertEqual(pool.waiting[MAIN], 0)
+
+    def test_priority_aging_and_profile_ranking(self):
+        pool = self.automatic_pool()
+        pool._queue = {1: (MAIN, 0, time.monotonic()-31), 2: (MAIN, 2, time.monotonic())}
+        self.assertTrue(pool._has_turn(1, False))
+        pool._queue.clear()
+        profile = {"models": [MAIN, GEMMA], "priority": "high", "fallback": False}
+        pool.config.routing_profiles = {"station/auto": profile}
+        request = mp.routing.workload({"model": "station/auto", "messages": [{"role":"user","content":"code"}]})
+        report = {}
+        with pool.changed:
+            choices = pool.router.rank(pool, request, mp.pool_cards(), [], alias="station/auto", report=report)
+            self.assertEqual([n for n, i in choices], [MAIN, GEMMA])
+            self.assertEqual(report["priority"], "high")
+            self.assertIn("preference 1", report["candidates"][0]["reasons"])
+            pool.router.failed(MAIN)
+            self.assertEqual(pool.router.rank(pool, request, mp.pool_cards(), [], alias="station/auto")[0][0], GEMMA)
+            profile["models"] = [MAIN]
+            self.assertEqual([n for n, i in pool.router.rank(pool, request, mp.pool_cards(), [], alias="station/auto")], [MAIN])
+            profile["models"] = ["missing"]
+            self.assertEqual(pool.router.rank(pool, request, mp.pool_cards(), [], alias="station/auto"), [])
+
+    def test_json_quality_applies_only_to_structured_requests(self):
+        row = {"checks": {}, "quality": {"version": mp.routing.quality.VERSION,
+                                        "groups": {"json": {"types": True, "filter": True}}}}
+        def cost(**options):
+            task = mp.routing.workload({"model": "station/fast", **options})
+            return mp.routing.cost(task, {}, row, 0, 1, 0)
+
+        self.assertEqual(cost(), cost(response_format={"type": "text"}))
+        self.assertLess(cost(response_format={"type": "json_object"}), cost())
+        self.assertLess(cost(text={"format": {"type": "json_schema"}}), cost())
+
     def test_virtual_workloads_and_affinity(self):
         def task(text, **extra):
             return mp.routing.workload({"model": "station/auto", "messages": [
@@ -433,6 +490,18 @@ class PoolTests(unittest.TestCase):
                 self.assertNotIn(MAIN, pool.live)
                 self.assertEqual(pool.live[GEMMA].active, 0)
                 self.assertIn(MAIN, pool.router.cooldown)
+                trace = http.client.HTTPConnection("127.0.0.1", api.server_port, timeout=5)
+                try:
+                    trace.request("GET", "/v1/routing")
+                    history = json.loads(trace.getresponse().read())
+                finally:
+                    trace.close()
+                self.assertEqual(history["queue"], [])
+                decision = history["decisions"][0]
+                self.assertEqual((decision["alias"], decision["selected"], decision["attempt"]),
+                                 ("station/auto", GEMMA, 2))
+                self.assertNotIn("messages", json.dumps(decision))
+                self.assertEqual(pool.router.decisions[1]["outcome"], "Worker failed")
                 for probe, status, expected in (("client_error", 400, b""), ("incomplete", 200, b"part")):
                     count = len(seen)
                     conn = http.client.HTTPConnection("127.0.0.1", api.server_port, timeout=5)

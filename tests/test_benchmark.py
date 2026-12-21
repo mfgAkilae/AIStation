@@ -150,6 +150,38 @@ class Benchmarks(unittest.TestCase):
             self.assertEqual(b.changes(current, [base])["alerts"], expected)
             self.assertEqual(b.changes(current, [sample(build="old")])["alerts"], [])
 
+    def test_extended_quality_suite_scoring_and_history(self):
+        from ai_station import quality, routing
+        messages = []
+        for group, key, _, answer in quality.CASES:
+            if group == "tools":
+                name, args = answer
+                messages.append({"tool_calls": [{"function": {"name": name, "arguments": json.dumps(args)}}]})
+            else:
+                messages.append({"content": json.dumps(answer)})
+        with patch.object(b, "request", side_effect=messages) as send:
+            results = quality.run(None, threading.Event())
+            self.assertEqual(send.call_count, 12)
+        row = sample(quality=results)
+        for group in ("coding", "reasoning", "json", "tools"):
+            self.assertEqual(quality.score(row, group), 1)
+        self.assertTrue(quality.grade("reasoning", {"content": '{"neither":20}'}, 20))
+        self.assertFalse(quality.grade("reasoning", {"content": '{"one":20,"two":21}'}, 20))
+        self.assertFalse(quality.grade("json", {"content": '{"a":1}'}, {"a": True}))
+        task = routing.workload({"model": "station/coding"})
+        base = routing.cost(task, {}, sample(), 0, 1, 0)
+        self.assertLess(routing.cost(task, {}, row, 0, 1, 0), base)
+        self.assertEqual(routing.measured([sample(), row], "small", "gpu", "b2", 1, 4096)["quality"], results)
+        self.assertNotIn("quality", routing.measured([sample(config="y"), row], "small", "gpu", "b2", 1, 4096))
+        with patch.object(b, "request", side_effect=OSError("private")):
+            failed = quality.run(None, threading.Event())
+        self.assertIsNone(quality.score(sample(quality=failed), "reasoning"))
+        self.assertNotIn("private", json.dumps(failed))
+        stop = threading.Event()
+        stop.set()
+        with self.assertRaises(b.Cancelled):
+            quality.run(None, stop)
+
     def test_measured_preset_keeps_model_settings_and_validates_gpu(self):
         with isolated_env():
             station = app.Station(Config(mock=True, open_window=False, scan_dirs=[]))

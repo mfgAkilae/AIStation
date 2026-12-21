@@ -39,6 +39,7 @@ from . import (
     metrics,
     migrate,
     model_pool,
+    routing,
     pool_control,
     mock as mock_mod,
     engine_updates,
@@ -857,6 +858,8 @@ class Station:
         if not self._has_pool_gpu():
             return None
         self.desktop_pool.start_transparent(self.library, self.gpu_monitor.all_gpus)
+        if self.config.register_clients and set(self.config.agents) & {"opencode", "pi", "t3code"}:
+            self.sync_enabled_agents()
         return self.desktop_pool.pool
 
     def start_model(
@@ -2130,6 +2133,35 @@ class Station:
                 "state": self.supervisor.snapshot()["state"],
             }
 
+    def routing_state(self):
+        pool = self.desktop_pool.pool
+        if not pool or not pool.automatic:
+            return dict(automatic=False, profiles=routing.profiles(self.config), models=[], decisions=[], queue=[])
+        snapshot = routing.capabilities(pool)
+        return dict(automatic=True, profiles=routing.profiles(self.config), models=snapshot["models"],
+                    **pool.routing_status())
+
+    def save_routing_profile(self, alias, data):
+        if not isinstance(alias, str) or not isinstance(data, dict):
+            raise ValueError("Choose a routing profile")
+        policy = routing.profile(alias, data)
+        with self._lifecycle_lock:
+            pool = self.desktop_pool.pool
+            if not pool or not pool.automatic:
+                raise ValueError("Start the automatic model pool first")
+            with pool.changed:
+                if any(m not in pool.routes for m in policy["models"]):
+                    raise ValueError("Select installed models only")
+                updated = dict(self.config.routing_profiles)
+                if policy == routing.profile(alias):
+                    updated.pop(alias, None)
+                else:
+                    updated[alias] = policy
+                save_settings({"routing_profiles": updated}, path=self.config.save_path())
+                self.config.routing_profiles = updated
+                pool.router.sticky.clear()
+        self.sync_enabled_agents()
+
     def sync_enabled_agents(self, model_id: str | None = None) -> list[dict]:
         """Write/update config files for all opted-in coding agents right now (even if model is stopped)."""
         if not self.config.register_clients or not self.config.agents:
@@ -2146,8 +2178,10 @@ class Station:
                 plan = {}
         ctx = int((plan or {}).get("context") or 131_072)
         sub_ctx = int((plan or {}).get("subagent_context") or 0)
+        pool = self.desktop_pool.pool
+        aliases = routing.capabilities(pool)["virtual"] if pool and pool.automatic else []
         results = clients.sync_agents(
-            self.config, mid, ctx, library=self.library, subagent_ctx=sub_ctx,
+            self.config, mid, ctx, library=self.library, subagent_ctx=sub_ctx, aliases=aliases,
         )
         self.supervisor.agent_results = results
         return results
@@ -2553,6 +2587,9 @@ def make_http_server(station: Station, on_quit=None) -> ThreadingHTTPServer:
                     payload["github"] = None
                 self._send_json(200, payload)
                 return
+            if path == "/api/routing":
+                self._send_json(200, station.routing_state())
+                return
             if path == "/api/benchmark":
                 self._send_json(200, station.optimizer.snapshot())
                 return
@@ -2637,6 +2674,14 @@ def make_http_server(station: Station, on_quit=None) -> ThreadingHTTPServer:
 
             unauth_remote = self._is_unauth_remote()
 
+            if path == "/api/routing":
+                try:
+                    station.save_routing_profile(body.get("alias"), body.get("profile"))
+                except (ValueError, OSError) as exc:
+                    self._send_json(400, {"error": str(exc)})
+                    return
+                self._send_json(200, station.routing_state())
+                return
             if path == "/api/benchmark":
                 try:
                     station.optimizer.action(body)

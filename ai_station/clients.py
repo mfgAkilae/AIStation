@@ -567,7 +567,7 @@ def apply_opencode(
 
     models = _child(provider, "models")
     for m in entries:
-        _opencode_model(_child(models, m["id"]), m, compat)
+        _opencode_model(_child(models, m["id"]), m, m.get("compat", compat))
     return updated
 
 
@@ -649,7 +649,7 @@ def apply_pi(
         raise ValueError("'models' must be a list")
 
     for m in entries:
-        _pi_model(_entry(models, m["id"]), m, compat)
+        _pi_model(_entry(models, m["id"]), m, m.get("compat", compat))
     return updated
 
 
@@ -1004,6 +1004,19 @@ def _register_deepseek(
 # ---- Orchestration & status --------------------------------------------------
 
 
+def _virtual_entries(aliases):
+    from .routing import ALIASES
+    for alias in aliases:
+        # A virtual ID can switch families. Avoid sending family-specific controls.
+        compat = family_compat("local")
+        compat["reasoning"] = alias["id"] == "station/reasoning" and alias["reasoning"]
+        context = min(131072, alias["context"] or 32768)
+        yield dict(id=alias["id"], name=f"{ALIASES[alias['id']]} (AI Station)",
+                   context=context, output=min(OUTPUT_LIMIT, context // 4),
+                   vision=alias["vision"] and alias["id"] in ("station/auto", "station/vision"),
+                   family="virtual", compat=compat)
+
+
 def sync_agents(
     config: Config,
     model_id: str,
@@ -1011,13 +1024,14 @@ def sync_agents(
     *,
     library=None,
     subagent_ctx: int = 0,
+    aliases: list[dict] | None = None,
     opencode_file: Path | None = None,
     pi_file: Path | None = None,
     t3_dir: Path | None = None,
     deepseek_dir: Path | None = None,
     copilot_folders: list[Path] | None = None,
 ) -> list[dict]:
-    """Register the active model only in user-selected coding agents (never touches unselected agents).
+    """Register the active model and optional routes in user-selected coding agents (never touches unselected agents).
 
     T3 Code drives OpenCode and Pi, so selecting `t3code` keeps OpenCode (and Pi when installed) synced.
     """
@@ -1047,9 +1061,10 @@ def sync_agents(
     use_opencode = bool(chosen & {"opencode", "t3code"})
     use_pi = bool(chosen & {"pi", "t3code"})
 
-    oc_res = _register_opencode(config, entries, compat, path=opencode_file) if use_opencode else None
+    routed_entries = entries + list(_virtual_entries(aliases or []))
+    oc_res = _register_opencode(config, routed_entries, compat, path=opencode_file) if use_opencode else None
     pi_res = (
-        _register_pi(config, entries, compat, path=pi_file, must_exist=("pi" not in chosen))
+        _register_pi(config, routed_entries, compat, path=pi_file, must_exist=("pi" not in chosen))
         if use_pi
         else None
     )

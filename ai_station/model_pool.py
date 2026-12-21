@@ -115,6 +115,7 @@ class Route:
     ram: bool = False
     context_size: int | None = None
     slots: int | None = None
+    vision_ready: bool | None = None
 
 
 def slot_limit(model: str, engine: str) -> int:
@@ -226,7 +227,13 @@ def installed_routes(config: Config, library, cards: dict[int, dict]) -> dict[st
                     LOG.warning("Skipping unavailable %s runtime for %s: %s", backend, mid, exc)
                     continue
                 if check["ready"] and check["assets"].get("runtime_backend", backend) == backend:
-                    routes[mid] = Route(mid, ())
+                    assets = check["assets"]
+                    vision_ready = None
+                    if cfg.vision:
+                        vision_ready = bool(assets.get("mmproj_path") or assets.get("vision_path")
+                                            or spec["engine"] in ("q27", "llama_qwen4")
+                                            or spec["engine"] == "basalt" and spec.get("family") != "glm5")
+                    routes[mid] = Route(mid, (), vision_ready=vision_ready)
                     break
             if mid in routes:
                 break
@@ -448,6 +455,9 @@ class Pool:
         self.previous: dict[str, dict] = {}
         self.events = deque(maxlen=80)
         self.waiting = Counter()
+        self._queue = {}
+        self._blocked = set()
+        self._ticket = 0
         self.requests = Counter()
         self.router = routing.Router()
         if self.automatic:
@@ -585,6 +595,10 @@ class Pool:
                 or family in ("gemma4", "inkling", "muse", "mistral5", "qwen4", "qwen38", "glm5")
             )
         )
+        if route.vision_ready is not None:
+            has_vision = cfg.vision and route.vision_ready
+        if slot and slot.worker.state == "running":
+            has_vision = slot.vision
         card: dict = {
             "id": name,
             "object": "model",
@@ -738,6 +752,12 @@ class Pool:
             self.previous.pop(name, None)
             if name in self.live:
                 self.live[name].tracker.reset()
+
+    def routing_status(self):
+        with self.changed:
+            queue = [dict(model=name, priority=priority, seconds=round(time.monotonic()-since, 1))
+                     for name, priority, since in self._queue.values()]
+            return dict(decisions=list(self.router.decisions), queue=queue)
 
     def status(self) -> dict:
         with self.changed:
@@ -1336,47 +1356,72 @@ class Pool:
                     self.starting = None
                     self.changed.notify_all()
 
+    def _has_turn(self, ticket, cold):
+        """FIFO within each class. Promote a waiter one level every 15 seconds."""
+        now = time.monotonic()
+
+        def order(t):
+            name, priority, since = self._queue[t]
+            return -min(2, priority + int((now - since) / 15)), t
+
+        name = self._queue[ticket][0]
+        contenders = (t for t, (other, _, _) in self._queue.items()
+                      if other == name or (cold and other not in self.live and other not in self._blocked))
+        return min(contenders, key=order) == ticket
+
     @contextmanager
-    def lease(self, name: str, timeout: float = 120, *, preferred_gpus: tuple[int, ...] | None = None):
-        # Serialize admission through readiness. Inference and streaming run outside the lock.
+    def lease(self, name: str, timeout: float = 120, *, preferred_gpus: tuple[int, ...] | None = None,
+              priority: str = "normal"):
+        # Inference and streaming run outside the condition. Never preempt a lease.
         deadline = time.monotonic() + timeout
+        level = routing.PRIORITIES[priority]
         with self.changed:
             if name not in self.routes:
                 raise ValueError(f"Unknown pool model: {name}")
-            while True:
-                if self.closing.is_set():
-                    raise RuntimeError("Pool is stopping")
-                slot = self.live.get(name)
-                if slot and slot.worker.state == "running" and self.starting != name:
-                    break
-                if not self.starting and not any(self.live[n].active for n in self._conflicts(name)):
-                    self.starting = name
-                    try:
-                        slot = self._run_reserved_start(name, queued=True, preferred_gpus=preferred_gpus)
-                        break
-                    except PoolConflictError:
-                        if not self.dynamic:
-                            raise
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    if self.starting:
-                        raise PoolConflictError(
-                            "model_loading",
-                            f"Pool is currently loading {self.starting}",
-                        )
-                    raise PoolConflictError("active_generations", "GPU in use by active requests")
-                self.waiting[name] += 1
-                try:
-                    self.changed.wait(remaining)
-                finally:
-                    self.waiting[name] -= 1
-            slot.active += 1
+            self._ticket += 1
+            ticket = self._ticket
+            self._queue[ticket] = (name, level, time.monotonic())
+            self.waiting[name] += 1
+            try:
+                while True:
+                    if self.closing.is_set():
+                        raise RuntimeError("Pool is stopping")
+                    slot = self.live.get(name)
+                    live = slot and slot.worker.state == "running" and self.starting != name
+                    if live:
+                        capacity = slot.plan.get("slots") or slot.worker.config.slots or 1
+                        if not self.automatic or (slot.active < capacity and self._has_turn(ticket, False)):
+                            break
+                    elif (not self.starting and (not self.automatic or self._has_turn(ticket, True))
+                          and not any(self.live[n].active for n in self._conflicts(name))):
+                        self.starting = name
+                        try:
+                            slot = self._run_reserved_start(name, queued=True, preferred_gpus=preferred_gpus)
+                            break
+                        except PoolConflictError:
+                            if not self.dynamic:
+                                raise
+                            self._blocked.add(name)
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        if self.starting:
+                            raise PoolConflictError("model_loading", f"Pool is currently loading {self.starting}")
+                        raise PoolConflictError("active_generations", "GPU in use by active requests")
+                    self.changed.wait(min(remaining, 15))
+                    self._blocked.discard(name)
+                slot.active += 1
+            finally:
+                self.waiting[name] -= 1
+                self._queue.pop(ticket)
+                self._blocked.discard(name)
+                self.changed.notify_all()
         try:
             yield slot.worker
         finally:
             with self.changed:
                 slot.active -= 1
                 slot.last_used = time.perf_counter()
+                self._blocked.clear()
                 self.changed.notify_all()
 
     def close(self) -> None:
@@ -1519,6 +1564,12 @@ def handler_for(pool: Pool):
             if not self.authorized(head_only=head_only):
                 return
             path, query = _normalize_request_target(self.path)
+            if path == "/v1/routing":
+                self.reply(200, pool.routing_status(), head_only=head_only)
+                return
+            if path == "/v1/capabilities":
+                self.reply(200, routing.capabilities(pool), head_only=head_only)
+                return
             if path in ("/v1/models", "/models"):
                 cards = pool.model_cards()
                 self.reply(200, {"object": "list", "data": cards, "models": cards}, head_only=head_only)
@@ -1631,7 +1682,7 @@ def handler_for(pool: Pool):
                     pool.unload(name, body.get("cold") is True)
                     self.reply(200, pool.status())
                     return
-                with pool.lease(name) as worker:
+                with pool.lease(name, priority="background" if is_subagent else "normal") as worker:
                     if path == "/pool/load":
                         self.reply(200, pool.status())
                         return
@@ -1664,19 +1715,29 @@ def handler_for(pool: Pool):
             cards = pool.router.devices()
             rows = routing.evidence(pool.config)
             with pool.changed:
-                choices = pool.router.rank(pool, task, cards, rows)
+                report = {}
+                choices = pool.router.rank(pool, task, cards, rows, alias=body["model"], report=report)
+                if not choices:
+                    pool.router.record(report, "No compatible candidates")
             if not choices:
                 raise ValueError("No compatible installed model. Check context, vision, tools and benchmark results.")
             self.response_started = False
-            for name, index in choices:
+            for attempt, (name, index) in enumerate(choices, 1):
+                report["attempt"] = attempt
                 worker = None
                 try:
                     order = (index, *(i for i in cards if i != index))
-                    with pool.lease(name, timeout=1, preferred_gpus=order) as worker:
+                    timeout = 120 if attempt == len(choices) else 1
+                    with pool.lease(name, timeout=timeout, preferred_gpus=order,
+                                    priority=report["priority"]) as worker:
                         slot = pool.live[name]
                         if task.kind == "vision" and not slot.vision:
+                            with pool.changed:
+                                pool.router.record(report, "Vision unavailable", name, slot.gpus)
                             continue
                         if slot.plan.get("context") and slot.plan["context"] < task.context:
+                            with pool.changed:
+                                pool.router.record(report, "Insufficient context", name, slot.gpus)
                             continue
                         payload = dict(body, model=worker.api_model_id)
                         sub_ctx = slot.plan.get("subagent_context")
@@ -1690,9 +1751,11 @@ def handler_for(pool: Pool):
                             pool.requests[name] += 1
                             pool._event(name, f"Routing {body['model']} ({task.kind}) to GPU {slot.gpus}")
                         self.forward(worker.config, "POST", target, json.dumps(payload).encode(),
-                                     routed=(task, name))
+                                     routed=(task, name, report))
                         return
                 except PoolConflictError:
+                    with pool.changed:
+                        pool.router.record(report, "Busy", name)
                     continue
                 except (KeyError, ValueError, RuntimeError, OSError, http.client.HTTPException):
                     if self.response_started:
@@ -1700,6 +1763,7 @@ def handler_for(pool: Pool):
                         return
                     with pool.changed:
                         pool.router.failed(name)
+                        pool.router.record(report, "Worker failed", name)
                         pool._event(name, "Routing failed before response. Trying a fallback")
                         slot = pool.live.get(name)
                         if (worker is not None and slot and slot.worker is worker and not slot.active
@@ -1708,6 +1772,8 @@ def handler_for(pool: Pool):
                                 pool._stop(name)
                             except (OSError, RuntimeError):
                                 LOG.warning("Could not stop failed worker %s", name)
+            with pool.changed:
+                pool.router.record(report, "No available worker")
             raise RuntimeError("No routed worker was available. Check pool events or specify an exact model ID.")
 
         def forward(
@@ -1718,7 +1784,7 @@ def handler_for(pool: Pool):
             body: bytes | None = None,
             *,
             head_only: bool = False,
-            routed: tuple[routing.Workload, str] | None = None,
+            routed: tuple[routing.Workload, str, dict] | None = None,
         ) -> None:
             conn = http.client.HTTPConnection(LOCAL_HOST, cfg.api_port, timeout=self.timeout)
             try:
@@ -1728,12 +1794,13 @@ def handler_for(pool: Pool):
                 conn.request(method, target_path, body, headers)
                 with conn.getresponse() as result:
                     if routed:
-                        task, name = routed
+                        task, name, report = routed
                         if result.status >= 500:
                             raise RuntimeError("Upstream engine error")
                         self.response_started = True
-                        if 200 <= result.status < 300:
-                            with pool.changed:
+                        with pool.changed:
+                            pool.router.record(report, f"HTTP {result.status}", name, pool.live[name].gpus)
+                            if 200 <= result.status < 300:
                                 pool.router.success(task, name)
                     self.send_response(result.status)
                     if routed:

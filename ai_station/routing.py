@@ -1,7 +1,7 @@
 """Workload selection for the automatic model pool."""
 from __future__ import annotations
 
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from dataclasses import dataclass
 import hashlib
 import json
@@ -10,7 +10,7 @@ import sqlite3
 import time
 import threading
 
-from . import benchmark, catalog, hardware
+from . import benchmark, catalog, hardware, quality
 
 ALIASES = {
     "station/auto": "Automatic workload selection",
@@ -20,6 +20,82 @@ ALIASES = {
     "station/subagent": "Parallel helper",
     "station/vision": "Image input",
 }
+
+
+PRIORITIES = {"background": 0, "normal": 1, "high": 2}
+
+
+def profile(alias, data=None):
+    if alias not in ALIASES:
+        raise ValueError("Unknown virtual model")
+    default = "background" if alias == "station/subagent" else "normal"
+    if data is None:
+        data = {}
+    if not isinstance(data, dict) or set(data) - {"models", "fallback", "priority"}:
+        raise ValueError("Invalid routing profile")
+    models = data.get("models", [])
+    priority = data.get("priority", default)
+    fallback = data.get("fallback", True)
+    if (not isinstance(models, list) or len(models) > 3
+            or not all(isinstance(m, str) and m.strip() and m not in ALIASES for m in models)
+            or len(set(models)) != len(models)):
+        raise ValueError("Choose up to three distinct model IDs")
+    if type(fallback) is not bool or not (fallback or models):
+        raise ValueError("Restricted profiles need at least one model")
+    if not isinstance(priority, str) or priority not in PRIORITIES:
+        raise ValueError("Invalid priority")
+    return {"models": list(models), "fallback": fallback, "priority": priority}
+
+
+def profiles(config):
+    return {alias: profile(alias, config.routing_profiles.get(alias)) for alias in ALIASES}
+
+
+def capabilities(pool):
+    """Snapshot only. Never load a model or query an engine for discovery."""
+    from .clients import family_compat
+    rows = evidence(pool.config)
+    with pool.changed:
+        result = []
+        for name, route in pool.routes.items():
+            item = pool._model_card_locked(name)
+            spec = catalog.get_model(route.model, pool.library) or {}
+            slot = pool.live.get(name)
+            if slot and (slot.worker.state != "running" or pool.starting == name):
+                slot = None
+            cfg = slot.worker.config if slot else pool.config.for_model(route.model)
+            slots = slot.plan.get("slots") if slot else route.slots
+            slots = slots or cfg.slots or 1
+            compat = family_compat(spec.get("family", "local"), local_meta=spec.get("local_meta"))
+            build = slot.worker.engine_label if slot else None
+            devices = pool.router._devices[1]
+            gpu = " + ".join(hardware.gpu_key(devices[i]) for i in slot.gpus if i in devices) if slot else None
+            if gpu:
+                row = measured(rows, route.model, gpu, build, slots, 4096)
+            else:
+                row = next((r for r in rows if r["model"] == route.model and r["slots"] == slots
+                            and (not build or r["build"] == build)), None)
+            result.append(dict(id=name, model=route.model, engine=spec.get("engine"),
+                               state=item["ai_station"]["state"], slots=slots,
+                               context=item.get("context_length"), live=bool(slot),
+                               vision=slot.vision if slot else "image" in item["architecture"]["input_modalities"],
+                               reasoning=bool(compat["reasoning"] and cfg.reasoning_mode != "off"),
+                               tools=row["checks"].get("tools") if row else None,
+                               quality=row.get("quality") if row else None,
+                               benchmark_build=row["build"] if row else None,
+                               benchmark_gpu=row["gpu"] if row else None))
+        virtual = []
+        if pool.automatic:
+            for alias, policy in profiles(pool.config).items():
+                eligible = [r for r in result if (policy["fallback"] or r["id"] in policy["models"])
+                            and (alias != "station/vision" or r["vision"])]
+                virtual.append(dict(id=alias, **policy, candidates=len(eligible),
+                                    context=max((r["context"] or 0 for r in eligible), default=0),
+                                    vision=any(r["vision"] for r in eligible),
+                                    reasoning=any(r["reasoning"] for r in eligible),
+                                    tools=True if any(r["tools"] for r in eligible) else
+                                    False if eligible and all(r["tools"] is False for r in eligible) else None))
+        return {"models": result, "virtual": virtual}
 
 
 def card(name, created):
@@ -37,6 +113,14 @@ class Workload:
     tools: bool
     affinity: bytes | None
     output: int
+    structured: bool = False
+
+    def quality_groups(self):
+        yield self.kind
+        if self.tools:
+            yield "tools"
+        if self.structured:
+            yield "json"
 
 
 def workload(body, session=None):
@@ -79,7 +163,11 @@ def workload(body, session=None):
     affinity = hashlib.sha256((alias + "\0" + key).encode()).digest() if isinstance(key, str) and key else None
     output = next((body[k] for k in ("max_completion_tokens", "max_output_tokens", "max_tokens")
                    if type(body.get(k)) is int and body[k] > 0), 256)
-    return Workload(kind, size + images*1024 + output, tools, affinity, output)
+    fmt = body.get("response_format")
+    if fmt is None and isinstance(body.get("text"), dict):
+        fmt = body["text"].get("format")
+    structured = isinstance(fmt, dict) and fmt.get("type") in ("json_object", "json_schema")
+    return Workload(kind, size + images*1024 + output, tools, affinity, output, structured)
 
 
 def can_see(engine, assets, cfg, cmd):
@@ -104,7 +192,14 @@ def measured(rows, name, gpu, build, slots, context):
             continue
         if row["slots"] == slots:
             matches.setdefault(row["size"], row)
-    return min(matches.values(), key=lambda row: abs(row["size"]-context), default=None)
+    best = min(matches.values(), key=lambda row: abs(row["size"]-context), default=None)
+    if best and not best.get("quality"):
+        keys = ("model", "gpu", "slots", "engine", "build", "config", "context")
+        prior = next((r for r in rows if r.get("quality") and
+                      all(r.get(k) == best.get(k) for k in keys)), None)
+        if prior:
+            return dict(best, quality=prior["quality"])
+    return best
 
 
 def cost(task, spec, row, active, slots, load):
@@ -132,11 +227,16 @@ def cost(task, spec, row, active, slots, load):
             seconds *= .6
     if row and any(row["checks"].get(k) is False for k in benchmark.CORE):
         seconds += 60
+    for group in task.quality_groups():
+        result = quality.score(row, group)
+        if result is not None:
+            seconds *= 1.5 - result
     return seconds * (1 + active/slots) + (30 if active >= slots else 0)
 
 
 class Router:
     def __init__(self):
+        self.decisions = deque(maxlen=50)
         self.sticky = OrderedDict()
         self.cooldown = {}
         self._sampling = threading.Lock()
@@ -168,22 +268,33 @@ class Router:
     def failed(self, name):
         self.cooldown[name] = time.monotonic()+30
 
-    def rank(self, pool, task, cards, rows):
+    def record(self, report, outcome, name=None, gpus=()):
+        """Only routing metadata. Caller holds the pool condition."""
+        self.decisions.appendleft({**report, "time": time.time(), "outcome": outcome,
+                                   "selected": name, "gpus": list(gpus)})
+
+    def rank(self, pool, task, cards, rows, *, alias=None, report=None):
         """Called under the pool condition, after sampling devices and SQLite outside it."""
         from .model_pool import backends
 
         now = time.monotonic()
         sticky, expires = self.sticky.get(task.affinity, (None, 0))
         choices = []
+        alias = alias or "station/" + task.kind
+        policy = profile(alias, pool.config.routing_profiles.get(alias))
+        preferred = policy["models"]
+        if report is not None:
+            report.update(alias=alias, workload=task.kind, context=task.context,
+                          priority=policy["priority"], candidates=[])
         for name, route in pool.routes.items():
+            if name not in preferred and not policy["fallback"]:
+                continue
             spec = catalog.get_model(route.model, pool.library) or {}
             slot = pool.live.get(name)
             live = slot and slot.worker.state == "running" and pool.starting != name
             plan = slot.plan if live else {}
             cfg = slot.worker.config if live else pool.config.for_model(route.model)
-            if task.kind == "vision" and not (slot.vision if live else cfg.vision and (
-                    spec.get("engine") in ("basalt", "q27", "strata", "llama_local", "llama_qwen4")
-                    or spec.get("mmproj"))):
+            if task.kind == "vision" and "image" not in pool._model_card_locked(name)["architecture"]["input_modalities"]:
                 continue
             if task.kind == "reasoning" and cfg.reasoning_mode == "off":
                 continue
@@ -214,9 +325,31 @@ class Router:
                     seconds += 20
                 if gpu and gpu.get("util") is not None:
                     seconds += gpu["util"]/10
-                options.append((seconds, -free, index))
+                reasons = ["resident" if live else "parked" if name in pool.cache.entries else "cold",
+                           f"{active}/{slots} slots busy", "measured" if row else "estimated"]
+                if row and row.get("quality"):
+                    for group in task.quality_groups():
+                        score = quality.score(row, group)
+                        if score is not None:
+                            reasons.append(f"{group} quality {score:.0%}")
+                if active >= slots:
+                    reasons.append("queued")
+                options.append((seconds, -free, index, reasons))
             if options:
-                seconds, _, idx = min(options)
+                seconds, _, idx, reasons = min(options)
                 pin = sticky == name and expires > now
-                choices.append(((self.cooldown.get(name, 0) > now, not pin, seconds, name), name, idx))
-        return [(name, idx) for _, name, idx in sorted(choices)[:3]]
+                cooling = self.cooldown.get(name, 0) > now
+                preference = preferred.index(name) if name in preferred else len(preferred)
+                if name in preferred:
+                    reasons.insert(0, f"preference {preference+1}")
+                if pin:
+                    reasons.insert(0, "session affinity")
+                if cooling:
+                    reasons.insert(0, "failure cooldown")
+                key = (cooling, not pin, preference, seconds, name)
+                choices.append((key, name, idx, reasons))
+        ranked = sorted(choices)[:3]
+        if report is not None:
+            report["candidates"] = [dict(model=name, gpu=idx, cost=round(key[3], 3), reasons=reasons)
+                                    for key, name, idx, reasons in ranked]
+        return [(name, idx) for _, name, idx, _ in ranked]

@@ -52,6 +52,40 @@ class DesktopPoolTests(unittest.TestCase):
             control.tune("local:tiny", {}, self.cards)
         self.assertEqual(json.loads(control.path.read_text()), self.data)
 
+    def test_capability_discovery_and_persistent_routing_profile(self):
+        from ai_station.config import load_config
+        mp = pool_control.model_pool
+        station = app.Station(self.cfg)
+        self.addCleanup(station.shutdown)
+        mid = "qwen4-basalt"
+        with patch.object(mp.hardware, "pool_gpus", return_value=self.cards), patch.object(
+                mp, "installed_routes", return_value={mid: mp.Route(mid, ())}):
+            station.desktop_pool.start_transparent(station.library, self.cards)
+        with app.make_http_server(station) as httpd:
+            threading.Thread(target=httpd.serve_forever, daemon=True).start()
+            url = f"http://127.0.0.1:{httpd.server_port}/api/routing"
+            try:
+                status, raw = _req(f"http://127.0.0.1:{self.cfg.api_port}/v1/capabilities")
+                self.assertEqual(status, 200)
+                caps = json.loads(raw)
+                self.assertEqual(len(caps["virtual"]), 6)
+                self.assertIsNone(caps["models"][0]["tools"])
+                self.assertGreater(caps["models"][0]["context"], 0)
+                self.assertFalse(station.desktop_pool.pool.live)
+                alias = "station/subagent"
+                self.assertEqual(json.loads(_req(url)[1])["profiles"][alias]["priority"], "background")
+                policy = {"models": [mid], "priority": "normal", "fallback": False}
+                self.assertEqual(_req(url, {"alias": alias, "profile": policy})[0], 200)
+                self.assertEqual(load_config(self.cfg.config_path).routing_profiles[alias], policy)
+                for bad in ({"models": ["unknown"]}, {"models": [mid, mid]}, {"priority": "urgent"},
+                            {"fallback": False}, {"models": "abc"}, {"fallback": 0}):
+                    self.assertEqual(_req(url, {"alias": alias, "profile": bad})[0], 400)
+                self.assertEqual(json.loads(_req(url)[1])["profiles"][alias], policy)
+                self.assertEqual(_req(url, {"alias": alias, "profile": {}})[0], 200)
+                self.assertEqual(load_config(self.cfg.config_path).routing_profiles, {})
+            finally:
+                httpd.shutdown()
+
     def test_import_copy_and_persist_without_mutating_cli_profile(self):
         path = self.root / "model-pool.json"
         original = json.dumps(self.data["profile"])
