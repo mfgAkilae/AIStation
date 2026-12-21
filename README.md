@@ -12,6 +12,8 @@ One unified desktop app and CLI for **Qwen4 35B A3B**, **Mistral 5 Nano**, **Mus
 
 Use `station/auto` in an OpenAI-compatible client, or choose `station/subagent` for separate helper requests. Open **Routing** to inspect live GPU memory, desktop headroom, worker slots, queued requests, recent routing decisions and local qualifications. Expand a decision for its shortlist and ranking signals.
 
+**Optimize → Autotune** benchmarks launch settings on the selected GPU. Automatic placement can test idle models and apply validated profiles to routed requests. Open **Measured tuning profiles** for the winning settings, measured throughput, memory headroom and quality checks. See [how tuning works and how to add LocalBench probes](docs/adaptive-routing.md#benchmark-based-autotuning).
+
 **Optimize → Agent** runs six isolated tasks after the quick checks. Idle qualification checks loaded models in the background. The dashboard can also use existing LocalBench Challenge 2.1 results and send requests to explicitly configured inference peers. See [agent evaluation, LocalBench and multiple hosts](docs/adaptive-routing.md).
 
 ## Start with your GPU

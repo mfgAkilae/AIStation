@@ -22,7 +22,7 @@ from dataclasses import dataclass, field, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from . import adaptive, catalog, hardware, metrics, peers, provision, routing, supervisor
+from . import adaptive, catalog, hardware, measured, metrics, peers, provision, routing, supervisor
 from .config import Config, LOCAL_HOST, MAX_IDLE_UNLOAD_MINUTES, MAX_SLOTS, MIN_FIT_CONTEXT, NATIVE_MAX_CONTEXT, catalog_scan
 from .engines import basalt, qwen4, strata
 from .weight_cache import PinCancelled, WeightCache
@@ -116,6 +116,7 @@ class Route:
     context_size: int | None = None
     slots: int | None = None
     vision_ready: bool | None = None
+    build: str = ""
 
 
 def slot_limit(model: str, engine: str) -> int:
@@ -233,7 +234,7 @@ def installed_routes(config: Config, library, cards: dict[int, dict]) -> dict[st
                         vision_ready = bool(assets.get("mmproj_path") or assets.get("vision_path")
                                             or spec["engine"] in ("q27", "llama_qwen4")
                                             or spec["engine"] == "basalt" and spec.get("family") != "glm5")
-                    routes[mid] = Route(mid, (), vision_ready=vision_ready)
+                    routes[mid] = Route(mid, (), vision_ready=vision_ready, build=assets.get("engine_label", ""))
                     break
             if mid in routes:
                 break
@@ -462,6 +463,10 @@ class Pool:
         self.requests = Counter()
         self.router = routing.Router()
         self.router.challenge = adaptive.localbench(config)
+        self.tuner = measured.Store(config)
+        if self.automatic:
+            self.tuner.check_updates(self.routes)
+        self._goals = {}
         self._sizing = {}
         self._idle_cancel = None
         self.peers = peers.load(config, routing.ALIASES) if self.automatic else {}
@@ -535,6 +540,11 @@ class Pool:
                 if (name in self.live or self.waiting[name] or name == self.starting
                         or name in self.cache.entries or name in self._park_queue or name == self._parking_name):
                     routes.setdefault(name, route)
+            if routes.keys() - self.routes.keys():
+                self.tuner.not_before = time.monotonic() + 180
+                self.tuner.pending.update({n: None for n in routes.keys() - self.routes.keys()})
+            if any(r.build != self.routes[n].build for n, r in routes.items() if n in self.routes):
+                self.tuner.check_updates(routes)
             self.library = library
             self.routes = routes
 
@@ -777,7 +787,7 @@ class Pool:
                         devices=[{k: gpu.get(k) for k in ("index", "name", "mem_total", "mem_free", "display_active", "util")}
                                  for gpu in self.router._devices[1].values()],
                         residents=[dict(model=name, gpus=s.gpus, active=s.active, slots=s.plan.get("slots") or 1,
-                                        context=s.plan.get("context"), state=s.worker.state,
+                                        context=s.plan.get("context"), state=s.worker.state, tuning=s.plan.get("measured_profile"),
                                         waiting=self.waiting[name]) for name, s in self.live.items()])
 
     def status(self) -> dict:
@@ -1240,6 +1250,23 @@ class Pool:
                 stopped[name] = self._stop(name)
         else:
             cards, launch = self._fixed_plan(route, cfg, bool(stopped))
+        if self.automatic and name in self._goals:
+            role, context = self._goals[name]
+            try:
+                recipe = measured.replay(self, name, cfg, cards, launch, role, context, cfg.slots)
+            except (ValueError, KeyError, TypeError, RuntimeError, OSError):
+                recipe = None
+            if recipe:
+                try:
+                    return self._activate(name, recipe[0], cards, recipe[1])
+                except (RuntimeError, OSError):
+                    if name in self.live or self.closing.is_set():
+                        raise
+                    self._event(name, "Measured configuration unavailable, retrying planner settings")
+        return self._activate(name, cfg, cards, launch)
+
+    def _activate(self, name, cfg, cards, launch):
+        route = self.routes[name]
         tracker = metrics.Tracker()
         worker = supervisor.Supervisor(cfg, on_log_line=tracker.ingest_log_line)
         gpu_indices = tuple(card["index"] for card in cards)
@@ -1388,6 +1415,68 @@ class Pool:
         return "loading", done, errors
 
     @contextmanager
+    def tuning_trial(self, name, device, patch, cancel, seen=None, expected=None):
+        """Reserve one isolated trial. Never evict unrelated residents or change saved settings."""
+        from .benchmark import Cancelled
+
+        with self.changed:
+            if (not self.automatic or self.closing.is_set() or self.starting or self._queue
+                    or any(s.active for s in self.live.values()) or cancel.is_set()):
+                raise Cancelled
+            previous = self.live.get(name)
+            if previous and previous.device_ids != (device,):
+                raise RuntimeError("Model is running on another device")
+            self.starting = name
+            self._idle_cancel = cancel
+            slot = None
+            try:
+                self._cancel_park(name, wait=True)
+                if previous:
+                    self._stop(name)
+                inventory = pool_cards()
+                indices = [i for i, card in inventory.items() if routing.gpu_id(card) == device]
+                if len(indices) != 1:
+                    raise RuntimeError("Selected GPU unavailable")
+                card = inventory[indices[0]]
+                route = replace(self.routes[name], gpus=tuple(indices))
+                cards = placement(route, self.reserve, {indices[0]: dict(card, desktop_reserve_mib=routing.desktop_reserve(card))})
+                cfg = worker_config(self.config, route, self.root, dynamic=True, preserve_extras=self._preserve_extras)
+                cfg = measured.configure(cfg, patch)
+                if expected:
+                    cfg = measured.restore(cfg, expected)
+                launch = prepare(cfg, route, self.library, cards, self.reserve)
+                measured.adjust_command(launch, patch, catalog.get_model(route.model, self.library) or {})
+                scope = measured.scope(self, name, card, launch, cfg.backend)
+                shape = measured.effective(launch)
+                if cfg.context_size and shape["context"] != cfg.context_size:
+                    raise ValueError("Selected context cannot fit this configuration")
+                if shape["slots"] != cfg.slots:
+                    raise ValueError("Engine does not support requested slot count")
+                if expected and shape != expected:
+                    raise ValueError("Measured settings no longer fit")
+                signature = measured.digest(shape)
+                if cancel.is_set() or self.closing.is_set():
+                    raise Cancelled
+                if seen is None or signature not in seen:
+                    slot = self._activate(name, cfg, cards, launch)
+                    slot.active += 1
+            except BaseException:
+                self.starting = self._idle_cancel = None
+                self.changed.notify_all()
+                raise
+        try:
+            yield slot, scope, shape
+        finally:
+            with self.changed:
+                try:
+                    if slot:
+                        slot.active -= 1
+                        self._stop(name)
+                finally:
+                    self.starting = self._idle_cancel = None
+                    self.changed.notify_all()
+
+    @contextmanager
     def trial_slots(self, name: str, slots: int, preferred_gpus):
         """Reserve a temporary slot configuration without changing the saved route."""
         with self.changed:
@@ -1450,9 +1539,12 @@ class Pool:
         if not context or not self.automatic or route.slots:
             return None
         cfg = self.config.for_model(route.model)
-        if cfg.slots != 1 or "slots" in cfg.model_settings.get(route.model, {}) or cfg.main_first:
-            return None
         slot = self.live.get(name)
+        if cfg.slots != 1 or "slots" in cfg.model_settings.get(route.model, {}) or cfg.main_first:
+            if (slot and not slot.active and slot.plan.get("measured_profile") and slot.plan.get("adaptive_context")
+                    and context > (slot.plan.get("context") or context)):
+                return cfg.slots, 0
+            return None
         demand = self.router.demand
         demand.observe(name, (slot.active if slot else 0) + self.waiting[name], context)
         slots, size = demand.shape(name, slot_limit(route.model, catalog.engine_of(route.model, self.library)))
@@ -1462,13 +1554,15 @@ class Pool:
             if slot.active or (time.monotonic() - demand.changed.get(name, -1000) < 120
                                and context <= (slot.plan.get("context") or context)):
                 return None
+            if slot.plan.get("measured_profile") and (slot.plan.get("slots") or 1) >= slots and (slot.plan.get("context") or context) >= context:
+                return None
             if (slot.plan.get("slots") or 1) == slots and (slot.plan.get("context") or context) >= context:
                 return None
         return slots, size
 
     @contextmanager
     def lease(self, name: str, timeout: float = 120, *, preferred_gpus: tuple[int, ...] | None = None,
-              priority: str = "normal", required_gpu: str | None = None, helper: bool = False, demand_context: int = 0):
+              priority: str = "normal", required_gpu: str | None = None, helper: bool = False, demand_context: int = 0, role: str = ""):
         # Inference and streaming run outside the condition. Never preempt a lease.
         deadline = time.monotonic() + timeout
         level = routing.PRIORITIES[priority]
@@ -1499,6 +1593,8 @@ class Pool:
                     elif (not self.starting and (not self.automatic or self._has_turn(ticket, True))
                           and not any(self.live[n].active for n in self._conflicts(name))):
                         self.starting = name
+                        if demand_context:
+                            self._goals[name] = ("subagent" if helper else role, demand_context)
                         if shape:
                             self._sizing[name] = shape
                             if slot or shape[0] > 1:
@@ -1509,6 +1605,7 @@ class Pool:
                                                                 required_gpu=required_gpu)
                             finally:
                                 self._sizing.pop(name, None)
+                                self._goals.pop(name, None)
                             break
                         except PoolConflictError:
                             if not self.dynamic:
@@ -1539,6 +1636,8 @@ class Pool:
     def close(self) -> None:
         self.closing.set()
         with self.changed:
+            if self._idle_cancel is not None:
+                self._idle_cancel.set()
             self._park_queue.clear()
             if self._parking_cancel is not None:
                 self._parking_cancel.set()
@@ -1908,7 +2007,7 @@ def handler_for(pool: Pool):
                     timeout = 120 if attempt == len(choices) else 1
                     with pool.lease(name, timeout=timeout, preferred_gpus=order,
                                     priority=report["priority"], required_gpu=report["required_gpu"],
-                                    helper=body["model"] == "station/subagent", demand_context=task.context) as worker:
+                                    helper=body["model"] == "station/subagent", demand_context=task.context, role=task.role) as worker:
                         slot = pool.live[name]
                         if task.kind == "vision" and not slot.vision:
                             with pool.changed:

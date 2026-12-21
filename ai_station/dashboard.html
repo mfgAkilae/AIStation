@@ -1098,6 +1098,12 @@
     .rt-track i {display:block;height:100%;border-radius:8px;background:var(--data);}
     #rtFilter {font:inherit;font-size:13px;min-width:0;max-width:100%;padding:8px 10px;color:var(--text);background:var(--bg2);border:1px solid var(--border2);border-radius:8px;}
     @media(max-width:620px){.nav-tabs{overflow-x:auto;justify-content:flex-start;gap:2px;}.nav-tab{white-space:nowrap;}.rt-line,.rt-list summary{gap:7px;}}
+    #bmTuningRows {margin-top:14px;max-height:520px;overflow:auto;overflow-wrap:anywhere;}
+    #bmTuningRows summary {cursor:pointer;padding:12px 0;font-size:13px;}
+    #bmTuneNote {margin-top:8px;}
+    .tune-result {display:grid;grid-template-columns: minmax(140px,1fr) 2fr 1.4fr;gap:12px;padding:12px 0;border-top:1px solid var(--border);font-size:13px;}
+    .tune-result b {color:var(--data);}
+    @media(max-width:680px){.tune-result {grid-template-columns:1fr;gap:4px;}}
   </style>
 </head>
 <body>
@@ -1511,6 +1517,7 @@
             <label><input type="radio" name="bmMode" value="quick" checked><span><b>Quick</b><small>4K speed, latency and core checks</small></span></label>
             <label><input type="radio" name="bmMode" value="quality"><span><b>Quality</b><small>Quick plus 12 coding, logic, JSON and tool tests</small></span></label>
             <label><input type="radio" name="bmMode" value="agent"><span><b>Agent</b><small>Quick plus 6 project, tool and long-session tasks</small></span></label>
+            <label><input type="radio" name="bmMode" id="bmTuneMode" value="tune"><span><b>Autotune</b><small>Compare launch settings and validate 5 profiles. Reloads the model between trials.</small></span></label>
             <label><input type="radio" name="bmMode" value="full"><span><b>Full suite</b><small>Quality, 32K and 128K when supported, plus a slot reload</small></span></label>
           </fieldset>
           <label class="bm-recheck"><input id="benchQualify" type="checkbox" checked>Qualify loaded models after 2 idle minutes this session</label>
@@ -1529,6 +1536,13 @@
         <progress id="bmMeter" aria-label="Benchmark progress"></progress>
         <div id="bmIssues"></div>
       </div>
+      <section class="panel">
+        <div class="bm-head"><h2>Measured tuning profiles</h2>
+          <label class="bm-recheck"><input id="bmTuneEnabled" type="checkbox">Tune when idle and apply profiles this session</label>
+        </div>
+        <small id="bmTuneNote"></small>
+        <div id="bmTuningRows"></div>
+      </section>
       <section id="benchBest" aria-label="Measured presets"></section>
       <section class="panel bm-history">
         <div class="bm-head"><h2>Local history <span id="bmTotal"></span></h2>
@@ -2616,11 +2630,45 @@
       box.classList.toggle("hidden",!box.childElementCount);
       box.style.gridTemplateColumns=box.childElementCount===1 ? "minmax(0,1fr)" : "";
     }
+    function bmTuning(d) {
+      const results=d.tuning||[], box=$("bmTuningRows");
+      $("bmTuneEnabled").checked=!!d.tune_enabled;
+      $("bmTuneEnabled").disabled=!!d.tuning_error || !d.models.length;
+      $("bmTuneMode").disabled=!d.tune_enabled;
+      if(!d.tune_enabled && $("bmTuneMode").checked) bmSetSuite("quick");
+      $("bmTuneNote").textContent=d.tuning_error || (d.tune_enabled ?
+        (d.running&&d.suite==="tune"?"Autotune in progress":"Idle trials enabled")+" · Agent suite" +
+        (d.local_probes?" + "+d.local_probes+" LocalBench probes":" · No LocalBench probes installed")+
+        " · Only matching hardware, builds and settings apply." :
+        "Idle trials and automatic profile selection are paused for this session.");
+      const key=JSON.stringify(results.map(r=>r.time));
+      if(box.dataset.key===key) return;
+      box.dataset.key=key;
+      box.innerHTML=results.map((r,i)=>{
+        const lines=Object.entries(r.winners).map(([goal,v])=>{
+          const a=v.validation, s=v.shape, lb=a.fields?" · LocalBench "+a.local+"/"+a.fields:"";
+          const metric=goal==="Multi Agent"?v.parallel.toFixed(1)+" t/s total":goal==="Long Context"?
+            v.tested_tokens+" input tokens":goal==="Desktop Friendly"?Math.round(v.free)+" MiB free":v.latency+" s / 128 tokens";
+          const options=[s.kv_label,s.spec_type, s["--batch-size"]&&"Batch "+s["--batch-size"],
+            s["--ubatch-size"]&&"Microbatch "+s["--ubatch-size"],s.cpu_layers!=null&&"CPU layers "+s.cpu_layers,
+            s["--reasoning-budget"]&&"Reasoning "+s["--reasoning-budget"]].filter(Boolean).join(" · ");
+          return '<div class="tune-result"><b>'+esc(goal)+'</b><span>'+v.slots+' slot(s) · '+fmtCtx(v.context)+
+            '<small>'+esc(options)+'</small></span><span>'+esc(metric)+'<small>Agent '+a.agent.passed+'/'+a.agent.scored+esc(lb)+'</small></span></div>';
+        }).join("");
+        const trials=r.trials.map(t=>'<small>'+esc(JSON.stringify(t.patch)==="{}"?"Baseline":JSON.stringify(t.patch))+
+          ' · '+Number(t.decode).toFixed(1)+' t/s · '+t.quality+'/4 checks'+(t.ok?"":" · Rejected")+'</small>').join("");
+        const failed=r.failed.map(f=>'<small>'+esc(JSON.stringify(f.patch))+' · '+esc(f.reason)+'</small>').join("");
+        return '<details '+(i===0?"open":"")+'><summary><b>'+esc(bmName(r.scope.model))+'</b> · '+esc(r.scope.gpu)+' · '+
+          esc(r.scope.build)+' · '+new Date(r.time*1000).toLocaleString()+'</summary>'+
+          (lines||'<small>No configuration passed validation.</small>')+
+          '<details><summary>Trial details · '+r.trials.length+' measured · '+r.failed.length+' skipped or failed</summary>'+trials+failed+'</details></details>';
+      }).join("")||'<small>Choose Autotune to compare settings on the selected GPU. Validated profiles apply on compatible routed launches.</small>';
+    }
     function bmSetSuite(suite) {
       const mode=Array.from($("bmModes").querySelectorAll("input")).find(r=>r.value===suite);
       if (mode) {
         mode.checked=true;
-        $("bmSizes").textContent=suite==="full" ? "4K · 32K · 128K" : "4K";
+        $("bmSizes").textContent=suite==="tune" ? "8K – 1M if supported" : suite==="full" ? "4K · 32K · 128K" : "4K";
       }
     }
     function bmStatus(d) {
@@ -2677,12 +2725,13 @@
         $("bmModes").disabled=d.running;
         $("benchRecheck").checked=d.recheck;
         $("benchQualify").checked=!!d.qualify;
+        bmTuning(d);
         bmStatus(d);
-        if (!prev || !d.running || !prev.running || prev.history[0]?.time!==d.history[0]?.time || prev.gpu!==d.gpu ||
+        if (!prev || prev.running!==d.running || prev.tune_enabled!==d.tune_enabled || prev.history[0]?.time!==d.history[0]?.time || prev.gpu!==d.gpu ||
             JSON.stringify(prev.catalog)!==JSON.stringify(d.catalog)) {
           bmLibrary();bmPresets();bmHistory();
         }
-        if (d.running) benchTimer=setTimeout(refreshBench,1500);
+        if (d.running || d.tune_enabled) benchTimer=setTimeout(refreshBench,d.running?1500:10000);
       } catch(e) {
         $("bmStatus").classList.remove("hidden");
         $("benchProgress").textContent=e.message;
@@ -2697,10 +2746,11 @@
       }
       const mode=document.querySelector('input[name="bmMode"]:checked').value;
       $("benchRun").disabled=$("bmRetry").disabled=true;
-      benchAction("run",{models,full:mode==="full",quality:mode==="quality",agent:mode==="agent"}).finally(()=>$("bmRetry").disabled=false);
+      benchAction("run",{models,full:mode==="full",quality:mode==="quality",agent:mode==="agent",tune:mode==="tune"}).finally(()=>$("bmRetry").disabled=false);
     }
     $("bmModes").onchange=e=>bmSetSuite(e.target.value);
     $("benchRefresh").onclick=refreshBench;
+    $("bmTuneEnabled").onchange=e=>benchAction("tuning",{enabled:e.target.checked});
     $("benchQualify").onchange=e=>benchAction("qualify",{enabled:e.target.checked});
     $("benchRecheck").onchange=e=>benchAction("recheck",{enabled:e.target.checked});
     $("benchCancel").onclick=()=>benchAction("cancel");
@@ -2756,7 +2806,7 @@
           '<div class="rt-head"><small>'+(known?(used/1024).toFixed(1)+' / '+(total/1024).toFixed(1)+' GiB VRAM':"VRAM unavailable")+
           '</small><small>'+(g.util==null?"":g.util+"% utilization")+'</small></div>'+
           '<div class="rt-track"><i style="width:'+percent+'%"></i></div>'+
-          (models.map(m=>'<div class="rt-line"><b>'+esc(m.model)+'</b><small>'+fmtCtx(m.context)+' · '+m.active+'/'+m.slots+' slots in use</small></div>').join("")||'<small>No resident worker</small>')+'</article>';
+          (models.map(m=>'<div class="rt-line"><b>'+esc(m.model)+'</b><small>'+(m.tuning?esc(m.tuning)+" · ":"")+fmtCtx(m.context)+' · '+m.active+'/'+m.slots+' slots in use</small></div>').join("")||'<small>No resident worker</small>')+'</article>';
       });
       const hosts=(d.peers||[]).map(p=>'<article class="panel"><div class="rt-head"><small>Remote host</small>'+rtBadge(p.state)+'</div><h2>'+
         esc(p.id)+'</h2><div class="rt-line"><b>'+esc(p.model)+'</b><small>'+p.active+'/'+p.slots+' slots in use</small></div><small>'+

@@ -14,6 +14,38 @@ In automatic placement, virtual requests track concurrency and estimated context
 
 The next suitable request can resize an idle worker. Active requests keep their leases. A two-minute cooldown limits reloads unless a larger context is needed. The planner retries original tuning if the parallel plan cannot fit. Recent use favors keeping a worker resident. RAM parking and desktop-aware placement still use the configured memory budgets.
 
+## Benchmark-based autotuning
+
+With the automatic pool active, open **Optimize**, choose the GPU and installed models, select **Autotune** and start the benchmark. **Measured tuning profiles** shows the best validated launches and trial details. The checkbox controls idle trials and application of saved profiles for this pool session. Disabling it cancels tuning and leaves running workers alone.
+
+Idle tuning is on by default. It considers newly discovered models, previously measured models after a build change and single-GPU residents without matching results. It waits at least three minutes after pool startup or model discovery, checks for active or queued work, recent use and GPU utilization above 20%, and runs one model at a time. A new request signals cancellation. Allow time for an engine load or non-streaming request to finish. A trial can unload the idle target model and leaves it stopped. The next request loads it again. Other resident models stay in place.
+
+Each run starts with the normal planner. It varies supported settings around that baseline, skipping duplicate launches and plans that cannot fit. This bounded search does not test every combination.
+
+- The planner considers 1, 2, 4 and 8 slots and 8K, 32K, 128K, 512K and 1M context within engine and model limits.
+- It compares engine-specific KV formats and default drafting against disabled speculation. On compatible llama.cpp builds it also tries smaller batches and microbatches, more CPU offload and reasoning budgets of 256 and 1024 tokens.
+- Explicit model settings and desktop headroom still apply. Custom tuning, main-first and extra arguments restrict the search to the baseline. Split launches use normal placement.
+
+The short screen measures streaming recall, visible latency and decode rate at roughly 4K input tokens. It checks JSON, tool calls, coding and reasoning, then measures concurrent throughput when multiple slots are available. The baseline and finalists run the six Agent tasks and any installed LocalBench probes. A winner must pass JSON and tool checks, pass the Agent tool task, score at least four Agent tasks and pass at least three. Counts of passed quick checks, Agent tasks and correct LocalBench fields must each match or exceed the baseline. These synthetic tests cannot predict every workload.
+
+| Profile | Selection |
+| --- | --- |
+| Interactive | Lowest estimated time to a 128-token answer |
+| Coding | Most passed short checks, then lowest latency |
+| Multi Agent | Highest aggregate throughput across simultaneous slots |
+| Long Context | Largest context with successful recall and reported input covering at least 70% of the window |
+| Desktop Friendly | Most free GPU memory observed at the low point of the short screen |
+
+On a routed worker launch, requests above 32K prefer Long Context. Helper and concurrent requests prefer Multi Agent. Coding, review, debugging, orchestration and reasoning prefer Coding. Other requests use Desktop Friendly on a display GPU and Interactive elsewhere. Compatible warm workers can continue serving requests. Direct model launches use the normal planner. A profile must cover current demand and match the model, GPU, display use, backend, build, settings and probes. The pool replans against current memory and verifies the launch before applying it. Missing or incompatible profiles fall back to regular planning. **Routing** shows the applied profile on the resident worker.
+
+Results stay in `ai-station.tuning.sqlite3` beside settings. They include parameters, timings and scores. They exclude generated answers, prompts and executable launch commands. Cancelled or unsuccessful runs leave existing profiles intact. To add two optional LocalBench Challenge probes for coding and logic, run the following from the AI Station checkout with a trusted LocalBench checkout and restart the pool.
+
+```sh
+python tools/import_localbench.py /path/to/LocalBench --tuning
+```
+
+This also refreshes the model scores described below. The separate `ai-station.tuning-probes.json` contains prompts and expected answers for local validation only. The probes use up to 3072 output tokens each and score eight fields in total. They are a subset of the Challenge suite. Remove this file and restart the pool to return to Agent-only validation.
+
 ## Measure agent performance
 
 Run **Optimize → Agent**. Quick probes run first. The six additional tasks cover a Python clamp repair, unit test vectors, a two-file rename, code review, two ordered mock tool calls and retrieval across a multi-turn history. The runner uses disposable files with fixed names. It evaluates a closed min/max expression language against test inputs and never executes model-provided Python or shell commands. Tool results are synthetic. This small sample cannot establish production accuracy.

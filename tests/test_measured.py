@@ -1,0 +1,152 @@
+from contextlib import contextmanager
+import json
+from pathlib import Path
+import tempfile
+import threading
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+from ai_station import benchmark as b, measured as m, model_pool as mp, routing
+from ai_station.config import Config
+
+
+def row(**overrides):
+    return dict(dict(ok=True, slots=1, context=8192, free=4000, latency=3, parallel=None, quality=3,
+                     shape={"context": 8192, "slots": 1}, patch={}), **overrides)
+
+
+def verdict(passed=5, local=6):
+    return dict(agent=dict(passed=passed, scored=6), tools=True, local=local, fields=8)
+
+
+class MeasuredTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.cfg = Config(config_path=str(Path(tmp.name) / "station.json"))
+        self.card = dict(index=1, name="GPU", vendor="nvidia", uuid="GPU-id", display_active=True)
+        self.pool = SimpleNamespace(config=self.cfg, tuner=m.Store(self.cfg), reserve=512, library=None,
+                                    closing=threading.Event(), routes={"demo": mp.Route("demo", ())})
+        self.opt = SimpleNamespace(cancel=threading.Event(), progress="")
+
+    def test_corrupt_storage_disables_only_measured_tuning(self):
+        self.pool.tuner.save(dict(scope={}, time=1, winners={}))
+        store = m.Store(self.cfg)
+        self.assertFalse(store.enabled)
+        self.assertTrue(store.error)
+        self.assertEqual(store.results, {})
+
+    def test_candidate_space_respects_limits_and_manual_values(self):
+        variants = list(m.candidates(self.cfg, "demo", "basalt", 8, 1048576))
+        self.assertEqual({p["slots"] for p in variants if "slots" in p}, {2, 4, 8})
+        self.assertIn({"context_size": 1048576}, variants)
+        self.assertIn({"spec_enabled": False}, variants)
+        self.assertIn({"basalt_kv": "fp8"}, variants)
+        self.cfg.model_settings["demo"] = dict(slots=1, context_size=16384, reasoning_budget=512, spec_enabled=False)
+        variants = list(m.candidates(self.cfg, "demo", "llama_local", 4, 32768))
+        self.assertFalse(any(set(p) & self.cfg.model_settings["demo"].keys() for p in variants))
+        for key in ("batch", "ubatch", "offload", "kv_cache"):
+            self.assertTrue(any(key in p for p in variants))
+        self.cfg.model_settings["demo"]["autotune_mode"] = "custom"
+        self.assertEqual(list(m.candidates(self.cfg, "demo", "llama_local", 4, 32768)), [{}])
+
+    def test_restore_keeps_measured_kv_and_preserves_manual_choice(self):
+        shape = dict(slots=2, context=16384, kv_label="q4_0/q4_0")
+        self.assertEqual(m.restore(self.cfg, shape).kv_cache, "q4_0/q4_0")
+        self.assertEqual(self.cfg.kv_cache, "auto")
+        self.cfg.kv_cache = "q8_0/q8_0"
+        self.assertEqual(m.restore(self.cfg, shape).kv_cache, "q8_0/q8_0")
+
+    def test_only_reduce_buffers_and_gpu_residency(self):
+        launch = dict(cmd=["server", "--batch-size", "2048", "--ubatch-size", "512", "--n-gpu-layers", "99"],
+                      plan={}, engine="llama_local")
+        m.adjust_command(launch, {"batch": 512, "ubatch": 128, "offload": 4},
+                         {"local_meta": {"geometry": {"block_count": 32}}})
+        self.assertEqual(launch["cmd"][2::2], ["512", "128", "28"])
+        with self.assertRaises(ValueError):
+            m.adjust_command(launch, {"batch": 1024}, {})
+        with self.assertRaises(ValueError):
+            m.adjust_command(launch, {"batch": 32}, {})
+
+    def test_profile_selection_never_rewards_failed_trials(self):
+        candidates = [row(latency=1), row(quality=4), row(slots=4, parallel=240),
+                      row(context=65536), row(free=8000), row(latency=.01, ok=False)]
+        for expected, profile in zip(candidates, m.GOALS):
+            self.assertEqual(m.select(candidates, profile), expected)
+        self.assertIsNone(m.select([row()], "Multi Agent"))
+        self.assertEqual(m.goal("coding", 8192, 1, True), "Coding")
+        self.assertEqual(m.goal("review", 65536, 1, False), "Long Context")
+        self.assertEqual(m.goal("subagent", 100, 1, False), "Multi Agent")
+        self.assertEqual(m.goal("fast", 100, 1, True), "Desktop Friendly")
+
+    def test_real_probe_export_format_and_strict_validation(self):
+        path = self.cfg.save_path().with_suffix(".tuning-probes.json")
+        path.write_text(json.dumps([dict(prompt="demo", expected=[1, 2, "three", [4]])]), encoding="utf-8")
+        store = m.Store(self.cfg)
+        with patch.object(m.agentbench, "run", return_value={"tasks": {"tools": {"passed": True, "seconds": 1}}}), \
+                patch.object(b, "request", return_value={"content": '[true, 2, "three", [4]]'}):
+            result = m.validate(SimpleNamespace(worker=None), store, self.opt)
+        self.assertEqual((result["local"], result["fields"]), (3, 4))
+        self.assertTrue(m.local_match("A B C", ["A", "B", "C"]))
+        self.assertTrue(m.local_match("17", 17))
+        self.assertFalse(m.local_match(True, 1))
+        self.assertFalse(m.acceptable(row(validation=verdict()), dict(verdict(), quality=4)))
+        for bad in (verdict(passed=4), verdict(local=4), dict(verdict(), tools=False)):
+            self.assertFalse(m.acceptable(row(validation=bad), verdict()))
+        self.assertTrue(m.acceptable(row(validation=verdict()), verdict()))
+
+    def test_tournament_rejects_fast_regression_and_commits_atomically(self):
+        @contextmanager
+        def trial(name, device, recipe, cancel, seen=None, expected=None):
+            yield SimpleNamespace(), dict(model="demo", device="gpu", build="A", desktop=True, revision="a"), {"context": 8192, "slots": 1}
+        self.pool.tuning_trial = trial
+        options = [{}, {"batch": 512}]
+        with patch.object(m.catalog, "get_model", return_value={}), patch.object(m, "variants", return_value=options), \
+                patch.object(m, "screen", side_effect=[row(), row(patch=options[1], latency=.5)]), \
+                patch.object(m, "validate", side_effect=[verdict(), verdict(3)]), \
+                patch.object(m, "probe", return_value={"inputs": 6100}):
+            m.tune(self.pool, "demo", "gpu", self.opt)
+        store = m.Store(self.cfg)
+        with patch.object(m.catalog, "get_model", return_value={}), patch.object(m, "variants", return_value=[{}]), \
+                patch.object(m, "screen", return_value=row(ok=False)), patch.object(m, "validate", return_value=verdict(2)):
+            with self.assertRaises(b.Inconclusive):
+                m.tune(self.pool, "demo", "gpu", self.opt)
+        self.assertEqual(m.Store(self.cfg).summaries(), store.summaries())
+        self.assertEqual(store.summaries()[0]["winners"]["Interactive"]["patch"], {})
+        self.assertNotIn("Multi Agent", store.summaries()[0]["winners"])
+        store.check_updates({"demo": mp.Route("demo", (), build="B")})
+        self.assertEqual(store.pending, {"demo": "gpu"})
+        self.opt.cancel.set()
+        with patch.object(m.catalog, "get_model", return_value={}), patch.object(m, "variants", return_value=options):
+            with self.assertRaises(b.Cancelled):
+                m.tune(self.pool, "demo", "gpu", self.opt)
+        self.assertEqual(m.Store(self.cfg).summaries(), store.summaries())
+
+    def test_replay_rechecks_gpu_build_config_capacity_and_actual_launch(self):
+        launch = dict(engine="llama_local", engine_label="v1", cmd=["demo"], assets={},
+                      plan={"context": 8192, "slots": 1})
+        key = m.scope(self.pool, "demo", self.card, launch, self.cfg.backend)
+        record = row(shape=m.effective(launch))
+        self.pool.tuner.save(dict(scope=key, time=1, winners={"Coding": record}))
+        self.pool.tuner = m.Store(self.cfg)
+
+        def replay(card=None, context=7000):
+            return m.replay(self.pool, "demo", self.cfg, [card or self.card], launch, "coding", context, 1)
+        with patch.object(m.catalog, "get_model", return_value={"engine": "llama_local"}), \
+                patch.object(mp, "prepare", return_value=launch) as prepare:
+            config, result = replay()
+            self.assertEqual(config.context_size, 8192)
+            self.assertEqual(result["plan"]["measured_profile"], "Coding")
+            self.assertEqual(self.cfg.context_size, 0)
+            self.assertIsNone(replay(dict(self.card, uuid="GPU-other")))
+            self.assertIsNone(replay(dict(self.card, display_active=False)))
+            self.assertIsNone(replay(context=16000))
+            prepare.return_value = dict(launch, plan={"slots": 2, "context": 8192})
+            self.assertIsNone(replay())
+            launch["engine_label"] = "v2"
+            self.assertIsNone(replay())
+            launch["engine_label"] = "v1"
+            self.cfg.model_settings["demo"] = {"slots": 2}
+            self.assertIsNone(replay())
+            self.assertEqual(prepare.call_count, 2)

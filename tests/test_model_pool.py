@@ -363,6 +363,70 @@ class PoolTests(unittest.TestCase):
         self.assertIsNone(pool._auto_shape(GEMMA, 1024))
         pool.waiting[MAIN] = 0
 
+    def test_measured_trial_is_exclusive_and_replays_only_on_routed_start(self):
+        from ai_station import benchmark
+        pool = self.automatic_pool()
+        pool.config.config_path = str(self.file.parent / "station.json")
+        pool.tuner = mp.measured.Store(pool.config)
+        device = mp.routing.gpu_id(CARDS[0])
+        cancel = threading.Event()
+
+        def prepare(cfg, *args):
+            return dict(cmd=["server"], engine="basalt", engine_label="v1",
+                        assets={"target_path": str(self.file)},
+                        plan=dict(slots=cfg.slots, context=cfg.context_size or 32768))
+
+        self.patch(mp, "prepare", side_effect=prepare)
+        with pool.lease(MAIN):
+            with self.assertRaises(benchmark.Cancelled), pool.tuning_trial(MAIN, device, {}, cancel):
+                self.fail("Cannot start a trial while serving a request")
+        with pool.tuning_trial(MAIN, device, {"slots": 2}, cancel) as (trial, key, shape):
+            self.assertEqual(trial.plan["slots"], 2)
+            with self.assertRaises(mp.PoolConflictError), pool.lease(MAIN, timeout=0):
+                self.fail("A request cannot reuse a temporary worker")
+            self.assertTrue(cancel.is_set())
+        self.assertNotIn(MAIN, pool.live)
+        self.assertIsNone(pool.starting)
+        self.assertIsNone(pool._idle_cancel)
+        pool.tuner.save(dict(scope=key, time=1, winners={"Coding": dict(
+            patch={"slots": 2}, shape=shape, slots=2, context=32768)}))
+        with pool.lease(MAIN, demand_context=1000, role="coding", required_gpu=device) as worker:
+            self.assertEqual(worker.config.slots, 2)
+            self.assertEqual(pool.live[MAIN].plan["measured_profile"], "Coding")
+        self.assertEqual(pool.config.slots, 1)
+        with pool.changed:
+            pool._stop(MAIN)
+        with pool.lease(MAIN, required_gpu=device) as worker:
+            self.assertEqual(worker.config.slots, 1)
+
+    def test_idle_tuning_waits_for_demand_and_skips_busy_gpu(self):
+        from ai_station import benchmark
+        pool = self.automatic_pool()
+        station = Mock(config=pool.config)
+        station.desktop_pool.pool = pool
+        optimizer = benchmark.Optimizer(station)
+        pool.tuner.not_before = 0
+        device = mp.routing.gpu_id(CARDS[0])
+        pool.tuner.pending[MAIN] = device
+        with patch.object(pool.router, "devices", return_value={0: dict(CARDS[0], util=80)}) as devices, \
+                patch.object(optimizer, "start") as start:
+            optimizer.next_tune = 0
+            self.assertFalse(optimizer._idle_tune(pool))
+            devices.return_value[0]["util"] = 2
+            with pool.lease(MAIN):
+                optimizer.next_tune = 0
+                self.assertFalse(optimizer._idle_tune(pool))
+            optimizer.next_tune = 0
+            self.assertFalse(optimizer._idle_tune(pool))
+            pool.live[MAIN].last_used -= 200
+            pool.live[MAIN].worker.engine_label = "A"
+            optimizer.next_tune = 0
+            self.assertTrue(optimizer._idle_tune(pool))
+            start.assert_called_once_with([MAIN], False, tune=True, idle=True, device=device)
+            optimizer.action(dict(action="tuning", enabled=False))
+            optimizer.next_tune = 0
+            self.assertFalse(optimizer._idle_tune(pool))
+
     def test_idle_qualification_checks_build_once_and_honors_opt_out(self):
         from ai_station import benchmark
         pool = self.automatic_pool()

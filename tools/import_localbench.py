@@ -29,6 +29,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("checkout", type=Path, help="Trusted LocalBench source checkout")
     parser.add_argument("--settings", type=Path, help="AI Station settings file")
+    parser.add_argument("--tuning", action="store_true", help="Export two isolated validation probes for local tuning")
     args = parser.parse_args()
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     from ai_station.config import settings_path
@@ -42,6 +43,17 @@ def main():
     with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=dest.parent, delete=False) as out:
         json.dump({"version": "2.1", "models": models}, out, indent=2)
     Path(out.name).replace(dest)
+    if args.tuning:
+        from localbench import challenge
+        probes = [dict(prompt=challenge.isolated_prompt(task), expected=task.expected)
+                  for task in challenge.ISOLATED_TASKS if task.id in ("c1", "l1")]
+        if len(probes) != 2:
+            parser.error("Missing LocalBench Challenge validation probes")
+        probe_path = (args.settings or settings_path()).with_suffix(".tuning-probes.json")
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=dest.parent, delete=False) as out:
+            json.dump(probes, out)
+        Path(out.name).replace(probe_path)
+        print(f"Exported {len(probes)} tuning probes to {probe_path}")
     print(f"Imported {len(models)} LocalBench results into {dest}")
 
 

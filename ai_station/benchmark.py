@@ -11,7 +11,7 @@ import sqlite3
 import threading
 import time
 
-from . import agentbench, benchmark_checks, catalog, hardware, quality
+from . import agentbench, benchmark_checks, catalog, hardware, measured, quality
 from .config import LOCAL_HOST
 
 LOG = logging.getLogger(__name__)
@@ -328,6 +328,12 @@ def issue_message(exc):
     """Return user actions without exposing raw engine output or local paths."""
     from .model_pool import PoolConflictError
     reason = str(exc).lower()
+    if reason == "no compatible configuration passed validation":
+        return "No configuration passed the quality checks. Existing profiles are unchanged."
+    if reason in ("measured settings no longer fit", "selected context cannot fit this configuration"):
+        return "Current memory cannot reproduce these settings. Retry with more free VRAM."
+    if reason == "incomplete recall or timing probe":
+        return "Recall or streaming metrics were incomplete for this configuration."
     if isinstance(exc, PoolConflictError) or "pool is busy" in reason:
         return "GPU busy. Wait for active requests and model loads to finish, then retry."
     if "vram" in reason or "out of memory" in reason:
@@ -361,6 +367,8 @@ class Optimizer:
         self.qualify = True
         self.idle_run = False
         self.examined = set()
+        self.tune_checked = set()
+        self.next_tune = time.monotonic() + 180
         self.next_check = time.monotonic() + 120
 
     @property
@@ -383,10 +391,13 @@ class Optimizer:
         card = self.station.current_card()
         gpu = hardware.gpu_key(card) if card else ""
         rows = history(self.path)
+        tuner = getattr(pool, "tuner", None)
         with self.lock:
             return dict(running=self.running, progress=self.progress, errors=list(self.failures), skipped=list(self.skipped),
                         catalog=catalog_rows, issues=list(self.issues), batch=self.batch, finished=self.finished,
                         suite=self.suite, qualify=self.qualify,
+                        tuning=tuner.summaries() if tuner else [], tune_enabled=bool(tuner and tuner.enabled),
+                        tuning_error=tuner.error if tuner else "", local_probes=len(tuner.probes) if tuner else 0,
                         recheck=self.recheck, pending=sorted(self.pending), models=names, history=rows, gpu=gpu,
                         fast=best(rows, gpu, names), multi=best(rows, gpu, names, True))
 
@@ -399,10 +410,19 @@ class Optimizer:
             return
         if action == "qualify" and type(body.get("enabled")) is bool:
             self.qualify = body["enabled"]
-            if not self.qualify and self.idle_run:
+            if not self.qualify and self.idle_run and self.suite == "agent":
+                self.cancel.set()
+            return
+        if action == "tuning" and type(body.get("enabled")) is bool:
+            pool = self.station.desktop_pool.pool
+            if not pool or pool.tuner.error:
+                raise ValueError("Check tuning storage and restart the automatic pool.")
+            pool.tuner.enabled = body["enabled"]
+            if not pool.tuner.enabled and self.suite == "tune":
                 self.cancel.set()
             return
         if action == "cancel":
+            self.user_cancelled = True
             self.cancel.set()
             return
         if action in ("fast", "multi"):
@@ -419,9 +439,12 @@ class Optimizer:
             raise ValueError("Invalid quality option")
         if type(body.get("agent", False)) is not bool:
             raise ValueError("Invalid agent option")
-        self.start(body.get("models"), body.get("full", False), body.get("quality", False), body.get("agent", False))
+        if type(body.get("tune", False)) is not bool:
+            raise ValueError("Invalid tuning option")
+        self.start(body.get("models"), body.get("full", False), body.get("quality", False),
+                   body.get("agent", False), tune=body.get("tune", False))
 
-    def start(self, names, full, extended=False, agent=False, idle=False):
+    def start(self, names, full, extended=False, agent=False, idle=False, tune=False, device=None):
         pool = self.station.desktop_pool.pool
         if not pool or not pool.automatic:
             raise ValueError("Start the automatic model pool first.")
@@ -430,6 +453,15 @@ class Optimizer:
                 raise ValueError("Select installed models.")
             if pool.starting or any(s.active for s in pool.live.values()):
                 raise ValueError("Wait for active requests and loads to finish.")
+        if tune:
+            if not pool.tuner.enabled or full or agent or extended:
+                raise ValueError("Enable measured tuning and select only the Autotune suite.")
+            if not device:
+                card = self.station.current_card()
+                if not card:
+                    raise ValueError("Select an available GPU.")
+                from . import routing
+                device = routing.gpu_id(pool.router.devices().get(card["index"], card))
         with self.lock:
             if self.running:
                 raise ValueError("Benchmark already running")
@@ -438,7 +470,9 @@ class Optimizer:
             self.failures = []
             self.issues = []
             self.batch = list(dict.fromkeys(names))
-            self.suite = "full" if full else "agent" if agent else "quality" if extended else "quick"
+            self.user_cancelled = False
+            self.tune_device = device
+            self.suite = "tune" if tune else "full" if full else "agent" if agent else "quality" if extended else "quick"
             self.idle_run = idle
             self.finished = 0
             self.skipped = []
@@ -448,13 +482,62 @@ class Optimizer:
                          name="benchmark", daemon=True).start()
 
     def after_update(self):
-        # Never launch a model just because an engine was updated.
+        self.tune_checked.clear()
         if not self.recheck:
             return
         with self.lock:
             self.pending.update(r["model"] for r in history(self.path) if r["size"] == SIZES[0])
 
+    def _idle_tune(self, pool):
+        from . import routing
+        if time.monotonic() < max(self.next_tune, pool.tuner.not_before) or not pool.tuner.enabled:
+            return False
+        self.next_tune = time.monotonic() + 30
+        devices = pool.router.devices()
+        with pool.changed:
+            if (pool.starting or pool.closing.is_set() or pool._queue or pool.router.demand.running
+                    or any(s.active or time.perf_counter()-s.last_used < 180 for s in pool.live.values())):
+                return False
+            for name, slot in pool.live.items():
+                if len(slot.device_ids) != 1 or slot.worker.state != "running":
+                    continue
+                device = slot.device_ids[0]
+                card = next((g for g in devices.values() if routing.gpu_id(g) == device), None)
+                if not card:
+                    continue
+                revision = measured.revision(pool, name)
+                desktop = bool(card.get("display_active"))
+                key = (name, device, slot.worker.engine_label, revision, desktop)
+                if key in self.tune_checked:
+                    continue
+                if any(r["scope"]["model"] == name and r["scope"]["device"] == device and
+                       r["scope"]["build"] == slot.worker.engine_label and
+                       r["scope"]["desktop"] == desktop and r["scope"]["revision"] == revision
+                       for r in pool.tuner.results.values()):
+                    self.tune_checked.add(key)
+                    continue
+                pool.tuner.pending[name] = device
+            for name, requested in list(pool.tuner.pending.items()):
+                if name not in pool.routes:
+                    pool.tuner.pending.pop(name, None)
+                    continue
+                card = next((g for g in devices.values() if routing.gpu_id(g) == requested), None)
+                if not requested:
+                    card = self.station.current_card()
+                    if card:
+                        card = devices.get(card["index"])
+                if not card or (card.get("util") or 0) > 20:
+                    continue
+                try:
+                    self.start([name], False, tune=True, idle=True, device=routing.gpu_id(card))
+                except ValueError:
+                    return False
+                return True
+        return False
+
     def check_idle(self, pool):
+        if pool.automatic and not self.running and self._idle_tune(pool):
+            return
         if self.qualify and pool.automatic and not self.running and time.monotonic() >= self.next_check:
             self.next_check = time.monotonic() + 30
             with pool.changed:
@@ -512,6 +595,18 @@ class Optimizer:
                 stage = "Load"
                 self.progress = f"{i}/{len(names)} · Loading {name}"
                 try:
+                    if self.suite == "tune":
+                        stage = "Autotune"
+                        with pool.changed:
+                            original = pool.live.get(name)
+                            if original and original.device_ids == (self.tune_device,):
+                                card = pool.router.devices().get(original.gpus[0], {})
+                                self.tune_checked.add((name, self.tune_device, original.worker.engine_label,
+                                                       measured.revision(pool, name), bool(card.get("display_active"))))
+                            pool.tuner.pending.pop(name, None)
+                        measured.tune(pool, name, self.tune_device, self)
+                        self.finished = i
+                        continue
                     card = self.station.current_card()
                     preferred = (card["index"],) if card else None
                     lease = pool.lease_resident(name, self.cancel) if self.idle_run else pool.lease(
@@ -539,7 +634,11 @@ class Optimizer:
                 self.finished = i
             self.progress = "Completed with errors" if self.failures else "Completed"
         except Cancelled:
-            if self.idle_run:
+            if self.suite == "tune" and self.idle_run and not self.user_cancelled:
+                with pool.changed:
+                    pool.tuner.pending[name] = self.tune_device
+                self.next_tune = time.monotonic() + 180
+            if self.idle_run and self.suite == "agent":
                 self.examined = {key for key in self.examined if key[0] not in names}
                 self.next_check = time.monotonic() + 120
             self.progress = "Cancelled"
