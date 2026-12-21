@@ -357,6 +357,8 @@ def screen(slot, patch, shape, opt):
             jobs = [executor.submit(probe, worker, opt.cancel, 4096, 100*n+i+1) for i in range(slots)]
             return sum(job.result()["outputs"] for job in jobs) / max(.001, time.monotonic()-start)
 
+    # The first request after a load fills caches. Its delay says nothing about the settings.
+    probe(worker, opt.cancel, 4096, 99)
     with b.Sensors(opt.station, slot.gpus) as sensors:
         seconds, spread, taken = repeat(latency)
         parallel, parallel_spread, _ = repeat(throughput) if slots > 1 else (None, None, 0)
