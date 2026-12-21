@@ -6,7 +6,7 @@ import unittest
 from unittest.mock import patch
 
 from ai_station import adaptive, agentbench, benchmark, peers, routing
-from tools.import_localbench import collect
+from tools.import_localbench import choose, collect
 
 
 class AdaptiveTests(unittest.TestCase):
@@ -100,6 +100,15 @@ class AdaptiveTests(unittest.TestCase):
             result = collect(path, score)
             self.assertEqual(result["model"]["rates"], {"Code": 72})
             self.assertNotIn("private", json.dumps(result))
+
+    def test_probe_selection_skips_tasks_everyone_fails_or_solves(self):
+        from types import SimpleNamespace as Task
+        tasks = [Task(id=i, category=c, expected=[1, 2, 3, 4]) for i, c in
+                 [("hard", "Logic"), ("easy", "Code"), ("good", "Code"), ("slow", "State"), ("cut", "Data"), ("de", "Deutsch")]]
+        points = dict(hard=0, easy=4, good=3, slow=3, cut=3, de=3)
+        run = {t.id: dict(points=points[t.id], finish="length" if t.id == "cut" else "stop",
+                          tokens=20000 if t.id == "slow" else 1200) for t in tasks}
+        self.assertEqual([t.id for t in choose(tasks, [run, run])], ["good"])
 
     def test_peers_require_explicit_origins_and_concrete_models(self):
         config = dict(origin="https://host.example", model="model", name="lab")

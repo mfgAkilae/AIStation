@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import http.client
 import json
+import os
 import threading
 import time
 import unittest
@@ -311,6 +313,49 @@ class AppIntegrationTests(unittest.TestCase):
                 httpd.shutdown()
                 httpd.server_close()
                 station.shutdown()
+
+    def test_other_sites_and_rebound_names_cannot_use_loopback_trust(self) -> None:
+        with isolated_env():
+            station = app.Station(Config(mock=True, station_port=0, open_window=False, scan_dirs=[]))
+            self.addCleanup(station.shutdown)
+            httpd = app.make_http_server(station)
+            self.addCleanup(httpd.server_close)
+            self.addCleanup(httpd.shutdown)
+            threading.Thread(target=httpd.serve_forever, daemon=True).start()
+            port = httpd.server_address[1]
+            own = f"127.0.0.1:{port}"
+
+            def send(method="POST", path="/api/benchmark", **headers):
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+                try:
+                    names = {k.replace("_", "-"): v for k, v in headers.items()}
+                    conn.request(method, path, body='{"action":"unknown"}' if method == "POST" else None, headers=names)
+                    response = conn.getresponse()
+                    response.read()
+                    return response.status
+                finally:
+                    conn.close()
+
+            # 400 means the request reached the action handler.
+            self.assertEqual(send(), 400)
+            self.assertEqual(send(Origin=f"http://{own}"), 400)
+            self.assertEqual(send(Host="endorian:8013", Origin="http://endorian:8013"), 400)
+            self.assertEqual(send(Host="pc.tail1.ts.net", Origin="https://pc.tail1.ts.net"), 400)
+            for origin in ("https://evil.example", "null", "http://127.0.0.1:1", "", "http://[bad"):
+                with self.subTest(origin=origin):
+                    self.assertEqual(send(Origin=origin), 403)
+                    self.assertEqual(send(path="/api/bye", Origin=origin), 403)
+            rebound = "evil.example:8013"
+            self.assertEqual(send(Host=rebound, Origin=f"http://{rebound}"), 403)
+            self.assertEqual(send("GET", "/api/state", Host=rebound), 403)
+            self.assertEqual(send("GET", "/api/ping", Host=own), 200)
+            with mock.patch.dict(os.environ, {"AI_STATION_TRUSTED_HOSTS": "other.example, station.example"}):
+                self.assertEqual(send(Host="station.example", Origin="https://station.example"), 400)
+                self.assertEqual(send(Host=rebound), 403)
+            station.config.api_key = "secret-key"
+            self.assertEqual(send(Host=rebound, Authorization="Bearer secret-key"), 400)
+            self.assertEqual(send(Host=rebound, Authorization="Bearer wrong"), 403)
+            self.assertEqual(send(Origin="https://evil.example", Authorization="Bearer secret-key"), 403)
 
     def test_lan_bind_bearer_auth_and_remote_admin_guard(self) -> None:
         with isolated_env():

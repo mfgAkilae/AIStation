@@ -419,6 +419,7 @@ class Resident:
     last_used: float = field(default_factory=time.perf_counter)
     vision: bool = False
     device_ids: tuple[str, ...] = ()
+    goal: tuple[str, int] | None = None
 
 
 class Pool:
@@ -837,6 +838,16 @@ class Pool:
         slot.worker.config.key_file_path.unlink(missing_ok=True)
         return slot
 
+    def _await_exit(self, name: str, cancel=None) -> bool:
+        """Plan only after a stopped engine has returned its RAM and VRAM. Telemetry lags behind."""
+        started = time.monotonic()
+        while supervisor.exiting() and not self.closing.is_set() and not (cancel and cancel.is_set()):
+            self.changed.wait(0.05)
+        waited = time.monotonic() - started
+        if waited > 1:
+            self._event(name, f"Waited {waited:.0f} s for the previous engine to release its memory")
+        return waited > .01
+
     def _notify_changed(self) -> None:
         with self.changed:
             self.changed.notify_all()
@@ -1105,6 +1116,8 @@ class Pool:
             candidates.extend(replace(route, gpus=(i,)) for i in devices if i not in route.gpus)
         retry_until = 0.0
         while not self.closing.is_set():
+            if self._await_exit(name):
+                retry_until = time.monotonic() + 3
             rows = pool_cards()
             if self.automatic:
                 rows = {i: dict(card, desktop_reserve_mib=routing.desktop_reserve(card))
@@ -1249,7 +1262,8 @@ class Pool:
                 # Migration was deferred until the target plan succeeded.
                 stopped[name] = self._stop(name)
         else:
-            cards, launch = self._fixed_plan(route, cfg, bool(stopped))
+            waited = self._await_exit(name)
+            cards, launch = self._fixed_plan(route, cfg, waited or bool(stopped))
         if self.automatic and name in self._goals:
             role, context = self._goals[name]
             try:
@@ -1336,6 +1350,7 @@ class Pool:
                 slot = self._start(name, stopped, preferred_gpus=preferred_gpus)
             else:
                 slot = self._start(name, stopped)
+            slot.goal = self._goals.get(name)
             self.load_times[name] = round(time.monotonic() - started, 2)
             self._event(name, f"Ready in {self.load_times[name]} s")
             return slot
@@ -1433,6 +1448,10 @@ class Pool:
                 self._cancel_park(name, wait=True)
                 if previous:
                     self._stop(name)
+                # Stale VRAM readings would shrink the context of the next trial.
+                self._await_exit(name, cancel)
+                if cancel.is_set() or self.closing.is_set():
+                    raise Cancelled
                 inventory = pool_cards()
                 indices = [i for i, card in inventory.items() if routing.gpu_id(card) == device]
                 if len(indices) != 1:

@@ -1,3 +1,4 @@
+from contextlib import contextmanager
 import json
 from pathlib import Path
 import tempfile
@@ -52,6 +53,7 @@ class Benchmarks(unittest.TestCase):
         for exc, hint in [(RuntimeError("Plan needs 7288 MiB VRAM"), "VRAM"),
                           (RuntimeError("context too short"), "Context"),
                           (TimeoutError(), "timed out"),
+                          (RuntimeError("Server exited with code 1: private path"), "station.log"),
                           (RuntimeError("private path"), "Worker unavailable")]:
             with self.subTest(hint=hint):
                 self.assertIn(hint, b.issue_message(exc))
@@ -69,6 +71,76 @@ class Benchmarks(unittest.TestCase):
             self.assertEqual(b.changes(sample(), rows)["alerts"], ["decode"])
             self.assertEqual(b.changes(sample(size=32768), rows), {})
             self.assertEqual(b.changes(sample(), rows)["from"], "b1")
+
+    def test_history_keeps_every_model_and_rare_suite_results(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "bench.db"
+            b.save(path, sample(model="helper", agent={"tasks": {}}))
+            for i in range(300):
+                b.save(path, sample(model=f"m{i % 5}", time=i))
+            for i in range(6):
+                b.save(path, sample(model="helper", build=f"b{i}"))
+            rows = b.history(path)
+            self.assertEqual({r["model"] for r in rows}, {"helper", *(f"m{i}" for i in range(5))})
+            self.assertEqual(sum(r["model"] == "m0" for r in rows), 2)
+            self.assertEqual([r["build"] for r in rows if r["model"] == "helper"], ["b5", "b4", "b3", "b2"])
+            self.assertTrue(any(r.get("agent") for r in rows))
+            rows.clear()
+            self.assertTrue(b.history(path))
+
+    def test_run_outcome_survives_restart_and_background_checks(self):
+        with tempfile.TemporaryDirectory() as root:
+            pool = SimpleNamespace(automatic=True, changed=threading.Condition(), live={}, starting=None, library=None,
+                                   routes={n: SimpleNamespace(model=n) for n in ("a", "b")}, closing=threading.Event())
+            pool.lease = lambda *a, **k: (_ for _ in ()).throw(RuntimeError(r"C:\private\engine crashed"))
+            station = SimpleNamespace(desktop_pool=SimpleNamespace(pool=pool), current_card=lambda: None,
+                                      config=Config(config_path=str(Path(root) / "station.json")))
+
+            def run(opt, *args, **kwargs):
+                with patch.object(b.threading, "Thread") as thread:
+                    opt.start(*args, **kwargs)
+                    return lambda: thread.call_args.kwargs["target"](*thread.call_args.kwargs["args"])
+
+            with patch.object(b.catalog, "get_model", return_value={}):
+                optimizer = b.Optimizer(station)
+                with self.assertLogs(b.LOG, "WARNING") as logs:
+                    run(optimizer, ["a", "b"], True)()
+                self.assertIn("private", logs.output[0])
+                data = b.Optimizer(station).snapshot()
+                self.assertEqual((data["batch"], data["finished"], data["suite"]), (["a", "b"], 2, "full"))
+                self.assertEqual([i["model"] for i in data["issues"]], ["a", "b"])
+                self.assertIn("completed", data["progress"])
+                self.assertNotIn("private", str(data))
+                with self.assertLogs(b.LOG, "WARNING"):
+                    run(optimizer, ["b"], False, agent=True, idle=True)()
+                self.assertEqual(optimizer.snapshot()["batch"], ["a", "b"])
+                # The process ended while a batch was active.
+                run(optimizer, ["a", "b"], False)
+                data = b.Optimizer(station).snapshot()
+                self.assertIn("interrupted", data["progress"])
+                self.assertEqual([i["stage"] for i in data["issues"]], ["Not run", "Not run"])
+
+    def test_tuning_reloads_the_model_it_unloaded(self):
+        calls = []
+        pool = SimpleNamespace(closing=threading.Event())
+
+        @contextmanager
+        def lease(name, **options):
+            calls.append((name, options))
+            yield
+        pool.lease = lease
+        optimizer = b.Optimizer(SimpleNamespace())
+        optimizer.user_cancelled = False
+        resident = SimpleNamespace(gpus=(0,), goal=("coding", 9000))
+        optimizer.reload(pool, "a", None)
+        self.assertFalse(calls)
+        optimizer.reload(pool, "a", resident)
+        self.assertEqual(calls[0][1]["preferred_gpus"], (0,))
+        self.assertEqual((calls[0][1]["role"], calls[0][1]["demand_context"]), ("coding", 9000))
+        # A request interrupted the run and needs the GPU itself.
+        optimizer.cancel.set()
+        optimizer.reload(pool, "a", resident)
+        self.assertEqual(len(calls), 1)
 
     def test_latest_valid_measurement_per_slot_count(self):
         multi = sample(slots=2, parallel_tps=220)

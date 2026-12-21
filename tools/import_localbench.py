@@ -25,11 +25,31 @@ def collect(directory, score):
     return models
 
 
+def choose(tasks, results, limit=4):
+    """Pick probes that local models solve mostly, but not always. All-zero tasks show nothing."""
+    chosen = {}
+    for task in tasks:
+        rows = [r[task.id] for r in results]
+        if not isinstance(task.expected, list) or len(task.expected) != 4 or task.category in ("Deutsch", "Prosa"):
+            continue
+        if not all(r["finish"] == "stop" and r["tokens"] for r in rows):
+            continue
+        tokens = sorted(r["tokens"] for r in rows)[len(rows)//2]
+        share = sum(r["points"] for r in rows) / (4*len(rows))
+        if tokens > 4500 or not .5 <= share < 1:
+            continue
+        # Closest to three quarters solved leaves room to notice both directions.
+        rank = abs(share - .75), tokens, task.id
+        if task.category not in chosen or rank < chosen[task.category][0]:
+            chosen[task.category] = rank, task
+    return [task for _, task in sorted(chosen.values(), key=lambda c: c[0])[:limit]]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("checkout", type=Path, help="Trusted LocalBench source checkout")
     parser.add_argument("--settings", type=Path, help="AI Station settings file")
-    parser.add_argument("--tuning", action="store_true", help="Export two isolated validation probes for local tuning")
+    parser.add_argument("--tuning", action="store_true", help="Export up to four validation probes for local tuning")
     args = parser.parse_args()
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     from ai_station.config import settings_path
@@ -45,10 +65,16 @@ def main():
     Path(out.name).replace(dest)
     if args.tuning:
         from localbench import challenge
-        probes = [dict(prompt=challenge.isolated_prompt(task), expected=task.expected)
-                  for task in challenge.ISOLATED_TASKS if task.id in ("c1", "l1")]
-        if len(probes) != 2:
-            parser.error("Missing LocalBench Challenge validation probes")
+        runs = []
+        for path in (args.checkout / "runs" / "v2").glob("*.json"):
+            run = json.loads(path.read_text(encoding="utf-8"))
+            if (run.get("slot") or {}).get("model") in models and run.get("finished") == models[run["alias"]]["finished"]:
+                tokens = {row["task"]: row.get("tokens") for row in run["rows"]}
+                runs.append({k: dict(v, tokens=tokens.get(k)) for k, v in score(run)["results"].items()})
+        probes = [dict(prompt=challenge.isolated_prompt(task), expected=task.expected, fields=task.fields.split())
+                  for task in choose(challenge.ISOLATED_TASKS, runs)]
+        if not probes:
+            parser.error("No LocalBench task separates the imported runs")
         probe_path = (args.settings or settings_path()).with_suffix(".tuning-probes.json")
         with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=dest.parent, delete=False) as out:
             json.dump(probes, out)

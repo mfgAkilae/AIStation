@@ -89,3 +89,12 @@ def score(row, group):
     if len(values) < 2:
         return None
     return sum(values) / len(values)
+
+
+def overall(row):
+    """Share of all scored cases, or None when the suite did not run far enough."""
+    suite = (row or {}).get("quality") or {}
+    if suite.get("version") != VERSION:
+        return None
+    values = [v for group in suite["groups"].values() for v in group.values() if v is not None]
+    return sum(values) / len(values) if len(values) >= 6 else None

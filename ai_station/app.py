@@ -84,6 +84,8 @@ _ICON_ROUTES = {
     "/favicon-256.png": ("image/png", lambda: icon_mod.render(256)),
     "/manifest.webmanifest": ("application/manifest+json; charset=utf-8", icon_mod.web_manifest),
 }
+# Suffixes without public DNS records, plus ts.net, where only Tailscale assigns addresses.
+_LOCAL_SUFFIXES = (".localhost", ".local", ".lan", ".internal", ".home.arpa", ".ts.net")
 _PUBLIC_GET_PATHS = frozenset({"/", "/index.html", "/api/ping", *_ICON_ROUTES})
 _REMOTE_UNAUTH_GET_PATHS = frozenset({"/api/ping", "/api/state", "/api/pool", "/api/catalog", "/api/presets", "/api/lifecycle/status"})
 _REMOTE_UNAUTH_POST_PATHS = frozenset({
@@ -186,6 +188,21 @@ class _LocalHttpPool:
 
 
 _LOCAL_HTTP_POOL = _LocalHttpPool()
+
+
+def _trusted_host(value: str) -> bool:
+    """Accept addresses and local names. A rebound public name must not inherit loopback trust."""
+    try:
+        name = (urllib.parse.urlsplit("//" + value.strip()).hostname or "").rstrip(".")
+    except ValueError:
+        return False
+    try:
+        ipaddress.ip_address(name)
+        return True
+    except ValueError:
+        pass
+    extra = {h.strip().lower() for h in os.environ.get("AI_STATION_TRUSTED_HOSTS", "").split(",") if h.strip()}
+    return bool(name) and ("." not in name or name.endswith(_LOCAL_SUFFIXES) or name in extra)
 
 
 def _http_get_text(url: str, api_key: str = "", timeout: float = 1.5, accept: str = "*/*") -> str | None:
@@ -2492,6 +2509,36 @@ def make_http_server(station: Station, on_quit=None) -> ThreadingHTTPServer:
             client_ip = self.client_address[0] if self.client_address else ""
             return not _is_loopback_ip(client_ip) and not (station.config.api_key or "")
 
+        def _same_site(self, method: str) -> bool:
+            """Loopback trust is for local apps and this dashboard, not for pages from other sites."""
+            host = self.headers.get("Host")
+            origin = self.headers.get("Origin")
+            key = station.config.api_key or ""
+            token = _bearer_token(self.headers.get("Authorization") or "")
+            keyed = bool(key and token and hmac.compare_digest(token, key))
+            allowed = host is None or keyed or _trusted_host(host)
+            if allowed and method != "GET" and origin is not None:
+                try:
+                    site = urllib.parse.urlsplit(origin).netloc.lower()
+                except ValueError:
+                    site = ""
+                allowed = bool(site) and site == (host or "").strip().lower()
+            if not allowed:
+                self._send_json(403, {
+                    "ok": False, "error": "Request blocked. Open the dashboard directly by IP address or local host name.",
+                    "message": "Cross-site request or unknown host name. Set AI_STATION_TRUSTED_HOSTS to allow a name.",
+                })
+            return allowed
+
+        def _drain(self) -> None:
+            """Consume a rejected body to avoid a connection reset on Windows."""
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+                if 0 < length <= 65_536:
+                    self.rfile.read(length)
+            except (OSError, ValueError):
+                pass
+
         def _authorize(self, method: str, path: str) -> bool:
             if method == "GET" and (path in _PUBLIC_GET_PATHS or path in gpu_images):
                 return True
@@ -2527,6 +2574,8 @@ def make_http_server(station: Station, on_quit=None) -> ThreadingHTTPServer:
         def do_GET(self) -> None:
             try:
                 self._handle_get()
+            except (ConnectionAbortedError, ConnectionResetError, BrokenPipeError):
+                self.close_connection = True
             except Exception as exc:
                 LOG.exception("Unhandled GET error on %s", self.path)
                 try:
@@ -2536,7 +2585,7 @@ def make_http_server(station: Station, on_quit=None) -> ThreadingHTTPServer:
 
         def _handle_get(self) -> None:
             path = self.path.split("?", 1)[0]
-            if not self._authorize("GET", path):
+            if not self._same_site("GET") or not self._authorize("GET", path):
                 return
             if path in _ICON_ROUTES:
                 content_type, producer = _ICON_ROUTES[path]
@@ -2646,6 +2695,8 @@ def make_http_server(station: Station, on_quit=None) -> ThreadingHTTPServer:
         def do_POST(self) -> None:
             try:
                 self._handle_post()
+            except (ConnectionAbortedError, ConnectionResetError, BrokenPipeError):
+                self.close_connection = True
             except Exception as exc:
                 LOG.exception("Unhandled POST error on %s", self.path)
                 try:
@@ -2655,6 +2706,9 @@ def make_http_server(station: Station, on_quit=None) -> ThreadingHTTPServer:
 
         def _handle_post(self) -> None:
             path = self.path.split("?", 1)[0]
+            if not self._same_site("POST"):
+                self._drain()
+                return
             if path == "/api/bye":
                 # Consume the beacon before closing the socket to avoid a reset on Windows.
                 try:
@@ -2668,12 +2722,7 @@ def make_http_server(station: Station, on_quit=None) -> ThreadingHTTPServer:
                 self._send_json(200, {"ok": True})
                 return
             if not self._authorize("POST", path):
-                try:
-                    length = int(self.headers.get("Content-Length") or 0)
-                    if 0 < length <= 65_536:
-                        self.rfile.read(length)
-                except OSError:
-                    pass
+                self._drain()
                 return
             try:
                 body = self._read_json_body()

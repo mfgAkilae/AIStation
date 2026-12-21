@@ -7,6 +7,7 @@ import hashlib
 import json
 from pathlib import Path
 import sqlite3
+import statistics
 import time
 
 from . import agentbench, catalog
@@ -15,6 +16,13 @@ from .config import Config, KV_CACHE_CHOICES, NATIVE_MAX_CONTEXT
 
 GOALS = ("Interactive", "Coding", "Multi Agent", "Long Context", "Desktop Friendly")
 CONTEXTS = (8192, 32768, 131072, 524288, 1048576)
+# Results from other methods stay on disk but no longer apply. Version 1 took single samples.
+METHOD = 2
+SAMPLES = 3
+MARGIN = .05
+# Growing sessions would need a reload, so a smaller context has to pay for itself.
+SHRINK_MARGIN = .25
+FREE_MARGIN = 1024
 
 
 def digest(value):
@@ -29,7 +37,9 @@ def samples(config):
         return []
     if not isinstance(data, list) or not 1 <= len(data) <= 8 or not all(
         isinstance(p, dict) and isinstance(p.get("prompt"), str) and len(p["prompt"]) <= 16384
-        and isinstance(p.get("expected"), list) and len(p["expected"]) == 4 for p in data
+        and isinstance(p.get("expected"), list) and len(p["expected"]) == 4
+        and (p.get("fields") is None or isinstance(p["fields"], list) and len(p["fields"]) == 4
+             and all(isinstance(f, str) for f in p["fields"])) for p in data
     ):
         raise ValueError("Invalid LocalBench tuning probes")
     return data
@@ -171,6 +181,7 @@ class Store:
         self.results = {}
         self.probes = []
         self.pending = {}
+        self.partial = {}
         self.not_before = time.monotonic() + 180
         self.error = ""
         try:
@@ -179,6 +190,8 @@ class Store:
                 with closing(sqlite3.connect(self.path)) as db:
                     for key, raw in db.execute("SELECT id, data FROM tuning"):
                         record = json.loads(raw)
+                        if record.get("method", 1) != METHOD:
+                            continue
                         scope_key = record["scope"]
                         required = {"model", "device", "build", "revision", "desktop"}
                         if (not required.issubset(scope_key) or key != digest(scope_key)
@@ -201,6 +214,7 @@ class Store:
                 self.pending[name] = old["device"]
 
     def save(self, data):
+        data = dict(data, method=METHOD)
         key = digest(data["scope"])
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with closing(sqlite3.connect(self.path)) as db, db:
@@ -222,7 +236,29 @@ def goal(role, context, slots, desktop):
     return "Desktop Friendly" if desktop else "Interactive"
 
 
-def select(rows, profile):
+def improves(row, base, profile):
+    """A challenger must beat the untouched launch by more than either one's own noise."""
+    if row is base or not base.get("ok"):
+        return True
+    if profile == "Desktop Friendly":
+        return base.get("free") is None or row["free"] - base["free"] >= FREE_MARGIN
+    if profile == "Long Context" and row["context"] != base["context"]:
+        return row["context"] > base["context"]
+    if profile == "Coding" and row["quality"] != base["quality"]:
+        return row["quality"] > base["quality"]
+    if profile == "Multi Agent":
+        if not base.get("parallel"):
+            return True
+        gain, noise = row["parallel"] / base["parallel"] - 1, "parallel_spread"
+    else:
+        gain, noise = 1 - row["latency"] / base["latency"], "latency_spread"
+    needed = max(MARGIN, row.get(noise) or 0, base.get(noise) or 0)
+    if row["context"] < base["context"]:
+        needed = max(needed, SHRINK_MARGIN)
+    return gain > needed
+
+
+def select(rows, profile, base=None):
     def rank(r):
         latency = r["latency"]
         if profile == "Multi Agent":
@@ -237,7 +273,8 @@ def select(rows, profile):
 
     eligible = [r for r in rows if r.get("ok") and
                 (profile != "Multi Agent" or r.get("parallel")) and
-                (profile != "Desktop Friendly" or r.get("free") is not None)]
+                (profile != "Desktop Friendly" or r.get("free") is not None) and
+                (base is None or improves(r, base, profile))]
     return min(eligible, key=rank, default=None)
 
 
@@ -291,26 +328,45 @@ def probe(worker, cancel, size, number=0):
     return result
 
 
+def repeat(measurement):
+    """Median and relative spread of independent samples. Very slow setups stop after two."""
+    values, started = [], time.monotonic()
+    while len(values) < SAMPLES and (len(values) < 2 or time.monotonic() - started < 90):
+        values.append(measurement(len(values)))
+    middle = statistics.median(values)
+    return middle, round((max(values)-min(values)) / middle, 4), len(values)
+
+
 def screen(slot, patch, shape, opt):
     from . import benchmark as b
     worker = slot.worker
     context, slots = shape["context"], shape["slots"] or 1
     if not context or context < 8192 or slots > 8:
         raise ValueError("Unsupported benchmark dimensions")
+    serial = []
+
+    def latency(n):
+        # Numbered prefixes keep the prefix cache from answering repeated samples.
+        sample = probe(worker, opt.cancel, 4096, 100*n)
+        serial.append(sample)
+        return (sample["visible"] or sample["ttft"]) + 128/sample["decode"]
+
+    def throughput(n):
+        start = time.monotonic()
+        with ThreadPoolExecutor(max_workers=slots) as executor:
+            jobs = [executor.submit(probe, worker, opt.cancel, 4096, 100*n+i+1) for i in range(slots)]
+            return sum(job.result()["outputs"] for job in jobs) / max(.001, time.monotonic()-start)
+
     with b.Sensors(opt.station, slot.gpus) as sensors:
-        sample = probe(worker, opt.cancel, 4096)
-        parallel = None
-        if slots > 1:
-            start = time.monotonic()
-            with ThreadPoolExecutor(max_workers=slots) as executor:
-                jobs = [executor.submit(probe, worker, opt.cancel, 4096, i+1) for i in range(slots)]
-                parallel = sum(job.result()["outputs"] for job in jobs) / max(.001, time.monotonic()-start)
+        seconds, spread, taken = repeat(latency)
+        parallel, parallel_spread, _ = repeat(throughput) if slots > 1 else (None, None, 0)
     checks = {k: b.check(worker, opt.cancel, k) for k in ("json", "tools", "coding", "reasoning")}
-    latency = (sample["visible"] or sample["ttft"]) + 128/sample["decode"]
     return dict(patch=patch, shape=shape, context=context, slots=slots, checks=checks,
                 ok=checks["json"] and checks["tools"], quality=sum(checks.values()),
-                latency=round(latency, 4), decode=sample["decode"], parallel=parallel,
-                free=sensors.metrics(sample["outputs"]).get("free"))
+                latency=round(seconds, 4), latency_spread=spread, samples=taken,
+                decode=statistics.median(s["decode"] for s in serial),
+                parallel=parallel, parallel_spread=parallel_spread,
+                free=sensors.metrics(sum(s["outputs"] for s in serial)).get("free"))
 
 
 def local_match(value, expected):
@@ -331,22 +387,38 @@ def local_match(value, expected):
     return type(value) is float and type(expected) is int and value == expected
 
 
-def validate(slot, store, opt):
+def answer_fields(text, names=None):
+    """Read an answer array, or an object with the requested field names."""
+    raw = text.strip()
+    if raw.startswith("```") and raw.endswith("```"):
+        raw = raw[3:-3].removeprefix("json").strip()
+    try:
+        answer = json.loads(raw)
+    except (json.JSONDecodeError, RecursionError):
+        return []
+    if names and isinstance(answer, list) and len(answer) == 1 and isinstance(answer[0], dict):
+        answer = answer[0]
+    if names and isinstance(answer, dict):
+        return [answer.get(name) for name in names]
+    return answer if isinstance(answer, list) else []
+
+
+def validate(slot, store, opt, decode=100):
     from . import benchmark as b
     agent = agentbench.run(slot.worker, opt.cancel)
     rating = agentbench.rating(agent)
     hits = 0
+    # Reasoning models spend thousands of tokens here. Leave room for the prompt and
+    # stay within the request timeout on slow setups.
+    context = (getattr(slot, "plan", None) or {}).get("context") or 10240
+    budget = int(max(1024, min(8192, context - 2048, 120*decode)))
     for task in store.probes:
-        reply = b.request(slot.worker, opt.cancel, [b.user(task["prompt"])], max_tokens=3072)
-        raw = reply["content"].strip()
-        if raw.startswith("```") and raw.endswith("```"):
-            raw = raw[3:-3].removeprefix("json").strip()
         try:
-            answer = json.loads(raw)
-        except json.JSONDecodeError:
+            reply = b.request(slot.worker, opt.cancel, [b.user(task["prompt"])], max_tokens=budget)
+        except (b.Inconclusive, OSError):
             continue
-        if isinstance(answer, list):
-            hits += sum(local_match(value, expected) for value, expected in zip(answer, task["expected"]))
+        hits += sum(local_match(value, expected) for value, expected in
+                    zip(answer_fields(reply["content"], task.get("fields")), task["expected"]))
     return dict(agent=rating, local=hits, fields=len(store.probes)*4,
                 tools=agent["tasks"]["tools"]["passed"] is True)
 
@@ -367,8 +439,27 @@ def tune(pool, name, device, opt):
     store = pool.tuner
     spec = catalog.get_model(pool.routes[name].model, pool.library) or {}
     options = list(variants(pool, name, spec))
-    rows, seen, failed = [], set(), []
-    scope_key = baseline = None
+    work = store.partial.get((name, device))
+    if work:
+        # An earlier run was interrupted. Continue only if the unchanged launch is identical.
+        with pool.tuning_trial(name, device, {}, opt.cancel, work["seen"]) as (slot, key, _):
+            if slot or key != work["scope"]:
+                work = None
+        store.partial.pop((name, device))
+    work = work or dict(scope=None, rows=[], seen=set(), failed=[], tried=[])
+    try:
+        compare(pool, name, device, opt, options, work)
+    except b.Cancelled:
+        if work["rows"]:
+            store.partial[name, device] = work
+        raise
+
+
+def compare(pool, name, device, opt, options, work):
+    from . import benchmark as b
+    store = pool.tuner
+    rows, seen, failed = work["rows"], work["seen"], work["failed"]
+    scope_key = work["scope"]
 
     def progress(label):
         if opt.cancel.is_set() or pool.closing.is_set():
@@ -376,32 +467,36 @@ def tune(pool, name, device, opt):
         opt.progress = f"{name} · {label}"
 
     for index, patch in enumerate(options):
+        if patch in work["tried"]:
+            continue
         progress(f"Autotune {index+1}/{len(options)} · {patch or 'baseline'}")
         try:
             with pool.tuning_trial(name, device, patch, opt.cancel, seen) as (slot, key, shape):
-                if not slot:
-                    continue
-                if scope_key is None:
-                    scope_key = key
-                if scope_key != key:
-                    raise b.Cancelled
-                seen.add(digest(shape))
-                row = screen(slot, patch, shape, opt)
-                if not patch:
-                    progress("Validating baseline")
-                    row["validation"] = validate(slot, store, opt)
-                    baseline = dict(row["validation"], quality=row["quality"])
-                rows.append(row)
+                if slot:
+                    if scope_key is None:
+                        scope_key = work["scope"] = key
+                    if scope_key != key:
+                        raise b.Cancelled
+                    row = screen(slot, patch, shape, opt)
+                    if not patch:
+                        progress("Validating baseline")
+                        row["validation"] = validate(slot, store, opt, row["decode"])
+                    seen.add(digest(shape))
+                    rows.append(row)
         except (RuntimeError,) + b.ERRORS as exc:
             if not patch:
                 raise
             failed.append(dict(patch=patch, reason=b.issue_message(exc)))
+        work["tried"].append(patch)
     progress("Comparing configurations")
+    base = next(r for r in rows if not r["patch"])
+    baseline = dict(base["validation"], quality=base["quality"])
     winners = {}
     for profile in GOALS:
         available = [r for r in rows if r["ok"]]
         while available:
-            row = select(available, profile)
+            # Once the unchanged launch is ruled out, any validated setup is an improvement.
+            row = select(available, profile, base if any(r is base for r in available) else None)
             if not row:
                 break
             progress(f"Validating {profile}")
@@ -416,7 +511,7 @@ def tune(pool, name, device, opt):
                                 raise ValueError("Unverified context length")
                             row["tested_tokens"] = long["inputs"]
                         if "validation" not in row:
-                            row["validation"] = validate(slot, store, opt)
+                            row["validation"] = validate(slot, store, opt, base["decode"])
                 if acceptable(row, baseline):
                     winners[profile] = row
                     break

@@ -471,6 +471,30 @@ _ENGINE_CMD_MARKERS = (
 )
 
 
+EXIT_LIMIT = 180.0 if IS_WINDOWS else 30.0
+_exits: list = []
+_exits_lock = threading.Lock()
+
+
+def _track_exit(gone, forget=lambda: None) -> None:
+    with _exits_lock:
+        _exits.append((time.monotonic() + EXIT_LIMIT, gone, forget))
+
+
+def exiting() -> bool:
+    """True while a killed engine still holds RAM or VRAM.
+
+    Its launcher exits at once, but the OS can need a minute to tear down 160 GiB of weights.
+    """
+    with _exits_lock:
+        for entry in list(_exits):
+            deadline, gone, forget = entry
+            if gone() or time.monotonic() > deadline:
+                _exits.remove(entry)
+                forget()
+        return bool(_exits)
+
+
 class _WinJobObject:
     """Windows Job Object with KILL_ON_JOB_CLOSE to prevent orphaned engines on crash/Task-Manager kill.
 
@@ -533,6 +557,12 @@ class _WinJobObject:
             k32.TerminateJobObject.argtypes = [wt.HANDLE, wt.UINT]
             k32.CloseHandle.restype = wt.BOOL
             k32.CloseHandle.argtypes = [wt.HANDLE]
+            k32.QueryInformationJobObject.restype = wt.BOOL
+            k32.QueryInformationJobObject.argtypes = [wt.HANDLE, ctypes.c_int, wt.LPVOID, wt.DWORD, wt.LPVOID]
+            k32.OpenProcess.restype = wt.HANDLE
+            k32.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
+            k32.WaitForSingleObject.restype = wt.DWORD
+            k32.WaitForSingleObject.argtypes = [wt.HANDLE, wt.DWORD]
 
             handle = k32.CreateJobObjectW(None, None)
             if not handle:
@@ -562,10 +592,28 @@ class _WinJobObject:
         except Exception:
             return False
 
+    def _track_members(self) -> None:
+        """Watch every process about to be killed. The job itself reports them gone too early."""
+        class _Pids(ctypes.Structure):
+            _fields_ = [("assigned", ctypes.c_ulong), ("count", ctypes.c_ulong), ("ids", ctypes.c_size_t * 64)]
+
+        try:
+            k32, pids = self._k32, _Pids()
+            k32.QueryInformationJobObject(self._handle, 3, ctypes.byref(pids), ctypes.sizeof(pids), None)
+            for pid in pids.ids[:min(pids.count, 64)]:
+                process = k32.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE
+                if process:
+                    # WAIT_TIMEOUT is the only answer that means the process still exists.
+                    _track_exit(lambda p=process: k32.WaitForSingleObject(p, 0) != 258,
+                                lambda p=process: k32.CloseHandle(p))
+        except Exception:
+            pass
+
     def terminate(self, exit_code: int = 1) -> bool:
         handle = self._handle
         if not handle or not self._assigned or not IS_WINDOWS:
             return False
+        self._track_members()
         try:
             return bool(self._k32.TerminateJobObject(handle, exit_code))
         except Exception:
@@ -590,6 +638,8 @@ class _WinJobObject:
 
     def close(self) -> None:
         handle = self._handle
+        if handle and self._assigned:
+            self._track_members()
         self._handle = None
         if not handle or not IS_WINDOWS:
             return
@@ -763,6 +813,14 @@ def _is_station_engine_pid(pid: int) -> bool:
     return any(marker in cmd for marker in _ENGINE_CMD_MARKERS)
 
 
+def _group_gone(pgid: int) -> bool:
+    try:
+        os.killpg(pgid, 0)
+        return False
+    except OSError:
+        return True
+
+
 def _terminate_process_tree(proc: subprocess.Popen) -> bool:
     """Terminate `proc` and its child process tree; returns True only if the process actually exited."""
     if proc.poll() is not None:
@@ -782,6 +840,7 @@ def _terminate_process_tree(proc: subprocess.Popen) -> bool:
             try:
                 pgid = os.getpgid(proc.pid)
                 if pgid != os.getpgrp():
+                    _track_exit(lambda: _group_gone(pgid))
                     os.killpg(pgid, signal.SIGTERM)
                 else:
                     os.kill(proc.pid, signal.SIGTERM)
@@ -1153,6 +1212,10 @@ class Supervisor:
                 else:
                     popen_kw["start_new_session"] = True
 
+                if exiting():
+                    self._append_log("Waiting for the previous engine to release its memory.")
+                    while exiting() and not cancel_ev.wait(0.1):
+                        pass
                 _wait_for_basalt_experts(launch["plan"], model_cfg.autotune_mode, card, cancel_ev, self._append_log)
                 if _stale():
                     return
@@ -1339,12 +1402,14 @@ class Supervisor:
 
         terminated = True
         if proc is not None:
-            if IS_WINDOWS and job is not None and proc.poll() is None and job.terminate():
+            killed = IS_WINDOWS and job is not None and proc.poll() is None and job.terminate()
+            if killed:
                 try:
                     proc.wait(timeout=5.0)
                 except Exception:
+                    # Nothing stops it faster. exiting() reports when its memory is back.
                     pass
-            if proc.poll() is None:
+            elif proc.poll() is None:
                 terminated = _terminate_process_tree(proc) and terminated
         if adopted_pid is not None:
             terminated = _terminate_pid_tree(adopted_pid) and terminated

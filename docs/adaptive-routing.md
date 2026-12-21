@@ -18,7 +18,7 @@ The next suitable request can resize an idle worker. Active requests keep their 
 
 With the automatic pool active, open **Optimize**, choose the GPU and installed models, select **Autotune** and start the benchmark. **Measured tuning profiles** shows the best validated launches and trial details. The checkbox controls idle trials and application of saved profiles for this pool session. Disabling it cancels tuning and leaves running workers alone.
 
-Idle tuning is on by default. It considers newly discovered models, previously measured models after a build change and single-GPU residents without matching results. It waits at least three minutes after pool startup or model discovery, checks for active or queued work, recent use and GPU utilization above 20%, and runs one model at a time. A new request signals cancellation. Allow time for an engine load or non-streaming request to finish. A trial can unload the idle target model and leaves it stopped. The next request loads it again. Other resident models stay in place.
+Idle tuning is on by default. It considers newly discovered models, previously measured models after a build change and single-GPU residents without matching results. It waits at least three minutes after pool startup or model discovery, checks for active or queued work, recent use and GPU utilization above 20%, and runs one model at a time. A new request signals cancellation. Allow time for an engine load or non-streaming request to finish. A trial unloads the idle target model. AI Station loads it again afterwards, using a new profile if one fits its last workload. After an interruption the waiting request decides what loads, and the next idle run continues with the finished trials while the pool stays open. Other resident models stay in place.
 
 Each run starts with the normal planner. It varies supported settings around that baseline, skipping duplicate launches and plans that cannot fit. This bounded search does not test every combination.
 
@@ -26,7 +26,9 @@ Each run starts with the normal planner. It varies supported settings around tha
 - It compares engine-specific KV formats and default drafting against disabled speculation. On compatible llama.cpp builds it also tries smaller batches and microbatches, more CPU offload and reasoning budgets of 256 and 1024 tokens.
 - Explicit model settings and desktop headroom still apply. Custom tuning, main-first and extra arguments restrict the search to the baseline. Split launches use normal placement.
 
-The short screen measures streaming recall, visible latency and decode rate at roughly 4K input tokens. It checks JSON, tool calls, coding and reasoning, then measures concurrent throughput when multiple slots are available. The baseline and finalists run the six Agent tasks and any installed LocalBench probes. A winner must pass JSON and tool checks, pass the Agent tool task, score at least four Agent tasks and pass at least three. Counts of passed quick checks, Agent tasks and correct LocalBench fields must each match or exceed the baseline. These synthetic tests cannot predict every workload.
+The short screen measures streaming recall, visible latency and decode rate at roughly 4K input tokens. It checks JSON, tool calls, coding and reasoning, then measures concurrent throughput when multiple slots are available. Latency and throughput are medians of three samples with separate prompts, or two on very slow setups. The baseline and finalists run the six Agent tasks and any installed LocalBench probes. A winner must pass JSON and tool checks, pass the Agent tool task, score at least four Agent tasks and pass at least three. Counts of passed quick checks, Agent tasks and correct LocalBench fields must each match or exceed the baseline. These synthetic tests cannot predict every workload.
+
+A changed launch must also beat the unchanged one by a margin. Latency and throughput need at least 5%, or the larger of both measured spreads. Interactive, Coding and Multi Agent need 25% to accept a smaller context, because growing sessions would otherwise require a reload. Desktop Friendly needs 1 GiB more free memory. Coding accepts one more passed quick check instead. Without a clear winner the profile keeps the unchanged launch. Results from version 2.1.0 used single samples. They stay in the database but no longer apply, and idle tuning measures those models again.
 
 | Profile | Selection |
 | --- | --- |
@@ -38,13 +40,13 @@ The short screen measures streaming recall, visible latency and decode rate at r
 
 On a routed worker launch, requests above 32K prefer Long Context. Helper and concurrent requests prefer Multi Agent. Coding, review, debugging, orchestration and reasoning prefer Coding. Other requests use Desktop Friendly on a display GPU and Interactive elsewhere. Compatible warm workers can continue serving requests. Direct model launches use the normal planner. A profile must cover current demand and match the model, GPU, display use, backend, build, settings and probes. The pool replans against current memory and verifies the launch before applying it. Missing or incompatible profiles fall back to regular planning. **Routing** shows the applied profile on the resident worker.
 
-Results stay in `ai-station.tuning.sqlite3` beside settings. They include parameters, timings and scores. They exclude generated answers, prompts and executable launch commands. Cancelled or unsuccessful runs leave existing profiles intact. To add two optional LocalBench Challenge probes for coding and logic, run the following from the AI Station checkout with a trusted LocalBench checkout and restart the pool.
+Results stay in `ai-station.tuning.sqlite3` beside settings. They include parameters, timings and scores. They exclude generated answers, prompts and executable launch commands. Cancelled or unsuccessful runs leave existing profiles intact. To add up to four optional LocalBench Challenge probes, run the following from the AI Station checkout with a trusted LocalBench checkout and restart the pool.
 
 ```sh
 python tools/import_localbench.py /path/to/LocalBench --tuning
 ```
 
-This also refreshes the model scores described below. The separate `ai-station.tuning-probes.json` contains prompts and expected answers for local validation only. The probes use up to 3072 output tokens each and score eight fields in total. They are a subset of the Challenge suite. Remove this file and restart the pool to return to Agent-only validation.
+This also refreshes the model scores described below. The separate `ai-station.tuning-probes.json` contains prompts and expected answers for local validation only. The importer picks one task per category that your imported runs solve mostly, but not always, within a moderate output length. Tasks that every model fails or solves cannot reveal a regression. Each probe scores four fields and uses up to 8192 output tokens, fewer on slow setups or small contexts. If the unchanged launch scores zero, **Optimize** marks the probes as no evidence. They are a subset of the Challenge suite. Remove this file and restart the pool to return to Agent-only validation.
 
 ## Measure agent performance
 
@@ -59,7 +61,7 @@ History stores the verdict and elapsed seconds for each task. Seconds per succes
 | Limited | At least three passes without meeting the recommendation rule |
 | Unsuitable | Fewer than three passes with at least four scored tasks |
 
-The dashboard checks idle, already loaded models after two minutes by default. It checks each model and build once while results remain in recent history, without loading cold models. New work cancels background checks at the next cancellation point. An in-progress non-streaming call may take time to finish. Disable this for the session in **Optimize**. Manual Agent runs can load cold models. Full suite keeps its separate quality and slot trials.
+The dashboard checks idle, already loaded models after two minutes by default. It checks each model and build once, without loading cold models. New work cancels background checks at the next cancellation point. An in-progress non-streaming call may take time to finish. Disable this for the session in **Optimize**. Manual Agent runs can load cold models. Full suite keeps its separate quality and slot trials.
 
 ## Import LocalBench evidence
 

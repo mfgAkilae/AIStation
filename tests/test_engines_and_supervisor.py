@@ -803,6 +803,44 @@ class EngineCommandTests(unittest.TestCase):
                 p2.kill()
                 p2.wait(timeout=5)
 
+    def test_exit_tracking_ends_with_the_process_or_the_time_limit(self) -> None:
+        self.addCleanup(sup_mod._exits.clear)
+        sup_mod._exits.clear()
+        gone, closed = [False], []
+        sup_mod._track_exit(lambda: gone[0], lambda: closed.append(1))
+        self.assertTrue(sup_mod.exiting())
+        gone[0] = True
+        self.assertFalse(sup_mod.exiting())
+        self.assertEqual(closed, [1])
+        with mock.patch.object(sup_mod, "EXIT_LIMIT", -1):
+            sup_mod._track_exit(lambda: False)
+        self.assertFalse(sup_mod.exiting())
+
+    def test_stop_tracks_engines_started_by_a_launcher(self) -> None:
+        if os.name != "nt":
+            self.skipTest("Windows-only Job Object behavior")
+        self.addCleanup(sup_mod._exits.clear)
+        sup_mod._exits.clear()
+        code = ("import subprocess, sys; p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']);"
+                "print(p.pid, flush=True); p.wait()")
+        job = sup_mod._WinJobObject()
+        launcher = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, text=True)
+        try:
+            self.assertTrue(job.assign(launcher))
+            engine = int(launcher.stdout.readline())
+            self.assertTrue(job.terminate())
+            self.assertGreaterEqual(len(sup_mod._exits), 2)
+            deadline = time.monotonic() + 10
+            while sup_mod.exiting() and time.monotonic() < deadline:
+                time.sleep(.02)
+            self.assertFalse(sup_mod.exiting())
+            self.assertFalse(sup_mod._pid_alive(engine))
+        finally:
+            launcher.kill()
+            launcher.wait(timeout=5)
+            launcher.stdout.close()
+            job.close()
+
 
 if __name__ == "__main__":
     unittest.main()
