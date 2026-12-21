@@ -130,7 +130,7 @@ def cost(task, spec, row, active, slots, load):
             seconds *= .45
         if row and benchmark.verified(row):
             seconds *= .6
-    if row and not benchmark.verified(row):
+    if row and any(row["checks"].get(k) is False for k in benchmark.CORE):
         seconds += 60
     return seconds * (1 + active/slots) + (30 if active >= slots else 0)
 
@@ -204,8 +204,8 @@ class Router:
                 key = " + ".join(hardware.gpu_key(cards[i]) for i in slot.gpus if i in cards) if live else hardware.gpu_key(gpu)
                 build = slot.worker.engine_label if live else None
                 row = measured(rows, name, key, build, slots, task.context)
-                if row and (not row["checks"].get("no_loop") or not row["checks"].get("answer")
-                            or task.tools and not row["checks"].get("tools")):
+                if row and (row["checks"].get("no_loop") is False or row["checks"].get("answer") is False
+                            or task.tools and row["checks"].get("tools") is False):
                     continue
                 seconds = cost(task, spec, row, active, slots, load)
                 free = (gpu or {}).get("mem_free") or 0

@@ -1394,7 +1394,7 @@
       </div>
       <div class="panel bench-box">
         <div class="panel-title">Local history</div>
-        <p>Expand a result for checks and changes against a previous engine build. Rates use reported token counts. GPU memory and power include other processes.</p>
+        <p>Expand a result for checks and changes against a previous engine build. Reasoning tests a book-order puzzle. A dash means unscored. Rates use reported token counts. GPU memory and power include other processes.</p>
         <div id="benchRows"></div>
       </div>
     </section>
@@ -2320,11 +2320,19 @@
       const rate = (v, unit = "") => v == null ? "—" : esc(v) + unit;
       const c = r.comparison || {};
       const alerts = c.alerts?.length ? " · Regression: " + esc(c.alerts.join(", ")) : "";
-      const tests = Object.entries(r.checks).map(([k,v]) => esc(k) + (v ? " ✓" : " ✗")).join(" · ");
+      const outcomes = Object.values(r.checks);
+      const scored = outcomes.filter(v => v != null).length;
+      const unknown = outcomes.length - scored;
+      const score = (scored ? outcomes.filter(Boolean).length + "/" + scored + " checks" : "No scored checks")
+        + (unknown ? " · " + unknown + " unscored" : "");
+      const tests = Object.entries(r.checks).map(([k,v]) => {
+        const note = r.check_notes?.[k];
+        return esc(k) + (v == null ? " —" : v ? " ✓" : " ✗") + (note ? " (" + esc(note) + ")" : "");
+      }).join(" · ");
       const delta = ["decode","prefill","ttft","vram"].filter(k => c[k] != null)
         .map(k => k + " " + (c[k] > 0 ? "+" : "") + rate(c[k], "%")).join(" · ");
       return `<details><summary><strong>${esc(r.model)}</strong> · ${esc(r.build)} · ${fmtCtx(r.size)} · ${r.slots} slot(s)
-        · ${rate(r.decode," t/s")} · TTFT ${rate(r.ttft," s")} · ${Object.values(r.checks).filter(Boolean).length}/${Object.keys(r.checks).length} checks${alerts}</summary>
+        · ${rate(r.decode," t/s")} · TTFT ${rate(r.ttft," s")} · ${score}${alerts}</summary>
         <p>${new Date(r.time*1000).toLocaleString()} · ${esc(r.gpu)} · ${esc(r.engine)} · ${fmtCtx(r.context)} context · ${esc(r.config)}</p>
         <p>${tests}</p>
         <p>Input ${rate(r.inputs)} · Effective prefill ${rate(r.prefill," t/s")} · Visible ${rate(r.visible," s")} · Repeat TTFT ${rate(r.warm_ttft," s")} · Repeat cached ${rate(r.warm_cached)}

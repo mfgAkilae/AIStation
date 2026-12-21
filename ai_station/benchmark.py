@@ -7,16 +7,17 @@ import hashlib
 import http.client
 import json
 import logging
-import re
 import sqlite3
 import threading
 import time
 
-from . import hardware
+from . import benchmark_checks, hardware
 from .config import LOCAL_HOST
 
 LOG = logging.getLogger(__name__)
 SIZES = (4096, 32768, 131072)
+GRADING = 2
+CORE = ("stream", "answer", "multi_turn", "json", "no_loop")
 
 
 class Cancelled(Exception):
@@ -27,13 +28,28 @@ def history_path(config):
     return config.save_path().with_suffix(".benchmarks.sqlite3")
 
 
+def _read_result(raw):
+    row = json.loads(raw)
+    if row.get("grading") != GRADING:
+        # Legacy failures mix wrong answers with formatting and transport errors.
+        # Only change the read view. There are no stored answers to regrade.
+        for key, passed in row["checks"].items():
+            if passed is False:
+                row["checks"][key] = None
+                row.setdefault("check_notes", {})[key] = "Legacy result, rerun to verify"
+        comparison = row.get("comparison")
+        if comparison:
+            comparison["alerts"] = [k for k in comparison["alerts"] if k not in row["checks"]]
+    return row
+
+
 def history(path, limit=200):
     if not path.is_file():
         return []
     with closing(sqlite3.connect(path)) as db:
         if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='runs'").fetchone():
             return []
-        return [json.loads(row[0]) for row in db.execute(
+        return [_read_result(row[0]) for row in db.execute(
             "SELECT result FROM runs ORDER BY id DESC LIMIT ?", (limit,))]
 
 
@@ -58,13 +74,14 @@ def changes(row, previous):
             result[key] = delta
             if (delta if key in ("vram", "ttft") else -delta) >= 10:
                 result["alerts"].append(key)
-    result["alerts"].extend(k for k, passed in old["checks"].items()
-                            if passed and not row["checks"].get(k))
+    if old.get("grading") == row.get("grading"):
+        result["alerts"].extend(k for k, passed in old["checks"].items()
+                                if passed and row["checks"].get(k) is False)
     return result
 
 
 def verified(row):
-    return all(row["checks"].get(k) for k in ("stream", "answer", "multi_turn", "json", "no_loop"))
+    return all(row["checks"].get(k) for k in CORE)
 
 
 def best(rows, gpu, installed, parallel=False):
@@ -92,7 +109,17 @@ def prompt(size):
 
 
 def repeated(text):
-    return bool(re.search(r"(.{12,80}?)\1{5}", text[-4096:], re.S))
+    # Ignore runs the model recovered from. Short cycles can repeat too.
+    tail = text.strip()
+    for width in range(1, min(80, len(tail) // 6) + 1):
+        repeats = max(6, (48 + width - 1) // width)
+        if tail.endswith(tail[-width:] * repeats):
+            return True
+    return False
+
+
+class Inconclusive(ValueError):
+    """Only fixed labels or HTTP status codes may be stored as check notes."""
 
 
 def request(worker, cancelled, messages, **options):
@@ -114,9 +141,17 @@ def request(worker, cancelled, messages, **options):
                      {"Authorization": f"Bearer {cfg.api_key}", "Content-Type": "application/json"})
         with conn.getresponse() as response:
             if response.status != 200:
-                raise ValueError(f"HTTP {response.status}")
+                raise Inconclusive(f"HTTP {response.status}")
             if not body.get("stream"):
-                return json.loads(response.read(1048576))["choices"][0]["message"]
+                choice = json.loads(response.read(1048576))["choices"][0]
+                if choice.get("finish_reason") in ("length", "content_filter", "error"):
+                    raise Inconclusive("Incomplete response")
+                msg = choice["message"]
+                if not isinstance(msg, dict):
+                    raise Inconclusive("Invalid response")
+                if not msg.get("tool_calls") and not (msg.get("content") or "").strip():
+                    raise Inconclusive("No visible answer")
+                return msg
             for line in response:
                 if cancelled.is_set():
                     raise Cancelled
@@ -126,7 +161,11 @@ def request(worker, cancelled, messages, **options):
                 if data == b"[DONE]":
                     finished = True
                     break
+                if not data:
+                    continue
                 event = json.loads(data)
+                if event.get("error"):
+                    raise Inconclusive("Stream error")
                 usage = event.get("usage") or usage
                 for choice in event.get("choices", []):
                     delta = choice.get("delta") or {}
@@ -136,6 +175,8 @@ def request(worker, cancelled, messages, **options):
                         first = time.monotonic()
                     if not visible and content:
                         visible = time.monotonic()
+                    if choice.get("finish_reason") in ("error", "content_filter"):
+                        raise Inconclusive("Stream interrupted")
                     finished |= bool(choice.get("finish_reason"))
     end = time.monotonic()
     n = usage.get("completion_tokens") or 0
@@ -146,8 +187,17 @@ def request(worker, cancelled, messages, **options):
                 seconds=end-start, inputs=inputs, outputs=n, cached=cached,
                 decode=round((n-1)/(end-first), 2) if first and end > first and n > 1 else None,
                 prefill=round((inputs-(cached or 0))/(first-start), 2) if inputs and first and first > start else None,
-                answer="ORBIT" in content.upper(), stream=finished and bool(content.strip()),
-                no_loop=bool(content.strip()) and not repeated(reasoning) and not repeated(content))
+                answer=benchmark_checks.recalled(content) if content.strip() and finished else None,
+                stream=finished and bool(content.strip()),
+                no_loop=loop_check(content, reasoning, finished))
+
+
+def loop_check(content, reasoning, finished):
+    if not finished:
+        return None
+    if content.strip():
+        return not repeated(content)
+    return False if repeated(reasoning) else None
 
 
 def user(text):
@@ -159,26 +209,24 @@ def check(worker, cancel, name):
         msg = request(worker, cancel, [user(
             "Return only the output of this Python code as a JSON list. "
             "x = [3, 5, 2, 8, 1]; print([i*v for i,v in enumerate(x[::-1]) if v % 2])")])
-        return json.loads(msg["content"]) == [0, 15, 12]
-    if name == "reasoning":
+    elif name == "reasoning":
         msg = request(worker, cancel, [user(
             "Four books A, B, C and D occupy positions 1 through 4. A immediately follows C. "
             "B is last. D precedes C. Return just the four letters in order without spaces.")])
-        return msg["content"].strip().upper() == "DCAB"
-    if name == "tools":
+    elif name == "tools":
         tool = {"type": "function", "function": {"name": "lookup", "parameters": {
             "type": "object", "properties": {"id": {"type": "integer"}}, "required": ["id"]}}}
         msg = request(worker, cancel, [user("Call lookup with id 17.")], tools=[tool])
-        func = msg["tool_calls"][0]["function"]
-        return func["name"] == "lookup" and json.loads(func["arguments"]) == {"id": 17}
-    if name == "json":
+    elif name == "json":
         msg = request(worker, cancel, [user('Reply only with the JSON object {"ok":true}')],
                       response_format={"type": "json_object"})
-        return json.loads(msg["content"]) == {"ok": True}
-    msg = request(worker, cancel, [user("Remember number 7319."),
-                                  {"role": "assistant", "content": "OK."},
-                                  user("Repeat the number. Digits only.")])
-    return msg["content"].strip() == "7319"
+    elif name == "multi_turn":
+        msg = request(worker, cancel, [user("Remember number 7319."),
+                                      {"role": "assistant", "content": "OK."},
+                                      user("Repeat the number. Digits only.")])
+    else:
+        raise ValueError("Unknown check")
+    return benchmark_checks.correct(name, msg)
 
 
 ERRORS = (ValueError, KeyError, TypeError, IndexError, AttributeError, OSError, http.client.HTTPException)
@@ -197,13 +245,20 @@ def measure(worker, cancel, size, parallel, sensors):
         row = stream()
     row.update(sensors.metrics(row["outputs"]))
     row["checks"] = {key: row.pop(key) for key in ("stream", "answer", "no_loop")}
+    row["grading"] = GRADING
+    notes = row["check_notes"] = {}
+    if not row["checks"]["stream"]:
+        notes["stream"] = "Missing visible output or incomplete stream"
     warm = stream()
     row.update(warm_ttft=warm["ttft"], warm_cached=warm["cached"])
     for name in ("json", "tools", "multi_turn", "coding", "reasoning"):
         try:
             row["checks"][name] = check(worker, cancel, name)
-        except ERRORS:
-            row["checks"][name] = False
+            if not row["checks"][name]:
+                notes[name] = benchmark_checks.FAILURE[name]
+        except ERRORS as exc:
+            row["checks"][name] = None
+            notes[name] = str(exc) if isinstance(exc, Inconclusive) else "Request or response error"
     if parallel and size == SIZES[0]:
         with ThreadPoolExecutor(max_workers=2) as executor:
             start = time.monotonic()

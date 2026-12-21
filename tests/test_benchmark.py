@@ -61,6 +61,95 @@ class Benchmarks(unittest.TestCase):
                 b.request(worker, stop, [])
         self.assertTrue(b.repeated("I should consider this. " * 8))
 
+    def test_answer_grading_requires_an_unambiguous_result(self):
+        cases = {
+            "reasoning": (
+                ["dcab", "**DCAB**\n\n- Position 1: D\n- Position 2: C\n- Position 3: A\n- Position 4: B",
+                 "Final answer: D → C → A → B.", "The correct order is D, C, A, B", "~~~\nDCAB\n~~~"],
+                ["DCBA", "XDCAB", "Not DCAB", "DCAB is wrong", "DCAB\nAnswer: ACDB", "DCAB or ABCD"]),
+            "coding": (
+                ["[0,15,12]", "\x60\x60\x60json\n[0, 15, 12]\n\x60\x60\x60", "Output: [\n0,\n15,\n12\n]"],
+                ["[false,15,12]", "[0.0,15,12]", "[0,15,12,1]", "Not [0,15,12]", "[0,15,12]\n[1,2,3]"]),
+            "multi_turn": (
+                ["7319", "The number is **7319**.", "Answer: \x607319\x60"],
+                ["73190", "17319", "Not 7319", "7319\nAnswer: 8122", "7319.0"]),
+            "json": (
+                ['{ "ok" : true }'],
+                ['{"ok":1}', '{"ok":false,"ok":true}', '{"ok":true,"other":2}', '~~~json\n{"ok":true}\n~~~']),
+        }
+        for name, (valid, invalid) in cases.items():
+            for value in valid + invalid + ["", None]:
+                with self.subTest(name=name, value=value):
+                    with patch.object(b, "request", return_value={"content": value, "reasoning_content": valid[0]}):
+                        self.assertEqual(b.check(None, None, name), value in valid)
+
+    def test_tool_requires_one_call_with_exact_typed_arguments(self):
+        def call(args, name="lookup"):
+            return {"type": "function", "function": {"name": name, "arguments": args}}
+
+        good = call('{"id":17}')
+        for calls in ([good], [call({"id": 17})]):
+            self.assertTrue(b.benchmark_checks.correct("tools", {"tool_calls": calls}))
+        for calls in ([], [good, good], [call('{"id":17.0}')], [call('{"id":1,"id":17}')],
+                      [call({"id": "17"})], [call({"id": 17}, "remove")], [call("{")], [None]):
+            self.assertFalse(b.benchmark_checks.correct("tools", {"tool_calls": calls}))
+
+    def test_stream_key_and_loop_are_independent(self):
+        for text in ("ORBIT", "**Orbit**\n1 2 3", "The key is ORBIT. 1 2"):
+            self.assertTrue(b.benchmark_checks.recalled(text), text)
+        for text in ("ORBITAL", "deorbit", "The key is not ORBIT", "ORBIT is wrong", "KEY: OTHER\nORBIT"):
+            self.assertFalse(b.benchmark_checks.recalled(text), text)
+        self.assertIsNone(b.loop_check("", "thinking", True))
+        self.assertIsNone(b.loop_check("ORBIT", "", False))
+        self.assertFalse(b.loop_check("", "wait " * 20, True))
+        self.assertFalse(b.loop_check("ORBIT " + "again " * 20, "", True))
+        self.assertTrue(b.loop_check("ORBIT", "wait " * 20, True))
+        self.assertTrue(b.loop_check(" ".join(map(str, range(1, 201))), "", True))
+
+    def test_incomplete_probe_is_unscored_and_does_not_store_response(self):
+        worker = SimpleNamespace(config=Config(), api_model_id="test", plan={})
+        stop = threading.Event()
+        with patch.object(b.http.client, "HTTPConnection") as conn:
+            response = conn.return_value.getresponse.return_value.__enter__.return_value
+            response.status = 200
+            response.read.return_value = b'{"choices":[{"finish_reason":"length","message":{"content":"partial"}}]}'
+            with self.assertRaises(b.Inconclusive):
+                b.check(worker, stop, "reasoning")
+            response.__iter__.return_value = [b'data: {"choices":[{"delta":{"content":"ORBIT"}}]}']
+            row = b.request(worker, stop, [], stream=True)
+            self.assertFalse(row["stream"])
+            self.assertIsNone(row["answer"])
+            self.assertIsNone(row["no_loop"])
+        with patch.object(b, "request", return_value=row), patch.object(b, "check", side_effect=OSError("private")), \
+                patch.object(b, "Sensors") as mocked:
+            mocked.metrics.return_value = {}
+            result = b.measure(worker, stop, 4096, False, mocked)
+        self.assertIsNone(result["checks"]["reasoning"])
+        self.assertNotIn("private", json.dumps(result))
+
+    def test_legacy_failures_are_neutral_without_rewriting_history(self):
+        from ai_station import routing
+        old = sample(checks={"reasoning": False, "tools": False, "stream": True},
+                     comparison={"alerts": ["reasoning", "ttft"]})
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "old.db"
+            b.save(path, old)
+            before = path.read_bytes()
+            row = b.history(path)[0]
+            self.assertEqual(path.read_bytes(), before)
+            self.assertEqual(row["checks"], {"reasoning": None, "tools": None, "stream": True})
+            self.assertEqual(row["comparison"]["alerts"], ["ttft"])
+            task = routing.workload({"model": "station/reasoning"})
+            self.assertEqual(routing.cost(task, {}, row, 0, 1, 0),
+                             routing.cost(task, {}, sample(checks={}), 0, 1, 0))
+            b.save(path, dict(old, grading=b.GRADING))
+            self.assertIs(b.history(path)[0]["checks"]["reasoning"], False)
+        base = sample(build="old", grading=b.GRADING)
+        for value, expected in ((None, []), (False, ["tools"])):
+            current = sample(grading=b.GRADING, checks={"tools": value})
+            self.assertEqual(b.changes(current, [base])["alerts"], expected)
+            self.assertEqual(b.changes(current, [sample(build="old")])["alerts"], [])
+
     def test_measured_preset_keeps_model_settings_and_validates_gpu(self):
         with isolated_env():
             station = app.Station(Config(mock=True, open_window=False, scan_dirs=[]))
