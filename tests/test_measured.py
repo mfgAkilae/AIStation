@@ -164,7 +164,7 @@ class MeasuredTests(unittest.TestCase):
         self.pool.tuner.save(dict(scope=dict(model="demo", device="gpu", build="A", revision="a", desktop=False),
                                   time=1, winners={}))
         self.assertEqual(len(m.Store(self.cfg).results), 1)
-        with patch.object(m, "METHOD", 3):
+        with patch.object(m, "METHOD", m.METHOD + 1):
             store = m.Store(self.cfg)
         self.assertEqual((store.results, store.error, store.enabled), ({}, "", True))
 
@@ -211,7 +211,8 @@ class MeasuredTests(unittest.TestCase):
         self.pool.tuning_trial = trial
         options = [{}, {"batch": 512}]
         with patch.object(m.catalog, "get_model", return_value={}), patch.object(m, "variants", return_value=options), \
-                patch.object(m, "screen", side_effect=[row(), row(patch=options[1], latency=.5)]), \
+                patch.object(m, "screen", side_effect=[row(), row(patch=options[1], latency=.5), row(),
+                                                       row(patch=options[1], latency=.5)]), \
                 patch.object(m, "validate", side_effect=[verdict(), verdict(3)]), \
                 patch.object(m, "probe", return_value={"inputs": 6100}):
             m.tune(self.pool, "demo", "gpu", self.opt)
@@ -230,6 +231,31 @@ class MeasuredTests(unittest.TestCase):
             with self.assertRaises(b.Cancelled):
                 m.tune(self.pool, "demo", "gpu", self.opt)
         self.assertEqual(m.Store(self.cfg).summaries(), store.summaries())
+
+    def test_one_lucky_or_unlucky_launch_does_not_change_a_profile(self):
+        @contextmanager
+        def trial(name, device, recipe, cancel, seen=None, expected=None):
+            yield SimpleNamespace(worker=None), dict(model="demo", device="gpu", build="A", desktop=True, revision="a"), {"context": 8192, "slots": 1}
+        self.pool.tuning_trial = trial
+        fast = {"batch": 512}
+
+        def winner(*latencies):
+            launches = iter(latencies)
+            with patch.object(m.catalog, "get_model", return_value={}), \
+                    patch.object(m, "variants", return_value=[{}, fast]), \
+                    patch.object(m, "screen", side_effect=lambda slot, recipe, shape, opt: row(
+                        patch=recipe, latency=next(launches), parallel_spread=None, latency_spread=.02)), \
+                    patch.object(m, "validate", return_value=verdict()), \
+                    patch.object(m, "probe", return_value={"inputs": 6100}):
+                m.tune(self.pool, "demo", "gpu", self.opt)
+            result = m.Store(self.cfg).summaries()[0]
+            return result["winners"]["Interactive"]
+        # Order: unchanged, variant, unchanged again, variant again.
+        self.assertEqual(winner(2, 2)["patch"], {})
+        self.assertEqual(winner(3, 2, 2)["patch"], {})
+        self.assertEqual(winner(3, 2, 3, 2.95)["patch"], {})
+        confirmed = winner(3, 2, 2.9, 2.1)
+        self.assertEqual((confirmed["patch"], confirmed["latency"], confirmed["launches"]), (fast, 2.1, 2))
 
     def test_replay_rechecks_gpu_build_config_capacity_and_actual_launch(self):
         launch = dict(engine="llama_local", engine_label="v1", cmd=["demo"], assets={},

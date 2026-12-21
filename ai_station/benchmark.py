@@ -398,6 +398,8 @@ def issue_message(exc):
         return "GPU busy. Wait for active requests and model loads to finish, then retry."
     if "vram" in reason or "out of memory" in reason:
         return "Insufficient VRAM. Free GPU memory or reduce the context or slot count."
+    if "server exited" in reason:
+        return "The engine could not load this model. Its own message is in station.log."
     if "context" in reason:
         return "Context limit reached. Increase the model context or use the Quick test."
     if "requires" in reason or "does not support" in reason:
@@ -406,8 +408,6 @@ def issue_message(exc):
         return "The worker timed out. Check the running engine in Telemetry."
     if isinstance(exc, Inconclusive):
         return "Incomplete engine response. Check API support and retry."
-    if "server exited" in reason:
-        return "The engine could not load this model. Its own message is in station.log."
     return "Worker unavailable. Check the engine and model files in Models and the log in Telemetry."
 
 

@@ -81,6 +81,21 @@ class GgufAndProvisionTests(unittest.TestCase):
             self.assertEqual(lib.best_drafter_for(m)["filename"], draft_p.name)
             self.assertEqual(lib.best_mmproj_for(m)["filename"], mm_p.name)
 
+    def test_split_parts_are_only_models_when_complete(self) -> None:
+        meta = {"general.architecture": "llama", "general.name": "Split"}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_synthetic_gguf(root / "whole.gguf", meta)
+            _write_synthetic_gguf(root / "full-00001-of-00002.gguf", meta)
+            _write_synthetic_gguf(root / "full-00002-of-00002.gguf", {"split.no": 1})
+            _write_synthetic_gguf(root / "half-00001-of-00002.gguf", meta)
+            _write_synthetic_gguf(root / "renamed-second-part.gguf", {"split.no": 1})
+            lib = gguf_meta.scan_local_library([root])
+            self.assertEqual({m["filename"] for m in lib.models}, {"whole.gguf", "full-00001-of-00002.gguf"})
+            # Curated models that combine single parts still find them.
+            self.assertTrue(lib.find_file_match("half-00001-of-00002.gguf"))
+            self.assertTrue(lib.find_file_match("renamed-second-part.gguf"))
+
     def test_non_destructive_publish_and_set_aside(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
