@@ -9,7 +9,7 @@ from contextlib import ExitStack
 from unittest.mock import patch
 from urllib.request import urlopen
 
-from ai_station import app, pool_control, weight_cache
+from ai_station import app, pool_control, routing, weight_cache
 from ai_station.config import Config
 from tests.isolation import isolated_env
 from tests.test_app_and_settings import _req
@@ -45,7 +45,7 @@ class DesktopPoolTests(unittest.TestCase):
                 mp, "installed_routes", return_value=routes):
             control.configure(self.data, None, self.cards, start=True)
         with urlopen(f"http://127.0.0.1:{control.port}/v1/models", timeout=2) as res:
-            self.assertEqual([m["id"] for m in json.load(res)["data"]], ["local:tiny"])
+            self.assertEqual([m["id"] for m in json.load(res)["data"]], ["local:tiny", *routing.ALIASES])
         self.assertEqual(control.pool.live, {})
         self.assertTrue(control.snapshot()["status"]["dynamic"])
         with self.assertRaisesRegex(ValueError, "Automatic"):
@@ -532,7 +532,7 @@ class DesktopPoolTests(unittest.TestCase):
             # Stopping the adopted single engine immediately restores the transparent pool.
             self.assertIsNotNone(station.desktop_pool.pool)
             with urlopen(f"http://127.0.0.1:{station.desktop_pool.port}/v1/models", timeout=2) as resp:
-                self.assertEqual([m["id"] for m in json.loads(resp.read())["data"]], ["qwen4-basalt"])
+                self.assertEqual([m["id"] for m in json.loads(resp.read())["data"]], ["qwen4-basalt", *routing.ALIASES])
 
             # Engine update callback refreshes automatic pool routes immediately.
             current_routes[0] = updated_routes
@@ -540,5 +540,5 @@ class DesktopPoolTests(unittest.TestCase):
             with urlopen(f"http://127.0.0.1:{station.desktop_pool.port}/models", timeout=2) as resp:
                 self.assertEqual(
                     [m["id"] for m in json.loads(resp.read())["data"]],
-                    ["qwen4-basalt", "gemma4-e4b-q8-12g"],
+                    ["qwen4-basalt", "gemma4-e4b-q8-12g", *routing.ALIASES],
                 )

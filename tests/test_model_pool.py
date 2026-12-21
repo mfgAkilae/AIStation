@@ -335,6 +335,117 @@ class PoolTests(unittest.TestCase):
         self.assertFalse(pool.live)
         return pool
 
+    def test_virtual_workloads_and_affinity(self):
+        def task(text, **extra):
+            return mp.routing.workload({"model": "station/auto", "messages": [
+                {"role": "user", "content": text}], **extra})
+        self.assertEqual(task("Bitte analysiere den Entwurf").kind, "reasoning")
+        self.assertEqual(task("Hello", tools=[{}]).kind, "coding")
+        self.assertEqual(task("Fix this Python module").kind, "coding")
+        image = task([{"type": "image_url", "image_url": {"url": "a"*30000}}])
+        self.assertEqual(image.kind, "vision")
+        self.assertLess(image.context, 2000)
+        pool = self.automatic_pool()
+        cards = mp.pool_cards()
+        work = task("test")
+        with pool.changed:
+            self.assertFalse(pool.router.rank(pool, image, cards, []))
+            self.assertFalse(pool.router.rank(pool, task("test", max_tokens=2000000), cards, []))
+            pool.router.success(work, GEMMA)
+            self.assertEqual(pool.router.rank(pool, work, cards, [])[0][0], GEMMA)
+            pool.router.failed(GEMMA)
+            self.assertEqual(pool.router.rank(pool, work, cards, [])[0][0], MAIN)
+        self.assertNotIn("test", str(pool.router.sticky))
+        self.assertIsNone(self.pool.model_card("station/auto"))
+        self.assertTrue(pool.model_card("station/auto")["ai_station"]["virtual"])
+
+    def test_vision_uses_effective_worker_capability(self):
+        pool = self.automatic_pool()
+        task = mp.routing.workload({"model": "station/vision"})
+        with pool.lease(MAIN) as worker:
+            worker.config.vision = True
+            with pool.changed:
+                slot = pool.live[MAIN]
+                slot.vision = mp.routing.can_see("basalt", {}, worker.config, ["--vision", "off"])
+                self.assertFalse(pool.router.rank(pool, task, mp.pool_cards(), []))
+                slot.vision = mp.routing.can_see("basalt", {}, worker.config, ["--vision", "dynamic"])
+                self.assertEqual(pool.router.rank(pool, task, mp.pool_cards(), [])[0][0], MAIN)
+
+    def test_rank_uses_measurements_gpu_and_slots(self):
+        pool = self.automatic_pool()
+        cards = mp.pool_cards()
+        work = mp.routing.workload({"model": "station/coding", "tools": [{}]})
+        checks = dict(answer=True, stream=True, no_loop=True, multi_turn=True, json=True, tools=True, coding=True)
+        row = dict(model=GEMMA, gpu=hardware.gpu_key(cards[0]), size=4096, build="test",
+                   slots=1, checks=checks, decode=300, ttft=.1)
+        with pool.changed:
+            self.assertEqual(pool.router.rank(pool, work, cards, [row])[0], (GEMMA, 0))
+            checks["tools"] = False
+            self.assertNotIn((GEMMA, 0), pool.router.rank(pool, work, cards, [row]))
+        with pool.lease(GEMMA):
+            with pool.changed:
+                self.assertEqual(pool.router.rank(pool, work, cards, [])[0][0], MAIN)
+
+    def test_virtual_http_fallback_then_stream_once(self):
+        pool = self.automatic_pool()
+        seen = []
+        class Backend(mp.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                seen.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+                if seen[-1].get("probe") == "client_error":
+                    self.send_response(400)
+                    self.end_headers()
+                    return
+                if seen[-1].get("probe") == "incomplete":
+                    self.send_response(200)
+                    self.send_header("Transfer-Encoding", "chunked")
+                    self.end_headers()
+                    self.wfile.write(b"4\r\npart\r\n")
+                    return
+                self.send_response(503 if len(seen) == 1 else 200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                if len(seen) > 1:
+                    self.wfile.write(b"data: hello\n\ndata: [DONE]\n\n")
+
+        with mp.ThreadingHTTPServer(("127.0.0.1", 0), Backend) as backend, \
+                mp.ThreadingHTTPServer(("127.0.0.1", 0), mp.handler_for(pool)) as api:
+            for server in (backend, api):
+                threading.Thread(target=server.serve_forever, daemon=True).start()
+            try:
+                for name in (MAIN, GEMMA):
+                    with pool.lease(name) as worker:
+                        worker.config.api_port = backend.server_port
+                        worker.api_model_id = "backend-" + name
+                body = dict(model="station/auto", messages=[{"role": "user", "content": "hi"}], stream=True)
+                pool.router.success(mp.routing.workload(body), MAIN)
+                conn = http.client.HTTPConnection("127.0.0.1", api.server_port, timeout=5)
+                conn.request("POST", "/v1/chat/completions", json.dumps(body))
+                response = conn.getresponse()
+                self.assertEqual(response.status, 200)
+                self.assertEqual(response.getheader("X-Station-Model"), GEMMA)
+                self.assertEqual(response.read(), b"data: hello\n\ndata: [DONE]\n\n")
+                conn.close()
+                self.assertEqual([x["model"] for x in seen], ["backend-"+MAIN, "backend-"+GEMMA])
+                self.assertNotIn(MAIN, pool.live)
+                self.assertEqual(pool.live[GEMMA].active, 0)
+                self.assertIn(MAIN, pool.router.cooldown)
+                for probe, status, expected in (("client_error", 400, b""), ("incomplete", 200, b"part")):
+                    count = len(seen)
+                    conn = http.client.HTTPConnection("127.0.0.1", api.server_port, timeout=5)
+                    conn.request("POST", "/v1/chat/completions", json.dumps(dict(body, probe=probe)))
+                    response = conn.getresponse()
+                    self.assertEqual(response.status, status)
+                    self.assertEqual(response.read(), expected)
+                    self.assertEqual(len(seen), count + 1)
+                    conn.close()
+            finally:
+                api.shutdown()
+                backend.shutdown()
+
     def test_slot_trial_is_temporary_and_refuses_active_requests(self):
         pool = self.automatic_pool()
         with pool.lease(MAIN):
@@ -831,7 +942,7 @@ class PoolTests(unittest.TestCase):
                     self.assertEqual(resp.status, 200, path)
                     doc = json.loads(resp.read())
                     self.assertEqual(doc["object"], "list")
-                    self.assertEqual([m["id"] for m in doc["data"]], [MAIN, GEMMA, local_id])
+                    self.assertEqual([m["id"] for m in doc["data"]], [MAIN, GEMMA, local_id, *mp.routing.ALIASES])
                     self.assertEqual(doc["models"], doc["data"])
                     self.assertIsInstance(doc["data"][0]["created"], int)
                     self.assertEqual(doc["data"][0]["status"]["value"], "unloaded")
@@ -880,7 +991,7 @@ class PoolTests(unittest.TestCase):
                 conn.request("GET", "/v1/models", headers=auth)
                 resp = conn.getresponse()
                 doc = json.loads(resp.read())
-                self.assertEqual([m["id"] for m in doc["data"]], [GEMMA, MAIN, local_id])
+                self.assertEqual([m["id"] for m in doc["data"]], [GEMMA, MAIN, local_id, *mp.routing.ALIASES])
                 self.assertEqual(doc["data"][0]["status"]["value"], "loaded")
                 self.assertEqual(doc["data"][0]["context_length"], 65536)
                 self.assertEqual(doc["data"][1]["status"]["value"], "unloaded")

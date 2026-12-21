@@ -22,7 +22,7 @@ from dataclasses import dataclass, field, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from . import catalog, hardware, metrics, provision, supervisor
+from . import catalog, hardware, metrics, provision, routing, supervisor
 from .config import Config, LOCAL_HOST, MAX_IDLE_UNLOAD_MINUTES, MAX_SLOTS, MIN_FIT_CONTEXT, NATIVE_MAX_CONTEXT, catalog_scan
 from .engines import basalt, qwen4, strata
 from .weight_cache import PinCancelled, WeightCache
@@ -409,6 +409,7 @@ class Resident:
     plan: dict = field(default_factory=dict)
     gpus: tuple[int, ...] = ()
     last_used: float = field(default_factory=time.perf_counter)
+    vision: bool = False
 
 
 class Pool:
@@ -448,6 +449,9 @@ class Pool:
         self.events = deque(maxlen=80)
         self.waiting = Counter()
         self.requests = Counter()
+        self.router = routing.Router()
+        if self.automatic:
+            self.router.update_devices(cards)
         self.load_times: dict[str, float] = {}
         self._park_seq = 0
         self._park_generation: dict[str, int] = {}
@@ -612,10 +616,15 @@ class Pool:
             running = [n for n in self.routes if n in self.live and self.live[n].worker.state == "running"]
             running_set = set(running)
             ordered = running + [n for n in self.routes if n not in running_set]
-            return [self._model_card_locked(n) for n in ordered]
+            cards = [self._model_card_locked(n) for n in ordered]
+            if self.automatic and ordered:
+                cards.extend(routing.card(n, self.created_at) for n in routing.ALIASES if n not in self.routes)
+            return cards
 
     def model_card(self, raw_name: str) -> dict | None:
         with self.changed:
+            if self.automatic and self.routes and raw_name in routing.ALIASES and raw_name not in self.routes:
+                return routing.card(raw_name, self.created_at)
             name, _ = self._resolve_request_locked(raw_name)
             if name not in self.routes:
                 return None
@@ -1172,7 +1181,8 @@ class Pool:
                 if card.get("mem_free") is not None:
                     self._gpu_free_before[gkey] = float(card["mem_free"]) + float(self.reserve)
         slot = Resident(worker, weight_paths(launch["assets"]), tracker=tracker, plan=launch.get("plan", {}),
-                        gpus=gpu_indices)
+                        gpus=gpu_indices, vision=routing.can_see(
+                            launch.get("engine"), launch["assets"], cfg, launch.get("cmd", [])))
         self.live[name] = slot
         try:
             ok, message = worker.start(
@@ -1596,6 +1606,13 @@ def handler_for(pool: Pool):
                     return
 
                 raw_model = body.get("model")
+                if (is_openai and pool.automatic and isinstance(raw_model, str)
+                        and raw_model in routing.ALIASES and raw_model not in pool.routes):
+                    target = _OPENAI_POST_PATHS[path]
+                    if target == "/v1/embeddings":
+                        raise ValueError("Use an explicit embedding model")
+                    self.route_virtual(body, target)
+                    return
                 if is_pool_ctl:
                     if not isinstance(raw_model, str) or not raw_model.strip():
                         raise ValueError("Expected a model name")
@@ -1642,6 +1659,57 @@ def handler_for(pool: Pool):
                 msg = exc.args[0] if exc.args else str(exc)
                 self.reply(503, {"error": {"message": msg}})
 
+        def route_virtual(self, body, target):
+            task = routing.workload(body, self.headers.get("X-Station-Session"))
+            cards = pool.router.devices()
+            rows = routing.evidence(pool.config)
+            with pool.changed:
+                choices = pool.router.rank(pool, task, cards, rows)
+            if not choices:
+                raise ValueError("No compatible installed model. Check context, vision, tools and benchmark results.")
+            self.response_started = False
+            for name, index in choices:
+                worker = None
+                try:
+                    order = (index, *(i for i in cards if i != index))
+                    with pool.lease(name, timeout=1, preferred_gpus=order) as worker:
+                        slot = pool.live[name]
+                        if task.kind == "vision" and not slot.vision:
+                            continue
+                        if slot.plan.get("context") and slot.plan["context"] < task.context:
+                            continue
+                        payload = dict(body, model=worker.api_model_id)
+                        sub_ctx = slot.plan.get("subagent_context")
+                        if task.kind == "subagent" and worker.config.main_first and sub_ctx:
+                            if sub_ctx < task.context:
+                                continue
+                            payload["model"] = catalog.subagent_api_id(pool.routes[name].model, pool.library)
+                        if target in ("/v1/chat/completions", "/v1/responses"):
+                            _reserve_gemma_answer(slot.plan, payload)
+                        with pool.changed:
+                            pool.requests[name] += 1
+                            pool._event(name, f"Routing {body['model']} ({task.kind}) to GPU {slot.gpus}")
+                        self.forward(worker.config, "POST", target, json.dumps(payload).encode(),
+                                     routed=(task, name))
+                        return
+                except PoolConflictError:
+                    continue
+                except (KeyError, ValueError, RuntimeError, OSError, http.client.HTTPException):
+                    if self.response_started:
+                        self.close_connection = True
+                        return
+                    with pool.changed:
+                        pool.router.failed(name)
+                        pool._event(name, "Routing failed before response. Trying a fallback")
+                        slot = pool.live.get(name)
+                        if (worker is not None and slot and slot.worker is worker and not slot.active
+                                and not pool.starting and not pool.closing.is_set()):
+                            try:
+                                pool._stop(name)
+                            except (OSError, RuntimeError):
+                                LOG.warning("Could not stop failed worker %s", name)
+            raise RuntimeError("No routed worker was available. Check pool events or specify an exact model ID.")
+
         def forward(
             self,
             cfg: Config,
@@ -1650,6 +1718,7 @@ def handler_for(pool: Pool):
             body: bytes | None = None,
             *,
             head_only: bool = False,
+            routed: tuple[routing.Workload, str] | None = None,
         ) -> None:
             conn = http.client.HTTPConnection(LOCAL_HOST, cfg.api_port, timeout=self.timeout)
             try:
@@ -1658,7 +1727,17 @@ def handler_for(pool: Pool):
                     headers["Content-Type"] = "application/json"
                 conn.request(method, target_path, body, headers)
                 with conn.getresponse() as result:
+                    if routed:
+                        task, name = routed
+                        if result.status >= 500:
+                            raise RuntimeError("Upstream engine error")
+                        self.response_started = True
+                        if 200 <= result.status < 300:
+                            with pool.changed:
+                                pool.router.success(task, name)
                     self.send_response(result.status)
+                    if routed:
+                        self.send_header("X-Station-Model", urllib.parse.quote(name, safe=":-._"))
                     self.send_header("Content-Type", result.getheader("Content-Type", "application/json"))
                     self.send_header("Connection", "close")
                     self.end_headers()

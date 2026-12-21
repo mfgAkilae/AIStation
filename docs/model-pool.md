@@ -11,6 +11,31 @@ AI Station manages GPU VRAM and RAM parking transparently in the background. You
 5. **Pure Telemetry:** **Telemetry** stays focused on live performance charts, GPU/system sensors, KV cache, slots, requests, and logs. When two or more models are loaded simultaneously across GPUs, a compact switcher in the telemetry bar lets you inspect each worker.
 6. **Memory settings:** Configure **Idle Park to RAM (minutes)**, **RAM Parking Limit (GiB, 0 = Auto half of system RAM with 8 GiB headroom)**, and **Extra VRAM Reserve per GPU (MiB)** in **Settings → Model & Engine → Hardware, GPU & Memory Tuning**. Changes take effect immediately.
 
+## Automatic routing
+
+The automatic pool appends six virtual IDs to model discovery. Use them on chat, completion and Responses requests. Exact IDs, manual profiles, embedding requests and lifecycle controls keep their existing behavior.
+
+| ID | Policy |
+|---|---|
+| `station/auto` | Select a workload from content parts, tools, reasoning options and simple English or German keywords |
+| `station/fast` | Estimate latency from load time, first token, output limit and decode throughput |
+| `station/coding` | Prefer the code-tracing check, tool calls and coding-oriented models |
+| `station/reasoning` | Favor the ordering puzzle check and reasoning families, skip models with reasoning disabled |
+| `station/subagent` | Favor spare slots and measured parallel throughput, use a configured helper context when available |
+| `station/vision` | Require an enabled vision worker. Enable Vision on a compatible installed model first |
+
+Image parts require vision even under another virtual ID. Input length is an estimate based on text bytes, tool definitions and a per-image allowance. The router checks context again after placement. Each engine remains responsible for tokenizer limits and supported request fields. The small synthetic checks are signals for ranking. They cannot establish general coding or reasoning quality.
+
+```sh
+curl http://127.0.0.1:8003/v1/chat/completions -i \
+  -H 'Content-Type: application/json' -H 'X-Station-Session: editor-42' \
+  -d '{"model":"station/auto","messages":[{"role":"user","content":"Explain this Python expression: range(3)"}]}'
+```
+
+With a configured API key, supply the usual Bearer header. The response header `X-Station-Model` identifies the selected route. Pool events show the workload and GPU assignment. The body and stream come from the engine. Supply a stable `X-Station-Session` per conversation for affinity. Otherwise the router uses `prompt_cache_key` or the first user text. Up to 512 hashes are kept in memory for 30 minutes per pool, scoped to the virtual ID. Affinity is best effort. Use an exact model for engine-local state such as a prior response ID.
+
+The router ranks installed candidates by recent benchmark evidence, compatible GPUs, memory, GPU utilization, queue depth, available slots, residency and prior load times. The placement planner still checks current capacity. With no measurements, hardware and catalog estimates apply. Run **Optimize** after changing model settings or engines. The router can try up to three candidates on admission failures, failed connections or upstream 5xx before response headers. A failed idle worker can be stopped and reloaded on demand. Failed candidates lose priority for 30 seconds. Client errors and streams that have started are never replayed.
+
 ## GPU and engine support
 
 Different workers can run concurrently on different vendors. A single model can span two GPUs only on supported NVIDIA splits. The same RAM budget and idle parking rules apply across all vendors.

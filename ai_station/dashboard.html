@@ -2079,6 +2079,12 @@
         <!-- TAB 3: API & AGENTS -->
         <div class="stab-pane s-section hidden" data-stab="api">
           <div class="s-section">
+            <div class="s-section-head"><h3>Automatic model routing</h3></div>
+            <div class="s-card">
+              <p>Use a virtual model ID in a chat request to let the automatic pool choose an installed model. Optimize adds local evidence. Exact model IDs keep their usual behavior.</p>
+              <div id="routeIds" class="bench-options"></div>
+              <p>Click an ID to copy it. Use the same X-Station-Session header for follow-ups. X-Station-Model identifies the selected worker in the response.</p>
+            </div>
             <div class="s-section-head"><h3>OpenAI API &amp; Network</h3></div>
             <div class="s-card">
               <label class="switch-row">
@@ -2318,7 +2324,7 @@
       const delta = ["decode","prefill","ttft","vram"].filter(k => c[k] != null)
         .map(k => k + " " + (c[k] > 0 ? "+" : "") + rate(c[k], "%")).join(" · ");
       return `<details><summary><strong>${esc(r.model)}</strong> · ${esc(r.build)} · ${fmtCtx(r.size)} · ${r.slots} slot(s)
-        · ${rate(r.decode," t/s")} · TTFT ${rate(r.ttft," s")} · ${Object.values(r.checks).filter(Boolean).length}/6 checks${alerts}</summary>
+        · ${rate(r.decode," t/s")} · TTFT ${rate(r.ttft," s")} · ${Object.values(r.checks).filter(Boolean).length}/${Object.keys(r.checks).length} checks${alerts}</summary>
         <p>${new Date(r.time*1000).toLocaleString()} · ${esc(r.gpu)} · ${esc(r.engine)} · ${fmtCtx(r.context)} context · ${esc(r.config)}</p>
         <p>${tests}</p>
         <p>Input ${rate(r.inputs)} · Effective prefill ${rate(r.prefill," t/s")} · Visible ${rate(r.visible," s")} · Repeat TTFT ${rate(r.warm_ttft," s")} · Repeat cached ${rate(r.warm_cached)}
@@ -4935,6 +4941,19 @@
       } catch (e) { toast("Reset failed: " + e.message, "bad"); }
     };
 
+    for (const id of ["auto","fast","coding","reasoning","subagent","vision"]) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "btn sm";
+      btn.textContent = "station/" + id;
+      btn.onclick = async () => {
+        try {
+          await navigator.clipboard.writeText(btn.textContent);
+          toast("Copied " + btn.textContent, "good");
+        } catch { toast("Select the ID and copy it manually"); }
+      };
+      $("routeIds").append(btn);
+    }
     $("btnCopyApi").onclick = () => {
       if (!state.data) return;
       const url = state.data.api_url;

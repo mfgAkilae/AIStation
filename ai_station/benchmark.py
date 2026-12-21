@@ -155,6 +155,16 @@ def user(text):
 
 
 def check(worker, cancel, name):
+    if name == "coding":
+        msg = request(worker, cancel, [user(
+            "Return only the output of this Python code as a JSON list. "
+            "x = [3, 5, 2, 8, 1]; print([i*v for i,v in enumerate(x[::-1]) if v % 2])")])
+        return json.loads(msg["content"]) == [0, 15, 12]
+    if name == "reasoning":
+        msg = request(worker, cancel, [user(
+            "Four books A, B, C and D occupy positions 1 through 4. A immediately follows C. "
+            "B is last. D precedes C. Return just the four letters in order without spaces.")])
+        return msg["content"].strip().upper() == "DCAB"
     if name == "tools":
         tool = {"type": "function", "function": {"name": "lookup", "parameters": {
             "type": "object", "properties": {"id": {"type": "integer"}}, "required": ["id"]}}}
@@ -175,7 +185,10 @@ ERRORS = (ValueError, KeyError, TypeError, IndexError, AttributeError, OSError, 
 
 
 def measure(worker, cancel, size, parallel, sensors):
-    messages = [user(prompt(size))]
+    # Leave room for chat wrapping and generation at the context boundary.
+    context = worker.plan.get("context") or worker.config.context_size
+    target = min(size, context - 512) if context else size
+    messages = [user(prompt(target))]
 
     def stream():
         return request(worker, cancel, messages, stream=True, stream_options={"include_usage": True})
@@ -186,7 +199,7 @@ def measure(worker, cancel, size, parallel, sensors):
     row["checks"] = {key: row.pop(key) for key in ("stream", "answer", "no_loop")}
     warm = stream()
     row.update(warm_ttft=warm["ttft"], warm_cached=warm["cached"])
-    for name in ("json", "tools", "multi_turn"):
+    for name in ("json", "tools", "multi_turn", "coding", "reasoning"):
         try:
             row["checks"][name] = check(worker, cancel, name)
         except ERRORS:
@@ -399,7 +412,7 @@ class Optimizer:
         after = slot.tracker.snapshot()["totals"]
         drafted = (after.get("drafted") or 0) - (before.get("drafted") or 0)
         accepted = (after.get("accepted") or 0) - (before.get("accepted") or 0)
-        row.update(time=time.time(), suite=1, model=name, gpu=gpu, config=signature,
+        row.update(time=time.time(), suite=2 if ctx and size > ctx-512 else 1, model=name, gpu=gpu, config=signature,
                    context=ctx, slots=slots, size=size, build=worker.engine_label,
                    engine=f"{worker.engine}/{worker.config.backend}",
                    acceptance=round(100*accepted/drafted, 1) if 0 <= accepted <= drafted and drafted else None)

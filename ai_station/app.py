@@ -1277,6 +1277,8 @@ class Station:
             pool = getattr(getattr(self, "desktop_pool", None), "pool", None)
             if pool:
                 cards = {c["index"]: c for c in self.gpu_monitor.all_gpus if c.get("vendor") in model_pool.GPU_VENDORS}
+                if pool.automatic:
+                    pool.router.update_devices(cards)
                 self.optimizer.check_idle(pool)
                 for index, slot in pool.poll_targets():
                     slot_gpu = cards.get(index)

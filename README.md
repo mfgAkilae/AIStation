@@ -24,9 +24,13 @@ Choose **Start preset** to save tuning for that model and start it. The button s
 
 **Telemetry** shows performance, slots and engine details, requests, and logs with coding agents. When multiple models are loaded simultaneously across GPUs, switch between them directly from the telemetry bar. Choose a window from 1 to 30 minutes. Move the pointer across either chart or focus it and use the arrow keys to inspect both charts at the same time. **Pause** freezes the display while collection continues. **Export CSV** saves the selected window of numeric samples with UTC timestamps. Gaps in engine data stay blank, even when GPU readings continue.
 
+## Intelligent routing
+
+Use `station/auto`, `station/fast`, `station/coding`, `station/reasoning`, `station/subagent` or `station/vision` in the OpenAI API with automatic placement. Copy IDs from **Settings → API & Agents**. The router combines local benchmark results with available GPUs, context, slots and worker load. See the [routing guide](docs/model-pool.md#automatic-routing) for affinity, fallback and capability limits.
+
 ## Benchmark and optimize
 
-Open **Optimize** with automatic placement active. Select installed models and run a local benchmark. The short run sends synthetic streaming requests at roughly 4K input tokens twice, tests JSON, a tool call, multi-turn recall, visible output and repetition, and measures two concurrent requests when there are enough slots. No tool is executed. **Full suite** adds ~32K and ~128K recall when context allows, then reloads the model for a 4K trial with one or two slots. This can park idle workers and leaves the temporary worker stopped. Cancel takes effect between loads, requests and stream events.
+Open **Optimize** with automatic placement active. Select installed models and run a local benchmark. The short run sends synthetic streaming requests at roughly 4K input tokens twice, tests JSON, a tool call, multi-turn recall, code tracing, a reasoning puzzle, visible output and repetition, and measures two concurrent requests when there are enough slots. No tool is executed. **Full suite** adds ~32K and ~128K recall when context allows, then reloads the model for a 4K trial with one or two slots. This can park idle workers and leaves the temporary worker stopped. Cancel takes effect between loads, requests and stream events.
 
 Results live in `ai-station.benchmarks.sqlite3` beside the settings file. Only model and GPU identifiers, build, configuration fingerprint, checks and measurements are stored. The latest 200 results feed the comparison and recommendations. Missing usage or sensor readings leave gaps. Effective prefill includes request latency, power and VRAM are sampled across the whole device, and per-run acceptance uses available engine counters. Other workloads and warm caches affect comparisons.
 
