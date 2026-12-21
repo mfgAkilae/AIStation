@@ -569,6 +569,48 @@ class PoolTests(unittest.TestCase):
                 api.shutdown()
                 backend.shutdown()
 
+    def test_next_model_waits_until_the_previous_engine_is_really_gone(self):
+        pool = self.automatic_pool()
+        polls, early = [], []
+
+        def exiting():
+            # The launcher reports "stopped" at once. The engine needs a few more polls.
+            polls.append(1)
+            return MAIN not in pool.live and len(polls) < 6
+
+        cards = mp.pool_cards()
+        placement = mp.placement
+
+        def place(route, reserve, rows):
+            if pool.live or 0 < len(polls) < 6:
+                early.append(route.model)
+                raise RuntimeError("Plan needs 20000 MiB VRAM")
+            return placement(route, reserve, rows)
+
+        with pool.lease(MAIN):
+            pass
+        with pool.changed:
+            pool._stop(MAIN)
+            polls.clear()
+        with patch.object(mp.supervisor, "exiting", side_effect=exiting), \
+                patch.object(mp, "placement", side_effect=place), \
+                patch.object(mp, "pool_cards", return_value=cards), pool.lease(GEMMA, timeout=0):
+            self.assertIn(GEMMA, pool.live)
+        self.assertEqual(early, [])
+        self.assertGreaterEqual(len(polls), 6)
+
+    def test_cold_models_keep_quality_when_the_newest_row_is_long_context(self):
+        pool = self.automatic_pool()
+        name = next(iter(pool.routes))
+        groups = {g: {"a": 1.0, "b": 1.0, "c": 1.0} for g in ("coding", "reasoning")}
+        base = dict(model=pool.routes[name].model, gpu="g", build="b", slots=1, decode=50, ttft=1,
+                    checks={}, config="x", suite=1, context=140000)
+        rows = [dict(base, size=131072, time=2),
+                dict(base, size=4096, time=1, quality=dict(version=mp.routing.quality.VERSION, groups=groups))]
+        with patch.object(mp.routing, "evidence", return_value=rows):
+            entry = next(m for m in mp.routing.capabilities(pool)["models"] if m["id"] == name)
+        self.assertIsNotNone(entry["quality"])
+
     def test_auto_helper_uses_spare_main_slot_before_loading_another_model(self):
         pool = self.automatic_pool()
         alias = "station/subagent"
@@ -622,11 +664,23 @@ class PoolTests(unittest.TestCase):
                 return dict(engine="llama_local", bytes=512 * 2**20, context=32768)
             return original(name, *args)
 
+        passed = {"tasks": {k: dict(passed=True, seconds=1) for k in mp.routing.agentbench.TASKS}}
+        failed = {"tasks": {k: dict(passed=False, seconds=1) for k in mp.routing.agentbench.TASKS}}
+
+        def evidence(agent):
+            return [dict(model=small, gpu="other", slots=1, size=4096, build="b", engine="e", config="c",
+                         context=32768, checks={}, agent=agent)]
+        rows = evidence(passed)
+
         def rank():
             with pool.changed, patch.object(mp.catalog, "get_model", side_effect=spec):
-                return pool.router.rank(pool, task, cards, [])
+                return pool.router.rank(pool, task, cards, rows)
 
         self.assertEqual(rank()[0], (small, 1))
+        # Fitting the helper GPU does not qualify an untested or failing model.
+        for rows in ([], evidence(failed)):
+            self.assertEqual(rank(), [(usual, 0), (small, 1)])
+        rows = evidence(passed)
         cards[1]["display_active"] = False
         self.assertEqual(rank()[0], (usual, 1))
         cards[1]["display_active"] = True

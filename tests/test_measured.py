@@ -12,7 +12,7 @@ from ai_station.config import Config
 
 
 def row(**overrides):
-    return dict(dict(ok=True, slots=1, context=8192, free=4000, latency=3, parallel=None, quality=3,
+    return dict(dict(ok=True, slots=1, context=8192, free=4000, decode=100, latency=3, parallel=None, quality=3,
                      shape={"context": 8192, "slots": 1}, patch={}), **overrides)
 
 
@@ -79,6 +79,112 @@ class MeasuredTests(unittest.TestCase):
         self.assertEqual(m.goal("review", 65536, 1, False), "Long Context")
         self.assertEqual(m.goal("subagent", 100, 1, False), "Multi Agent")
         self.assertEqual(m.goal("fast", 100, 1, True), "Desktop Friendly")
+
+    def test_challengers_must_clear_noise_and_pay_for_a_smaller_context(self):
+        base = row(context=131072, latency=1, parallel=100, latency_spread=.02, parallel_spread=.02)
+
+        def wins(profile, **changes):
+            other = row(**{**dict(context=131072, latency=1, parallel=100, patch={"a": 1}), **changes})
+            return m.select([base, other], profile, base) is other
+        self.assertFalse(wins("Interactive", latency=.96))
+        self.assertTrue(wins("Interactive", latency=.93))
+        self.assertFalse(wins("Interactive", latency=.93, latency_spread=.2))
+        self.assertFalse(wins("Coding", latency=.85, context=32768))
+        self.assertTrue(wins("Coding", latency=.6, context=32768))
+        self.assertTrue(wins("Coding", quality=4, latency=2))
+        self.assertFalse(wins("Coding", quality=2, latency=.1))
+        self.assertFalse(wins("Multi Agent", parallel=101))
+        self.assertTrue(wins("Multi Agent", parallel=120))
+        self.assertFalse(wins("Desktop Friendly", free=4900))
+        self.assertTrue(wins("Desktop Friendly", free=5100))
+        self.assertTrue(wins("Long Context", context=262144, latency=5))
+        self.assertFalse(wins("Long Context", context=65536, latency=.1))
+        base["ok"] = False
+        self.assertTrue(wins("Interactive", latency=.99))
+
+    def test_screen_takes_the_median_of_separate_prompts(self):
+        prompts = []
+
+        def probe(worker, cancel, size, number=0):
+            prompts.append(number)
+            return dict(visible=[1, 9, 2][number // 100], ttft=1, decode=128, outputs=100)
+        slot = SimpleNamespace(worker=None, gpus=(0,))
+        with patch.object(m, "probe", side_effect=probe), patch.object(b, "check", return_value=True), \
+                patch.object(b, "Sensors") as sensors:
+            sensors.return_value.__enter__.return_value.metrics.return_value = {"free": 1}
+            result = m.screen(slot, {}, {"context": 8192, "slots": 2}, SimpleNamespace(station=None, cancel=None))
+        self.assertEqual((result["latency"], result["samples"]), (3, 3))
+        self.assertEqual(result["latency_spread"], round(8/3, 4))
+        self.assertEqual(len(prompts), len(set(prompts)))
+        self.assertTrue(result["parallel"])
+
+    def test_interrupted_run_continues_with_finished_trials(self):
+        measured, resumed = [], []
+
+        @contextmanager
+        def trial(name, device, recipe, cancel, seen=None, expected=None):
+            shape = {"context": 8192, "slots": 1, "id": str(recipe)}
+            fresh = expected is not None or m.digest(shape) not in (seen or ())
+            resumed.append(not fresh)
+            yield SimpleNamespace(worker=None) if fresh else None, dict(
+                model="demo", device="gpu", build="A", desktop=True, revision=self.revision), shape
+
+        def screen(slot, recipe, shape, opt):
+            if len(measured) == stop:
+                raise b.Cancelled
+            measured.append(recipe)
+            return row(patch=recipe, shape=shape, decode=100)
+        self.pool.tuning_trial = trial
+        self.revision = "a"
+        options = [{}, {"batch": 512}, {"batch": 1024}]
+        with patch.object(m.catalog, "get_model", return_value={}), patch.object(m, "variants", return_value=options), \
+                patch.object(m, "screen", side_effect=screen), patch.object(m, "validate", return_value=verdict()), \
+                patch.object(m, "probe", return_value={"inputs": 6100}):
+            stop = 2
+            with self.assertRaises(b.Cancelled):
+                m.tune(self.pool, "demo", "gpu", self.opt)
+            self.assertFalse(self.pool.tuner.results)
+            stop = None
+            m.tune(self.pool, "demo", "gpu", self.opt)
+            self.assertEqual(measured, options)
+            self.assertIn(True, resumed)
+            self.assertFalse(self.pool.tuner.partial)
+            # Changed settings invalidate the finished trials.
+            measured.clear()
+            stop = 2
+            with self.assertRaises(b.Cancelled):
+                m.tune(self.pool, "demo", "gpu", self.opt)
+            stop, self.revision = None, "b"
+            m.tune(self.pool, "demo", "gpu", self.opt)
+            self.assertEqual(measured, options[:2] + options)
+
+    def test_single_sample_results_of_older_versions_no_longer_apply(self):
+        self.pool.tuner.save(dict(scope=dict(model="demo", device="gpu", build="A", revision="a", desktop=False),
+                                  time=1, winners={}))
+        self.assertEqual(len(m.Store(self.cfg).results), 1)
+        with patch.object(m, "METHOD", 3):
+            store = m.Store(self.cfg)
+        self.assertEqual((store.results, store.error, store.enabled), ({}, "", True))
+
+    def test_probe_answers_as_object_and_probe_failures(self):
+        names = ["a", "b", "c", "d"]
+        for text in ('[1,2,3,4]', '```json\n{"d":4,"c":3,"b":2,"a":1}\n```', '[{"a":1,"b":2,"c":3,"d":4}]'):
+            self.assertEqual(m.answer_fields(text, names), [1, 2, 3, 4])
+        self.assertEqual(m.answer_fields("no idea", names), [])
+        self.assertEqual(m.answer_fields('{"a":1}'), [])
+        store = SimpleNamespace(probes=[dict(prompt="x", expected=[1, 2, 3, 4], fields=names)] * 2)
+        budgets = []
+
+        def request(worker, cancel, messages, max_tokens):
+            budgets.append(max_tokens)
+            if len(budgets) == 1:
+                raise TimeoutError
+            return {"content": "[1,2,3,4]"}
+        with patch.object(m.agentbench, "run", return_value={"tasks": {"tools": {"passed": True, "seconds": 1}}}), \
+                patch.object(b, "request", side_effect=request):
+            result = m.validate(SimpleNamespace(worker=None, plan={"context": 131072}), store, self.opt, 15)
+        self.assertEqual((result["local"], result["fields"]), (4, 8))
+        self.assertEqual(budgets, [1800, 1800])
 
     def test_real_probe_export_format_and_strict_validation(self):
         path = self.cfg.save_path().with_suffix(".tuning-probes.json")

@@ -2572,10 +2572,7 @@
     }
     function bmLibrary() {
       if (!bmData) return;
-      const measured = new Map();
-      for (const r of bmData.history) {
-        if (r.size===4096 && r.gpu===bmData.gpu && !measured.has(r.model)) measured.set(r.model,r.decode);
-      }
+      const measured = new Map(Object.entries(bmData.speeds || {}));
       const top = Math.max(1,...measured.values());
       const box = $("benchModels"), offset = box.scrollTop;
       const ids = bmFiltered();
@@ -2607,7 +2604,7 @@
       const open = new Set([...box.querySelectorAll("details[open]")].map(el => el.dataset.key));
       box.innerHTML = rows.slice(0,bmLimit).map(benchResult).join("") || '<div class="bm-empty">Run your first benchmark to compare results here.</div>';
       for(const row of box.querySelectorAll("details")) row.open=open.has(row.dataset.key);
-      $("bmTotal").textContent = rows.length + " runs";
+      $("bmTotal").textContent = rows.length < bmData.runs ? "Latest " + rows.length + " of " + bmData.runs : rows.length + " runs";
       $("bmMore").classList.toggle("hidden",rows.length<=bmLimit);
     }
     function bmPresets() {
@@ -2646,17 +2643,19 @@
       box.dataset.key=key;
       box.innerHTML=results.map((r,i)=>{
         const lines=Object.entries(r.winners).map(([goal,v])=>{
-          const a=v.validation, s=v.shape, lb=a.fields?" · LocalBench "+a.local+"/"+a.fields:"";
+          const a=v.validation, s=v.shape, lb=!a.fields?"":a.local?" · LocalBench "+a.local+"/"+a.fields:" · LocalBench 0/"+a.fields+", no evidence";
+          const spread=goal==="Multi Agent"?v.parallel_spread:v.latency_spread;
+          const kept=JSON.stringify(v.patch)==="{}"?"Unchanged launch":"Beats the unchanged launch";
           const metric=goal==="Multi Agent"?v.parallel.toFixed(1)+" t/s total":goal==="Long Context"?
             v.tested_tokens+" input tokens":goal==="Desktop Friendly"?Math.round(v.free)+" MiB free":v.latency+" s / 128 tokens";
           const options=[s.kv_label,s.spec_type, s["--batch-size"]&&"Batch "+s["--batch-size"],
             s["--ubatch-size"]&&"Microbatch "+s["--ubatch-size"],s.cpu_layers!=null&&"CPU layers "+s.cpu_layers,
             s["--reasoning-budget"]&&"Reasoning "+s["--reasoning-budget"]].filter(Boolean).join(" · ");
           return '<div class="tune-result"><b>'+esc(goal)+'</b><span>'+v.slots+' slot(s) · '+fmtCtx(v.context)+
-            '<small>'+esc(options)+'</small></span><span>'+esc(metric)+'<small>Agent '+a.agent.passed+'/'+a.agent.scored+esc(lb)+'</small></span></div>';
+            '<small>'+esc(kept+(options?" · "+options:""))+'</small></span><span>'+esc(metric+(spread==null||goal==="Long Context"||goal==="Desktop Friendly"?"":" ±"+(50*spread).toFixed(1)+"%"))+'<small>Agent '+a.agent.passed+'/'+a.agent.scored+esc(lb)+'</small></span></div>';
         }).join("");
         const trials=r.trials.map(t=>'<small>'+esc(JSON.stringify(t.patch)==="{}"?"Baseline":JSON.stringify(t.patch))+
-          ' · '+Number(t.decode).toFixed(1)+' t/s · '+t.quality+'/4 checks'+(t.ok?"":" · Rejected")+'</small>').join("");
+          ' · '+Number(t.decode).toFixed(1)+' t/s · '+t.latency+' s'+(t.samples?" (median of "+t.samples+")":"")+' · '+t.quality+'/4 checks'+(t.ok?"":" · Rejected")+'</small>').join("");
         const failed=r.failed.map(f=>'<small>'+esc(JSON.stringify(f.patch))+' · '+esc(f.reason)+'</small>').join("");
         return '<details '+(i===0?"open":"")+'><summary><b>'+esc(bmName(r.scope.model))+'</b> · '+esc(r.scope.gpu)+' · '+
           esc(r.scope.build)+' · '+new Date(r.time*1000).toLocaleString()+'</summary>'+

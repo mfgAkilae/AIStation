@@ -109,7 +109,7 @@ def assignment(alias, policy, cards):
 def capabilities(pool):
     """Snapshot only. Never load a model or query an engine for discovery."""
     from .clients import family_compat
-    rows = evidence(pool.config)
+    results = by_model(evidence(pool.config))
     with pool.changed:
         devices = pool.router._devices[1]
         result = []
@@ -125,12 +125,14 @@ def capabilities(pool):
             compat = family_compat(spec.get("family", "local"), local_meta=spec.get("local_meta"))
             build = slot.worker.engine_label if slot else None
             gpu = " + ".join(hardware.gpu_key(devices[i]) for i in slot.gpus if i in devices) if slot else None
+            rows = results.get(route.model, [])
             if gpu:
                 row = measured(rows, route.model, gpu, build, slots, 4096)
             else:
-                row = next((r for r in rows if r["model"] == route.model and r["slots"] == slots
-                            and (not build or r["build"] == build)), None)
-            agent_row = next((r for r in rows if r.get("agent") and r["model"] == name and
+                # Long-context rows carry no suite results. Merge them from the same setup.
+                last = next((r for r in rows if r["slots"] == slots and (not build or r["build"] == build)), None)
+                row = last and measured(rows, route.model, last["gpu"], last["build"], slots, 4096)
+            agent_row = next((r for r in results.get(name, []) if r.get("agent") and
                               (not build or r["build"] == build) and (not gpu or r["gpu"] == gpu)), None)
             used = slot.active + pool.waiting[name] if slot else 0
             available = max(0, slots - used) if slot else 0
@@ -253,6 +255,14 @@ def evidence(config):
         return benchmark.history(benchmark.history_path(config))
     except (OSError, sqlite3.Error, ValueError):
         return []
+
+
+def by_model(rows):
+    """Ranking visits every installed model. Do not scan the complete history each time."""
+    index = {}
+    for row in rows:
+        index.setdefault(row["model"], []).append(row)
+    return index
 
 
 def measured(rows, name, gpu, build, slots, context):
@@ -380,7 +390,9 @@ class Router:
                           priority=policy["priority"], placement=placement, required_gpu=pinned, candidates=[])
         if pinned and target is None:
             return []
+        results = by_model(rows)
         for name, route in pool.routes.items():
+            rows = results.get(name, [])
             if name not in preferred and not policy["fallback"]:
                 continue
             spec = catalog.get_model(route.model, pool.library) or {}
@@ -408,8 +420,13 @@ class Router:
             if live and slot.gpus:
                 devices = [slot.gpus[0]]
             # Correctness can inform a cold start on another device. Never transfer its timings.
-            prior = next((r for r in rows if r.get("agent") and r["model"] == name
+            prior = next((r for r in rows if r.get("agent")
                           and (not live or r["build"] == slot.worker.engine_label)), None)
+            verdict = agentbench.rating((prior or {}).get("agent"))["label"]
+            graded = next((share for share in (quality.overall(r) for r in rows)
+                           if share is not None), None)
+            failing = verdict == "Unsuitable" or graded is not None and graded < .6
+            proven = not failing and (verdict != "Untested" or graded is not None)
             options = []
             target_reason = "incompatible GPU or benchmark result"
             for index in devices:
@@ -519,6 +536,11 @@ class Router:
                     capacity = 2
                 elif tight and not pinned and desktop_reserve(cards.get(target)):
                     capacity = 2
+                # Fitting the helper GPU is no reason to answer with a model that failed the
+                # suites, or with an untested one while the profile names tested choices.
+                if helper and name not in preferred and (failing or preferred and not proven and not live):
+                    capacity = 4
+                    reasons.append("failed local quality checks" if failing else "not tested yet, last resort")
                 key = (cooling, capacity, not pin, weak, preference, seconds, name)
                 choices.append((key, name, idx, reasons))
         ranked = sorted(choices)[:3]

@@ -1,6 +1,7 @@
 """Local, opt-in benchmarks. Only synthetic requests and numeric results leave the runner."""
 from __future__ import annotations
 
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 import hashlib
@@ -43,21 +44,80 @@ def _read_result(raw):
     return row
 
 
-def history(path, limit=200):
-    if not path.is_file():
+def _table(db, name):
+    return db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone()
+
+
+def recent(rows):
+    """Bound history per setup, newest first. A large run must not displace other models."""
+    setups, suites = {}, Counter()
+    for row in rows:
+        setup = tuple(row.get(k) for k in ("model", "gpu", "slots", "size"))
+        versions = setups.setdefault(setup, Counter())
+        version = (row.get("config"), row.get("build"))
+        keep = versions[version] < 2 and (version in versions or len(versions) < 3)
+        if keep:
+            versions[version] += 1
+        # Agent and quality verdicts are rare. Newer speed runs do not replace them.
+        for suite in ("agent", "quality"):
+            if row.get(suite):
+                suites[suite, setup] += 1
+                keep |= suites[suite, setup] <= 2
+        if keep:
+            yield row
+
+
+_history_lock = threading.Lock()
+_history_cache = {}
+
+
+def history(path):
+    """Treat the rows as read-only. Requests share one parsed copy until the file changes."""
+    try:
+        stat = path.stat()
+    except OSError:
         return []
-    with closing(sqlite3.connect(path)) as db:
-        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='runs'").fetchone():
-            return []
-        return [_read_result(row[0]) for row in db.execute(
-            "SELECT result FROM runs ORDER BY id DESC LIMIT ?", (limit,))]
+    signature = (stat.st_mtime_ns, stat.st_size)
+    with _history_lock:
+        cached = _history_cache.get(path)
+        if cached and cached[0] == signature:
+            return list(cached[1])
+        with closing(sqlite3.connect(path)) as db:
+            rows = list(recent(_read_result(row[0]) for row in db.execute(
+                "SELECT result FROM runs ORDER BY id DESC"))) if _table(db, "runs") else []
+        _history_cache[path] = signature, rows
+        return list(rows)
 
 
 def save(path, row):
     path.parent.mkdir(parents=True, exist_ok=True)
+    with _history_lock:
+        _history_cache.pop(path, None)
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute("CREATE TABLE IF NOT EXISTS runs(id INTEGER PRIMARY KEY, result TEXT NOT NULL)")
+            db.execute("INSERT INTO runs(result) VALUES (?)", (json.dumps(row, allow_nan=False),))
+
+
+def save_batch(path, batch, key=None):
+    """Keep what a run covered and why models failed. Messages are the redacted ones."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    data = json.dumps(batch, allow_nan=False)
     with closing(sqlite3.connect(path)) as db, db:
-        db.execute("CREATE TABLE IF NOT EXISTS runs(id INTEGER PRIMARY KEY, result TEXT NOT NULL)")
-        db.execute("INSERT INTO runs(result) VALUES (?)", (json.dumps(row, allow_nan=False),))
+        db.execute("CREATE TABLE IF NOT EXISTS batches(id INTEGER PRIMARY KEY, data TEXT NOT NULL)")
+        if key is None:
+            key = db.execute("INSERT INTO batches(data) VALUES (?)", (data,)).lastrowid
+            db.execute("DELETE FROM batches WHERE id <= ?", (key - 20,))
+        else:
+            db.execute("UPDATE batches SET data = ? WHERE id = ?", (data, key))
+    return key
+
+
+def last_batch(path):
+    if not path.is_file():
+        return None
+    with closing(sqlite3.connect(path)) as db:
+        row = _table(db, "batches") and db.execute("SELECT data FROM batches ORDER BY id DESC LIMIT 1").fetchone()
+    return json.loads(row[0]) if row else None
 
 
 def changes(row, previous):
@@ -346,6 +406,8 @@ def issue_message(exc):
         return "The worker timed out. Check the running engine in Telemetry."
     if isinstance(exc, Inconclusive):
         return "Incomplete engine response. Check API support and retry."
+    if "server exited" in reason:
+        return "The engine could not load this model. Its own message is in station.log."
     return "Worker unavailable. Check the engine and model files in Models and the log in Telemetry."
 
 
@@ -370,10 +432,50 @@ class Optimizer:
         self.tune_checked = set()
         self.next_tune = time.monotonic() + 180
         self.next_check = time.monotonic() + 120
+        self.batch_key = None
+        self.restored = False
 
     @property
     def path(self):
         return history_path(self.station.config)
+
+    def store_batch(self, state):
+        """Background checks never replace the outcome of the user's last run."""
+        if self.idle_run:
+            return
+        with self.lock:
+            data = dict(state=state, suite=self.suite, models=list(self.batch), finished=self.finished,
+                        issues=list(self.issues), skipped=list(self.skipped), time=time.time())
+        try:
+            self.batch_key = save_batch(self.path, data, self.batch_key)
+        except (OSError, sqlite3.Error) as exc:
+            LOG.warning("Cannot save the benchmark outcome: %s", exc)
+
+    def restore_batch(self):
+        """Show the last manual run again after a restart or a background check."""
+        self.restored = True
+        try:
+            data = last_batch(self.path)
+            if not data:
+                return
+            issues = [{k: str(i[k]) for k in ("model", "stage", "message")} for i in data["issues"]]
+            models, finished = [str(m) for m in data["models"]], int(data["finished"])
+            suite, skipped, state = str(data["suite"]), [str(s) for s in data["skipped"]], data["state"]
+            when = time.strftime("%Y-%m-%d %H:%M", time.localtime(data["time"]))
+        except (OSError, sqlite3.Error, ValueError, KeyError, TypeError, OverflowError):
+            LOG.warning("Cannot read the last benchmark outcome")
+            return
+        if state == "running":
+            state = "interrupted"
+            issues += [dict(model=m, stage="Not run", message="AI Station closed before this model finished.")
+                       for m in models[finished:]]
+        with self.lock:
+            if self.running:
+                return
+            self.batch, self.finished, self.suite = models, finished, suite
+            self.issues, self.skipped = issues, skipped
+            self.failures = [f"{i['model']} · {i['stage']} · {i['message']}" for i in issues]
+            self.progress = f"Last run {state} · {when}"
 
     def snapshot(self):
         pool = self.station.desktop_pool.pool
@@ -390,7 +492,13 @@ class Optimizer:
                                               live=name in pool.live and pool.live[name].worker.state == "running")
         card = self.station.current_card()
         gpu = hardware.gpu_key(card) if card else ""
+        if not self.restored and not self.running:
+            self.restore_batch()
         rows = history(self.path)
+        speeds = {}
+        for r in rows:
+            if r["size"] == SIZES[0] and r["gpu"] == gpu:
+                speeds.setdefault(r["model"], r.get("decode"))
         tuner = getattr(pool, "tuner", None)
         with self.lock:
             return dict(running=self.running, progress=self.progress, errors=list(self.failures), skipped=list(self.skipped),
@@ -398,7 +506,8 @@ class Optimizer:
                         suite=self.suite, qualify=self.qualify,
                         tuning=tuner.summaries() if tuner else [], tune_enabled=bool(tuner and tuner.enabled),
                         tuning_error=tuner.error if tuner else "", local_probes=len(tuner.probes) if tuner else 0,
-                        recheck=self.recheck, pending=sorted(self.pending), models=names, history=rows, gpu=gpu,
+                        recheck=self.recheck, pending=sorted(self.pending), models=names, gpu=gpu,
+                        history=rows[:200], runs=len(rows), speeds=speeds,
                         fast=best(rows, gpu, names), multi=best(rows, gpu, names, True))
 
     def action(self, body):
@@ -477,7 +586,10 @@ class Optimizer:
             self.finished = 0
             self.skipped = []
             self.progress = "Preparing"
+            self.restored = True
+            self.batch_key = None
             self.pending.difference_update(names)
+        self.store_batch("running")
         threading.Thread(target=self.run, args=(pool, self.batch, full, extended or full),
                          name="benchmark", daemon=True).start()
 
@@ -583,11 +695,27 @@ class Optimizer:
 
     def record_issue(self, name, stage, exc):
         detail = issue_message(exc)
+        # The dashboard shows a redacted hint. Keep the cause in the local log.
+        LOG.warning("Benchmark failed for %s (%s): %s: %s", name, stage, type(exc).__name__, exc)
         with self.lock:
             self.issues.append(dict(model=name, stage=stage, message=detail))
             self.failures.append(f"{name} · {stage} · {detail}")
 
+    def reload(self, pool, name, resident):
+        """Return the model a tuning run unloaded. A waiting request decides for itself."""
+        if not resident or pool.closing.is_set() or self.cancel.is_set() and not self.user_cancelled:
+            return
+        self.progress = f"Reloading {name}"
+        role, context = resident.goal or ("", 0)
+        try:
+            with pool.lease(name, timeout=10, preferred_gpus=resident.gpus, priority="background",
+                            demand_context=context, role=role):
+                pass
+        except (RuntimeError,) + ERRORS as exc:
+            LOG.warning("Cannot reload %s after tuning: %s", name, exc)
+
     def run(self, pool, names, full, extended=False):
+        state = "failed"
         try:
             for i, name in enumerate(names, 1):
                 if self.cancel.is_set() or pool.closing.is_set():
@@ -604,8 +732,12 @@ class Optimizer:
                                 self.tune_checked.add((name, self.tune_device, original.worker.engine_label,
                                                        measured.revision(pool, name), bool(card.get("display_active"))))
                             pool.tuner.pending.pop(name, None)
-                        measured.tune(pool, name, self.tune_device, self)
+                        try:
+                            measured.tune(pool, name, self.tune_device, self)
+                        finally:
+                            self.reload(pool, name, original)
                         self.finished = i
+                        self.store_batch("running")
                         continue
                     card = self.station.current_card()
                     preferred = (card["index"],) if card else None
@@ -632,8 +764,11 @@ class Optimizer:
                 except (RuntimeError,) + ERRORS as exc:
                     self.record_issue(name, stage, exc)
                 self.finished = i
+                self.store_batch("running")
             self.progress = "Completed with errors" if self.failures else "Completed"
+            state = "completed"
         except Cancelled:
+            state = "cancelled"
             if self.suite == "tune" and self.idle_run and not self.user_cancelled:
                 with pool.changed:
                     pool.tuner.pending[name] = self.tune_device
@@ -646,8 +781,11 @@ class Optimizer:
             LOG.exception("Benchmark stopped")
             self.progress = "Failed. Check the station log."
         finally:
+            self.store_batch(state)
             with self.lock:
                 self.running = False
+            if self.idle_run:
+                self.restore_batch()
 
     def trial(self, pool, name, slot, worker, size, extended=False):
         cards = {c["index"]: c for c in self.station.gpu_monitor.all_gpus}
