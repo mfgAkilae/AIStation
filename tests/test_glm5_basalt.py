@@ -4,6 +4,7 @@ from __future__ import annotations
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from ai_station import autotune, catalog, clients, config as cfg_mod, hardware, metrics, vram
 from ai_station.engines import basalt as basalt_engine
@@ -65,6 +66,24 @@ class Glm5BasaltTest(unittest.TestCase):
                                               all_gpus=[RTX_5090, RTX_3080_TI], mode=mode)
             self.assertIn("GLM-5.3 Flash", str(tuned))
             self.assertNotIn("Steam", str(tuned))
+            self.assertNotIn("--spec 3", str(tuned))
+
+    def test_flash_drafter_is_opt_in(self):
+        mid = "glm-5.3-flash-nvfp4"
+        drafter = lambda **kw: basalt_engine.effective_drafter(cfg_mod.Config(model=mid, **kw), model_id=mid)
+        self.assertEqual(drafter(), "none")
+        self.assertEqual(drafter(basalt_drafter="mtp"), "mtp")
+        self.assertEqual(drafter(basalt_drafter="mtp", spec_enabled=False), "none")
+        steam = "glm-steam-320b-nvfp4"
+        self.assertEqual(basalt_engine.effective_drafter(cfg_mod.Config(model=steam), model_id=steam), "mtp")
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(basalt_engine, "runtime_supports_flag_for_model", return_value=True), \
+                mock.patch.object(basalt_engine, "is_loop2_v073_runtime", return_value=True):
+            for kwargs, spec in (({}, "0"), ({"basalt_drafter": "mtp"}, "3")):
+                cmd, _ = basalt_engine.build_command(
+                    config=cfg_mod.Config(model=mid, **kwargs), runtime_root=Path(tmp), model_folder=Path(tmp),
+                    model_id="glm-5.3-flash", model_key=mid, bootstrap=Path(tmp) / "run.py")
+                self.assertEqual(cmd[cmd.index("--spec") + 1], spec)
 
     def test_vram_plan_and_ram_warnings(self):
         cfg = cfg_mod.Config(model="glm-steam-320b-nvfp4", slots=4, basalt_kv="nvfp4", basalt_loop="t2")
@@ -517,7 +536,6 @@ class Glm5BasaltTest(unittest.TestCase):
             self.assertEqual(cmd_l2[cmd_l2.index("--vram-reserve-mib") + 1], "512")
 
     def test_find_runtime_prefers_local_090_loop_over_managed_080(self) -> None:
-        from unittest import mock
         from ai_station.engines import runtime_store
 
         def _make_rt(path: Path) -> None:
@@ -553,7 +571,6 @@ class Glm5BasaltTest(unittest.TestCase):
         import json
         import threading
         import urllib.request
-        from unittest import mock
         from ai_station import app, model_pool
         from tests.isolation import isolated_env
 

@@ -1833,7 +1833,7 @@ def _glm5_models() -> dict[str, dict]:
             "title": "GLM-5.3 Flash 320B A18B · Basalt NVFP4",
             "quant_badge": "BASALT NVFP4",
             "badge": "Official · RTX 5090 + 192 GB RAM",
-            "label": "[32 GB Blackwell + 192+ GB RAM] GLM-5.3 Flash Basalt NVFP4 (original Z.ai model, NVIDIA NVFP4 experts + MTP)",
+            "label": "[32 GB Blackwell + 192+ GB RAM] GLM-5.3 Flash Basalt NVFP4 (original Z.ai model, NVIDIA NVFP4 experts)",
             "tier": "32gb",
             "min_vram_gib": 28,
             "blackwell_required": True,
@@ -1844,14 +1844,14 @@ def _glm5_models() -> dict[str, dict]:
             "bytes": basalt_engine.GLM_FLASH_SIZE,
             "vram_gib": 28.0,
             "variant": "Z.ai GLM-5.3-Flash NVFP4",
-            "quality_label": "NVIDIA ModelOpt NVFP4 experts + Q8_0/F32 dense + MTP · 91.5% top-1 agreement with BF16",
+            "quality_label": "NVIDIA ModelOpt NVFP4 experts + Q8_0/F32 dense · 91.5% top-1 agreement with BF16",
             "tagline": (
                 "Z.ai's original GLM-5.3-Flash (320B MoE, 18B active) on Basalt: dense layers and the most used experts "
                 "in VRAM, 159.5 GiB of routed experts in host RAM."
             ),
             "why_choose": (
                 "The unmodified model for coding, reasoning and tool use, as a ready-made download. "
-                "About 14-16 tok/s on an RTX 5090 with 256 GB RAM."
+                "About 12-17 tok/s on an RTX 5090 with 256 GB RAM."
             ),
             "best_for": "RTX 5090 workstations with 192-256 GB host RAM.",
             "tradeoff": (
