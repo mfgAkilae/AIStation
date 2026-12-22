@@ -1345,6 +1345,10 @@ def effective_drafter(
         return "dflash2"
     if is_mistral5(mid):
         return "mtp"
+    if mid == KEY_GLM_FLASH_NVFP4:
+        # Its drafter pins 4.4 GiB beside 160 GiB of experts. On Windows most starts then ended in an
+        # out of memory error, and Basalt's guide leaves drafting off for this model. Opt in with "mtp".
+        return "mtp" if str(getattr(config, "basalt_drafter", "auto") or "auto").strip().lower() == "mtp" else "none"
     if is_glm5(mid):
         return "mtp"
     v073 = True if is_v073 is None else bool(is_v073)
@@ -2602,7 +2606,7 @@ def build_command(
         # Basalt 0.7.3-loop2+ runs the CUDA-pinned blk.45 MTP drafter with copies-only VRAM caching,
         # mtp_cache_latents, and 0.80 cumulative confidence cutoff (--spec 3: 19.2 conv / 20.6 prose tok/s exact Top-8).
         can_spec = v073_loop2 and runtime_supports_flag_for_model(root, "spec", "glm5next")
-        glm5_spec = "3" if (can_spec and getattr(config, "spec_enabled", True)) else "0"
+        glm5_spec = "3" if can_spec and effective_drafter(config, model_id=model_key) == "mtp" else "0"
         if "--spec" not in extra_flags:
             args.extend(["--spec", glm5_spec])
         args.extend(["--vision", "off", "--vram-reserve-mib", str(reserve_arg)])
