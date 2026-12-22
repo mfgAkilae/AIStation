@@ -92,8 +92,8 @@ KEYS = (
     *MISTRAL5_KEYS,
 )
 
-ENGINE = "Basalt 0.8.0"
-BUILD = "basalt-0.8.0-loop1"
+ENGINE = "Basalt 0.10.0"
+BUILD = "basalt-0.10.0-loop2"
 V0100_ENGINE = "Basalt 0.10.0"
 V0100_BUILD = "basalt-0.10.0"
 V0100_RELEASE = "https://github.com/jesdga95/basalt/releases/download/v0.10.0"
@@ -114,24 +114,25 @@ V0100_SOURCE_REV = "a4cfc94f798402d9895a55a68fdd3fafcc6ec429"
 V0100_SOURCE_URL = f"https://github.com/jesdga95/basalt/archive/{V0100_SOURCE_REV}.zip"
 V0100_CONVERTER_TREE_SHA256 = "8545679d85ebed289ea6bdd173315f59b38eadad10e05f667f40d64ca7f27bf4"
 LOCAL_PREFERRED_BUILDS: tuple[str, ...] = (
+    BUILD,
     "basalt-0.10.0-loop1",
     "basalt-0.10.0",
     "basalt-0.9.0-loop2",
     "basalt-0.9.0-loop1",
 )
-RELEASE = "https://github.com/mfgAkilae/AIStation/releases/download/runtime-basalt-0.8.0-loop1"
+RELEASE = f"https://github.com/mfgAkilae/AIStation/releases/download/runtime-{BUILD}"
 ARCHIVE_NAMES = {
-    "windows": "basalt-0.8.0-loop1-windows-x64.zip",
-    "linux": "basalt-0.8.0-loop1-linux-x64.tar.gz",
+    "windows": f"{BUILD}-windows-x64.zip",
+    "linux": f"{BUILD}-linux-x64.tar.gz",
 }
 ARCHIVE_HASHES = {
-    "windows": "e4a1523579d00bac456a80ead9355c69e5df0923fbd36357bcced7d4951b673e",
-    "linux": "eb2a74bbaed5267229d269a0691a1981402d645e62364f3e717ae367dc127315",
+    "windows": "0fa193474e89b946cf936c4e4c14aabd427775acd29002d58a72c8e8670361e3",
+    "linux": "57cd11f6564247fcc56dda169bcd459a5ddc10f78ddeecfe21154de9f8086514",
 }
 
 # Pinned Basalt 0.6.2 sidecar: supplies the self-contained Windows Python 3.14 + pinned vendor/ dependencies
-# shared zero-copy by Basalt 0.8.0-loop1 (identical pinned versions to Basalt 0.8.0 pyproject.toml).
-LOOP_ENGINE = "Basalt 0.8.0 (Looped-Qwen4)"
+# shared zero-copy by the default build (identical pinned versions to Basalt 0.10.0 pyproject.toml).
+LOOP_ENGINE = f"{ENGINE} (Looped-Qwen4)"
 LOOP_BUILD = BUILD
 PY_ENV_BUILD = "basalt-0.6.2-21e0661f-station3"
 PY_ENV_RELEASE = "https://github.com/mfgAkilae/QwenStation/releases/download/runtime-basalt-0.6.2-station3"
@@ -1197,12 +1198,9 @@ def is_loop2_v073_runtime(root: Path | None) -> bool:
     return not name.startswith("basalt-0.6") and match is not None and int(match[1]) >= 2
 
 
-def supports_glm5_exl3_peer(root: Path | None) -> bool:
-    """True for Basalt 0.9.0-loop2+ (and 0.9.1+): EXL3 peer GPU offload and fixed GLM5 VRAM reserve."""
-    if root is None:
-        return False
-    ver = _runtime_version(root)
-    return ver[:3] > (0, 9, 0) or (ver[:3] == (0, 9, 0) and ver[3] >= 2)
+def supports_glm5_exl3(root: Path | None) -> bool:
+    """EXL3 experts need our loop2 patches. Upstream Basalt, including 0.10.0, cannot load these packs."""
+    return root is not None and _runtime_version(root)[:3] >= (0, 9, 0) and _runtime_version(root)[3] >= 2
 
 
 _FLAGS_TOML_SECTION_RE = re.compile(r"^\[([a-z0-9_.-]+)\]\s*$")
@@ -1345,9 +1343,10 @@ def effective_drafter(
         return "dflash2"
     if is_mistral5(mid):
         return "mtp"
-    if mid == KEY_GLM_FLASH_NVFP4:
-        # Its drafter pins 4.4 GiB beside 160 GiB of experts. On Windows most starts then ended in an
-        # out of memory error, and Basalt's guide leaves drafting off for this model. Opt in with "mtp".
+    if is_glm5(mid) and not is_glm5_exl3(mid):
+        # The drafter pins about 4 GiB beside 160 GiB of NVFP4 experts and takes VRAM from their cache.
+        # On a 256 GB Windows host starts or later requests then ran out of memory, at no measurable gain.
+        # Basalt's guide leaves drafting off for GLM as well. Opt in with "mtp".
         return "mtp" if str(getattr(config, "basalt_drafter", "auto") or "auto").strip().lower() == "mtp" else "none"
     if is_glm5(mid):
         return "mtp"
@@ -1585,6 +1584,14 @@ def find_runtime(own_prefix: Path, *, need_loop: bool = False, model_id: str | N
                     stock_cands.append(cand)
         if stock_cands:
             local = max(stock_cands, key=_runtime_version)
+
+    if is_glm5_exl3(model_id):
+        cands = [c for c in (managed, local) if c is not None]
+        for root in roots:
+            if (root / "engine").is_dir():
+                cands.extend(c for c in (root / "engine").glob("basalt-*")
+                             if _has_core(c) and find_py_env(own_prefix, c) is not None)
+        return max((c for c in cands if supports_glm5_exl3(c)), key=_runtime_version, default=None)
 
     if is_museglimmer(model_id):
         # Prefer a Basalt 0.10.0+ runtime with native `museglimmer` support whenever installed.
@@ -2404,8 +2411,8 @@ def _install_py_env_runtime(prefix: Path, progress, cancelled, log) -> Path:
     return target
 
 
-def install(prefix: Path, progress, cancelled, log, *, need_loop: bool = False) -> Path:
-    found = find_runtime(prefix, need_loop=need_loop)
+def install(prefix: Path, progress, cancelled, log, *, need_loop: bool = False, model_id: str | None = None) -> Path:
+    found = find_runtime(prefix, need_loop=need_loop, model_id=model_id)
     if found is not None:
         return found
 
@@ -2517,7 +2524,7 @@ def build_command(
     adapter = find_loop_adapter_path(config.resolved_models_dir(), loop_mode) if loop_mode != "off" else None
     v073 = is_v073_runtime(root)
     v073_loop2 = is_loop2_v073_runtime(root)
-    glm5_loop2 = supports_glm5_exl3_peer(root)
+    glm5_loop2 = supports_glm5_exl3(root)
     use_multi_gpu = (
         v073
         and (not glm5_exl3 or glm5_loop2)
@@ -2541,7 +2548,9 @@ def build_command(
         if (context is not None and int(context) > 0)
         else effective_context(config, model_id=model_key)
     )
-    default_reserve = 512 if (glm5_pack and glm5_loop2) else (spec["vram_reserve_mib"] if v073 else 1024)
+    # Loop2 fits its windows into 512 MiB, but the larger caches above 64K context need more room.
+    small_reserve = glm5_pack and glm5_loop2 and max_ctx <= 65_536
+    default_reserve = 512 if small_reserve else (spec["vram_reserve_mib"] if v073 else 1024)
     reserve_arg = int(vram_reserve_mib) if vram_reserve_mib is not None else default_reserve
     pack_secs = basalt_ista.pack_sections(resolved_pack) if (ista_pack and resolved_pack.is_file()) else set()
 

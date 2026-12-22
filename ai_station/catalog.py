@@ -16,7 +16,7 @@ FAMILIES: dict[str, dict] = {
         "id": "qwen4",
         "label": "Qwen4 35B A3B",
         "short": "Qwen4",
-        "engine_label": "Basalt 0.8.0 / Strata 0.2.33 (HIP & CUDA) / llama.cpp b13435",
+        "engine_label": "Basalt 0.10.0 / Strata 0.2.37 (CUDA) / 0.2.33 (HIP) / llama.cpp b13588",
         "tagline": "1M context hybrid MoE (35B / 3B active) on Basalt, Strata (AMD/NVIDIA), or llama.cpp (ISTA GSQ-RCO & Q4–Q8).",
         "tone": "accent",
     },
@@ -40,8 +40,8 @@ FAMILIES: dict[str, dict] = {
         "id": "glm5",
         "label": "GLM-5.3 Flash / Steam 320B",
         "short": "GLM-5",
-        "engine_label": "Basalt 0.8.0 (Blackwell NVFP4 + RAM Expert Tier)",
-        "tagline": "320B MoE (18B active, KDA + Sparse MLA + mHC) running on RTX 5090 + 192+ GB RAM via native Basalt 0.8.0.",
+        "engine_label": "Basalt 0.10.0 (Blackwell NVFP4 + RAM Expert Tier)",
+        "tagline": "320B MoE (18B active, KDA + Sparse MLA + mHC) running on RTX 5090 + 192+ GB RAM via native Basalt.",
         "tone": "good",
     },
     "qwen38": {
@@ -56,7 +56,7 @@ FAMILIES: dict[str, dict] = {
         "id": "gemma4",
         "label": "Gemma 4",
         "short": "Gemma 4",
-        "engine_label": "llama.cpp b13435 (CUDA / Vulkan / ROCm)",
+        "engine_label": "llama.cpp b13588 (CUDA / Vulkan / ROCm)",
         "tagline": "Chat & prose specialist (31B, 26B-A4B, 12B, E4B — official, Artemis v1.2, Sprinkle Vanilla & Heretic + MTP).",
         "tone": "sub",
     },
@@ -64,7 +64,7 @@ FAMILIES: dict[str, dict] = {
         "id": "inkling",
         "label": "Inkling 2 Mini",
         "short": "Inkling 2",
-        "engine_label": "llama.cpp b13435 (CUDA / Vulkan / ROCm)",
+        "engine_label": "llama.cpp b13588 (CUDA / Vulkan / ROCm)",
         "tagline": "26.4B Looped MoE (5.4B eff.) with DFlash2 / DSpark up to 1M ctx — Standard, Cyber & Unbound.",
         "tone": "warn",
     },
@@ -72,7 +72,7 @@ FAMILIES: dict[str, dict] = {
         "id": "local",
         "label": "Local GGUFs",
         "short": "Local",
-        "engine_label": "llama.cpp b13435 (CUDA / Vulkan / ROCm)",
+        "engine_label": "llama.cpp b13588 (CUDA / Vulkan / ROCm)",
         "tagline": "Any GGUF file on disk with automatic header inspection, drafter & vision pairing.",
         "tone": "accent",
     },
@@ -776,9 +776,9 @@ def _qwen4_models() -> dict[str, dict]:
             "bytes": basalt_engine.PACK_SIZE,
             "vram_gib": 26.5,
             "variant": "Qwen4 35B A3B Basalt NVFP4",
-            "quality_label": "Calibrated NVFP4 + int8 dense + DFlash-2 · Basalt 0.8.0",
+            "quality_label": "Calibrated NVFP4 + int8 dense + DFlash-2 · Basalt",
             "tagline": (
-                "Flagship Qwen4 35B A3B on native Basalt 0.8.0 NVFP4: calibrated GPTQ experts, int8 dense "
+                "Flagship Qwen4 35B A3B on native Basalt NVFP4: calibrated GPTQ experts, int8 dense "
                 "projections, built-in DFlash-2 & Dec-7 MTP, tensor-core batched NVFP4 KV, 1M context, and optional Looped-Qwen4."
             ),
             "why_choose": (
@@ -808,9 +808,9 @@ def _qwen4_models() -> dict[str, dict]:
             "bytes": basalt_engine.NVIDIA_PACK_SIZE,
             "vram_gib": 26.5,
             "variant": "Qwen4 35B A3B NVIDIA NVFP4 (BF16 PLE)",
-            "quality_label": "NVIDIA ModelOpt NVFP4 (GPQA 86.7% · TB2.1 85.7%) + BF16 PLE + DFlash-2 · Basalt 0.8.0",
+            "quality_label": "NVIDIA ModelOpt NVFP4 (GPQA 86.7% · TB2.1 85.7%) + BF16 PLE + DFlash-2 · Basalt",
             "tagline": (
-                "NVIDIA's official Model Optimizer Qwen4-35B-A3B-NVFP4 checkpoint packaged for Basalt 0.8.0: "
+                "NVIDIA's official Model Optimizer Qwen4-35B-A3B-NVFP4 checkpoint packaged for Basalt: "
                 "original NVFP4 routed experts, BF16 PLE (0.15% L2 vs FP8 source), INT8 dense/head, RadixArk DFlash-2 & MTP, vision, and 1M context."
             ),
             "why_choose": (
@@ -840,9 +840,9 @@ def _qwen4_models() -> dict[str, dict]:
             "bytes": basalt_engine.MXFP8_PACK_SIZE,
             "vram_gib": 29.0,
             "variant": "Qwen4 35B A3B Basalt MXFP8",
-            "quality_label": "8-Bit MXFP8 + Q8_0 dense/PLE (KLD 0.039 · 95.4% Top-1) · Basalt 0.8.0",
+            "quality_label": "8-Bit MXFP8 + Q8_0 dense/PLE (KLD 0.039 · 95.4% Top-1) · Basalt",
             "tagline": (
-                "True 8-bit Qwen4 35B A3B on Basalt 0.8.0: MXFP8 tensor-core experts, Q8_0 dense projections & PLE, "
+                "True 8-bit Qwen4 35B A3B on Basalt: MXFP8 tensor-core experts, Q8_0 dense projections & PLE, "
                 "built-in DFlash-2 & Dec-7 MTP, adaptive GPU/RAM expert cache, and full 1M context."
             ),
             "why_choose": (
@@ -850,7 +850,7 @@ def _qwen4_models() -> dict[str, dict]:
                 "prefilling ~21K tok/s on RTX 5090 — ~2× faster than llama.cpp IQ3_XXS at more than double the weight precision."
             ),
             "best_for": "RTX 5090 workstations (>= 64 GB RAM) demanding maximum 8-bit precision without sacrificing Blackwell speed.",
-            "tradeoff": "61.9 GB pack; keeps ~86% of experts in 32 GB VRAM with ~14% adaptively cached in host RAM (supports Looped-Qwen4 v2.2 on Basalt 0.8.0).",
+            "tradeoff": "61.9 GB pack; keeps ~86% of experts in 32 GB VRAM with ~14% adaptively cached in host RAM (supports Looped-Qwen4 v2.2 on Basalt).",
         },
         "qwen4-basalt-ista-iq3xxs": {
             "family": "qwen4",
@@ -872,16 +872,16 @@ def _qwen4_models() -> dict[str, dict]:
             "bytes": basalt_engine.ISTA_IQ3_EST_SIZE,
             "vram_gib": 18.5,
             "variant": "Qwen4 35B A3B Basalt ISTA IQ3_XXS",
-            "quality_label": "ISTA GSQ-RCO IQ3_XXS (3.25 bpw · 100% avg) + Q8_0 PLE · Basalt 0.8.0",
+            "quality_label": "ISTA GSQ-RCO IQ3_XXS (3.25 bpw · 100% avg) + Q8_0 PLE · Basalt",
             "tagline": (
-                "ISTA-DASLab 3.25-bit GSQ-RCO routed experts + Q8_0 PLE running natively on Basalt 0.8.0: "
+                "ISTA-DASLab 3.25-bit GSQ-RCO routed experts + Q8_0 PLE running natively on Basalt: "
                 "bit-identical ISTA weights, built-in Dec-7 MTP (and grafted DFlash-2 when available), 1M NVFP4/INT8 KV, Looped-Qwen4 v2.2 (T=2/T=3/LoopCD), and 1-click local conversion."
             ),
             "why_choose": (
-                "Combines ISTA GSQ-RCO's near-BF16 14 GB GPU footprint with Basalt 0.8.0's CUDA graphs, native IQ kernels, and Dec-7 MTP "
+                "Combines ISTA GSQ-RCO's near-BF16 14 GB GPU footprint with Basalt's CUDA graphs, native IQ kernels, and Dec-7 MTP "
                 "(544 conv / 1,007 struct / 493 prose tok/s & 17K pp16k on RTX 5090 — >2× faster than llama.cpp CUDA!) while fitting 16 GB+ Blackwell GPUs."
             ),
-            "best_for": "16–32 GB Blackwell GPUs (RTX 5060 Ti 16 GB / 5070 Ti / 5080 / 5090) wanting ISTA IQ3_XXS precision at Basalt 0.8.0 speed.",
+            "best_for": "16–32 GB Blackwell GPUs (RTX 5060 Ti 16 GB / 5070 Ti / 5080 / 5090) wanting ISTA IQ3_XXS precision at Basalt speed.",
             "tradeoff": "One-time ~2 min local conversion from ISTA GGUFs (0 GB download if ISTA GGUFs are already on disk); requires Blackwell GPU.",
         },
         "qwen4-basalt-ista-iq2s": {
@@ -904,19 +904,19 @@ def _qwen4_models() -> dict[str, dict]:
             "bytes": basalt_engine.ISTA_IQ2_EST_SIZE,
             "vram_gib": 16.0,
             "variant": "Qwen4 35B A3B Basalt ISTA IQ2_S",
-            "quality_label": "ISTA GSQ-RCO IQ2_S (2.75 bpw · 95.3% avg) + Q8_0 PLE · Basalt 0.8.0",
+            "quality_label": "ISTA GSQ-RCO IQ2_S (2.75 bpw · 95.3% avg) + Q8_0 PLE · Basalt",
             "tagline": (
-                "Compact ISTA-DASLab 2.75-bit GSQ-RCO routed experts (11.9 GB GPU) + Q8_0 PLE running natively on Basalt 0.8.0: "
+                "Compact ISTA-DASLab 2.75-bit GSQ-RCO routed experts (11.9 GB GPU) + Q8_0 PLE running natively on Basalt: "
                 "built-in Dec-7 MTP, 1M elastic NVFP4/INT8 KV, Looped-Qwen4 v2.2 (T=2/T=3/LoopCD), and 1-click zero-dependency local conversion."
             ),
             "why_choose": (
-                "Smallest native Basalt 0.8.0 Qwen4 pack (~11.9 GB weights): hits 562 conv / 1,096 struct / 502 prose tok/s & 16.9K pp16k on RTX 5090 "
-                "(17.6 GiB VRAM still free alongside ComfyUI) and brings Basalt 0.8.0 speed + 1M context down to 12–16 GB Blackwell GPUs (RTX 5070 / 5060 Ti 16 GB)."
+                "Smallest native Basalt Qwen4 pack (~11.9 GB weights): hits 562 conv / 1,096 struct / 502 prose tok/s & 16.9K pp16k on RTX 5090 "
+                "(17.6 GiB VRAM still free alongside ComfyUI) and brings Basalt speed + 1M context down to 12–16 GB Blackwell GPUs (RTX 5070 / 5060 Ti 16 GB)."
             ),
             "best_for": "12–16 GB Blackwell GPUs (RTX 5070 / 5060 Ti / 5070 Ti) or RTX 5090 systems sharing VRAM with image/video models.",
             "tradeoff": "One-time ~2 min local conversion from ISTA GGUFs (0 GB download if ISTA GGUFs are already on disk); trades ~4.7% avg vs IQ3_XXS.",
         },
-        # ---- Qwen4 35B A3B Cybersecurity (Basalt 0.8.0 NVFP4 + ISTA GSQ-RCO IQ3_XXS) ----
+        # ---- Qwen4 35B A3B Cybersecurity (Basalt NVFP4 + ISTA GSQ-RCO IQ3_XXS) ----
         "qwen4-basalt-cyber-rezraf": {
             "family": "qwen4",
             "engine": "basalt",
@@ -937,9 +937,9 @@ def _qwen4_models() -> dict[str, dict]:
             "bytes": basalt_engine.CYBER_REZRAF_SIZE,
             "vram_gib": 26.5,
             "variant": "rezraf Qwen4 35B A3B Cyber v3 Basalt NVFP4",
-            "quality_label": "Calibrated IEEE-FP32 GPTQ NVFP4 + int8 dense + DFlash-2 & MTP · Basalt 0.8.0",
+            "quality_label": "Calibrated IEEE-FP32 GPTQ NVFP4 + int8 dense + DFlash-2 & MTP · Basalt",
             "tagline": (
-                "rezraf's Qwen4-35B-A3B-Cyber v3 on native Basalt 0.8.0 NVFP4: calibrated 1,200-conv GPTQ experts, "
+                "rezraf's Qwen4-35B-A3B-Cyber v3 on native Basalt NVFP4: calibrated 1,200-conv GPTQ experts, "
                 "int8 dense projections, built-in RadixArk DFlash-2 & Dec-7 MTP, vision, and 1M context (MIT)."
             ),
             "why_choose": (
@@ -969,9 +969,9 @@ def _qwen4_models() -> dict[str, dict]:
             "bytes": basalt_engine.CYBER_SERGIOGMN_SIZE,
             "vram_gib": 26.5,
             "variant": "sergiogmn Qwen4 35B A3B Cyber Basalt NVFP4",
-            "quality_label": "Calibrated GPTQ NVFP4 + Multilingual Fix v3.2 + Cyber-Frost DFlash-2 & MTP · Basalt 0.8.0",
+            "quality_label": "Calibrated GPTQ NVFP4 + Multilingual Fix v3.2 + Cyber-Frost DFlash-2 & MTP · Basalt",
             "tagline": (
-                "sergiogmn's Qwen4-35B-A3B-Cyber on calibrated Basalt 0.8.0 NVFP4 (johnlockejrr build): calibrated GPTQ "
+                "sergiogmn's Qwen4-35B-A3B-Cyber on calibrated Basalt NVFP4 (johnlockejrr build): calibrated GPTQ "
                 "experts, Multilingual-Fix v3.2 lm_head, Cyber-Frost DFlash-2, Dec-7 MTP, vision, and 1M context (Apache-2.0)."
             ),
             "why_choose": (
@@ -1001,9 +1001,9 @@ def _qwen4_models() -> dict[str, dict]:
             "bytes": basalt_engine.PACK_SIZE,
             "vram_gib": 26.5,
             "variant": "Rumiii Qwen4 35B A3B CyberDefence Basalt NVFP4",
-            "quality_label": "Rumiii BF16 attention splice + Calibrated GPTQ NVFP4 experts + DFlash-2 & MTP · Basalt 0.8.0",
+            "quality_label": "Rumiii BF16 attention splice + Calibrated GPTQ NVFP4 experts + DFlash-2 & MTP · Basalt",
             "tagline": (
-                "Rumiii's Qwen4-35B-A3B-CyberDefence on native Basalt 0.8.0 NVFP4: splices Rumiii's 16-bit attention-only "
+                "Rumiii's Qwen4-35B-A3B-CyberDefence on native Basalt NVFP4: splices Rumiii's 16-bit attention-only "
                 "fine-tune onto calibrated GPTQ NVFP4 routed experts, preserving DFlash-2, Dec-7 MTP, and vision (Apache-2.0)."
             ),
             "why_choose": (
@@ -1033,9 +1033,9 @@ def _qwen4_models() -> dict[str, dict]:
             "bytes": basalt_engine.ISTA_IQ3_EST_SIZE,
             "vram_gib": 18.5,
             "variant": "rezraf Qwen4 35B A3B Cyber v3 Basalt ISTA IQ3_XXS",
-            "quality_label": "ISTA GSQ-RCO IQ3_XXS (3.25 bpw) + rezraf Q8_0 dense + Q8_0 PLE · Basalt 0.8.0",
+            "quality_label": "ISTA GSQ-RCO IQ3_XXS (3.25 bpw) + rezraf Q8_0 dense + Q8_0 PLE · Basalt",
             "tagline": (
-                "rezraf Cyber v3 running natively on Basalt 0.8.0 with ISTA GSQ-RCO 3.25-bit non-uniform routed experts "
+                "rezraf Cyber v3 running natively on Basalt with ISTA GSQ-RCO 3.25-bit non-uniform routed experts "
                 "(14 GB GPU), rezraf Q8_0 dense projections, Q8_0 PLE, Dec-7 MTP, DFlash-2, and 1M context."
             ),
             "why_choose": (
@@ -1065,13 +1065,13 @@ def _qwen4_models() -> dict[str, dict]:
             "bytes": basalt_engine.ISTA_IQ3_EST_SIZE,
             "vram_gib": 18.5,
             "variant": "sergiogmn Qwen4 35B A3B Cyber Basalt ISTA IQ3_XXS",
-            "quality_label": "Official ISTA GSQ-RCO IQ3_XXS (3.25 bpw) + Q8_0 PLE + Dec-7 MTP · Basalt 0.8.0",
+            "quality_label": "Official ISTA GSQ-RCO IQ3_XXS (3.25 bpw) + Q8_0 PLE + Dec-7 MTP · Basalt",
             "tagline": (
                 "sergiogmn's official ISTA GSQ-RCO 3.25-bit IQ3_XXS Cybersecurity weights converted bit-identically to "
-                "native Basalt 0.8.0 with shared Q8_0 PLE, Dec-7 MTP, grafted DFlash-2 & vision, and 1M context."
+                "native Basalt with shared Q8_0 PLE, Dec-7 MTP, grafted DFlash-2 & vision, and 1M context."
             ),
             "why_choose": (
-                "Bit-identical official sergiogmn ISTA GSQ-RCO IQ3_XXS tensors running on Basalt 0.8.0's CUDA-graph IQ "
+                "Bit-identical official sergiogmn ISTA GSQ-RCO IQ3_XXS tensors running on Basalt's CUDA-graph IQ "
                 "kernels (>2× faster than llama.cpp CUDA) with only ~14 GB GPU weight footprint and zero PLE re-download."
             ),
             "best_for": "16–32 GB Blackwell GPUs wanting sergiogmn's official ISTA GSQ-RCO IQ3_XXS precision at native Basalt speed.",
@@ -1097,9 +1097,9 @@ def _qwen4_models() -> dict[str, dict]:
             "bytes": basalt_engine.ISTA_IQ3_EST_SIZE,
             "vram_gib": 18.5,
             "variant": "Rumiii Qwen4 35B A3B CyberDefence Basalt ISTA IQ3_XXS",
-            "quality_label": "ISTA GSQ-RCO IQ3_XXS (3.25 bpw) + Rumiii Q8_0 attn splice + Q8_0 PLE · Basalt 0.8.0",
+            "quality_label": "ISTA GSQ-RCO IQ3_XXS (3.25 bpw) + Rumiii Q8_0 attn splice + Q8_0 PLE · Basalt",
             "tagline": (
-                "Rumiii CyberDefence running natively on Basalt 0.8.0 with bit-identical ISTA GSQ-RCO IQ3_XXS routed "
+                "Rumiii CyberDefence running natively on Basalt with bit-identical ISTA GSQ-RCO IQ3_XXS routed "
                 "experts, Q8_0 Rumiii BF16 attention weights, Q8_0 PLE, Dec-7 MTP, grafted DFlash-2, and 1M context."
             ),
             "why_choose": (
@@ -1152,49 +1152,49 @@ def _qwen4_models() -> dict[str, dict]:
     q4_meta = {
         "qwen4-ista-iq3xxs": (
             "Qwen4 ISTA IQ3_XXS", "Qwen4 35B A3B · ISTA GSQ-RCO IQ3_XXS", "ISTA 3.25-BIT", "14 GB GPU · 100% Avg",
-            "ISTA-DASLab non-uniform 3.25-bit GSQ-RCO GGUF (14.0 GB on GPU) + Q8_0 lazy PLE, embedded Dec 7 MTP (CUDA) & DFlash-2 parallel drafter (Vulkan) on llama.cpp b13435.",
+            "ISTA-DASLab non-uniform 3.25-bit GSQ-RCO GGUF (14.0 GB on GPU) + Q8_0 lazy PLE, embedded Dec 7 MTP (CUDA) & DFlash-2 parallel drafter (Vulkan) on llama.cpp b13588.",
             "Allocates per-tensor precision via gradient search (Q4_K–Q6_K attention, IQ2–IQ3_S experts) to match BF16 benchmark average at 14 GB GPU — fits 100% on-GPU with 1M context on RTX 5090 / R9700 / 24 GB cards and runs down to 8–16 GB GPUs via dynamic --n-cpu-moe.",
             "8–16 GB NVIDIA GPUs (RTX 5070 Ti / 4070 Ti / 3080 Ti / 3060), AMD Radeon Vulkan alternative to Strata, or RTX 5090 / 24–32 GB GPUs wanting 100% VRAM-resident 1M Qwen4 with zero expert streaming.",
             "38.2 GB total disk (15.5 GB weights + 21.8 GB Q8_0 n-gram table + 0.9 GB vision; table uses 0 GiB VRAM via SSD mmap).",
         ),
         "qwen4-ista-iq2s": (
             "Qwen4 ISTA IQ2_S", "Qwen4 35B A3B · ISTA GSQ-RCO IQ2_S", "ISTA 2.75-BIT", "11.9 GB GPU · Compact",
-            "ISTA-DASLab compact 2.75-bit GSQ-RCO GGUF (11.9 GB on GPU, 95.3% BF16 recovery) + shared Q8_0 lazy PLE & DFlash-2 parallel drafter (Vulkan) on llama.cpp b13435.",
+            "ISTA-DASLab compact 2.75-bit GSQ-RCO GGUF (11.9 GB on GPU, 95.3% BF16 recovery) + shared Q8_0 lazy PLE & DFlash-2 parallel drafter (Vulkan) on llama.cpp b13588.",
             "Smallest high-accuracy Qwen4 GGUF: calibrated CUDA/Vulkan placement keeps ~60–72% of experts in VRAM on 12 GB cards (RTX 4070 Ti / 3080 Ti / 4070 / 5070) and 85–100% on 16 GB cards, with smooth 128K–256K context down to 8 GB GPUs.",
             "8–12 GB NVIDIA & AMD Radeon GPUs or tight 16 GB desktop-VRAM systems wanting fast Qwen4 GGUF decode with minimal CPU MoE offload.",
             "Trades ~4.7% task average vs IQ3_XXS for 2.1 GB less VRAM; shares the same 21.8 GB Q8_0 n-gram table on disk.",
         ),
         "qwen4-ista-cyber-sergiogmn": (
             "sergiogmn Cyber ISTA", "Qwen4 35B A3B · sergiogmn Cyber ISTA IQ3_XXS", "CYBER ISTA 3.25-BIT", "14 GB GPU · CUDA/Vulkan",
-            "sergiogmn's official Qwen4-35B-A3B-Cyber ISTA GSQ-RCO 3.25-bit GGUF (14.0 GB on GPU) + shared Q8_0 lazy PLE & Dec-7 MTP on llama.cpp b13435.",
+            "sergiogmn's official Qwen4-35B-A3B-Cyber ISTA GSQ-RCO 3.25-bit GGUF (14.0 GB on GPU) + shared Q8_0 lazy PLE & Dec-7 MTP on llama.cpp b13588.",
             "Runs sergiogmn's official ISTA GSQ-RCO Cybersecurity GGUF across non-Blackwell NVIDIA CUDA and AMD Vulkan GPUs while sharing the exact same 21.8 GB Q8_0 PLE table zero-copy.",
             "Non-Blackwell NVIDIA (RTX 4090 / 3090 / 4070 Ti) & AMD Radeon Vulkan GPUs wanting Qwen4 Cybersecurity research in 14 GB GPU.",
             "15.5 GB download if Q8_0 PLE is already on disk; on RTX 50-series Blackwell prefer qwen4-basalt-ista-cyber-sergiogmn (>2× faster).",
         ),
         "qwen4-nvfp4": (
             "NVFP4 GGUF", "Qwen4 35B A3B · NVFP4 GGUF", "QWEN4 NVFP4", "1M · llama.cpp",
-            "Qwen4 35B A3B in NVFP4 GGUF + separate PLE on llama.cpp b13435-nvfp4kv (1M context, auto CPU/GPU MoE).",
+            "Qwen4 35B A3B in NVFP4 GGUF + separate PLE on llama.cpp b13588-nvfp4kv (1M context, auto CPU/GPU MoE).",
             "Splits routed MoE experts dynamically between GPU VRAM and host RAM to preserve full 1M NVFP4 KV context.",
             "RTX 5090 / 24-32 GB NVIDIA GPUs wanting llama.cpp's 4 tuning profiles (coding, coding-ram, coding-agents, throughput).",
             "Needs ~43.5 GB disk (NVFP4 + PLE) and >= 28 GB free VRAM in coding mode (~16-24 GB with CPU expert offload).",
         ),
         "qwen4-q4": (
             "Qwen4 Q4_K_M", "Qwen4 35B A3B · Q4_K_M GGUF", "QWEN4 Q4", "1M · Universal",
-            "Official ggml-org Qwen4 35B A3B Q4_K_M + MTP drafter on llama.cpp b13435-nvfp4kv.",
+            "Official ggml-org Qwen4 35B A3B Q4_K_M + MTP drafter on llama.cpp b13588-nvfp4kv.",
             "Dynamic --n-cpu-moe placement adjusts expert layers automatically as free VRAM shifts, supporting 1M context.",
             "High-accuracy 1M-context Qwen4 coding via llama.cpp on 24–32 GB NVIDIA GPUs with 48+ GB RAM.",
             "38.2 GB download; CPU-offloaded expert layers depend on host DDR5 memory bandwidth.",
         ),
         "qwen4-q6": (
             "Qwen4 Q6_K", "Qwen4 35B A3B · Q6_K GGUF", "QWEN4 Q6", "High Precision",
-            "High-precision 6-bit Qwen4 35B A3B + Q8_0 MTP drafter on llama.cpp b13435-nvfp4kv.",
+            "High-precision 6-bit Qwen4 35B A3B + Q8_0 MTP drafter on llama.cpp b13588-nvfp4kv.",
             "Near-lossless 6-bit weights for maximum Qwen4 reasoning fidelity with 1M NVFP4 KV cache.",
             "Deep architecture refactors on 32 GB NVIDIA GPUs with 64+ GB host RAM.",
             "53.9 GB download and more CPU-offloaded expert layers than Q4_K_M.",
         ),
         "qwen4-q8": (
             "Qwen4 Q8_0", "Qwen4 35B A3B · Q8_0 GGUF", "QWEN4 Q8", "Reference 8-Bit",
-            "Reference 8-bit Qwen4 35B A3B + Q8_0 MTP drafter on llama.cpp b13435-nvfp4kv.",
+            "Reference 8-bit Qwen4 35B A3B + Q8_0 MTP drafter on llama.cpp b13588-nvfp4kv.",
             "Full 8-bit weight fidelity across all 35B parameters with 1M context via hybrid GPU+RAM MoE placement.",
             "Workstations with 32 GB NVIDIA GPU and 96+ GB host RAM demanding maximum weight fidelity.",
             "62.3 GB download and 31/40 expert layers offloaded to CPU in 1M coding mode.",
@@ -1879,10 +1879,10 @@ def _glm5_models() -> dict[str, dict]:
             "bytes": basalt_engine.GLM_STEAM_EST_SIZE,
             "vram_gib": 28.0,
             "variant": "TheDrummer GLM-Steam-320B-A18B-v2 NVFP4",
-            "quality_label": "Calibrated NVFP4 experts (cgg507 v2a) + Q5_K/Q6_K dense + blk.45 MTP · Basalt 0.8.0",
+            "quality_label": "Calibrated NVFP4 experts (cgg507 v2a) + Q5_K/Q6_K dense + blk.45 MTP · Basalt",
             "tagline": (
-                "TheDrummer's GLM-Steam-320B-A18B-v2 (GLM-5.3-Flash fine-tune) running natively on Basalt 0.8.0: "
-                "~6.0 GiB Q5_K/Q6_K dense/KDA/MLA layers + copies-only hot NVFP4 VRAM cache + CUDA-pinned blk.45 MTP (--spec 3), "
+                "TheDrummer's GLM-Steam-320B-A18B-v2 (GLM-5.3-Flash fine-tune) running natively on Basalt: "
+                "~6.0 GiB Q5_K/Q6_K dense/KDA/MLA layers + copies-only hot NVFP4 VRAM cache + optional blk.45 MTP drafter, "
                 "159.5 GiB routed experts in host RAM."
             ),
             "why_choose": (

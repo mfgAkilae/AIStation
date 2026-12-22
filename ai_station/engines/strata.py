@@ -68,26 +68,46 @@ DFLASH2_PACK_NAMES: tuple[str, ...] = (
     "qwen4-35b-a3b-dflash2.q4_0.pack",
 )
 
-# ---- Pinned Strata Control packages (Niko1221/Strata v0.2.33, MIT license) ----
-CONTROL_VERSION = "0.1.83"
-CONTROL_RELEASE = "https://github.com/Niko1221/Strata/releases/download/v0.2.33"
-CONTROL_ASSETS: dict[str, tuple[str, int, str]] = {
-    "windows": (
-        "strata-control-0.1.83-windows-x86_64.zip",
-        63_808_642,
-        "1fc43802429150967a2bcbe511162e4c9ae7ba058a46c331e453eddb69ba6382",
-    ),
-    "linux": (
-        "strata-control-0.1.83-linux-x86_64.tar.gz",
-        96_812_207,
-        "128fef84f3cf8ea335133f93b7aaf44882514ae5e1cd0e4db8dc14459ba8c2dd",
-    ),
+# ---- Pinned Strata Control packages (Niko1221/Strata, MIT license) ----
+# Strata 0.2.34 dropped `strata-q4-lite` on AMD and later merged the Windows HIP packages into one. The AMD
+# route here still depends on both, so HIP keeps the last release tested with it. NVIDIA follows upstream.
+CONTROL_VERSION = "0.1.89"
+HIP_CONTROL_VERSION = "0.1.83"
+CONTROL_RELEASES = {
+    "0.1.89": "https://github.com/Niko1221/Strata/releases/download/v0.2.37",
+    "0.1.83": "https://github.com/Niko1221/Strata/releases/download/v0.2.33",
+}
+CONTROL_ASSETS: dict[str, dict[str, tuple[str, int, str]]] = {
+    "0.1.89": {
+        "windows": (
+            "strata-control-0.1.89-windows-x86_64.zip",
+            64_031_496,
+            "602ee382f29b16cde739b5c5712222337a727c2994481b2fdb2a993a894f128a",
+        ),
+        "linux": (
+            "strata-control-0.1.89-linux-x86_64.tar.gz",
+            97_029_606,
+            "f76fff2b277b762dfcae1237a57a59d3e19999c2263652c3d63dec3be849d5c4",
+        ),
+    },
+    "0.1.83": {
+        "windows": (
+            "strata-control-0.1.83-windows-x86_64.zip",
+            63_808_642,
+            "1fc43802429150967a2bcbe511162e4c9ae7ba058a46c331e453eddb69ba6382",
+        ),
+        "linux": (
+            "strata-control-0.1.83-linux-x86_64.tar.gz",
+            96_812_207,
+            "128fef84f3cf8ea335133f93b7aaf44882514ae5e1cd0e4db8dc14459ba8c2dd",
+        ),
+    },
 }
 
-# ---- Pinned strata-q4-lite shape engine packages (from Niko1221/Strata v0.2.33 strata-feed.json) ----
+# ---- Pinned strata-q4-lite shape engine packages (strata-feed.json of v0.2.37 for CUDA, v0.2.33 for HIP) ----
 # Key: (platform, backend, variant) -> package metadata with exact URL, byte size & SHA-256.
 # AMD HIP bundles both `strata` (main engine) and `strata-q4-lite` (Loop T=2 / multi-slot fallback)
-# through 0.1.83. NVIDIA CUDA 0.1.83 bundles `strata` (main-engine route for both `.strata` tiers
+# through 0.1.83. NVIDIA CUDA 0.1.83 and later bundle `strata` (main-engine route for both `.strata` tiers
 # after one-time local dense-GGUF conversion and native GGUF builds).
 ENGINE_PACKAGES: dict[tuple[str, str, str], dict] = {
     ("windows", "hip", "rdna2"): {
@@ -127,28 +147,28 @@ ENGINE_PACKAGES: dict[tuple[str, str, str], dict] = {
         "sha256": "25ae68848d7094797143963ef72a229cb675daf1acb54344fb260cf3ece37743",
     },
     ("windows", "cuda", "cuda13"): {
-        "version": "0.1.83",
+        "version": "0.1.89",
         "platform_tag": "windows-x86_64",
         "backend": "cuda",
         "variant": "cuda13",
         "archs": ("sm_75", "sm_86", "sm_89", "sm_120", "compute_120"),
-        "label": "Strata 0.1.83 (CUDA 13)",
-        "asset": "strata-q4-lite-0.1.83-windows-x86_64-cuda-cuda13.tar.gz",
-        "url": "https://github.com/Niko1221/Strata/releases/download/v0.2.33/strata-q4-lite-0.1.83-windows-x86_64-cuda-cuda13.tar.gz",
-        "size": 532_511_735,
-        "sha256": "16760826261733fd46a5707fd23f4f90011babf01a794aa394e41942aadaea3a",
+        "label": "Strata 0.1.89 (CUDA 13)",
+        "asset": "strata-q4-lite-0.1.89-windows-x86_64-cuda-cuda13.tar.gz",
+        "url": "https://github.com/Niko1221/Strata/releases/download/v0.2.37/strata-q4-lite-0.1.89-windows-x86_64-cuda-cuda13.tar.gz",
+        "size": 561_983_608,
+        "sha256": "2999584688b54ecb7e81c8f01ee14d7dff57bb29b8242387721cb6ae6c0976cf",
     },
     ("windows", "cuda", "cuda12"): {
-        "version": "0.1.83",
+        "version": "0.1.89",
         "platform_tag": "windows-x86_64",
         "backend": "cuda",
         "variant": "cuda12",
         "archs": ("sm_60", "sm_61", "sm_70", "sm_75", "sm_80", "sm_86", "sm_89", "sm_120"),
-        "label": "Strata 0.1.83 (CUDA 12)",
-        "asset": "strata-q4-lite-0.1.83-windows-x86_64-cuda-cuda12.tar.gz",
-        "url": "https://github.com/Niko1221/Strata/releases/download/v0.2.33/strata-q4-lite-0.1.83-windows-x86_64-cuda-cuda12.tar.gz",
-        "size": 794_616_121,
-        "sha256": "ec22119d343a062952cdb33d77c878b0af27244e85c6657d5257a25d1f56932d",
+        "label": "Strata 0.1.89 (CUDA 12)",
+        "asset": "strata-q4-lite-0.1.89-windows-x86_64-cuda-cuda12.tar.gz",
+        "url": "https://github.com/Niko1221/Strata/releases/download/v0.2.37/strata-q4-lite-0.1.89-windows-x86_64-cuda-cuda12.tar.gz",
+        "size": 896_489_930,
+        "sha256": "e07c38a34eb8f332608ed5ef24ba06558d92ac091b3b9e9de17bf192807a246a",
     },
     ("linux", "hip", "rx6000"): {
         "version": "0.1.83",
@@ -199,28 +219,28 @@ ENGINE_PACKAGES: dict[tuple[str, str, str], dict] = {
         "sha256": "73a21b0370a492dc0c0014efb7b0f2f45fd0a512030629056b5c1eee3bee113d",
     },
     ("linux", "cuda", "cuda13"): {
-        "version": "0.1.83",
+        "version": "0.1.89",
         "platform_tag": "linux-x86_64",
         "backend": "cuda",
         "variant": "cuda13",
         "archs": ("sm_75", "sm_86", "sm_89", "sm_120", "compute_120"),
-        "label": "Strata 0.1.83 (CUDA 13)",
-        "asset": "strata-q4-lite-0.1.83-linux-x86_64-cuda-cuda13.tar.gz",
-        "url": "https://github.com/Niko1221/Strata/releases/download/v0.2.33/strata-q4-lite-0.1.83-linux-x86_64-cuda-cuda13.tar.gz",
-        "size": 555_937_360,
-        "sha256": "0246ef46406122beaf94a7646db4ffa99fb38dd492dea4ee282dc3b759c6c927",
+        "label": "Strata 0.1.89 (CUDA 13)",
+        "asset": "strata-q4-lite-0.1.89-linux-x86_64-cuda-cuda13.tar.gz",
+        "url": "https://github.com/Niko1221/Strata/releases/download/v0.2.37/strata-q4-lite-0.1.89-linux-x86_64-cuda-cuda13.tar.gz",
+        "size": 585_684_602,
+        "sha256": "f047c8529385eecd36a1b8707513f7ca0d3df1b1d94407f9f09bbeb07f1f8c0e",
     },
     ("linux", "cuda", "cuda12"): {
-        "version": "0.1.83",
+        "version": "0.1.89",
         "platform_tag": "linux-x86_64",
         "backend": "cuda",
         "variant": "cuda12",
         "archs": ("sm_60", "sm_61", "sm_70", "sm_75", "sm_80", "sm_86", "sm_89", "sm_120"),
-        "label": "Strata 0.1.83 (CUDA 12)",
-        "asset": "strata-q4-lite-0.1.83-linux-x86_64-cuda-cuda12.tar.gz",
-        "url": "https://github.com/Niko1221/Strata/releases/download/v0.2.33/strata-q4-lite-0.1.83-linux-x86_64-cuda-cuda12.tar.gz",
-        "size": 863_293_259,
-        "sha256": "ae23cd19ba3e550e0daa826ae3eae43acf8d881a02f58c109a79f0e97b6c2d98",
+        "label": "Strata 0.1.89 (CUDA 12)",
+        "asset": "strata-q4-lite-0.1.89-linux-x86_64-cuda-cuda12.tar.gz",
+        "url": "https://github.com/Niko1221/Strata/releases/download/v0.2.37/strata-q4-lite-0.1.89-linux-x86_64-cuda-cuda12.tar.gz",
+        "size": 925_376_688,
+        "sha256": "9c149d303920f76c4f6bb6a982fd46787a8953e51d5d6ed1d6692a8e5af4b1b4",
     },
 }
 
@@ -759,10 +779,13 @@ def _sibling_strata_roots() -> list[Path]:
     return [r for r in roots if r.is_dir()]
 
 
-def find_control(own_prefix: Path) -> Path | None:
+def control_version(pkg: dict | None) -> str:
+    return HIP_CONTROL_VERSION if pkg and pkg["backend"] == "hip" else CONTROL_VERSION
+
+
+def find_control(own_prefix: Path, pkg: dict | None = None) -> Path | None:
     """Locate Strata Control (serve/server.py + bundled Python 3.12) in AI Station or a sibling Strata install."""
-    own = own_prefix / "engine" / f"strata-control-{CONTROL_VERSION}"
-    found = _locate_control_root(own)
+    found = _locate_control_root(own_prefix / "engine" / f"strata-control-{control_version(pkg)}")
     if found is not None:
         return found
     for sib in _sibling_strata_roots():
@@ -819,7 +842,7 @@ def resolve_runtime(prefix: Path, pkg: dict | None):
             label = f"Strata q4_lite {version} ({pkg['variant']}) / Control {control}"
             return root / "control", root / "shape", root, dict(pkg, version=version, label=label)
     engine, comp = find_engine(prefix, pkg)
-    return find_control(prefix), engine, comp, pkg
+    return find_control(prefix, pkg), engine, comp, pkg
 
 
 def candidate_model_dirs(own_models_dir: Path) -> list[Path]:
@@ -2011,20 +2034,22 @@ def install_control(
     progress: Callable[[int, int], None] | None,
     cancelled: Callable[[], bool] | None,
     log: Callable[[str], None] | None,
+    pkg: dict | None = None,
 ) -> Path:
-    existing = find_control(prefix)
+    existing = find_control(prefix, pkg)
     if existing is not None:
         return existing
     plat = current_platform()
-    asset, _size, sha = CONTROL_ASSETS[plat]
-    target = prefix / "engine" / f"strata-control-{CONTROL_VERSION}"
+    version = control_version(pkg)
+    asset, _size, sha = CONTROL_ASSETS[version][plat]
+    target = prefix / "engine" / f"strata-control-{version}"
     target.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=target.parent) as temp:
         work = Path(temp)
         archive = work / asset
         if log:
-            log(f"Downloading Strata Control {CONTROL_VERSION} ({asset})")
-        download_verified(f"{CONTROL_RELEASE}/{asset}", archive, sha, progress, cancelled)
+            log(f"Downloading Strata Control {version} ({asset})")
+        download_verified(f"{CONTROL_RELEASES[version]}/{asset}", archive, sha, progress, cancelled)
         if log:
             log("Extracting verified Strata Control runtime")
         stage = work / "extract"
@@ -2167,7 +2192,8 @@ def build_run_config(
         if "--ple-io" not in extra_flags:
             engine_args += ["--ple-io", ple_io if ple_io in ("mmap", "ram", "direct") else "direct"]
         if backend == "cuda":
-            engine_args += ["--kv-grow", "--device", "0"]
+            # The GPU is chosen through CUDA_VISIBLE_DEVICES. Newer engines reject --device.
+            engine_args.append("--kv-grow")
         if "--prefill" not in extra_flags:
             engine_args += ["--prefill", "4096"]
         if "--vram-reserve-mib" not in extra_flags and "--vram-reserve" not in extra_flags:

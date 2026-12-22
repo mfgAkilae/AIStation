@@ -512,11 +512,12 @@ def resolve_model_assets(
             else:
                 eng_label = "Basalt 0.10.0+ required (mistral5)"
         else:
-            eng_label = (
-                f"Basalt {runtime_store.version(rt)}"
-                if rt and runtime_store.managed(rt)
-                else basalt_engine.engine_label_for(need_loop=need_loop)
-            )
+            if rt and runtime_store.managed(rt):
+                eng_label = f"Basalt {runtime_store.version(rt)}"
+            elif rt:
+                eng_label = "Basalt " + rt.name.removeprefix("basalt-")
+            else:
+                eng_label = basalt_engine.engine_label_for(need_loop=need_loop)
         return {
             "ok": True,
             "engine": engine,
@@ -1138,7 +1139,8 @@ def check_installation(
             missing_bytes += 85_000_000 if assets.get("py_env_path") else 300_000_000
         elif engine == "strata":
             if not assets.get("control_ready"):
-                missing_bytes += int(strata_engine.CONTROL_ASSETS[strata_engine.current_platform()][1])
+                version = strata_engine.control_version(assets.get("strata_pkg"))
+                missing_bytes += int(strata_engine.CONTROL_ASSETS[version][strata_engine.current_platform()][1])
             if not assets.get("shape_engine_ready"):
                 pkg = assets.get("strata_pkg")
                 missing_bytes += int(pkg["size"]) if pkg else 250_000_000
@@ -1265,7 +1267,7 @@ def provision_model(
                 )
         else:
             lbl = basalt_engine.engine_label_for(need_loop=need_loop)
-            if not basalt_engine.ready(own_work, need_loop=need_loop):
+            if basalt_engine.find_runtime(own_work, need_loop=need_loop, model_id=mid) is None:
                 emit("engine", 0, 1, f"Installing {lbl} runtime")
                 basalt_engine.install(
                     own_work,
@@ -1273,6 +1275,7 @@ def provision_model(
                     cancelled,
                     log,
                     need_loop=need_loop,
+                    model_id=mid,
                 )
         # Ensure CUDA runtime DLLs exist if not already in sibling QwenStation
         if os.name == "nt" and qwen4_engine.find_executable(own_work) is None:
@@ -1284,12 +1287,14 @@ def provision_model(
             raise RuntimeError(strata_engine.unsupported_card_reason(card))
         control, shape, _, _ = strata_engine.resolve_runtime(own_work, pkg)
         if control is None:
-            emit("engine", 0, 1, f"Installing Strata Control {strata_engine.CONTROL_VERSION}")
+            control_label = f"Strata Control {strata_engine.control_version(pkg)}"
+            emit("engine", 0, 1, f"Installing {control_label}")
             strata_engine.install_control(
                 own_work,
-                lambda d, t: emit("engine", d, t, f"Strata Control {strata_engine.CONTROL_VERSION}"),
+                lambda d, t: emit("engine", d, t, control_label),
                 cancelled,
                 log,
+                pkg,
             )
         if cancelled():
             raise DownloadCancelled("Setup cancelled")

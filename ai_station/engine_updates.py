@@ -100,7 +100,7 @@ def _installed(config: Config, key: str, pkg: dict | None) -> str:
             return ""
         if comp and comp.parent == store.directory(prefix, key):
             return store.version(comp)
-        return f"{strata.CONTROL_VERSION}-{selected['version']}"
+        return f"{strata.control_version(selected)}-{selected['version']}"
     if key == "q27":
         root = q27.find_runtime(prefix)
         if not root:
@@ -114,14 +114,19 @@ def _installed(config: Config, key: str, pkg: dict | None) -> str:
     if server:
         return store.version(server.parent)
     if backend == "nvfp4":
-        return qwen4.BUILD if qwen4.find_executable(prefix) else ""
-    if qwen4.find_executable(prefix, key="qwen4-ista-iq3xxs", backend=backend):
-        return qwen4.ISTA_BUILD
-    if not config.llama_server_bin:
-        server = llamacpp.find_llama_server(config, backend)
-        if server and server.is_relative_to(llamacpp.backend_bin_dir(config, backend)):
-            return llamacpp.LLAMA_CPP_TAG
-    return ""
+        return _build(qwen4.find_executable(prefix), prefix)
+    installed = _build(qwen4.find_executable(prefix, key="qwen4-ista-iq3xxs", backend=backend), prefix)
+    if not installed and not config.llama_server_bin:
+        installed = _build(llamacpp.find_llama_server(config, backend), config.resolved_bin_dir())
+    return installed
+
+
+def _build(server: Path | None, root: Path) -> str:
+    """Read the build tag from one of our own `b<number>-...` folders."""
+    if not server or not server.is_relative_to(root):
+        return ""
+    return next((m[1] for part in server.relative_to(root).parts
+                 if (m := re.fullmatch(r"(?:llama-)?(b\d+)-.+", part))), "")
 
 
 def _newer(key: str, latest: str, current: str) -> bool:

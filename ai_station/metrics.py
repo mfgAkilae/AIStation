@@ -1,4 +1,4 @@
-"""Unified zero-spike live telemetry tracker for Basalt 0.8.0, Strata 0.2.33, q27 0.12.0, and llama.cpp b13435.
+"""Unified zero-spike live telemetry tracker for Basalt, Strata, q27 0.13.1, and llama.cpp b13588.
 
 Design principles:
 - NEVER derive live tok/s from completion-only Prometheus counter deltas (which dump thousands of tokens
@@ -8,7 +8,7 @@ Design principles:
   histograms, per-request table, VRAM breakdown, PCIe/clocks, host CPU/RAM/disk).
 - llama.cpp: ingests `/metrics` (real `spec_decode_*`, `prompt_tokens_cached_total`, `*_seconds_total`)
   + live `/slots` 3-second sliding windows (`n_decoded`, `n_prompt_tokens_processed`) + `slot print_timing` logs.
-- q27 0.12.0: ingests real `q27:*` Prometheus metrics + `/ui/state` (`tick.cache`, `tick.seqs`, `log` done records).
+- q27 0.13.1: ingests real `q27:*` Prometheus metrics + `/ui/state` (`tick.cache`, `tick.seqs`, `log` done records).
 """
 
 from __future__ import annotations
@@ -1849,7 +1849,7 @@ class Tracker:
             )
 
     # =========================================================================
-    # LLAMA.CPP (b13435) INGESTION
+    # LLAMA.CPP (b13588) INGESTION
     # =========================================================================
 
     def ingest_llamacpp(

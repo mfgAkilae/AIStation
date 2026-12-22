@@ -243,9 +243,8 @@ def compute_autotune(
             q_lbl = "EXL3 Hybrid 3.14/2.0" if is_glm5_hybrid_b else ("EXL3 3.14bpw" if is_glm5_exl3_b else "NVFP4")
             exp_gib = "81.9" if is_glm5_hybrid_b else ("107.6" if is_glm5_exl3_b else "159.5")
             glm_name = basalt_engine.glm5_name(mid)
-            is_flash = mid == basalt_engine.KEY_GLM_FLASH_NVFP4
-            dense = "Q8_0 dense layers" if is_flash else "~6.0 GiB Q5_K/Q6_K dense"
-            drafting = "MTP drafter off by default" if is_flash else "pinned blk.45 MTP (--spec 3)"
+            dense = "Q8_0 dense layers" if mid == basalt_engine.KEY_GLM_FLASH_NVFP4 else "~6.0 GiB Q5_K/Q6_K dense"
+            drafting = "pinned blk.45 MTP (--spec 3)" if is_glm5_exl3_b else "MTP drafter off by default"
             patch["basalt_kv"] = "auto"
             patch["basalt_route_tail_skip"] = 0
             patch["basalt_route_prior"] = 0.0
@@ -283,20 +282,20 @@ def compute_autotune(
             if eff_mode == "max_speed":
                 patch["basalt_kv"] = "nvfp4"
                 reasons.append(
-                    "Max Speed on Basalt 0.8.0 MXFP8: 8-bit experts + Q8_0 dense/PLE, NVFP4 tensor-core KV & Dec-7 MTP "
+                    "Max Speed on Basalt MXFP8: 8-bit experts + Q8_0 dense/PLE, NVFP4 tensor-core KV & Dec-7 MTP "
                     "(saves ~500 MiB VRAM vs DFlash-2 for higher GPU expert residency -> 460+ conv / 850+ struct tok/s on 5090)."
                 )
             elif eff_mode == "max_context":
                 patch["context_size"] = 1_048_576
                 patch["basalt_kv"] = "nvfp4"
                 reasons.append(
-                    "Max Context on Basalt 0.8.0 MXFP8: full 1M elastic context with NVFP4 tensor-core KV, Dec-7 MTP "
+                    "Max Context on Basalt MXFP8: full 1M elastic context with NVFP4 tensor-core KV, Dec-7 MTP "
                     "(456 conv / 851 struct / 391 prose tok/s on 5090), and auto RAM conversation cache."
                 )
             else:
                 patch["basalt_kv"] = "auto"
                 reasons.append(
-                    f"Balanced Max Precision on Basalt 0.8.0 MXFP8: 8-bit MXFP8 experts (KLD 0.039 / 95.4% Top-1) + "
+                    f"Balanced Max Precision on Basalt MXFP8: 8-bit MXFP8 experts (KLD 0.039 / 95.4% Top-1) + "
                     f"near-lossless INT8 KV + Dec-7 MTP at 256K ctx (454 conv / 848 struct / 23K pp on 5090; choose Max Context for 1M) "
                     f"and auto conversation cache ({host_ram_gib:.0f} GiB RAM)."
                 )
@@ -305,37 +304,37 @@ def compute_autotune(
             if eff_mode == "max_speed":
                 patch["basalt_kv"] = "nvfp4"
                 reasons.append(
-                    f"Max Speed on Basalt 0.8.0 ISTA {q_lbl}: bit-identical ISTA GSQ-RCO experts + Q8_0 PLE, "
+                    f"Max Speed on Basalt ISTA {q_lbl}: bit-identical ISTA GSQ-RCO experts + Q8_0 PLE, "
                     "1M elastic NVFP4 tensor-core KV & Dec-7 MTP for >2× llama.cpp decode speed."
                 )
             elif eff_mode == "max_context":
                 patch["context_size"] = 1_048_576
                 patch["basalt_kv"] = "nvfp4"
                 reasons.append(
-                    f"Max Context on Basalt 0.8.0 ISTA {q_lbl}: full 1M elastic context with NVFP4 KV, Dec-7 MTP, "
+                    f"Max Context on Basalt ISTA {q_lbl}: full 1M elastic context with NVFP4 KV, Dec-7 MTP, "
                     "and auto RAM conversation cache."
                 )
             else:
                 patch["basalt_kv"] = "auto"
                 reasons.append(
-                    f"Balanced on Basalt 0.8.0 ISTA {q_lbl}: bit-identical ISTA experts + Q8_0 PLE, "
+                    f"Balanced on Basalt ISTA {q_lbl}: bit-identical ISTA experts + Q8_0 PLE, "
                     f"1M elastic NVFP4 KV + Dec-7 MTP, and auto conversation cache ({host_ram_gib:.0f} GiB RAM)."
                 )
         elif eff_mode == "max_speed":
             patch["basalt_kv"] = "nvfp4"
             reasons.append(
-                "Max Speed on Blackwell Basalt 0.8.0: 1 slot + tensor-core NVFP4 KV + DFlash-2 for peak single-stream tok/s (1M elastic context)."
+                "Max Speed on Blackwell Basalt: 1 slot + tensor-core NVFP4 KV + DFlash-2 for peak single-stream tok/s (1M elastic context)."
             )
         elif eff_mode == "max_context":
             patch["context_size"] = 1_048_576
             patch["basalt_kv"] = "nvfp4"
             reasons.append(
-                "Max Context on Basalt 0.8.0: full 1M elastic context with tensor-core NVFP4 KV, cluster top-k, and auto RAM conversation cache."
+                "Max Context on Basalt: full 1M elastic context with tensor-core NVFP4 KV, cluster top-k, and auto RAM conversation cache."
             )
         else:
             patch["basalt_kv"] = "auto"
             reasons.append(
-                f"Balanced on Blackwell Basalt 0.8.0: 1M elastic context, 1 slot + tensor-core NVFP4 KV + DFlash-2 "
+                f"Balanced on Blackwell Basalt: 1M elastic context, 1 slot + tensor-core NVFP4 KV + DFlash-2 "
                 f"(raise Slots to 2–4 for batched NVFP4 multi-agent serving) and auto conversation cache ({host_ram_gib:.0f} GiB RAM)."
             )
 
@@ -428,7 +427,7 @@ def compute_autotune(
         )
 
     else:
-        # Gemma 4, Inkling 2 Mini, and Local GGUFs (llama.cpp b13435)
+        # Gemma 4, Inkling 2 Mini, and Local GGUFs (llama.cpp b13588)
         patch["backend"] = "auto"
         patch["context_size"] = 0
         patch["fit_context"] = True
@@ -621,14 +620,14 @@ def _profile_engine_short(engine: str, plan: dict, card: dict | None = None) -> 
             return "Basalt GLM5-Next"
         loop_sfx = " Loop" if str(plan.get("basalt_loop") or "off") != "off" else ""
         if basalt_engine.is_mxfp8(mid):
-            return f"Basalt 0.8.0 MXFP8{loop_sfx}"
+            return f"Basalt MXFP8{loop_sfx}"
         if basalt_engine.is_nvidia_nvfp4(mid):
-            return f"Basalt 0.8.0 NVIDIA NVFP4{loop_sfx}"
+            return f"Basalt NVIDIA NVFP4{loop_sfx}"
         if mid == basalt_engine.KEY_ISTA_IQ2:
-            return f"Basalt 0.8.0 ISTA IQ2{loop_sfx}"
+            return f"Basalt ISTA IQ2{loop_sfx}"
         if basalt_engine.is_ista_basalt(mid):
-            return f"Basalt 0.8.0 ISTA IQ3{loop_sfx}"
-        return f"Basalt 0.8.0 NVFP4{loop_sfx}"
+            return f"Basalt ISTA IQ3{loop_sfx}"
+        return f"Basalt NVFP4{loop_sfx}"
     if engine == "strata":
         be = str(plan.get("strata_backend") or "hip").upper()
         var = str(plan.get("strata_variant") or "").lower()
@@ -853,7 +852,7 @@ def build_qwen4_profiles(
             "name": "Speed",
             "badge": "Solo Peak",
             "model_id": "qwen4-basalt",
-            "detail": "Peak RTX 5090 decode & prefill: Basalt 0.8.0 NVFP4, tensor-core NVFP4 KV & DFlash-2 (1M ctx).",
+            "detail": "Peak RTX 5090 decode & prefill: Basalt NVFP4, tensor-core NVFP4 KV & DFlash-2 (1M ctx).",
             "patch": {
                 "autotune_mode": "max_speed",
                 "context_size": 0,
@@ -946,7 +945,7 @@ def build_qwen4_profiles(
             "name": "Allrounder",
             "badge": "1M · 2 Slots",
             "model_id": "qwen4-basalt",
-            "detail": "Multi-agent RTX 5090 setup: Basalt 0.8.0 batched NVFP4 KV, 1M context, 2 slots & DFlash-2.",
+            "detail": "Multi-agent RTX 5090 setup: Basalt batched NVFP4 KV, 1M context, 2 slots & DFlash-2.",
             "patch": {
                 "autotune_mode": "balanced",
                 "context_size": 0,
@@ -1064,7 +1063,7 @@ def build_qwen4_profiles(
             "name": "Max Precision",
             "badge": "8-Bit MXFP8",
             "model_id": "qwen4-basalt-mxfp8",
-            "detail": "Basalt 0.8.0 8-bit MXFP8 + Q8_0 dense/PLE + INT8 KV + MTP (KLD 0.039 · 454 conv / 848 struct / 23K pp on 5090).",
+            "detail": "Basalt 8-bit MXFP8 + Q8_0 dense/PLE + INT8 KV + MTP (KLD 0.039 · 454 conv / 848 struct / 23K pp on 5090).",
             "patch": {
                 "autotune_mode": "balanced",
                 "context_size": 0,
@@ -1155,17 +1154,17 @@ def build_qwen4_profiles(
             },
         }
 
-    # 4. Deep Reasoning (Looped-Qwen4 v2.2 on Basalt 0.8.0 across 12–32 GB Blackwell, else Strata / Max Context)
+    # 4. Deep Reasoning (Looped-Qwen4 v2.2 on Basalt across 12–32 GB Blackwell, else Strata / Max Context)
     if blackwell and total_gib >= 11.0 and ram_ge_32:
         if total_gib >= 27.5:
             deep_b_mid = "qwen4-basalt"
-            deep_b_detail = "Looped-Qwen4 v2.2 T=2 on Basalt 0.8.0 NVFP4: 2 recurrent passes + MTP & 1M NVFP4 KV."
+            deep_b_detail = "Looped-Qwen4 v2.2 T=2 on Basalt NVFP4: 2 recurrent passes + MTP & 1M NVFP4 KV."
         elif total_gib >= 15.0:
             deep_b_mid = "qwen4-basalt-ista-iq3xxs"
-            deep_b_detail = "Looped-Qwen4 v2.2 T=2 on Basalt 0.8.0 ISTA IQ3_XXS: 2 recurrent passes + MTP & 1M NVFP4 KV."
+            deep_b_detail = "Looped-Qwen4 v2.2 T=2 on Basalt ISTA IQ3_XXS: 2 recurrent passes + MTP & 1M NVFP4 KV."
         else:
             deep_b_mid = "qwen4-basalt-ista-iq2s"
-            deep_b_detail = "Looped-Qwen4 v2.2 T=2 on Basalt 0.8.0 ISTA IQ2_S: 2 recurrent passes + MTP & 1M NVFP4 KV."
+            deep_b_detail = "Looped-Qwen4 v2.2 T=2 on Basalt ISTA IQ2_S: 2 recurrent passes + MTP & 1M NVFP4 KV."
         deep_def = {
             "id": "qwen4_deep",
             "name": "Deep Loop",

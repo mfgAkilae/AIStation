@@ -1,7 +1,7 @@
-"""llama.cpp b13435 binary discovery, SHA-256 verified install, KV probe, and command builders
+"""llama.cpp b13588 binary discovery, SHA-256 verified install, KV probe, and command builders
 for Gemma 4, Inkling 2 Mini, and arbitrary local GGUF models.
 
-Reuses sibling GemmaStation / InklingStation b13435 binaries automatically when pinned commit matches.
+Reuses sibling GemmaStation / InklingStation b13588 binaries automatically when pinned commit matches.
 """
 
 from __future__ import annotations
@@ -38,53 +38,42 @@ NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 _ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 _DEVICE_LINE = re.compile(r"^\s*([A-Za-z0-9_.-]+):\s*(.+?)\s*(?:\([^)]*\))?\s*$")
 
-LLAMA_CPP_TAG = "b13435"
+LLAMA_CPP_TAG = "b13588"
 LLAMA_CPP_ROCM_VERSION = "10.0"
 LLAMA_CPP_WIN_VULKAN_ASSET = f"llama-{LLAMA_CPP_TAG}-bin-win-vulkan-x64.zip"
 LLAMA_CPP_LINUX_VULKAN_ASSET = f"llama-{LLAMA_CPP_TAG}-bin-ubuntu-vulkan-x64.tar.gz"
 LLAMA_CPP_WIN_ROCM_ASSET = f"llama-{LLAMA_CPP_TAG}-bin-win-rocm-{LLAMA_CPP_ROCM_VERSION}-x64.zip"
-LLAMA_CPP_LINUX_ROCM_ASSET = f"llama-{LLAMA_CPP_TAG}-bin-ubuntu-rocm-{LLAMA_CPP_ROCM_VERSION}-x64.tar.gz"
+# Upstream stopped publishing Ubuntu ROCm builds after this tag (ggml-org/llama.cpp#35140).
+LLAMA_CPP_LINUX_ROCM_TAG = "b13468"
+LLAMA_CPP_LINUX_ROCM_ASSET = f"llama-{LLAMA_CPP_LINUX_ROCM_TAG}-bin-ubuntu-rocm-{LLAMA_CPP_ROCM_VERSION}-x64.tar.gz"
 LLAMA_CPP_WIN_CUDA_ASSET = f"llama-{LLAMA_CPP_TAG}-bin-win-cuda-13.5-x64.zip"
 LLAMA_CPP_WIN_CUDART_ASSET = "cudart-llama-bin-win-cuda-13.5-x64.zip"
 LLAMA_CPP_WIN_CUDA_NVFP4_ASSET = f"llama-{LLAMA_CPP_TAG}-nvfp4kv-win-x64.zip"
 LLAMA_CPP_WIN_CUDA_NVFP4_URL = (
     f"https://github.com/mfgAkilae/AIStation/releases/download/runtime-llama-{LLAMA_CPP_TAG}-nvfp4kv/{LLAMA_CPP_WIN_CUDA_NVFP4_ASSET}"
 )
-LLAMA_CPP_WIN_CUDA_NVFP4_COMMIT = "a0b95df"
+LLAMA_CPP_WIN_CUDA_NVFP4_COMMIT = "d0786bd"
 LLAMA_CPP_LINUX_CUDA_ASSET = f"llama-{LLAMA_CPP_TAG}-bin-ubuntu-cuda-13.5-x64.tar.gz"
 LLAMA_CPP_LINUX_CUDART_ASSET = f"cudart-llama-{LLAMA_CPP_TAG}-bin-ubuntu-cuda-13.5-x64.tar.gz"
 
 # Mistral 5 Nano (NemoChonk) requires llama.cpp >= b13500 (PR #35028 arch + PR #35052 MTP + PR #35206 rollback).
 NEMOCHONK_MIN_BUILD = 13500
-NEMOCHONK_LLAMA_TAG = "b13525"
+NEMOCHONK_LLAMA_TAG = LLAMA_CPP_TAG
 NEMOCHONK_MOE_BLOCKS: tuple[int, ...] = (
     3, 4, 5, 7, 8, 9, 10, 12, 13, 14, 15, 17, 18, 19,
     20, 22, 23, 24, 25, 27, 28, 29, 30, 32, 33, 34, 36, 37,
 )
-NEMOCHONK_WIN_CUDA_ASSET = f"llama-{NEMOCHONK_LLAMA_TAG}-bin-win-cuda-13.5-x64.zip"
-NEMOCHONK_WIN_CUDART_ASSET = "cudart-llama-bin-win-cuda-13.5-x64.zip"
-NEMOCHONK_WIN_VULKAN_ASSET = f"llama-{NEMOCHONK_LLAMA_TAG}-bin-win-vulkan-x64.zip"
-NEMOCHONK_WIN_ROCM_ASSET = f"llama-{NEMOCHONK_LLAMA_TAG}-bin-win-rocm-{LLAMA_CPP_ROCM_VERSION}-x64.zip"
-NEMOCHONK_LINUX_CUDA_ASSET = f"llama-{NEMOCHONK_LLAMA_TAG}-bin-ubuntu-cuda-13.5-x64.tar.gz"
-NEMOCHONK_LINUX_CUDART_ASSET = f"cudart-llama-{NEMOCHONK_LLAMA_TAG}-bin-ubuntu-cuda-13.5-x64.tar.gz"
-NEMOCHONK_LINUX_VULKAN_ASSET = f"llama-{NEMOCHONK_LLAMA_TAG}-bin-ubuntu-vulkan-x64.tar.gz"
 
 ENGINE_SHA256: dict[str, str] = {
-    LLAMA_CPP_WIN_CUDA_NVFP4_ASSET: "c09605aaf43e6d352b474752d64c8a333b719149c5537b7c1da75a3352ad361e",
-    LLAMA_CPP_WIN_CUDA_ASSET: "87fbc108d57e6aad439463efa6d1753702eae45fecbca133616247e5b6737dde",
+    LLAMA_CPP_WIN_CUDA_NVFP4_ASSET: "994e439645251341a1add5172fc1cf80d17c9c6e7556819c2c1a200a545815dd",
+    LLAMA_CPP_WIN_CUDA_ASSET: "5a77ab7dca1ce8b10476914039d4d21de6c84efacdb89823a03e7fb7d5a7c160",
     LLAMA_CPP_WIN_CUDART_ASSET: "c2bf4cc202bfbaaa7a0b75f5082457c3811326947bb216059b72839d844e9cba",
-    LLAMA_CPP_WIN_VULKAN_ASSET: "3944d9c22ea564b768eff65086dd701686912b9d4c4f88306dff6fe9c35fffc4",
-    LLAMA_CPP_WIN_ROCM_ASSET: "2c557876f4d98ea36015d6e35efa86614afcc374032c5c0ae753240960735199",
-    LLAMA_CPP_LINUX_CUDA_ASSET: "8755bb668d6e8f8fe3141f01e180444a687abb9b1d3802d75af5d007a723febc",
-    LLAMA_CPP_LINUX_CUDART_ASSET: "77988467ba0ba1c60b68324573c7b355f0cf35bcc47bd3b22989c5a29b612e56",
-    LLAMA_CPP_LINUX_VULKAN_ASSET: "ee501b9984abf969c13f98bf05b71046f8d15020fcf7049af11bc17769afc2e4",
-    LLAMA_CPP_LINUX_ROCM_ASSET: "58f13883b83ee92511a780d868c597a36d80d61f05c27cdd76440111f67b23fe",
-    NEMOCHONK_WIN_CUDA_ASSET: "4c09291309759bbb05f2f131af825be2f3b3a88515c978bee2a695e7bd078881",
-    NEMOCHONK_WIN_VULKAN_ASSET: "9329b384c20ee3f1ca38d7e7fef63ea0da37105cc6bbf2539d62e9001e9b4750",
-    NEMOCHONK_WIN_ROCM_ASSET: "70dad35e1b457f1bdc364b56716971d7bf35b699638198a55ba5a3d45c10756d",
-    NEMOCHONK_LINUX_CUDA_ASSET: "5f6d5101b12471d14815ac26d481944c0e9cf4776dd344ccc1be73bbb64af8f7",
-    NEMOCHONK_LINUX_CUDART_ASSET: "02417ae3f6763465c9e94598e6a876e913aabd1b32f2a671c79a636a0d7dec4c",
-    NEMOCHONK_LINUX_VULKAN_ASSET: "22f551ed6467ce81367a712d8af7192eb2ab14531d9922e8f850d10b5ab2c68c",
+    LLAMA_CPP_WIN_VULKAN_ASSET: "2de2b90df2467e5b2172f8bfb9a125e036e518a6a8dba7521e86e67a15312e6e",
+    LLAMA_CPP_WIN_ROCM_ASSET: "a467ba1b526753c99b030b9495cdfb798c6c6f64a84b0b3480c7a8ef871a21a9",
+    LLAMA_CPP_LINUX_CUDA_ASSET: "b96dc1fe377409207471c56d26d551cf1fb7c1d6197e10e5979d5c7e8860100f",
+    LLAMA_CPP_LINUX_CUDART_ASSET: "7a496e0c79bc1eab4bd557f37f7e942e4c9079c031afd486b7ddb35751c170bf",
+    LLAMA_CPP_LINUX_VULKAN_ASSET: "823eb3a3f38f0c92d9bd6a649573b81e2d2a639ca9e8e4987367a5ffe9d9aa98",
+    LLAMA_CPP_LINUX_ROCM_ASSET: "edc8af6129f54553980025ff7c65c05a00298c6328b9cc5c8d794b13c5f66dda",
 }
 
 # Only RDNA 2 mid-range (gfx1031 / gfx1032) needs HSA_OVERRIDE_GFX_VERSION=10.3.0 on Linux ROCm.
@@ -99,7 +88,22 @@ _kv_support_cache: dict[tuple[str, float, str], bool] = {}
 _engine_cache: dict[tuple[str, str, str], tuple[float, Path]] = {}
 
 
-def release_assets(backend: str, tag: str = LLAMA_CPP_TAG, *, prefer_nvfp4_kv: bool = True) -> list[tuple[str, str]]:
+def pinned_tag(backend: str) -> str:
+    return LLAMA_CPP_LINUX_ROCM_TAG if backend == "rocm" and os.name != "nt" else LLAMA_CPP_TAG
+
+
+def earlier_builds(folder: Path, suffix: str) -> list[Path]:
+    """Our older `b<number><suffix>` installs, newest first. They keep working until the user updates."""
+    try:
+        found = [(int(m[1]), p) for p in folder.iterdir()
+                 if (m := re.fullmatch(r"(?:llama-)?b(\d+)" + re.escape(suffix), p.name))]
+    except OSError:
+        return []
+    return [p for _, p in sorted(found, reverse=True)]
+
+
+def release_assets(backend: str, tag: str | None = None, *, prefer_nvfp4_kv: bool = True) -> list[tuple[str, str]]:
+    tag = tag or pinned_tag(backend)
     base = f"https://github.com/ggml-org/llama.cpp/releases/download/{tag}"
     if backend == "cuda":
         if os.name == "nt" and prefer_nvfp4_kv and tag == LLAMA_CPP_TAG:
@@ -113,7 +117,7 @@ def release_assets(backend: str, tag: str = LLAMA_CPP_TAG, *, prefer_nvfp4_kv: b
             else [f"llama-{tag}-bin-ubuntu-cuda-13.5-x64.tar.gz", f"cudart-llama-{tag}-bin-ubuntu-cuda-13.5-x64.tar.gz"]
         )
     elif backend == "rocm":
-        if tag == LLAMA_CPP_TAG:
+        if tag == pinned_tag(backend):
             assets = [LLAMA_CPP_WIN_ROCM_ASSET if os.name == "nt" else LLAMA_CPP_LINUX_ROCM_ASSET]
         else:
             assets = [
@@ -128,8 +132,8 @@ def release_assets(backend: str, tag: str = LLAMA_CPP_TAG, *, prefer_nvfp4_kv: b
     return [(f"{base}/{name}", name) for name in assets]
 
 
-def backend_bin_dir(config: Config, backend: str, tag: str = LLAMA_CPP_TAG) -> Path:
-    return config.resolved_bin_dir() / f"{tag}-{backend}"
+def backend_bin_dir(config: Config, backend: str, tag: str | None = None) -> Path:
+    return config.resolved_bin_dir() / f"{tag or pinned_tag(backend)}-{backend}"
 
 
 def server_build_number(server: Path | None) -> int:
@@ -201,6 +205,9 @@ def install_nemochonk_llama_cpp(
             progress(f"llama-server ({NEMOCHONK_LLAMA_TAG}, {backend}) already present: {existing}")
         return existing
 
+    if backend == "rocm" and os.name != "nt":
+        raise RuntimeError("Mistral 5 Nano needs llama.cpp b13500 or newer, but upstream no longer publishes "
+                           "Linux ROCm builds. Choose the Vulkan backend.")
     assets = release_assets(backend, NEMOCHONK_LLAMA_TAG, prefer_nvfp4_kv=False)
     bin_dir = config.resolved_bin_dir()
     target_dir = backend_bin_dir(config, backend, tag=NEMOCHONK_LLAMA_TAG)
@@ -342,7 +349,7 @@ def is_pinned_engine(server: Path, backend: str) -> bool:
 
 
 def find_llama_server(config: Config, backend: str = "vulkan") -> Path | None:
-    """Locate llama-server b13435: explicit -> AIStation/bin -> sibling Gemma/Inkling bin -> PATH."""
+    """Locate llama-server b13588: explicit -> AIStation/bin -> sibling Gemma/Inkling bin -> PATH."""
     exe = "llama-server.exe" if os.name == "nt" else "llama-server"
     if config.llama_server_bin:
         p = Path(config.llama_server_bin)
@@ -351,9 +358,10 @@ def find_llama_server(config: Config, backend: str = "vulkan") -> Path | None:
     managed = runtime_store.llama_server(config.resolved_work_dir(), backend)
     if managed:
         return managed
-    sub = f"{LLAMA_CPP_TAG}-{backend}"
+    sub = f"{pinned_tag(backend)}-{backend}"
     own = backend_bin_dir(config, backend)
-    folders = [own, *(root / sub for root in discover_sibling_assets()["llama_bin_roots"])]
+    earlier = earlier_builds(config.resolved_bin_dir(), f"-{backend}")
+    folders = [own, *(root / sub for root in discover_sibling_assets()["llama_bin_roots"]), *earlier]
     if backend == "rocm":
         folders.append(config.resolved_bin_dir() / "rocm-gfx1030")
         folders.extend(root / "rocm-gfx1030" for root in discover_sibling_assets()["llama_bin_roots"])
@@ -366,7 +374,7 @@ def find_llama_server(config: Config, backend: str = "vulkan") -> Path | None:
                     continue
                 if backend == "rocm" and folder.name != "rocm-gfx1030" and not _rocm_runtime_present(candidate):
                     continue
-                if folder != own and not is_pinned_engine(candidate, backend):
+                if folder != own and folder not in earlier and not is_pinned_engine(candidate, backend):
                     continue
                 return candidate
     on_path = shutil.which(exe)
@@ -522,7 +530,7 @@ def install_llama_cpp(
             progress(f"llama-server ({backend}) already present: {existing}")
         return existing
 
-    assets = release_assets(backend, LLAMA_CPP_TAG)
+    assets = release_assets(backend)
     bin_dir = config.resolved_bin_dir()
     target_dir = backend_bin_dir(config, backend)
     staging = target_dir.with_name(target_dir.name + ".partial")
@@ -536,7 +544,7 @@ def install_llama_cpp(
             if expected and archive.is_file() and file_sha256(archive, cancel_event=cancel_event) != expected:
                 archive.unlink()
             if progress:
-                progress(f"=== Downloading llama.cpp {LLAMA_CPP_TAG} ({asset})")
+                progress(f"=== Downloading llama.cpp {pinned_tag(backend)} ({asset})")
             download_file_resumable(
                 url, archive, progress=progress, on_bytes=on_bytes, cancel_event=cancel_event,
                 label=asset, expected_sha256=expected,

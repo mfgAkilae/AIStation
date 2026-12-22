@@ -24,32 +24,32 @@ from .. import __version__, installer
 from ..config import discover_sibling_assets, linux_ld_library_path, resource_path
 from .runtime_download import replace_dir_with_retry
 
-Q27_VERSION = "0.12.0"
+Q27_VERSION = "0.13.1"
 ENGINE_LABEL = f"q27 {Q27_VERSION}"
 MODEL_ID = "qwen38-gittensor-dflash"
 SUBAGENT_MODEL_ID = MODEL_ID + "-subagent"
 NATIVE_CONTEXT = 262_144
 
 Q27_WIN_URL = f"https://github.com/mkyt/qwen3-27b-5090/releases/download/v{Q27_VERSION}/qwen3-27b-5090-v{Q27_VERSION}-windows-x64.zip"
-Q27_WIN_SHA256 = "17dfa7b37e914d438b2aae96319bcac08540014f722379bbeb0e0acd75cd0838"
+Q27_WIN_SHA256 = "4acfc1c4421491a86fcf748e3499c48e39c31177825cd58801e6a29b84767f3f"
 Q27_WIN_ARCHIVE = "q27-windows-x64.zip"
 
-# Pinned OCI layers (linux/amd64) of ghcr.io/mkyt/qwen3-27b-5090:0.12.0 for native Linux q27 runtime
+# Pinned OCI layers (linux/amd64) of ghcr.io/mkyt/qwen3-27b-5090:0.13.1 for native Linux q27 runtime
 # (libq27.so, libcudart.so.13, q27/QJet frontend, and its 5 Python 3.12 packages — zero Docker required).
 Q27_OCI_REPO = "mkyt/qwen3-27b-5090"
 Q27_OCI_LAYERS: tuple[str, ...] = (
-    "sha256:e39b53e8a0c3ae57bb234c2279b4b1d193d71a30bad19e65f71ffa51246e0528",
-    "sha256:9d84894514a3bf55a7a5c1c7df5797ae44072d8defacac3c6ffcaa07b3e6006b",
-    "sha256:cee77b62c6fc4f84530487e31623cd89e1443c1b7f11d18c6215a9766f9f94d6",
-    "sha256:e6d5dacc41ecd32849c6aa01dddff12734dd9a457c98b57506101a5151443e1c",
-    "sha256:c645f3931685ebce8ad77692c01ad1be90283730e39924cdc1955da1e519d9f5",
-    "sha256:f4a873224e9c617b6e9f5b7230b2f35bd0aebec7b8695fb395480d7e3c978759",
-    "sha256:e9c41413521a08ef04998437099ae30da819996b77e48fa045662a20735484c5",
-    "sha256:dcbb5ed4b7454dca9c80071aa48f244cc9b5b23f0d4bf2520501573ac340c608",
-    "sha256:1959e81cbf35e6320e9413f040dd7c2f6c207af90b3475cbaed633626305c628",
-    "sha256:43b2a58f8344e17e10c0d3084b22e824511d8d377ea4fa516db531715c672bfd",
-    "sha256:f6e82b6830a67dd93ed359fc5a186af337c8515f8795d0e8fe0e0c0e962f74ed",
-    "sha256:666c1a1d65f8a8109d4b009ac1f60e6098b4608e89c61225a6169fb454591a1a",
+    "sha256:c125f58a21103781e363e1215769dfdeb0b1f0edcf8a57d0ffea10e62c2fce5a",
+    "sha256:1b84f092b70255c53eeba02921db86d3bddda0884e4a60d1d56506d7a4dbfce6",
+    "sha256:66eca38dba021425ccd78642f8d463e27a125c550c3dd126bea94d39791b81b6",
+    "sha256:26fcf269f8221161c181254396f5f7bc88ba887c5c6058c45e717f211fb0dd3a",
+    "sha256:8244e28ca3cdc68df17265bfbfc53a173b502fd0331aed6afd3c0b572199c660",
+    "sha256:f8f522b8faea66cdd382352bd473d8d8cf4dba5cd3b4e346694e4887cd7dd990",
+    "sha256:caf2bb412cee72bb84ad7a5e58119c0335349cc2da7505d7ab6cb433e5392b29",
+    "sha256:0617ea24f5e564217ff9531d7b9fa8b63713afba4ec05d4e5906dd62f59f9b03",
+    "sha256:2e80b85c4d9ae595242adeda7eb9fe32953d33497cead17ef9bcb0a6dcea0f35",
+    "sha256:88c5ddcb967eb74f19e112d3a29d6858365abadc239b0a1810b74b4ebe6c3a0f",
+    "sha256:682cb98af06b46c6ccba62f2508cd3f8e537dc2e9ae5a847dec7cc02c4b5f3d2",
+    "sha256:f8766436ddde3d019d1b9b93d9dad9485e3a6496e2c87173febce130ba73ba37",
 )
 _SITE_DROP_PREFIXES = ("pip", "setuptools", "wheel", "pkg_resources", "_distutils_hack", "__pycache__")
 
@@ -322,7 +322,7 @@ def _extract_windows_q27(archive: Path, dest: Path, cancelled=None) -> None:
 
 
 def _install_linux_q27_from_oci(prefix: Path, progress, cancelled, log) -> Path:
-    """Download and extract pinned native Linux q27 0.12.0 OCI layers (zero Docker required)."""
+    """Download and extract pinned native Linux q27 0.13.1 OCI layers (zero Docker required)."""
     engine_dir = prefix / "engine"
     engine_dir.mkdir(parents=True, exist_ok=True)
     cache_dir = engine_dir / "q27-oci-cache"
