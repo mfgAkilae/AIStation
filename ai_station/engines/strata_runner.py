@@ -375,6 +375,14 @@ def _run_server_with_loop_wrap(control_root: Path, config_path: Path) -> None:
         runpy.run_module("serve.server", run_name="__main__")
         return
 
+    if "wrapping up the thinking (reasoning_loop_recovery)" in source and cfg is not None:
+        # Newer Control versions close a looping thought themselves and call that "recover".
+        cfg["reasoning_loop_recovery"] = "recover"
+        _write_json_atomic(config_path, cfg)
+        _install_repeat_coverage_hook()
+        runpy.run_module("serve.server", run_name="__main__")
+        return
+
     patched, ok = patch_server_source_for_loop_wrap(source) if source else ("", False)
     if not ok:
         if cfg is not None:

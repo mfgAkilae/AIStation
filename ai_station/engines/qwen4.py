@@ -1,4 +1,4 @@
-"""Pinned llama.cpp b13435-nvfp4kv and b13435 (CUDA / Vulkan) runtimes and GGUF profiles for Qwen4 35B A3B."""
+"""Pinned llama.cpp b13588-nvfp4kv and b13588 (CUDA / Vulkan) runtimes and GGUF profiles for Qwen4 35B A3B."""
 
 from __future__ import annotations
 
@@ -21,12 +21,12 @@ from .runtime_download import download_verified, replace_dir_with_retry
 
 MODEL_ID_BASE = "qwen4-35b-a3b"
 TITLE = "Qwen4 35B A3B"
-BUILD = "b13435"
+BUILD = "b13588"
 RUNTIME = f"{BUILD}-nvfp4kv"
 ENGINE = f"llama.cpp {BUILD} (NVFP4 KV)"
 ENGINE_RELEASE = f"https://github.com/mfgAkilae/AIStation/releases/download/runtime-llama-{BUILD}-nvfp4kv"
 
-ISTA_BUILD = "b13435"
+ISTA_BUILD = BUILD
 ISTA_ENGINE = f"llama.cpp {ISTA_BUILD} (CUDA / Vulkan)"
 ISTA_RELEASE = f"https://github.com/ggml-org/llama.cpp/releases/download/{ISTA_BUILD}"
 ISTA_REPO = "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF"
@@ -345,28 +345,28 @@ GGUF_PROFILES: dict[str, dict] = {
 ASSETS = {
     "windows": {
         f"llama-{RUNTIME}-win-x64.zip":
-            "c09605aaf43e6d352b474752d64c8a333b719149c5537b7c1da75a3352ad361e",
+            "994e439645251341a1add5172fc1cf80d17c9c6e7556819c2c1a200a545815dd",
         "cudart-llama-bin-win-cuda-13.5-x64.zip":
             "c2bf4cc202bfbaaa7a0b75f5082457c3811326947bb216059b72839d844e9cba",
     },
     "linux": {
         f"llama-{RUNTIME}-linux-x64.tar.gz":
-            "b2e486fc1bbafd77f07db25edaf5b8cb14b190b2fc1e96b238e51d28bff7f049",
+            "bd83a4b819d1c5de73d6a5265e16db053d92f3ebb8ddbd21881c1c7a392187e6",
         f"cudart-llama-{BUILD}-bin-ubuntu-cuda-13.5-x64.tar.gz":
-            "77988467ba0ba1c60b68324573c7b355f0cf35bcc47bd3b22989c5a29b612e56",
+            "7a496e0c79bc1eab4bd557f37f7e942e4c9079c031afd486b7ddb35751c170bf",
     },
 }
 
 ISTA_ASSETS: dict[tuple[str, str], dict[str, str]] = {
     ("windows", "cuda"): {
         f"llama-{ISTA_BUILD}-bin-win-cuda-13.5-x64.zip":
-            "87fbc108d57e6aad439463efa6d1753702eae45fecbca133616247e5b6737dde",
+            "5a77ab7dca1ce8b10476914039d4d21de6c84efacdb89823a03e7fb7d5a7c160",
         "cudart-llama-bin-win-cuda-13.5-x64.zip":
             "c2bf4cc202bfbaaa7a0b75f5082457c3811326947bb216059b72839d844e9cba",
     },
     ("windows", "vulkan"): {
         f"llama-{ISTA_BUILD}-bin-win-vulkan-x64.zip":
-            "3944d9c22ea564b768eff65086dd701686912b9d4c4f88306dff6fe9c35fffc4",
+            "2de2b90df2467e5b2172f8bfb9a125e036e518a6a8dba7521e86e67a15312e6e",
     },
     ("windows", "rocm"): {
         llamacpp_engine.LLAMA_CPP_WIN_ROCM_ASSET:
@@ -374,13 +374,13 @@ ISTA_ASSETS: dict[tuple[str, str], dict[str, str]] = {
     },
     ("linux", "cuda"): {
         f"llama-{ISTA_BUILD}-bin-ubuntu-cuda-13.5-x64.tar.gz":
-            "8755bb668d6e8f8fe3141f01e180444a687abb9b1d3802d75af5d007a723febc",
+            "b96dc1fe377409207471c56d26d551cf1fb7c1d6197e10e5979d5c7e8860100f",
         f"cudart-llama-{ISTA_BUILD}-bin-ubuntu-cuda-13.5-x64.tar.gz":
-            "77988467ba0ba1c60b68324573c7b355f0cf35bcc47bd3b22989c5a29b612e56",
+            "7a496e0c79bc1eab4bd557f37f7e942e4c9079c031afd486b7ddb35751c170bf",
     },
     ("linux", "vulkan"): {
         f"llama-{ISTA_BUILD}-bin-ubuntu-vulkan-x64.tar.gz":
-            "ee501b9984abf969c13f98bf05b71046f8d15020fcf7049af11bc17769afc2e4",
+            "823eb3a3f38f0c92d9bd6a649573b81e2d2a639ca9e8e4987367a5ffe9d9aa98",
     },
     ("linux", "rocm"): {
         llamacpp_engine.LLAMA_CPP_LINUX_ROCM_ASSET:
@@ -422,21 +422,23 @@ def engine_label_for(key: str | None, backend: str = "cuda", card: dict | None =
 
 
 def find_executable(own_prefix: Path, *, key: str | None = None, backend: str = "cuda") -> Path | None:
-    """Locate llama-server for Qwen4 (`b13435` CUDA/Vulkan/ROCm for ISTA, `b13435-nvfp4kv` for legacy profiles)."""
+    """Locate llama-server for Qwen4 (`b13588` CUDA/Vulkan/ROCm for ISTA, `b13588-nvfp4kv` for legacy profiles)."""
     exe = "llama-server.exe" if os.name == "nt" else "llama-server"
     if is_ista_profile(key):
         rt = backend if backend in ("cuda", "rocm") else "vulkan"
         managed = runtime_store.llama_server(own_prefix, rt)
         if managed:
             return managed
-        cand = own_prefix / "engine" / f"llama-{ISTA_BUILD}-{rt}" / exe
-        return cand if cand.is_file() else None
+        folders = [own_prefix / "engine" / f"llama-{ISTA_BUILD}-{rt}",
+                   *llamacpp_engine.earlier_builds(own_prefix / "engine", f"-{rt}")]
+        return next((f / exe for f in folders if (f / exe).is_file()), None)
     managed = runtime_store.llama_server(own_prefix, "nvfp4")
     if managed:
         return managed
     candidates = [own_prefix / "engine" / f"llama-{RUNTIME}" / exe]
     for sib in discover_sibling_assets()["qwen_prefixes"]:
         candidates.append(sib / "engine" / f"llama-{RUNTIME}" / exe)
+    candidates.extend(f / exe for f in llamacpp_engine.earlier_builds(own_prefix / "engine", "-nvfp4kv"))
     for cand in candidates:
         if cand.is_file():
             return cand
@@ -1305,7 +1307,8 @@ def install_runtime(
         rt = backend if backend in ("cuda", "rocm") else "vulkan"
         server = prefix / "engine" / f"llama-{ISTA_BUILD}-{rt}" / exe
         asset_map = ISTA_ASSETS[(plat, rt)]
-        release_for = lambda _name: ISTA_RELEASE
+        tag = llamacpp_engine.pinned_tag(rt)
+        release_for = lambda _name: ISTA_RELEASE.replace(ISTA_BUILD, tag)
     else:
         server = prefix / "engine" / f"llama-{RUNTIME}" / exe
         asset_map = ASSETS[plat]

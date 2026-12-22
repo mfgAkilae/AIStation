@@ -106,13 +106,13 @@ def _create_fake_strata_install(
 ) -> dict[str, Path]:
     """Populate minimal fake Strata Control, shape engine, and 1-byte exact-size model stubs."""
     if sibling_root is not None:
-        ctrl = sibling_root / "terminal" / strata_engine.CONTROL_VERSION
+        ctrl = sibling_root / "terminal" / strata_engine.control_version(pkg)
         comp = sibling_root / "components"
         tag = f"{pkg['version']}-{pkg['platform_tag']}-{pkg['backend']}-{pkg['variant']}"
         eng = comp / "shapes" / strata_engine.SHAPE / "engine" / tag
         mdir = sibling_root / "models" / "qwen4-35b-a3b"
     else:
-        ctrl = work_dir / "engine" / f"strata-control-{strata_engine.CONTROL_VERSION}"
+        ctrl = work_dir / "engine" / f"strata-control-{strata_engine.control_version(pkg)}"
         comp = strata_engine.components_root(work_dir)
         eng = strata_engine.engine_install_dir(work_dir, pkg)
         mdir = models_dir / strata_engine.MODEL_DIR
@@ -150,10 +150,14 @@ def _create_fake_strata_install(
 class StrataEngineTests(unittest.TestCase):
     def test_pinned_hashes_and_urls_are_valid(self) -> None:
         sha_re = re.compile(r"^[0-9a-f]{64}$")
-        for plat, (asset, size, sha) in strata_engine.CONTROL_ASSETS.items():
-            self.assertTrue(asset, plat)
-            self.assertGreater(size, 1_000_000)
-            self.assertRegex(sha, sha_re)
+        for version, assets in strata_engine.CONTROL_ASSETS.items():
+            self.assertIn(version, strata_engine.CONTROL_RELEASES)
+            for plat, (asset, size, sha) in assets.items():
+                self.assertIn(f"{version}-{plat}", asset)
+                self.assertGreater(size, 1_000_000)
+                self.assertRegex(sha, sha_re)
+        for key, pkg in strata_engine.ENGINE_PACKAGES.items():
+            self.assertEqual(strata_engine.control_version(pkg), pkg["version"], key)
         for key, pkg in strata_engine.ENGINE_PACKAGES.items():
             self.assertTrue(pkg["url"].startswith("https://github.com/Niko1221/Strata/"), key)
             self.assertGreater(pkg["size"], 50_000_000)
@@ -1759,6 +1763,28 @@ strata:last_hit_rate{model_name="qwen4-35b-a3b-compact"} 0.945
             self.assertIn("--ple-io", rc["args"])
             self.assertEqual(rc["args"][rc["args"].index("--ple-io") + 1], "mmap")
 
+            # The main CUDA engine picks its GPU through CUDA_VISIBLE_DEVICES and rejects --device
+            cfg_cuda = Config(model="qwen4-strata-compact")
+            p_cuda = strata_engine.plan_strata(
+                cfg_cuda, "qwen4-strata-compact", card_4090, host_ram_gib=64.0, avail_ram_gib=52.0, plat="windows",
+            )
+            for route, device in (("main", False), ("q4_lite", True)):
+                rc_cuda = strata_engine.build_run_config(
+                    cfg_cuda,
+                    model_id="qwen4-strata-compact",
+                    api_model_id="qwen4-35b-a3b-compact",
+                    subagent_model_id="qwen4-sub",
+                    control_root=ctrl,
+                    engine_dir=eng,
+                    model_path=raw,
+                    ple_path=ple,
+                    tokenizer_dir=mp["pack"] / "tokenizer",
+                    plan={**p_cuda, "strata_route": route},
+                    prep_paths=mp,
+                )
+                self.assertEqual("--device" in rc_cuda["args"], device, route)
+                self.assertEqual("--kv-grow" in rc_cuda["args"], not device, route)
+
             # Fallback from main (ple_io="direct") to q4_lite with auto config omits --ple-io
             p_rdna2 = strata_engine.plan_strata(
                 Config(model="qwen4-strata-compact"), "qwen4-strata-compact", RX_6800_XT_DESKTOP_3GB,
@@ -1824,11 +1850,11 @@ strata:last_hit_rate{model_name="qwen4-35b-a3b-compact"} 0.945
             )
             self.assertEqual(rc_iq2["env"].get("STRATA_SPEC_COST"), "1")
 
-        # 6. CUDA ENGINE_PACKAGES upgraded to 0.1.83, GGUF_FILES pinned SHA-256s & aliases, provision asset keys
+        # 6. CUDA ENGINE_PACKAGES follow Control, GGUF_FILES pinned SHA-256s & aliases, provision asset keys
         for plat in ("windows", "linux"):
             for var in ("cuda12", "cuda13"):
                 pkg = strata_engine.ENGINE_PACKAGES[(plat, "cuda", var)]
-                self.assertEqual(pkg["version"], "0.1.83", (plat, var))
+                self.assertEqual(pkg["version"], strata_engine.CONTROL_VERSION, (plat, var))
                 self.assertEqual(len(pkg["sha256"]), 64)
         for fname, (repo, rev, remote, size, sha) in strata_engine.GGUF_FILES.items():
             self.assertEqual(len(rev), 40, fname)
@@ -2069,6 +2095,18 @@ strata:last_hit_rate{model_name="qwen4-35b-a3b-compact"} 0.945
             )
             self.assertEqual(res.returncode, 0, res.stderr + "\n" + res.stdout)
             self.assertFalse(json.loads(seen_file.read_text(encoding="utf-8"))["reasoning_loop_recovery"])
+
+            # Control 0.1.89 closes a looping thought itself under the name "recover".
+            server = ctrl / "serve" / "server.py"
+            server.write_text(server.read_text(encoding="utf-8")
+                              + "# wrapping up the thinking (reasoning_loop_recovery)\n", encoding="utf-8")
+            cfg_file.write_text(json.dumps({"reasoning_loop_recovery": "wrap"}), encoding="utf-8")
+            res = subprocess.run(
+                [sys.executable, "-B", "-u", str(runner_script), str(ctrl), str(cfg_file), "--port", "8003"],
+                capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr + "\n" + res.stdout)
+            self.assertEqual(json.loads(seen_file.read_text(encoding="utf-8"))["reasoning_loop_recovery"], "recover")
 
 
 if __name__ == "__main__":

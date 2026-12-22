@@ -147,6 +147,28 @@ class DiscoveryTests(unittest.TestCase):
         self.assertIn("mfgAkilae/QwenStation/", fb.assets[0].url)
 
 
+class EarlierBuildTests(unittest.TestCase):
+    def test_older_llama_builds_stay_usable_and_report_their_real_version(self):
+        with isolated_env() as root:
+            cfg = Config(storage_dir=str(root / "s"))
+            exe = "llama-server.exe" if os.name == "nt" else "llama-server"
+            prefix, bins = cfg.resolved_work_dir(), cfg.resolved_bin_dir()
+            old = [prefix / "engine/llama-b9999-nvfp4kv", prefix / "engine/llama-b13435-nvfp4kv", bins / "b13435-vulkan"]
+            for folder in old:
+                folder.mkdir(parents=True)
+                (folder / exe).write_bytes(b"x")
+            with patch.object(llamacpp, "discover_sibling_assets", return_value={"llama_bin_roots": []}), \
+                    patch.object(qwen4, "discover_sibling_assets", return_value={"qwen_prefixes": []}):
+                self.assertEqual(qwen4.find_executable(prefix).parent, old[1])
+                self.assertEqual(updates._installed(cfg, "llama-nvfp4", None), "b13435")
+                self.assertEqual(llamacpp.find_llama_server(cfg, "vulkan").parent, old[2])
+                self.assertEqual(updates._installed(cfg, "llama-vulkan", None), "b13435")
+                current = prefix / "engine" / f"llama-{qwen4.RUNTIME}"
+                current.mkdir()
+                (current / exe).write_bytes(b"x")
+                self.assertEqual(updates._installed(cfg, "llama-nvfp4", None), qwen4.BUILD)
+
+
 class UpdateTests(unittest.TestCase):
     def setUp(self):
         env = isolated_env()

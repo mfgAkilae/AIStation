@@ -27,7 +27,7 @@ def isolated_env():
         "XDG_CONFIG_HOME", "XDG_DATA_HOME", "PI_CODING_AGENT_DIR", "DSH_HOME",
     )
     old = {k: os.environ.get(k) for k in keys}
-    with tempfile.TemporaryDirectory(prefix="ai_station_test_") as tmp:
+    with tempfile.TemporaryDirectory(prefix="ai_station_test_", ignore_cleanup_errors=True) as tmp:
         root = Path(tmp)
         os.environ["HOME"] = str(root)
         os.environ["USERPROFILE"] = str(root)

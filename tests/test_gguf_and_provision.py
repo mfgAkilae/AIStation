@@ -186,7 +186,7 @@ class GgufAndProvisionTests(unittest.TestCase):
                     installed_073 = basalt_engine.install(own, None, lambda: False, lambda _m: None, need_loop=False)
                 self.assertEqual(installed_073, own / "engine" / basalt_engine.BUILD)
                 self.assertEqual(len(downloaded_urls), 1)
-                self.assertIn("0.8.0-loop1", downloaded_urls[0])
+                self.assertIn(basalt_engine.BUILD, downloaded_urls[0])
                 self.assertEqual(basalt_engine.find_runtime(own, need_loop=False), installed_073)
                 self.assertEqual(basalt_engine.find_runtime(own, need_loop=True), installed_073)
 

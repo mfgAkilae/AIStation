@@ -1198,7 +1198,7 @@ def plan_fit(
             pack_label = "ISTA IQ3_XXS"
         else:
             pack_label = "NVFP4"
-        eng_ver = "Basalt 0.8.0 Loop" if loop_mode != "off" else "Basalt 0.8.0"
+        eng_ver = "Basalt Loop" if loop_mode != "off" else "Basalt"
         notes.append(f"{eng_ver} {pack_label} · placement: {effective_mem.upper()} · {slots} slot(s) · {kv_note} KV")
         if is_glm5:
             if is_glm5_hybrid:
@@ -1228,7 +1228,7 @@ def plan_fit(
             )
         if loop_mode != "off":
             lp = basalt_engine.LOOP_PROFILES.get(loop_mode, {})
-            notes.append(f"Looped-Qwen4 v2.2 active on Basalt 0.8.0: {lp.get('label', loop_mode)}")
+            notes.append(f"Looped-Qwen4 v2.2 active on Basalt: {lp.get('label', loop_mode)}")
         conv_gib = basalt_engine.conversation_cache_gib(config, host_ram_gib, effective_mem, model_id=mid)
         if conv_gib:
             notes.append(f"Conversation cache: {conv_gib} GiB RAM, up to "
@@ -1326,7 +1326,7 @@ def plan_fit(
         blackwell_ok = (not spec.get("blackwell_required")) or (card is None) or is_blackwell(card)
         ok = is_nvidia and blackwell_ok and ((not card) or free_mib >= min_free_mib)
         if not is_nvidia:
-            warnings.append("Qwen4 llama.cpp b13435-nvfp4kv requires an NVIDIA CUDA GPU.")
+            warnings.append("Qwen4 llama.cpp b13588-nvfp4kv requires an NVIDIA CUDA GPU.")
         if not blackwell_ok:
             warnings.append("Qwen4 NVFP4 GGUF requires an RTX 50-series Blackwell GPU; use Qwen4 Q4_K_M on non-Blackwell CUDA.")
         if host_ram_gib > 0 and cpu_layers > 0:
@@ -1383,7 +1383,7 @@ def plan_fit(
                 f"Auto-fit context is off; requesting full {target_ctx:,} tokens (~{fit['needed_gib']:.1f} GiB needed vs {free_mib / 1024:.1f} GiB free)."
             )
         if not blackwell:
-            warnings.append("q27 0.12.0 native NVFP4 requires an RTX 50-series Blackwell GPU (sm_120, 32 GB).")
+            warnings.append("q27 0.13.1 native NVFP4 requires an RTX 50-series Blackwell GPU (sm_120, 32 GB).")
         slots = max(1, min(8, int(config.slots)))
         if fit is None:
             return {
@@ -1438,7 +1438,7 @@ def plan_fit(
             "error": "",
         }
 
-    # ---- 4. Inkling 2 Mini (llama.cpp b13435) ----
+    # ---- 4. Inkling 2 Mini (llama.cpp b13588) ----
     if engine == "llama_inkling":
         slots = max(1, min(4, int(config.slots)))
         kv_explicit = config.kv_cache != "auto" and "/" in config.kv_cache

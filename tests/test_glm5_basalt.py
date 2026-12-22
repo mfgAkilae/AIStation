@@ -68,14 +68,41 @@ class Glm5BasaltTest(unittest.TestCase):
             self.assertNotIn("Steam", str(tuned))
             self.assertNotIn("--spec 3", str(tuned))
 
-    def test_flash_drafter_is_opt_in(self):
+    def test_exl3_packs_only_use_a_runtime_that_can_load_them(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            prefix = Path(tmp)
+            for name in ("basalt-0.9.0-loop2", "basalt-0.10.0", "basalt-0.10.0-loop1"):
+                (prefix / "engine" / name).mkdir(parents=True)
+            find = lambda mid: basalt_engine.find_runtime(prefix, model_id=mid)
+            with mock.patch.object(basalt_engine, "_has_core", side_effect=Path.is_dir), \
+                    mock.patch.object(basalt_engine, "find_py_env", return_value=prefix), \
+                    mock.patch.object(basalt_engine, "discover_sibling_assets", return_value={"qwen_prefixes": []}):
+                self.assertEqual(find("glm-5.3-flash-nvfp4").name, "basalt-0.10.0-loop1")
+                self.assertEqual(find("glm-steam-320b-exl3").name, "basalt-0.9.0-loop2")
+                (prefix / "engine" / basalt_engine.BUILD).mkdir()
+                for mid in basalt_engine.GLM5_KEYS:
+                    self.assertEqual(find(mid).name, basalt_engine.BUILD)
+                (prefix / "engine" / "basalt-0.9.0-loop2").rmdir()
+                (prefix / "engine" / basalt_engine.BUILD).rmdir()
+                self.assertIsNone(find("glm-steam-320b-exl3-hybrid"))
+
+    def test_nvfp4_drafter_is_opt_in_and_long_contexts_reserve_more_vram(self):
+        def drafter(mid, **kw):
+            return basalt_engine.effective_drafter(cfg_mod.Config(model=mid, **kw), model_id=mid)
+        for mid in ("glm-5.3-flash-nvfp4", "glm-steam-320b-nvfp4"):
+            self.assertEqual(drafter(mid), "none")
+            self.assertEqual(drafter(mid, basalt_drafter="mtp"), "mtp")
+            self.assertEqual(drafter(mid, basalt_drafter="mtp", spec_enabled=False), "none")
+        for mid in basalt_engine.GLM5_EXL3_KEYS:
+            self.assertEqual(drafter(mid), "mtp")
         mid = "glm-5.3-flash-nvfp4"
-        drafter = lambda **kw: basalt_engine.effective_drafter(cfg_mod.Config(model=mid, **kw), model_id=mid)
-        self.assertEqual(drafter(), "none")
-        self.assertEqual(drafter(basalt_drafter="mtp"), "mtp")
-        self.assertEqual(drafter(basalt_drafter="mtp", spec_enabled=False), "none")
-        steam = "glm-steam-320b-nvfp4"
-        self.assertEqual(basalt_engine.effective_drafter(cfg_mod.Config(model=steam), model_id=steam), "mtp")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / basalt_engine.BUILD
+            for context, reserve in ((65_536, "512"), (131_072, "1920")):
+                cmd, _ = basalt_engine.build_command(
+                    config=cfg_mod.Config(model=mid, context_size=context), runtime_root=root, model_folder=Path(tmp),
+                    model_id="glm-5.3-flash", model_key=mid, bootstrap=Path(tmp) / "run.py")
+                self.assertEqual(cmd[cmd.index("--vram-reserve-mib") + 1], reserve)
         with tempfile.TemporaryDirectory() as tmp, \
                 mock.patch.object(basalt_engine, "runtime_supports_flag_for_model", return_value=True), \
                 mock.patch.object(basalt_engine, "is_loop2_v073_runtime", return_value=True):
@@ -92,7 +119,7 @@ class Glm5BasaltTest(unittest.TestCase):
         self.assertEqual(plan["slots"], 1)
         self.assertEqual(plan["kv_k"], "fp16")
         self.assertEqual(plan["basalt_loop"], "off")
-        self.assertEqual(plan["spec_type"], "mtp")
+        self.assertEqual(plan["spec_type"], "none")
         self.assertEqual(plan["context"], 65_536)
         self.assertEqual(plan["warnings"], [])
 
@@ -211,12 +238,12 @@ class Glm5BasaltTest(unittest.TestCase):
             self.assertIn("--route-tail-skip", cmd)
             self.assertEqual(cmd[cmd.index("--route-tail-skip") + 1], "7")
             self.assertIn("--spec", cmd)
-            self.assertEqual(cmd[cmd.index("--spec") + 1], "3")
+            self.assertEqual(cmd[cmd.index("--spec") + 1], "0")
             self.assertEqual(env.get("CUDA_VISIBLE_DEVICES"), "0,1")
             self.assertEqual(env.get("AI_STATION_BASALT_COMMIT_AWARE"), "1")
 
-            # Exact routing (0) + pinned blk.45 MTP (--spec 3) is the default on loop2; disabling spec sets --spec 0.
-            cfg_exact = cfg_mod.Config(model="glm-steam-320b-nvfp4", basalt_route_tail_skip=0)
+            # Exact routing (0) is the default. The blk.45 MTP drafter (--spec 3) is opt-in for NVFP4 packs.
+            cfg_exact = cfg_mod.Config(model="glm-steam-320b-nvfp4", basalt_route_tail_skip=0, basalt_drafter="mtp")
             cmd_exact, env_exact = basalt_engine.build_command(
                 cfg_exact, root, mdir, boot,
                 model_id="glm-steam-320b-a18b-v2",

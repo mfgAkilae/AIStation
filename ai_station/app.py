@@ -3320,7 +3320,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--basalt-loop", choices=("off", "t2", "t3", "t3_cd"))
     p.add_argument("--basalt-kv", choices=("auto", "int8", "nvfp4"))
     p.add_argument("--basalt-drafter", choices=("auto", "dflash2", "mtp"),
-                   help="Basalt 0.8.0 speculative drafter (auto = DFlash-2, or mtp for Dec-7 MTP)")
+                   help="Basalt speculative drafter (auto = DFlash-2, or mtp for Dec-7 MTP)")
     p.add_argument("--basalt-conversation-cache", type=int, dest="basalt_conversation_cache_gib", metavar="GIB",
                    help="RAM for parked Basalt conversations in GiB (-1 auto, 0 off)")
     p.add_argument("--basalt-route-tail-skip", type=int, choices=(0, 7, 6), dest="basalt_route_tail_skip",
