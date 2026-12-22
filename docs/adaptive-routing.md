@@ -71,7 +71,7 @@ From the AI Station source checkout, point the importer at a trusted LocalBench 
 python tools/import_localbench.py /path/to/LocalBench
 ```
 
-The importer calls `localbench.challenge_score.score` on complete local Challenge 2.1 runs in `runs/v2`. It checks eligibility, excludes external references and requires the recorded pool model to match the alias. It selects the latest eligible run per model. The JSON snapshot beside the settings file contains only model IDs, timestamps, Core percentages and selected category rates. Original runs stay in LocalBench. Specify `--settings /path/to/ai-station.json` for a custom location. Repeat the import after new runs and restart the pool. Remove `ai-station.localbench.json` to stop using it. LocalBench scores are model-level evidence and can span different engine builds.
+The importer calls `localbench.challenge_score.score` on complete local Challenge 2.1 runs in `runs/v2` and also imports completed opt-in Cybersecurity runs from `runs/cyber` when present. It checks eligibility, excludes external references and requires the recorded pool model to match the alias. It selects the latest eligible run per model. The JSON snapshot beside the settings file contains only model IDs, timestamps, Core percentages, selected category rates and aggregate Cybersecurity scores. Original runs stay in LocalBench. Specify `--settings /path/to/ai-station.json` for a custom location. Repeat the import after new runs and restart the pool. Remove `ai-station.localbench.json` to stop using it. LocalBench scores are model-level evidence and can span different engine builds.
 
 ## Use multiple hosts
 

@@ -13,9 +13,25 @@ def localbench(config):
         data = json.loads(config.save_path().with_suffix(".localbench.json").read_text(encoding="utf-8"))
         if not isinstance(data, dict) or data.get("version") != "2.1":
             return {}
-        return {name: row for name, row in data["models"].items()
+        return {name: row for name, row in data.get("models", {}).items()
                 if isinstance(row, dict) and isinstance(row.get("rates"), dict)
                 and all(type(v) in (float, int) and 0 <= v <= 100 for v in [row.get("core"), *row["rates"].values()])}
+    except (OSError, ValueError, KeyError, AttributeError, RecursionError):
+        return {}
+
+
+def localbench_cyber(config):
+    try:
+        data = json.loads(config.save_path().with_suffix(".localbench.json").read_text(encoding="utf-8"))
+        if not isinstance(data, dict) or not isinstance(data.get("cyber"), dict):
+            return {}
+        out = {}
+        for name, row in data["cyber"].items():
+            if (isinstance(row, dict) and isinstance(row.get("suites"), dict)
+                    and isinstance(row.get("suite_ids"), list)
+                    and type(row.get("overall")) in (float, int) and 0 <= row["overall"] <= 100):
+                out[name] = row
+        return out
     except (OSError, ValueError, KeyError, AttributeError, RecursionError):
         return {}
 

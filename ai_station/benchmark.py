@@ -12,7 +12,7 @@ import sqlite3
 import threading
 import time
 
-from . import agentbench, benchmark_checks, catalog, hardware, measured, quality
+from . import adaptive, agentbench, benchmark_checks, catalog, cyberbench, hardware, measured, quality
 from .config import LOCAL_HOST
 
 LOG = logging.getLogger(__name__)
@@ -58,8 +58,8 @@ def recent(rows):
         keep = versions[version] < 2 and (version in versions or len(versions) < 3)
         if keep:
             versions[version] += 1
-        # Agent and quality verdicts are rare. Newer speed runs do not replace them.
-        for suite in ("agent", "quality"):
+        # Agent, quality and opt-in cyber verdicts are rare. Newer speed runs do not replace them.
+        for suite in ("agent", "quality", "cyber"):
             if row.get(suite):
                 suites[suite, setup] += 1
                 keep |= suites[suite, setup] <= 2
@@ -142,6 +142,11 @@ def changes(row, previous):
         before, after = quality.score(old, group), quality.score(row, group)
         if before is not None and after is not None and after < before:
             result["alerts"].append(f"{group} quality")
+    old_cyber, new_cyber = old.get("cyber") or {}, row.get("cyber") or {}
+    if (old_cyber.get("digest") and old_cyber.get("digest") == new_cyber.get("digest")
+            and old_cyber.get("overall") is not None and new_cyber.get("overall") is not None
+            and new_cyber["overall"] < old_cyber["overall"]):
+        result["alerts"].append("cyber quality")
     return result
 
 
@@ -388,6 +393,8 @@ def issue_message(exc):
     """Return user actions without exposing raw engine output or local paths."""
     from .model_pool import PoolConflictError
     reason = str(exc).lower()
+    if isinstance(exc, cyberbench.DatasetError):
+        return "Cannot download or verify the public cybersecurity dataset. Check network access or fetch via LocalBench."
     if reason == "no compatible configuration passed validation":
         return "No configuration passed the quality checks. Existing profiles are unchanged."
     if reason in ("measured settings no longer fit", "selected context cannot fit this configuration"):
@@ -422,6 +429,7 @@ class Optimizer:
         self.issues = []
         self.batch = []
         self.suite = "quick"
+        self.cyber_suites = list(cyberbench.PROFILES[cyberbench.DEFAULT_PROFILE]["suites"])
         self.finished = 0
         self.skipped = []
         self.pending = set()
@@ -444,7 +452,8 @@ class Optimizer:
         if self.idle_run:
             return
         with self.lock:
-            data = dict(state=state, suite=self.suite, models=list(self.batch), finished=self.finished,
+            data = dict(state=state, suite=self.suite, cyber_suites=list(self.cyber_suites),
+                        models=list(self.batch), finished=self.finished,
                         issues=list(self.issues), skipped=list(self.skipped), time=time.time())
         try:
             self.batch_key = save_batch(self.path, data, self.batch_key)
@@ -461,6 +470,7 @@ class Optimizer:
             issues = [{k: str(i[k]) for k in ("model", "stage", "message")} for i in data["issues"]]
             models, finished = [str(m) for m in data["models"]], int(data["finished"])
             suite, skipped, state = str(data["suite"]), [str(s) for s in data["skipped"]], data["state"]
+            saved_cyber = data.get("cyber_suites")
             when = time.strftime("%Y-%m-%d %H:%M", time.localtime(data["time"]))
         except (OSError, sqlite3.Error, ValueError, KeyError, TypeError, OverflowError):
             LOG.warning("Cannot read the last benchmark outcome")
@@ -473,6 +483,11 @@ class Optimizer:
             if self.running:
                 return
             self.batch, self.finished, self.suite = models, finished, suite
+            if isinstance(saved_cyber, list) and saved_cyber:
+                try:
+                    self.cyber_suites = list(cyberbench.resolve_suites(saved_cyber))
+                except ValueError:
+                    pass
             self.issues, self.skipped = issues, skipped
             self.failures = [f"{i['model']} · {i['stage']} · {i['message']}" for i in issues]
             self.progress = f"Last run {state} · {when}"
@@ -496,14 +511,33 @@ class Optimizer:
             self.restore_batch()
         rows = history(self.path)
         speeds = {}
+        cyber_results = []
+        seen_cyber = set()
         for r in rows:
             if r["size"] == SIZES[0] and r["gpu"] == gpu:
                 speeds.setdefault(r["model"], r.get("decode"))
+            if r.get("cyber") and (r["model"], r["cyber"].get("digest")) not in seen_cyber:
+                seen_cyber.add((r["model"], r["cyber"].get("digest")))
+                cyber_results.append({
+                    **r["cyber"],
+                    "model": r["model"], "gpu": r.get("gpu"), "build": r.get("build"),
+                    "time": r.get("time"), "origin": "ai-station",
+                })
+        for model_id, item in adaptive.localbench_cyber(self.station.config).items():
+            if (model_id, item.get("digest")) not in seen_cyber:
+                seen_cyber.add((model_id, item.get("digest")))
+                cyber_results.append({
+                    **item,
+                    "model": model_id, "gpu": "LocalBench", "build": "LocalBench",
+                    "origin": "localbench",
+                })
         tuner = getattr(pool, "tuner", None)
         with self.lock:
             return dict(running=self.running, progress=self.progress, errors=list(self.failures), skipped=list(self.skipped),
                         catalog=catalog_rows, issues=list(self.issues), batch=self.batch, finished=self.finished,
                         suite=self.suite, qualify=self.qualify,
+                        cyber_catalog=cyberbench.catalog_info(), cyber_suites=list(self.cyber_suites),
+                        cyber_results=cyber_results,
                         tuning=tuner.summaries() if tuner else [], tune_enabled=bool(tuner and tuner.enabled),
                         tuning_error=tuner.error if tuner else "", local_probes=len(tuner.probes) if tuner else 0,
                         recheck=self.recheck, pending=sorted(self.pending), models=names, gpu=gpu,
@@ -550,10 +584,17 @@ class Optimizer:
             raise ValueError("Invalid agent option")
         if type(body.get("tune", False)) is not bool:
             raise ValueError("Invalid tuning option")
+        if type(body.get("cyber", False)) is not bool:
+            raise ValueError("Invalid cybersecurity option")
+        cyber_suites = body.get("cyber_suites")
+        if cyber_suites is not None and not body.get("cyber", False):
+            raise ValueError("Cybersecurity suites require the Cybersecurity test suite")
         self.start(body.get("models"), body.get("full", False), body.get("quality", False),
-                   body.get("agent", False), tune=body.get("tune", False))
+                   body.get("agent", False), tune=body.get("tune", False),
+                   cyber=body.get("cyber", False), cyber_suites=cyber_suites)
 
-    def start(self, names, full, extended=False, agent=False, idle=False, tune=False, device=None):
+    def start(self, names, full, extended=False, agent=False, idle=False, tune=False, device=None,
+              cyber=False, cyber_suites=None):
         pool = self.station.desktop_pool.pool
         if not pool or not pool.automatic:
             raise ValueError("Start the automatic model pool first.")
@@ -562,6 +603,12 @@ class Optimizer:
                 raise ValueError("Select installed models.")
             if pool.starting or any(s.active for s in pool.live.values()):
                 raise ValueError("Wait for active requests and loads to finish.")
+        if cyber:
+            if idle or full or agent or extended or tune:
+                raise ValueError("Select only the Cybersecurity suite for opt-in cybersecurity runs.")
+            resolved_cyber = list(cyberbench.resolve_suites(cyber_suites))
+        else:
+            resolved_cyber = None
         if tune:
             if not pool.tuner.enabled or full or agent or extended:
                 raise ValueError("Enable measured tuning and select only the Autotune suite.")
@@ -581,7 +628,9 @@ class Optimizer:
             self.batch = list(dict.fromkeys(names))
             self.user_cancelled = False
             self.tune_device = device
-            self.suite = "tune" if tune else "full" if full else "agent" if agent else "quality" if extended else "quick"
+            self.suite = "cyber" if cyber else "tune" if tune else "full" if full else "agent" if agent else "quality" if extended else "quick"
+            if resolved_cyber:
+                self.cyber_suites = resolved_cyber
             self.idle_run = idle
             self.finished = 0
             self.skipped = []
@@ -817,5 +866,10 @@ class Optimizer:
                     raise Cancelled
             row["agent"] = agentbench.run(worker, self.cancel, progress)
             row["agent"]["rating"] = agentbench.rating(row["agent"])
+        if size == SIZES[0] and self.suite == "cyber":
+            def cyber_progress(label):
+                self.progress = f"{name} · Cyber · {label}"
+            row["cyber"] = cyberbench.run(worker, self.cancel, self.station.config,
+                                          self.cyber_suites, progress=cyber_progress)
         row["comparison"] = changes(row, history(self.path))
         save(self.path, row)

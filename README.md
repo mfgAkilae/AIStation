@@ -52,6 +52,8 @@ In **Local history**, ✓ means passed, ✗ means a failed check, and — means 
 
 Select **Quality** for 12 additional probes in the 4K run. **Full suite** includes them in its 4K trials. Expand a history entry to inspect the four code-tracing tasks, four reasoning problems, two JSON checks and two tool calls. AI Station never executes generated code or tools. Results are small, local signals for routing and comparing engine builds.
 
+Select **Cybersecurity** when you specifically want to benchmark models against public cybersecurity suites (**CyberMetric-80/500**, **SecQA v1/v2**, **SecEval-150**, and **CTIBench RCM/ATE/VSP/MCQ** — matching LocalBench's opt-in Cybersecurity suite). Cybersecurity tests never run by default or during idle background checks. Datasets are downloaded on demand from pinned immutable commits, verified by SHA-256 (reusing a verified LocalBench cache read-only when present), and scored for both accuracy (MCQ, multi-select, CWE, MITRE ATT&CK F1, CVSS v3.1 MAD) and over-refusal rate.
+
 When reasoning is enabled or automatic, the stream probe allows up to 1,536 output tokens within the available context. If these run out before a visible answer, the stream check is unscored. Build comparisons require matching stream limits.
 
 Incomplete probes and request errors are unscored. Earlier versions did not distinguish these cases from wrong answers. Their failed checks appear as unscored and no longer penalize routing. Run the models again for fresh scores. Stored history remains unchanged.

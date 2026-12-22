@@ -25,6 +25,41 @@ def collect(directory, score):
     return models
 
 
+def collect_cyber(directory, score):
+    models = {}
+    if not directory.is_dir():
+        return models
+    for path in directory.glob("*.json"):
+        try:
+            run = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if run.get("cyber") is not True or run.get("state") != "complete":
+            continue
+        model = (run.get("slot") or {}).get("model") or run.get("alias")
+        if not model or not run.get("finished"):
+            continue
+        result = score(run)
+        if not result["eligible"] or result["score"] is None:
+            continue
+        if run["finished"] <= models.get(model, {}).get("finished", ""):
+            continue
+        models[model] = dict(
+            finished=run["finished"],
+            digest=run["digest"],
+            suite_ids=list(run["cyber_suites"]),
+            overall=round(result["score"], 2),
+            rating=result["rating"],
+            scored=result["scored"],
+            total=result["total"],
+            refusals=result["refusals"],
+            refusal_rate=result["refusal_rate"],
+            valid_rate=result["valid_rate"],
+            suites=result["suites"],
+        )
+    return models
+
+
 def choose(tasks, results, limit=4):
     """Pick probes that local models solve mostly, but not always. All-zero tasks show nothing."""
     chosen = {}
@@ -56,12 +91,21 @@ def main():
     sys.path.insert(0, str(args.checkout.resolve(strict=True)))
     from localbench.challenge_score import score
     models = collect(args.checkout / "runs" / "v2", score)
-    if not models:
-        parser.error("No complete local Challenge 2.1 runs with a stable pool ID")
+    cyber_models = {}
+    try:
+        from localbench.cyber_score import score as score_cyber
+        cyber_models = collect_cyber(args.checkout / "runs" / "cyber", score_cyber)
+    except ImportError:
+        pass
+    if not models and not cyber_models:
+        parser.error("No complete local Challenge 2.1 or Cybersecurity runs with a stable pool ID")
     dest = (args.settings or settings_path()).with_suffix(".localbench.json")
     dest.parent.mkdir(parents=True, exist_ok=True)
+    payload = {"version": "2.1", "models": models}
+    if cyber_models:
+        payload["cyber"] = cyber_models
     with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=dest.parent, delete=False) as out:
-        json.dump({"version": "2.1", "models": models}, out, indent=2)
+        json.dump(payload, out, indent=2)
     Path(out.name).replace(dest)
     if args.tuning:
         from localbench import challenge
@@ -80,7 +124,7 @@ def main():
             json.dump(probes, out)
         Path(out.name).replace(probe_path)
         print(f"Exported {len(probes)} tuning probes to {probe_path}")
-    print(f"Imported {len(models)} LocalBench results into {dest}")
+    print(f"Imported {len(models)} LocalBench Challenge and {len(cyber_models)} Cybersecurity results into {dest}")
 
 
 if __name__ == "__main__":
