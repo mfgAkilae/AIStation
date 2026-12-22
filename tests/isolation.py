@@ -10,6 +10,7 @@ from pathlib import Path
 from unittest import mock
 
 from ai_station import github_account
+from ai_station.engines import qwen4
 
 
 def isolate(case) -> None:
@@ -40,7 +41,8 @@ def isolated_env():
         # The OS credential store ignores these variables, so tests get their own credential name.
         target = f"AIStation-test/{uuid.uuid4()}"
         try:
-            with mock.patch.object(github_account, "CREDENTIAL_TARGET", target):
+            with mock.patch.object(github_account, "CREDENTIAL_TARGET", target), \
+                 mock.patch.object(qwen4, "_system_cublas", return_value=True):
                 yield root
         finally:
             for k, v in old.items():

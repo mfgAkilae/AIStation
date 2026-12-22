@@ -53,7 +53,8 @@ def isolated_env():
         os.environ["XDG_CONFIG_HOME"] = str(tmp / "xdgcfg")
         os.environ["USERPROFILE"] = str(tmp / "home")
         os.environ["HOME"] = str(tmp / "home")
-        with mock.patch("ai_station.config.discover_sibling_assets", return_value={"qwen_prefixes": [], "model_dirs": [], "llama_bins": []}), \
+        with mock.patch("ai_station.engines.qwen4._system_cublas", return_value=True), \
+             mock.patch("ai_station.config.discover_sibling_assets", return_value={"qwen_prefixes": [], "model_dirs": [], "llama_bins": []}), \
              mock.patch("ai_station.engines.basalt.discover_sibling_assets", return_value={"qwen_prefixes": [], "model_dirs": [], "llama_bins": []}), \
              mock.patch("ai_station.provision.discover_sibling_assets", return_value={"qwen_prefixes": [], "model_dirs": [], "llama_bins": []}):
             try:

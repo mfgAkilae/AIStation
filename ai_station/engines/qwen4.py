@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ctypes.util
 import math
 import os
 import shlex
@@ -11,6 +12,7 @@ import tarfile
 import tempfile
 import zipfile
 from dataclasses import dataclass, replace
+from functools import lru_cache
 from pathlib import Path
 
 from . import runtime_store
@@ -23,6 +25,7 @@ MODEL_ID_BASE = "qwen4-35b-a3b"
 TITLE = "Qwen4 35B A3B"
 BUILD = "b13588"
 RUNTIME = f"{BUILD}-nvfp4kv"
+RUNTIME_BYTES = 961_000_000 if os.name == "nt" else 754_000_000  # both archives, including cuBLAS
 ENGINE = f"llama.cpp {BUILD} (NVFP4 KV)"
 ENGINE_RELEASE = f"https://github.com/mfgAkilae/AIStation/releases/download/runtime-llama-{BUILD}-nvfp4kv"
 
@@ -443,6 +446,18 @@ def find_executable(own_prefix: Path, *, key: str | None = None, backend: str = 
         if cand.is_file():
             return cand
     return None
+
+
+@lru_cache(maxsize=1)
+def _system_cublas() -> bool:
+    dirs = os.environ.get("LD_LIBRARY_PATH", "").split(":")
+    return any(d and (Path(d) / "libcublasLt.so.13").is_file() for d in dirs) or (
+        ctypes.util.find_library("cublasLt") or "").endswith(".so.13")
+
+
+def cublas_missing(prefix: Path) -> bool:
+    """Basalt loads cuBLAS 13 at run time. Our llama.cpp runtime ships it, and a Linux CUDA toolkit has it too."""
+    return find_executable(prefix) is None and (os.name == "nt" or not _system_cublas())
 
 
 def dflash2_download_url() -> str:

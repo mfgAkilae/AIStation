@@ -1922,7 +1922,7 @@ strata:last_hit_rate{model_name="qwen4-35b-a3b-compact"} 0.945
         self.assertEqual(qwen4_engine.effective_runtime_backend("qwen4-ista-iq2s", "auto", card_9070), "vulkan")
         with isolated_env() as root:
             cfg_r = Config(storage_dir=str(root / "w"), models_dir=str(root / "m"), scan_dirs=[])
-            self.assertEqual(llamacpp_engine.backend_bin_dir(cfg_r, "rocm").name, f"{llamacpp_engine.LLAMA_CPP_TAG}-rocm")
+            self.assertEqual(llamacpp_engine.backend_bin_dir(cfg_r, "rocm").name, llamacpp_engine.pinned_tag("rocm") + "-rocm")
             legacy = cfg_r.resolved_bin_dir() / "rocm-gfx1030"
             legacy.mkdir(parents=True)
             exe_name = "llama-server.exe" if os.name == "nt" else "llama-server"

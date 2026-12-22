@@ -492,6 +492,7 @@ def resolve_model_assets(
             (rt is not None)
             and (not is_muse or basalt_engine.supports_museglimmer(rt))
             and (not is_mistral5 or basalt_engine.supports_mistral5(rt))
+            and (os.name == "nt" or not qwen4_engine.cublas_missing(own_work))
         )
         if is_muse:
             if engine_ready and rt is not None:
@@ -1136,7 +1137,10 @@ def check_installation(
     missing_bytes = sum(int(f.get("bytes") or 0) for f in assets.get("missing") or [])
     if not engine_ready:
         if engine == "basalt":
-            missing_bytes += 85_000_000 if assets.get("py_env_path") else 300_000_000
+            if not assets.get("engine_path"):
+                missing_bytes += 85_000_000 if assets.get("py_env_path") else 300_000_000
+            if qwen4_engine.cublas_missing(config.resolved_work_dir()):
+                missing_bytes += qwen4_engine.RUNTIME_BYTES
         elif engine == "strata":
             if not assets.get("control_ready"):
                 version = strata_engine.control_version(assets.get("strata_pkg"))
@@ -1277,9 +1281,8 @@ def provision_model(
                     need_loop=need_loop,
                     model_id=mid,
                 )
-        # Ensure CUDA runtime DLLs exist if not already in sibling QwenStation
-        if os.name == "nt" and qwen4_engine.find_executable(own_work) is None:
-            emit("engine", 0, 1, "Installing CUDA 13.5 runtime DLLs")
+        if qwen4_engine.cublas_missing(own_work):
+            emit("engine", 0, 1, "Installing CUDA 13.5 runtime libraries")
             qwen4_engine.install_runtime(own_work, lambda d, t: emit("engine", d, t, "CUDA 13.5 runtime"), cancelled, log)
     elif engine == "strata":
         pkg = (plan or {}).get("strata_pkg") or strata_engine.select_engine_package(card)
