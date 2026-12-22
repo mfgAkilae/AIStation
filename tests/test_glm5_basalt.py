@@ -1,7 +1,10 @@
 """Unit tests for GLM-Steam-320B-A18B-v2 NVFP4 (glm5next) support in AI Station."""
 from __future__ import annotations
 
+import shutil
+import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -85,6 +88,24 @@ class Glm5BasaltTest(unittest.TestCase):
                 (prefix / "engine" / "basalt-0.9.0-loop2").rmdir()
                 (prefix / "engine" / basalt_engine.BUILD).rmdir()
                 self.assertIsNone(find("glm-steam-320b-exl3-hybrid"))
+                for name in ("basalt-0.9.0-loop2", "basalt-0.10.0", "basalt-0.10.0-loop1"):
+                    shutil.rmtree(prefix / "engine" / name, ignore_errors=True)
+                (prefix / "engine" / "basalt-0.8.0-loop1").mkdir()
+                self.assertIsNone(find("glm-5.3-flash-nvfp4"))
+                self.assertEqual(find("qwen4-basalt").name, "basalt-0.8.0-loop1")
+
+    def test_runner_drops_only_the_tool_grammar(self):
+        """Basalt's GLM-5 tool grammar loses every argument after the first."""
+        from ai_station.engines import basalt_runner
+
+        module = types.ModuleType("serve.service_load")
+        module.grammar_spec = lambda enabled, tools, choice, raw, fmt, parallel=True: {"tools": tools, "format": fmt}
+        package = types.ModuleType("serve")
+        package.service_load = module
+        with mock.patch.dict(sys.modules, {"serve": package, "serve.service_load": module}):
+            basalt_runner.drop_tool_grammar()
+        self.assertIsNone(module.grammar_spec(True, [{}], "auto", [{}], None, False))
+        self.assertEqual(module.grammar_spec(True, None, None, None, "json"), {"tools": None, "format": "json"})
 
     def test_nvfp4_drafter_is_opt_in_and_long_contexts_reserve_more_vram(self):
         def drafter(mid, **kw):
@@ -155,6 +176,7 @@ class Glm5BasaltTest(unittest.TestCase):
             self.assertIn("--vision", cmd)
             self.assertEqual(cmd[cmd.index("--vision") + 1], "off")
             self.assertEqual(env.get("AI_STATION_BASALT_SKIP_PLE"), "1")
+            self.assertEqual(env.get("AI_STATION_BASALT_FREE_TOOLS"), "1")
 
     def test_autotune_and_clients(self):
         cfg = cfg_mod.Config(model="glm-steam-320b-nvfp4")

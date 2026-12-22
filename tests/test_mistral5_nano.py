@@ -227,6 +227,7 @@ class Mistral5NanoTests(unittest.TestCase):
             for forbidden in ("--drafter", "--loop-adapter", "--adapt-every", "--kv-pool", "--ple-io"):
                 self.assertNotIn(forbidden, cmd)
             self.assertEqual(env.get("AI_STATION_BASALT_SKIP_PLE"), "1")
+            self.assertNotIn("AI_STATION_BASALT_FREE_TOOLS", env)
             self.assertNotIn("AI_STATION_BASALT_DENSE", env)
 
             # 2-GPU command must use `--gpu-mode peer` (NEVER `split`), and vision=False -> `--vision off`

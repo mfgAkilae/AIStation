@@ -1198,6 +1198,11 @@ def is_loop2_v073_runtime(root: Path | None) -> bool:
     return not name.startswith("basalt-0.6") and match is not None and int(match[1]) >= 2
 
 
+def supports_glm5(root: Path | None) -> bool:
+    """Basalt 0.8.0 rejects --spec for GLM-5 packs, so none of them load there."""
+    return root is not None and _runtime_version(root)[:3] >= (0, 9, 0)
+
+
 def supports_glm5_exl3(root: Path | None) -> bool:
     """EXL3 experts need our loop2 patches. Upstream Basalt, including 0.10.0, cannot load these packs."""
     return root is not None and _runtime_version(root)[:3] >= (0, 9, 0) and _runtime_version(root)[3] >= 2
@@ -1585,13 +1590,14 @@ def find_runtime(own_prefix: Path, *, need_loop: bool = False, model_id: str | N
         if stock_cands:
             local = max(stock_cands, key=_runtime_version)
 
-    if is_glm5_exl3(model_id):
+    if is_glm5(model_id):
+        usable = supports_glm5_exl3 if is_glm5_exl3(model_id) else supports_glm5
         cands = [c for c in (managed, local) if c is not None]
         for root in roots:
             if (root / "engine").is_dir():
                 cands.extend(c for c in (root / "engine").glob("basalt-*")
                              if _has_core(c) and find_py_env(own_prefix, c) is not None)
-        return max((c for c in cands if supports_glm5_exl3(c)), key=_runtime_version, default=None)
+        return max((c for c in cands if usable(c)), key=_runtime_version, default=None)
 
     if is_museglimmer(model_id):
         # Prefer a Basalt 0.10.0+ runtime with native `museglimmer` support whenever installed.
@@ -2763,6 +2769,10 @@ def build_command(
     else:
         env.pop("AI_STATION_BASALT_SKIP_PLE", None)
         env.pop("AI_STATION_BASALT_DENSE", None)
+    if glm5_pack:
+        env["AI_STATION_BASALT_FREE_TOOLS"] = "1"
+    else:
+        env.pop("AI_STATION_BASALT_FREE_TOOLS", None)
     if v073_loop2:
         env["AI_STATION_BASALT_COMMIT_AWARE"] = "1"
     else:
