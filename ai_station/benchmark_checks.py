@@ -49,7 +49,9 @@ _LIST = r"\[[^\[\]]*\]"
 
 
 def unfence(text):
-    return re.sub(r"(?m)^[ \t]*(?:~~~|\x60{3})(?:json|python)?[ \t]*$", "", text, flags=re.I).strip()
+    text = re.sub(r"(?m)^[ \t]*(?:~~~|\x60{3})(?:json|python)?[ \t]*$", "", text, flags=re.I).strip()
+    inline = re.fullmatch(r"\x60([^\x60]+)\x60", text)
+    return inline[1].strip() if inline else text
 
 
 def _answer_line(text, pattern):
