@@ -5,6 +5,22 @@ import runpy
 import sys
 
 
+def drop_tool_grammar():
+    """Let GLM-5 write tool calls freely. JSON formats keep their grammar.
+
+    Basalt's grammar for this model allows <arg_key> before the first argument only. The parser then loses every
+    later argument. This affects all releases up to at least 0.10.0.
+    """
+    from serve import service_load
+
+    real = service_load.grammar_spec
+
+    def grammar_spec(enabled, tools, *args, **kwargs):
+        return None if tools else real(enabled, tools, *args, **kwargs)
+
+    service_load.grammar_spec = grammar_spec
+
+
 def main():
     root = Path(sys.argv.pop(1))
     memory = sys.argv.pop(1)
@@ -73,6 +89,11 @@ def main():
         if use_ram:
             sys.argv.append("--resident-experts")
         print("[station] Basalt embedding placement:", "system RAM" if use_ram else "SSD", flush=True)
+    if os.environ.pop("AI_STATION_BASALT_FREE_TOOLS", "") == "1":
+        try:
+            drop_tool_grammar()
+        except (ImportError, AttributeError) as exc:
+            print(f"[station] Could not turn off the tool grammar: {exc}", flush=True)
     key = os.environ.pop("AI_STATION_BASALT_API_KEY", "") or os.environ.pop("QWEN_STATION_BASALT_API_KEY", "")
     if key:
         sys.argv.extend(["--api-key", key])
