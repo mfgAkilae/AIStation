@@ -861,6 +861,25 @@ class Pool:
             if evicted != name:
                 self._event(evicted, "Released from RAM to make space")
 
+    def _make_ram_room(self, name: str, launch: dict) -> None:
+        """Basalt sizes its expert tier from free RAM at start and reads the rest from SSD.
+
+        Parked weights are only a cache, so they must not push a running model to disk.
+        """
+        if launch.get("engine") != "basalt":
+            return
+        table = basalt.pack_spec(self.routes[name].model).get("placement_ram_gib") or {}
+        need = table.get((launch.get("plan") or {}).get("basalt_memory_effective"), 0)
+        if not need:
+            return
+        before = set(self.cache.entries)
+        prefer, protected = self._eviction_sets()
+        self.cache.trim(int(need * 2**30), prefer_evict=prefer, protected=protected)
+        self._record_evictions(before, name)
+        free = hardware.host_memory_gib()[1]
+        if 0 < free < need:
+            self._event(name, f"Only {free:.0f} of {need:.0f} GiB RAM free. Reading experts from SSD is much slower.")
+
     def _record_park_failure(self, name: str, exc: BaseException) -> None:
         self.warnings[name] = f"RAM offload unavailable, cold reload required: {exc}"
         LOG.warning("%s: %s", name, self.warnings[name])
@@ -1264,6 +1283,7 @@ class Pool:
         else:
             waited = self._await_exit(name)
             cards, launch = self._fixed_plan(route, cfg, waited or bool(stopped))
+        self._make_ram_room(name, launch)
         if self.automatic and name in self._goals:
             role, context = self._goals[name]
             try:
