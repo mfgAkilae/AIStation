@@ -206,6 +206,17 @@ class GgufAndProvisionTests(unittest.TestCase):
                 self.assertEqual(installed_loop, own / "engine" / basalt_engine.BUILD)
                 self.assertEqual(len(downloaded_urls), 1)
 
+    def test_basalt_gets_cublas_unless_the_system_has_it(self) -> None:
+        prefix = Path("prefix")
+        for platform, installed, system, missing in (
+            ("posix", None, False, True), ("posix", None, True, False), ("posix", "server", False, False),
+            ("nt", None, True, True), ("nt", "server", False, False),
+        ):
+            with mock.patch.object(qwen4_engine, "find_executable", return_value=installed), \
+                 mock.patch.object(qwen4_engine, "_system_cublas", return_value=system), \
+                 mock.patch.object(qwen4_engine.os, "name", platform):
+                self.assertEqual(qwen4_engine.cublas_missing(prefix), missing, (platform, installed, system))
+
     def test_basalt_ista_zero_copy_reuse_and_conversion_hook(self) -> None:
         with isolated_env() as root:
             own = root / "own"
