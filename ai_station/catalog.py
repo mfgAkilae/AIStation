@@ -1849,9 +1849,15 @@ def _glm5_models() -> dict[str, dict]:
                 "Z.ai's original GLM-5.3-Flash (320B MoE, 18B active) on Basalt: dense layers and the most used experts "
                 "in VRAM, 159.5 GiB of routed experts in host RAM."
             ),
-            "why_choose": "The unmodified model for coding, reasoning and tool use, as a ready-made download.",
+            "why_choose": (
+                "The unmodified model for coding, reasoning and tool use, as a ready-made download. "
+                "About 14-16 tok/s on an RTX 5090 with 256 GB RAM."
+            ),
             "best_for": "RTX 5090 workstations with 192-256 GB host RAM.",
-            "tradeoff": "182.6 GB download and about 168 GiB of free host RAM. One slot, text only.",
+            "tradeoff": (
+                "182.6 GB download. Needs about 168 GiB of free RAM, otherwise experts move to SSD and decode drops to "
+                "about 3 tok/s. One slot, text only."
+            ),
         },
         "glm-steam-320b-nvfp4": {
             "family": "glm5",

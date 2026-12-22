@@ -571,6 +571,28 @@ class PoolTests(unittest.TestCase):
                 api.shutdown()
                 backend.shutdown()
 
+    def test_parked_weights_make_room_for_a_model_that_needs_the_ram(self):
+        pool = self.automatic_pool()
+        pool.routes["glm"] = mp.Route("glm-5.3-flash-nvfp4", ())
+        launch = dict(engine="basalt", plan=dict(basalt_memory_effective="ram"))
+        closed = []
+        for parked in (MAIN, GEMMA):
+            pool.cache.entries[parked] = (2**30, Mock(close=lambda n=parked: closed.append(n)))
+
+        def memory():
+            return 256, 145 + 34 * len(closed)
+        with patch.object(mp.hardware, "host_memory_gib", side_effect=memory):
+            pool._make_ram_room("glm", dict(launch, engine="llama_local"))
+            self.assertEqual(closed, [])
+            pool._make_ram_room("glm", launch)
+        self.assertEqual(closed, [MAIN])
+        self.assertIn("Released from RAM to make space", [e["message"] for e in pool.events])
+        self.assertFalse([e for e in pool.events if "SSD" in e["message"]])
+        with patch.object(mp.hardware, "host_memory_gib", return_value=(256, 120)):
+            pool._make_ram_room("glm", launch)
+        self.assertEqual(closed, [MAIN, GEMMA])
+        self.assertTrue([e for e in pool.events if "SSD" in e["message"]])
+
     def test_next_model_waits_until_the_previous_engine_is_really_gone(self):
         pool = self.automatic_pool()
         polls, early = [], []
