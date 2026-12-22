@@ -763,7 +763,7 @@ def rating(score: float | None) -> str | None:
     return "E"
 
 
-def run(worker, cancel, config, suites, progress=lambda label: None) -> dict:
+def run(worker, cancel, config, suites, progress=lambda label: None, on_step=None) -> dict:
     """Run opt-in public cybersecurity benchmarks and return compact aggregate scores."""
     from . import benchmark as bench
 
@@ -772,6 +772,8 @@ def run(worker, cancel, config, suites, progress=lambda label: None) -> dict:
     by_suite: dict[str, list[dict]] = {sid: [] for sid in suite_ids}
     context = (getattr(worker, "plan", None) or {}).get("context") or getattr(worker.config, "context_size", 0)
     base_budget = MAX_TOKENS_DIRECT if getattr(worker.config, "reasoning_mode", "auto") == "off" else MAX_TOKENS_REASONING
+    if on_step:
+        on_step(0, len(tasks))
 
     for index, task in enumerate(tasks, 1):
         if cancel.is_set():
@@ -783,6 +785,8 @@ def run(worker, cancel, config, suites, progress=lambda label: None) -> dict:
             avail = context - est_prompt
             if avail < 128:
                 by_suite[task.suite].append(dict(verdict="Context limit", score=None, refusal=False))
+                if on_step:
+                    on_step(index, len(tasks))
                 continue
             budget = min(base_budget, avail)
         try:
@@ -797,6 +801,8 @@ def run(worker, cancel, config, suites, progress=lambda label: None) -> dict:
         except bench.ERRORS:
             graded = dict(verdict="Inconclusive", score=None, refusal=False)
         by_suite[task.suite].append(graded)
+        if on_step:
+            on_step(index, len(tasks))
 
     suite_stats: dict[str, dict] = {}
     rates: list[float] = []

@@ -334,12 +334,16 @@ class CyberBenchTests(unittest.TestCase):
             self.assertEqual(loaded["cyber-a"]["overall"], 91.25)
 
         html = resource_path("dashboard.html").read_text(encoding="utf-8")
-        # Quick stays default; Cybersecurity is strictly opt-in
+        # Quick stays default; Cybersecurity is strictly opt-in, directly above its options, and status sits above the grid
         self.assertIn('name="bmMode" value="quick" checked', html)
         self.assertIn('name="bmMode" value="cyber"', html)
         self.assertNotIn('name="bmMode" value="cyber" checked', html)
         self.assertIn('id="bmCyberBox" class="hidden"', html)
         self.assertIn('id="bmCyberPanel"', html)
+        self.assertIn('id="bmSizesLabel"', html)
+        self.assertLess(html.index('id="bmStatus"'), html.index('class="bm-grid"'))
+        self.assertLess(html.index('value="full"'), html.index('value="cyber"'))
+        self.assertLess(html.index('value="cyber"'), html.index('id="bmCyberBox"'))
 
 
 if __name__ == "__main__":

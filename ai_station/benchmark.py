@@ -431,6 +431,8 @@ class Optimizer:
         self.suite = "quick"
         self.cyber_suites = list(cyberbench.PROFILES[cyberbench.DEFAULT_PROFILE]["suites"])
         self.finished = 0
+        self.step_done = 0
+        self.step_total = 0
         self.skipped = []
         self.pending = set()
         self.recheck = False
@@ -535,6 +537,7 @@ class Optimizer:
         with self.lock:
             return dict(running=self.running, progress=self.progress, errors=list(self.failures), skipped=list(self.skipped),
                         catalog=catalog_rows, issues=list(self.issues), batch=self.batch, finished=self.finished,
+                        step_done=self.step_done, step_total=self.step_total,
                         suite=self.suite, qualify=self.qualify,
                         cyber_catalog=cyberbench.catalog_info(), cyber_suites=list(self.cyber_suites),
                         cyber_results=cyber_results,
@@ -633,6 +636,8 @@ class Optimizer:
                 self.cyber_suites = resolved_cyber
             self.idle_run = idle
             self.finished = 0
+            self.step_done = 0
+            self.step_total = 0
             self.skipped = []
             self.progress = "Preparing"
             self.restored = True
@@ -770,6 +775,8 @@ class Optimizer:
                 if self.cancel.is_set() or pool.closing.is_set():
                     raise Cancelled
                 stage = "Load"
+                self.step_done = 0
+                self.step_total = 0
                 self.progress = f"{i}/{len(names)} · Loading {name}"
                 try:
                     if self.suite == "tune":
@@ -833,6 +840,8 @@ class Optimizer:
             self.store_batch(state)
             with self.lock:
                 self.running = False
+                self.step_done = 0
+                self.step_total = 0
             if self.idle_run:
                 self.restore_batch()
 
@@ -869,7 +878,12 @@ class Optimizer:
         if size == SIZES[0] and self.suite == "cyber":
             def cyber_progress(label):
                 self.progress = f"{name} · Cyber · {label}"
+
+            def cyber_step(done, total):
+                self.step_done = done
+                self.step_total = total
+
             row["cyber"] = cyberbench.run(worker, self.cancel, self.station.config,
-                                          self.cyber_suites, progress=cyber_progress)
+                                          self.cyber_suites, progress=cyber_progress, on_step=cyber_step)
         row["comparison"] = changes(row, history(self.path))
         save(self.path, row)
