@@ -209,6 +209,25 @@ def pool_cards() -> dict[int, dict]:
     return {r["index"]: dict(r, amd_count=amd_count, pool_device=True) for r in rows}
 
 
+def _installation(config: Config, library, cards: dict[int, dict], mid: str, ram_gib: float) -> dict | None:
+    """The first ready installation on any card. Otherwise the first incomplete one, or None without a usable engine."""
+    spec, incomplete = catalog.get_model(mid, library), None
+    for card in cards.values():
+        cfg = config.for_model(mid)
+        for backend in backends(mid, spec["engine"], card, cfg.backend):
+            cfg.backend = backend
+            try:
+                check = provision.check_installation(cfg, mid, backend, library, card=card, host_ram_gib=ram_gib)
+            except (OSError, ValueError, RuntimeError) as exc:
+                LOG.warning("Skipping unavailable %s runtime for %s: %s", backend, mid, exc)
+                continue
+            if not check["ready"]:
+                incomplete = incomplete or check
+            elif check["assets"].get("runtime_backend", backend) == backend:
+                return check
+    return incomplete
+
+
 @catalog_scan()
 def installed_routes(config: Config, library, cards: dict[int, dict]) -> dict[str, Route]:
     """Expose installed models with a compatible local runtime, regardless of current free VRAM."""
@@ -218,27 +237,53 @@ def installed_routes(config: Config, library, cards: dict[int, dict]) -> dict[st
         spec = catalog.get_model(mid, library)
         if not spec or spec["engine"] not in SUPPORTED_ENGINES:
             continue
-        for card in cards.values():
-            cfg = config.for_model(mid)
-            for backend in backends(mid, spec["engine"], card, cfg.backend):
-                cfg.backend = backend
-                try:
-                    check = provision.check_installation(cfg, mid, backend, library, card=card, host_ram_gib=total)
-                except (OSError, ValueError, RuntimeError) as exc:
-                    LOG.warning("Skipping unavailable %s runtime for %s: %s", backend, mid, exc)
-                    continue
-                if check["ready"] and check["assets"].get("runtime_backend", backend) == backend:
-                    assets = check["assets"]
-                    vision_ready = None
-                    if cfg.vision:
-                        vision_ready = bool(assets.get("mmproj_path") or assets.get("vision_path")
-                                            or spec["engine"] in ("q27", "llama_qwen4")
-                                            or spec["engine"] == "basalt" and spec.get("family") != "glm5")
-                    routes[mid] = Route(mid, (), vision_ready=vision_ready, build=assets.get("engine_label", ""))
-                    break
-            if mid in routes:
-                break
+        check = _installation(config, library, cards, mid, total)
+        if not check or not check["ready"]:
+            continue
+        assets = check["assets"]
+        vision_ready = None
+        if config.for_model(mid).vision:
+            vision_ready = bool(assets.get("mmproj_path") or assets.get("vision_path")
+                                or spec["engine"] in ("q27", "llama_qwen4")
+                                or spec["engine"] == "basalt" and spec.get("family") != "glm5")
+        routes[mid] = Route(mid, (), vision_ready=vision_ready, build=assets.get("engine_label", ""))
     return routes
+
+
+@catalog_scan()
+def explain_missing(config: Config, library, cards: dict[int, dict], name: str) -> tuple[str, str]:
+    """Error code and reason for a model name the pool does not serve.
+
+    Clients keep the names we registered. After an update a model can need a newer engine first, and a plain "unknown
+    model" then looks like a renamed API.
+    """
+    known = [
+        mid for mid in [*catalog.MODELS, *(m["id"] for m in library.models)]
+        if name in (mid, catalog.model_api_id(mid, library), catalog.subagent_api_id(mid, library))
+    ]
+    renamed = catalog.resolve_model_id(name.removesuffix("-subagent"))
+    if not known and renamed in catalog.MODELS:
+        known = [renamed]
+    if not known:
+        return "model_not_found", f"Unknown model '{name[:80]}'. /v1/models lists the available ones."
+    known.sort(key=lambda mid: mid != config.model)
+    title = {mid: catalog.get_model(mid, library).get("title") or mid for mid in known}
+    code, first = "model_not_ready", title[known[0]]
+    if not cards:
+        return code, f"{first} cannot run because AI Station finds no supported GPU."
+    total, _ = hardware.host_memory_gib()
+    checks = {mid: _installation(config, library, cards, mid, total) for mid in known
+              if catalog.get_model(mid, library)["engine"] in SUPPORTED_ENGINES}
+    for mid, check in checks.items():
+        needs = provision.setup_needed(check) if check else ""
+        if needs:
+            return code, f"{title[mid]} needs {needs} before it can run. Load it once in AI Station to set it up."
+    for mid, check in checks.items():
+        if check and check["ready"]:
+            return code, f"{title[mid]} is installed but not part of the running model pool. Load it in AI Station."
+    if not any(checks.values()):
+        return code, f"{first} has no engine for the GPUs in this PC."
+    return code, f"{first} is not installed. Download it in AI Station."
 
 
 class WorkerConfig(Config):
@@ -568,11 +613,19 @@ class Pool:
                 if self.config.model in matches:
                     return self.config.model, subagent
                 raise ValueError("Ambiguous model name. Choose an exact ID from /v1/models")
+        # Names of models that were renamed or replaced since the client was set up.
+        renamed = catalog.resolve_model_id(name.removesuffix("-subagent"))
+        if renamed in self.routes:
+            return renamed, name.endswith("-subagent")
         return name, False
 
     def resolve_request(self, name: str) -> tuple[str, bool]:
         with self.changed:
             return self._resolve_request_locked(name)
+
+    def explain_missing(self, name: str) -> tuple[str, str]:
+        """Checks cards and files, so never call it with the pool lock held."""
+        return explain_missing(self.config, self.library, pool_cards(), name)
 
     def request_name(self, name: str) -> str:
         return self.resolve_request(name)[0]
@@ -1757,6 +1810,11 @@ def handler_for(pool: Pool):
             if not head_only:
                 self.wfile.write(body)
 
+        def reply_missing(self, name: str, *, head_only: bool = False) -> None:
+            code, message = pool.explain_missing(name)
+            error = {"message": message, "type": "invalid_request_error", "param": "model", "code": code}
+            self.reply(404, {"error": error}, head_only=head_only)
+
         def authorized(self, *, head_only: bool = False) -> bool:
             key = pool.config.api_key
             if not key:
@@ -1866,7 +1924,7 @@ def handler_for(pool: Pool):
                         self.reply(400, {"error": {"message": str(exc)}}, head_only=head_only)
                         return
                     if card is None:
-                        self.reply(404, {"error": {"message": "Unknown pool model"}}, head_only=head_only)
+                        self.reply_missing(raw_id, head_only=head_only)
                         return
                     self.reply(200, card, head_only=head_only)
                     return
@@ -1973,7 +2031,7 @@ def handler_for(pool: Pool):
                     raise ValueError("Expected a model name")
 
                 if name not in pool.routes:
-                    self.reply(404, {"error": {"message": "Unknown pool model"}})
+                    self.reply_missing(raw_model or name)
                     return
                 if path == "/pool/unload":
                     pool.unload(name, body.get("cold") is True)

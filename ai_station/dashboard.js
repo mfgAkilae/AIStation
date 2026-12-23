@@ -1237,6 +1237,12 @@
     function renderSetupBanner(d) {
       const s = d.setup || {};
       const box = $("setupBanner");
+      const upgrade = s.state === "needed" && s.upgrade && s.model_id === d.active_model_id;
+      $("upgradeBanner").classList.toggle("show", Boolean(upgrade));
+      if (upgrade) {
+        $("upgradeTitle").textContent = `${d.active_model?.short || s.model_id} needs a one-time setup`;
+        $("upgradeDetail").textContent = `This version needs ${s.upgrade}. Until then, API requests for this model fail.`;
+      }
       if (s.state === "running") {
         box.classList.add("show");
         $("setupTitle").textContent = `Provisioning ${s.model_id}…`;
@@ -1248,6 +1254,13 @@
         box.classList.remove("show");
       }
     }
+
+    $("btnUpgradeModel").onclick = async (event) => {
+      const button = event.currentTarget;
+      const id = state.data.setup.model_id;
+      await switchAndLoadModel({id, short: state.data.active_model?.short || id}, button);
+      button.disabled = false;
+    };
 
     let lastEngineRows = "";
     async function engineAction(action, engine, enabled, confirmed) {

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import unittest
+from pathlib import Path
 
 from ai_station import catalog, vram
 from ai_station.config import Config
@@ -51,6 +52,14 @@ class CatalogAndVramTests(unittest.TestCase):
             self.assertEqual((forced["context"], bare["context"]), (131_072, 131_072))
             if forced["drafter"]:
                 self.assertGreater(forced["kv_gib"], bare["kv_gib"])
+
+    def test_released_model_names_keep_working(self) -> None:
+        """Clients store these names. Add new ones to the list, and give a removed or renamed model an alias."""
+        released = set((Path(__file__).parent / "released_models.txt").read_text(encoding="utf-8").split())
+        served = {catalog.model_api_id(mid) for mid in catalog.MODELS}
+        self.assertEqual({*catalog.MODELS, *served} - released, set(), "Add these to tests/released_models.txt")
+        for name in released - served:
+            self.assertIn(catalog.resolve_model_id(name), catalog.MODELS, name)
 
     def test_aliases_resolve_to_valid_models(self) -> None:
         for alias, target in catalog.MODEL_ALIASES.items():

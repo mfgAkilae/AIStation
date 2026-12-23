@@ -1479,6 +1479,51 @@ class PoolTests(unittest.TestCase):
             finally:
                 api.shutdown()
 
+    def test_names_of_replaced_models_reach_the_successor(self):
+        self.patch(mp, "installed_routes", return_value={"amuse-glummer-30b-v1-basalt": mp.Route("amuse-glummer-30b-v1-basalt", ())})
+        pool = mp.Pool(self.pool.config, {"automatic": True}, self.file.parent)
+        self.addCleanup(pool.close)
+        self.assertEqual(pool.resolve_request("betta-30b-v1e-basalt"), ("amuse-glummer-30b-v1-basalt", False))
+        self.assertEqual(pool.resolve_request("betta-30b-v1e-basalt-subagent"), ("amuse-glummer-30b-v1-basalt", True))
+        self.assertEqual(pool.resolve_request("betta-30b"), ("betta-30b", False))
+
+    def test_missing_models_are_explained_to_clients(self):
+        pool = self.pool
+        ready = {"ready": True, "assets": {"files": []}}
+        absent = {"ready": False, "missing_bytes": 9, "assets": {"files": [{"role": "target", "bytes": 9, "present": False}]}}
+        check = self.patch(mp.provision, "check_installation", return_value=absent)
+        api_id = mp.catalog.model_api_id("muse-glimmer-basalt")
+        blackwell = [dict(CARDS[0], name="NVIDIA GeForce RTX 5090")]
+        self.patch(mp, "pool_cards", side_effect=lambda: {c["index"]: c for c in hardware.pool_gpus()})
+        hardware.pool_gpus.return_value = blackwell
+        with mp.ThreadingHTTPServer(("127.0.0.1", 0), mp.handler_for(pool)) as api:
+            threading.Thread(target=api.serve_forever, daemon=True).start()
+
+            def ask(model, method="POST"):
+                conn = http.client.HTTPConnection("127.0.0.1", api.server_port, timeout=10)
+                try:
+                    if method == "GET":
+                        conn.request("GET", f"/v1/models/{model}")
+                    else:
+                        conn.request("POST", "/v1/chat/completions", json.dumps({"model": model, "messages": []}))
+                    response = conn.getresponse()
+                    error = json.loads(response.read())["error"]
+                    return response.status, error["code"], error["message"]
+                finally:
+                    conn.close()
+
+            for method in ("POST", "GET"):
+                with self.subTest(method=method):
+                    self.assertEqual(ask("renamed", method)[:2], (404, "model_not_found"))
+                    status, code, message = ask(api_id, method)
+                    self.assertEqual((status, code), (404, "model_not_ready"))
+                    self.assertIn("is not installed", message)
+            check.return_value = ready
+            self.assertIn("not part of the running model pool", ask(api_id)[2])
+            hardware.pool_gpus.return_value = []
+            self.assertIn("no supported GPU", ask(api_id)[2])
+            api.shutdown()
+
     def test_rejected_uploads_receive_the_reply_instead_of_a_reset(self):
         pool = self.pool
         pool.config.api_key = "secretkey"

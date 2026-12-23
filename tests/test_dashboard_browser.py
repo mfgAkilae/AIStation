@@ -151,6 +151,26 @@ class DashboardBrowserTests(unittest.TestCase):
                     time.sleep(0.05)
                 self.assertEqual(actions[-1:], [(action, listed)])
 
+    def test_model_that_needs_setup_after_an_update_is_offered(self) -> None:
+        setup = self.station.setup
+        shown = "document.getElementById('upgradeBanner').offsetParent !== null"
+        self.assertFalse(self.page.run(shown))
+        before = (setup.state, setup.model_id, setup.upgrade)
+        self.addCleanup(lambda: [setattr(setup, k, v) for k, v in zip(("state", "model_id", "upgrade"), before)])
+        setup.state, setup.model_id = "needed", self.station.active_model_id
+        setup.upgrade = "a 0.9 GB download and a conversion on this PC"
+        self.page.wait(shown)
+        self.assertIn(setup.upgrade, self.page.run("document.getElementById('upgradeDetail').textContent"))
+        with mock.patch.object(self.station, "switch_model", return_value=(True, "Setup started")) as switch:
+            self.click("btnUpgradeModel")
+            deadline = time.monotonic() + 10
+            while not switch.called and time.monotonic() < deadline:
+                time.sleep(0.05)
+        self.assertEqual(switch.call_args.args[0], self.station.active_model_id)
+        self.assertTrue(switch.call_args.kwargs["auto_download"])
+        setup.state = "done"
+        self.page.wait("!(" + shown + ")")
+
     def test_engine_errors_are_shown_as_text(self) -> None:
         self.addCleanup(setattr, self.station.supervisor, "error", self.station.supervisor.error)
         self.station.supervisor.error = "<img src=x id=injected onerror=\"document.title='owned'\">"

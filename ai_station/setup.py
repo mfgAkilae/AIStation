@@ -32,6 +32,7 @@ class SetupManager:
         self.error: str = ""
         self.started_at: float = 0.0
         self.missing_gb: float = 0.0
+        self.upgrade: str = ""  # What the model lacks although its weights are here.
         self.disk_free_gb: float = 0.0
         self.reused_from: list[str] = []
         self.log: deque[str] = deque(maxlen=250)
@@ -67,6 +68,7 @@ class SetupManager:
                 self.model_id = mid
                 self.backend = backend
                 self.missing_gb = 0.0
+                self.upgrade = ""
                 self.error = ""
             return self.snapshot()
 
@@ -78,6 +80,7 @@ class SetupManager:
             self.model_id = mid
             self.backend = backend
             self.missing_gb = float(status.get("missing_gb") or 0.0)
+            self.upgrade = provision.setup_needed(status)
             self.disk_free_gb = free_gb
             self.reused_from = list(status.get("reused_from") or [])
             if self.state != "running":
@@ -213,6 +216,7 @@ class SetupManager:
                 "progress": self.progress,
                 "error": self.error,
                 "missing_gb": self.missing_gb,
+                "upgrade": self.upgrade,
                 "disk_free_gb": self.disk_free_gb,
                 "reused_from": list(self.reused_from),
                 "storage_dir": self.config.storage_dir or suggest_storage_dir(),

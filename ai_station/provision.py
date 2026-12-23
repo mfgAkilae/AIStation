@@ -867,6 +867,19 @@ def _check_installation(
     }
 
 
+def setup_needed(status: dict) -> str:
+    """What a model lacks although its weights are here, as after an update that needs a newer engine. Else empty."""
+    files = status["assets"].get("files") or []
+    if status["ready"] or not any(f["role"] == "target" and f["bytes"] and f["present"] for f in files):
+        return ""
+    needs = []
+    if status["missing_bytes"]:
+        needs.append(f"a {max(status['missing_bytes'] / 1e9, 0.1):.1f} GB download")
+    if any(not f["present"] and not f["bytes"] for f in files):
+        needs.append("a conversion on this PC")
+    return " and ".join(needs) or "an engine setup"
+
+
 def download_gguf_artifact(
     config: Config,
     art_key: str,

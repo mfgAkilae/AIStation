@@ -17,9 +17,10 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from unittest import mock
 
-from ai_station import app, autotune, catalog, clients, hardware, metrics, provision, settings as settings_mod, supervisor as sup_mod, vram
+from ai_station import app, autotune, catalog, clients, hardware, metrics, model_pool, provision, settings as settings_mod, supervisor as sup_mod, vram
 from ai_station.config import Config, is_rx9070_16gb
 from ai_station.engines import llamacpp as llamacpp_engine, qwen4 as qwen4_engine, strata as strata_engine, strata_runner
+from ai_station.setup import SetupManager
 from tests.isolation import isolated_env
 
 RX_6800_XT_DESKTOP_3GB = {
@@ -557,6 +558,42 @@ class StrataEngineTests(unittest.TestCase):
             self.assertTrue(st1["weights_ready"])
             self.assertEqual(st1["missing_bytes"], 0)
             self.assertIn("Strata", st1["reused_from"])
+
+    def test_amd_install_from_an_older_release_says_what_it_needs(self) -> None:
+        with isolated_env() as root, _FakeExactFiles() as fake:
+            card = dict(RX_6800_XT_DESKTOP_2GB, backend="hip")
+            cfg = Config(storage_dir=str(root / "work"), scan_dirs=[], model="qwen4-strata-compact")
+            library = cfg.scan_library()
+            pkg = strata_engine.select_engine_package(card)
+            made = _create_fake_strata_install(
+                cfg.resolved_work_dir(), cfg.resolved_models_dir(), pkg, fake_files=fake)
+
+            def routes() -> list[str]:
+                return list(model_pool.installed_routes(cfg, library, {0: card}))
+
+            def needs() -> str:
+                return provision.setup_needed(provision.check_installation(
+                    cfg, "qwen4-strata-compact", "hip", library, card=card, host_ram_gib=64.0))
+
+            self.assertEqual((routes(), needs()), (["qwen4-strata-compact"], ""))
+            # Up to 2.6.1 AMD ran the engine from Strata 0.2.33, which is numbered 0.1.83, and had no converted files.
+            component = made["engine"] / "engine-component.json"
+            component.write_text(json.dumps({"version": "0.1.83"}), encoding="utf-8")
+            converted = strata_engine.main_tier_paths(made["models"], "Compact")["gguf"]
+            converted.unlink()
+            self.assertEqual(routes(), [])
+            self.assertRegex(needs(), r"^a \d\.\d GB download and a conversion on this PC$")
+            for name in ("qwen4-35b-a3b-compact", "qwen4-35b-a3b-compact-subagent", "qwen4-strata-compact"):
+                code, message = model_pool.explain_missing(cfg, library, {0: card}, name)
+                self.assertEqual(code, "model_not_ready")
+                self.assertIn("Strata Compact needs a ", message)
+            setup = SetupManager(cfg)
+            self.assertEqual(setup.check("qwen4-strata-compact", "hip", library, card=card)["upgrade"], needs())
+            component.write_text(json.dumps({"version": pkg["version"]}), encoding="utf-8")
+            self.assertEqual(needs(), "a conversion on this PC")
+            converted.write_bytes(b"x")
+            self.assertEqual((routes(), needs()), (["qwen4-strata-compact"], ""))
+            self.assertEqual(setup.check("qwen4-strata-compact", "hip", library, card=card)["upgrade"], "")
 
     def test_probe_api_and_adopt_external_for_strata(self) -> None:
         state = {"loaded": False}

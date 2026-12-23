@@ -2003,6 +2003,15 @@ class Station:
         with self._lifecycle_lock:
             pool = self.desktop_pool.pool
             if pool is not None:
+                if isinstance(model, str) and model.strip():
+                    try:
+                        known = pool.request_name(model.strip()) in pool.routes
+                    except ValueError:
+                        known = True  # Ambiguous. The checks below answer it.
+                    if not known:
+                        return 400, {
+                            "ok": False, "error": "unknown_model", "message": pool.explain_missing(model.strip())[1],
+                        }
                 with pool.changed:
                     if model is None:
                         routes = list(pool.routes)
