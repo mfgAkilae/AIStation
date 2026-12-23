@@ -982,7 +982,7 @@ class Station:
         if mid not in pool.routes:
             pool.refresh_library(self.library)
         if mid not in pool.routes:
-            return False, f"No compatible GPU runtime installed for {mid}"
+            return False, pool.explain_missing(mid)[1]
         self.sync_enabled_agents(mid)
         preferred = self._preferred_gpus_for(mid)
         self._launch_gpu = hardware.gpu_key(card) if card else None

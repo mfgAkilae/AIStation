@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -19,7 +20,7 @@ from unittest import mock
 
 from ai_station import app, autotune, catalog, clients, hardware, metrics, model_pool, provision, settings as settings_mod, supervisor as sup_mod, vram
 from ai_station.config import Config, is_rx9070_16gb
-from ai_station.engines import llamacpp as llamacpp_engine, qwen4 as qwen4_engine, strata as strata_engine, strata_runner
+from ai_station.engines import llamacpp as llamacpp_engine, qwen4 as qwen4_engine, runtime_store, strata as strata_engine, strata_runner
 from ai_station.setup import SetupManager
 from tests.isolation import isolated_env
 
@@ -490,10 +491,10 @@ class StrataEngineTests(unittest.TestCase):
             from ai_station import model_pool
             route = model_pool.Route(cfg.model, (2,))
             worker = model_pool.worker_config(cfg, route, root)
-            card = dict(RX_6800_XT_DESKTOP_3GB, index=2, amd_count=1)
+            card = dict(RX_6800_XT_DESKTOP_3GB, index=2, strata_hip_cards=1)
             with mock.patch.object(hardware, "host_memory_gib", return_value=(32, 24)):
                 prepared = model_pool.prepare(worker, route, None, model_pool.placement(route, 512, {2: card}), 512)
-            self.assertEqual(prepared["env"]["HIP_VISIBLE_DEVICES"], "0")
+            self.assertNotIn("HIP_VISIBLE_DEVICES", prepared["env"])
             self.assertIn(str(worker._pool_run_config_path.resolve()), prepared["cmd"])
             self.assertNotIn("--idle-unload", prepared["cmd"])
             self.assertIn(Path(prepared["assets"]["ple_path"]), model_pool.weight_paths(prepared["assets"]))
@@ -594,6 +595,55 @@ class StrataEngineTests(unittest.TestCase):
             converted.write_bytes(b"x")
             self.assertEqual((routes(), needs()), (["qwen4-strata-compact"], ""))
             self.assertEqual(setup.check("qwen4-strata-compact", "hip", library, card=card)["upgrade"], "")
+
+    def test_radeon_beside_a_ryzen_igpu_starts_strata(self) -> None:
+        igpu = {"name": "AMD Radeon(TM) Graphics", "vendor": "amd", "mem_total": 512.0, "mem_used": 100.0, "mem_free": 412.0}
+        mid = "qwen4-strata-compact"
+        with isolated_env() as root, _FakeExactFiles() as fake:
+            cfg = Config(storage_dir=str(root / "work"), config_path=str(root / "station.json"), scan_dirs=[], model=mid,
+                         check_updates=False, open_window=False, register_clients=False)
+            pkg = strata_engine.select_engine_package(RX_6800_XT_DESKTOP_2GB)
+            made = _create_fake_strata_install(cfg.resolved_work_dir(), cfg.resolved_models_dir(), pkg, fake_files=fake)
+            # The engine updates page installed a newer pair, as on the PC that reported this.
+            update = runtime_store.directory(cfg.resolved_work_dir(), strata_engine.update_key(pkg)) / ("0.1.93-0.1.93-" + "a" * 12)
+            shutil.copytree(made["control"], update / "control")
+            shutil.copytree(made["engine"], update / "shape")
+            (update / "shape" / "engine-component.json").write_text(json.dumps({"version": "0.1.93"}), encoding="utf-8")
+            runtime_store.save(cfg.resolved_work_dir(), strata_engine.update_key(pkg), {"active": update.name})
+
+            other = dict(RX_6800_XT_DESKTOP_2GB, name="AMD Radeon RX 7900 XTX", mem_total=24560.0, mem_free=22000.0)
+            for label, names, starts in (("igpu first", [igpu, RX_6800_XT_DESKTOP_2GB], True),
+                                         ("igpu second", [RX_6800_XT_DESKTOP_2GB, igpu], True),
+                                         ("two usable cards", [RX_6800_XT_DESKTOP_2GB, other], False)):
+                with self.subTest(label):
+                    rows = [dict(row, index=i) for i, row in enumerate(names)]
+                    card = next(row for row in rows if row["name"] == RX_6800_XT_DESKTOP_2GB["name"])
+                    station = app.Station(cfg)
+                    self.addCleanup(station.shutdown)
+                    station.gpu_monitor.all_gpus, station.gpu_monitor.latest = rows, card
+                    with (mock.patch.object(hardware, "pool_gpus", return_value=rows),
+                          mock.patch.object(hardware, "host_memory_gib", return_value=(64, 48)),
+                          mock.patch.object(station, "current_card", return_value=card)):
+                        pool = model_pool.Pool(cfg, {"automatic": True}, root, allow_empty=True)
+                        self.addCleanup(pool.close)
+                        station.desktop_pool.pool = pool
+                        with mock.patch.object(pool, "start_async", return_value=("starting", None, [])) as start:
+                            ok, message = station.start_model(mid)
+                        station.desktop_pool.pool = None
+                        self.assertEqual(station.setup.state, "done")
+                        self.assertEqual((ok, start.called), (starts, starts), message)
+                        if not starts:
+                            self.assertIn("more than one Radeon card", message)
+                            continue
+                        # Whatever amount is free, the plan has to pass, and Strata has to choose the device itself.
+                        for free in range(11000, 14400, 311):
+                            route = model_pool.Route(mid, (card["index"],))
+                            live = model_pool.pool_cards()
+                            live[card["index"]]["mem_free"] = float(free)
+                            launch = model_pool.prepare(model_pool.worker_config(cfg, route, root), route, None,
+                                                        model_pool.placement(route, 512, live), 512)
+                            self.assertNotIn("HIP_VISIBLE_DEVICES", launch["env"])
+                            self.assertIn("0.1.93", launch["assets"]["engine_label"])
 
     def test_probe_api_and_adopt_external_for_strata(self) -> None:
         state = {"loaded": False}

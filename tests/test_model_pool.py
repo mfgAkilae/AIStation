@@ -83,15 +83,32 @@ class MultiVendorTests(unittest.TestCase):
             mp.prepare(Config(), mp.Route(GEMMA, (0, 2)), None, [CARDS[0], RADEON], 512)
 
     @patch.object(mp.supervisor, "build_launch_spec")
-    def test_strata_hip_pins_single_radeon_and_avoids_llama_flags(self, build):
+    def test_strata_hip_needs_a_single_radeon_and_avoids_llama_flags(self, build):
         route = mp.Route("qwen4-strata-compact", (2,))
         build.return_value = dict(ok=True, assets={}, engine="strata", env={}, cmd=["strata-runner"],
                                   plan={"needed_gib": 12, "strata_backend": "hip"})
         launch = mp.prepare(Config(), route, None, [RADEON], 512)
-        self.assertEqual(launch["env"]["HIP_VISIBLE_DEVICES"], "0")
+        # HIP numbers a Ryzen's integrated Radeon as device 0, and Strata never overrides a named device.
+        self.assertNotIn("HIP_VISIBLE_DEVICES", launch["env"])
         self.assertEqual(launch["cmd"], ["strata-runner"])
         with self.assertRaisesRegex(RuntimeError, "does not support"):
-            mp.prepare(Config(), route, None, [dict(RADEON, amd_count=2)], 512)
+            mp.prepare(Config(), route, None, [dict(RADEON, strata_hip_cards=2)], 512)
+
+    @patch.object(mp.supervisor, "build_launch_spec")
+    def test_rounded_plans_still_fit_the_card_they_fill(self, build):
+        route = mp.Route("qwen4-strata-compact", (2,))
+        for free, fits in ((10548, True), (10525, True), (10490, False)):  # 10.3 GiB is 10547 MiB
+            with self.subTest(free):
+                build.return_value = dict(ok=True, assets={}, engine="strata", env={}, cmd=["strata-runner"],
+                                          plan={"needed_gib": 10.3, "strata_backend": "hip"})
+                if fits:
+                    mp.prepare(Config(), route, None, [dict(RADEON, mem_free=free)], 512)
+                else:
+                    with self.assertRaisesRegex(RuntimeError, "Plan needs 10547 MiB VRAM, only 10490"):
+                        mp.prepare(Config(), route, None, [dict(RADEON, mem_free=free)], 512)
+        build.return_value["plan"] = {"needed_mib": 10526, "strata_backend": "hip"}
+        with self.assertRaisesRegex(RuntimeError, "Plan needs"):
+            mp.prepare(Config(), route, None, [dict(RADEON, mem_free=10525)], 512)
 
 
 class PlacementTests(unittest.TestCase):

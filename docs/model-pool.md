@@ -108,7 +108,7 @@ Different workers can run concurrently on different vendors. A single model can 
 
 Use **Models** to install the appropriate engine and weights. AMD llama.cpp tries Vulkan first unless ROCm is preferred, then checks the other runtime if planning fails. Non-ISTA Qwen4 llama.cpp profiles, Basalt and q27 remain NVIDIA CUDA-only. Betta's Basalt pack requires NVIDIA Blackwell.
 
-CUDA workers use NVIDIA UUIDs. Vulkan and ROCm require a unique matching device from the engine's device list. If names are ambiguous or free VRAM cannot be measured, placement fails instead of assigning the wrong GPU. Strata HIP currently requires a single AMD adapter. A mixed NVIDIA and AMD host can run both engines independently.
+CUDA workers use NVIDIA UUIDs. Vulkan and ROCm require a unique matching device from the engine's device list. If names are ambiguous or free VRAM cannot be measured, placement fails instead of assigning the wrong GPU. Strata HIP requires a single Radeon card that Strata supports. The integrated Radeon of a Ryzen does not count, because Strata skips it. A mixed NVIDIA and AMD host can run both engines independently.
 
 ## Headless & manual profiles (CLI)
 

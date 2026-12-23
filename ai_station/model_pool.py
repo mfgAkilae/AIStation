@@ -29,6 +29,7 @@ from .weight_cache import PinCancelled, WeightCache
 
 LOG = logging.getLogger(__name__)
 GPU_VENDORS = hardware.POOL_VENDORS
+GIB_ROUNDING_MIB = 0.05 * 1024
 SUPPORTED_ENGINES = ("llama_local", "llama_gemma", "llama_inkling", "llama_muse", "llama_mistral5", "llama_qwen4", "basalt", "strata", "q27")
 _ISOLATED_CLI_FLAGS = frozenset({
     "--host", "--port", "--api-key", "--device", "-dev",
@@ -189,7 +190,7 @@ def backends(model: str, engine: str, card: dict, preferred: str) -> tuple[str, 
     vendor = card.get("vendor")
     if engine == "strata":
         pkg = strata.select_engine_package(card)
-        if not pkg or (pkg["backend"] == "hip" and card.get("amd_count", 1) != 1):
+        if not pkg or (pkg["backend"] == "hip" and card.get("strata_hip_cards", 1) != 1):
             return ()
         return (pkg["backend"],)
     if engine == "q27":
@@ -205,8 +206,10 @@ def backends(model: str, engine: str, card: dict, preferred: str) -> tuple[str, 
 
 def pool_cards() -> dict[int, dict]:
     rows = hardware.pool_gpus()
-    amd_count = sum(r.get("vendor") == "amd" for r in rows)
-    return {r["index"]: dict(r, amd_count=amd_count, pool_device=True) for r in rows}
+    # Strata picks its AMD card itself. With one card it can run, that is always the card we planned for. A Ryzen's
+    # integrated Radeon does not count, because Strata skips it.
+    hip = sum(r.get("vendor") == "amd" and strata.select_engine_package(r) is not None for r in rows)
+    return {r["index"]: dict(r, strata_hip_cards=hip, pool_device=True) for r in rows}
 
 
 def _installation(config: Config, library, cards: dict[int, dict], mid: str, ram_gib: float) -> dict | None:
@@ -282,6 +285,9 @@ def explain_missing(config: Config, library, cards: dict[int, dict], name: str) 
         if check and check["ready"]:
             return code, f"{title[mid]} is installed but not part of the running model pool. Load it in AI Station."
     if not any(checks.values()):
+        if (any(catalog.get_model(mid, library)["engine"] == "strata" for mid in known)
+                and any(card.get("strata_hip_cards", 1) > 1 for card in cards.values())):
+            return code, f"{first} cannot run with more than one Radeon card that Strata supports in this PC."
         return code, f"{first} has no engine for the GPUs in this PC."
     return code, f"{first} is not installed. Download it in AI Station."
 
@@ -386,7 +392,8 @@ def _prepare_backend(cfg: Config, route: Route, library, cards: list[dict], rese
     elif cfg.backend == "hip":
         if launch["engine"] != "strata" or plan.get("strata_backend") != "hip":
             raise RuntimeError("Expected a Strata HIP worker")
-        launch["env"]["HIP_VISIBLE_DEVICES"] = "0"
+        # Do not set HIP_VISIBLE_DEVICES. On Windows, device 0 is often the Ryzen's integrated Radeon, and Strata only
+        # looks for the right card itself when nobody has named one.
     else:
         device = cmd[cmd.index("--device") + 1] if "--device" in cmd else ""
         prefixes = ("vulkan",) if cfg.backend == "vulkan" else ("rocm", "hip")
@@ -426,7 +433,8 @@ def _prepare_backend(cfg: Config, route: Route, library, cards: list[dict], rese
                 and not _has_flag(cmd, "--load-mode", "-lm")):
             cmd += ["--load-mode", "none"]
     needed = plan.get("needed_mib") or float(plan["needed_gib"]) * 1024
-    if not 0 < needed <= capacity:
+    # Plans that fill the card round their need to 0.1 GiB, which can be slightly more than the card has.
+    if not 0 < needed <= capacity + (0 if plan.get("needed_mib") else GIB_ROUNDING_MIB):
         raise RuntimeError(f"Plan needs {needed:.0f} MiB VRAM, only {capacity:.0f} MiB available after reserve")
     # Same model, card and settings. The supervisor uses it when a new engine version does not start.
     launch["plan_again"] = lambda: _prepare_backend(cfg, route, library, cards, reserve)
