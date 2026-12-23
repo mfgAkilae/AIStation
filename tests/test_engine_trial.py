@@ -242,11 +242,13 @@ class StoreTests(Case):
         folder = self.install(OLD)
         self.install(NEW)
         store.save(self.root, KEY, {"active": NEW, "previous": None, "good": {"muse": NEW}})
-        shutil.copy2(shutil.which("ping" if os.name == "nt" else "sleep"), folder / EXE)
+        shutil.copy2(shutil.which("ping" if os.name == "nt" else "sh"), folder / EXE)
         os.utime(folder, (1, 1))
-        process = subprocess.Popen([str(folder / EXE), *(["-n", "60", "127.0.0.1"] if os.name == "nt" else ["60"])],
-                                   stdout=subprocess.DEVNULL)
+        process = subprocess.Popen([str(folder / EXE), *(["-n", "60", "127.0.0.1"] if os.name == "nt" else ["-c", "read line"])],
+                                   stdin=subprocess.PIPE, stdout=subprocess.DEVNULL)
+        self.addCleanup(process.stdin.close)
         try:
+            self.assertIsNone(process.poll())
             self.assertEqual(store.clean(self.root, KEY, [OLD]), 0)
             self.assertTrue((folder / EXE).is_file())
         finally:
