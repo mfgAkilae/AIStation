@@ -92,6 +92,7 @@ class DashboardBrowserTests(unittest.TestCase):
 
     def test_update_channel_can_be_switched(self) -> None:
         self.addCleanup(setattr, self.station.config, "update_channel", "")
+        self.station.config.update_channel = "stable"  # The default depends on the version under test.
         for channel in ("beta", "stable"):
             with self.subTest(channel):
                 # Saving closes the dialog before the page has fetched the new state, so reopen it until it is there.
