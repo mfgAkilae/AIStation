@@ -21,4 +21,4 @@ Tracing a cyan line along the conspicuous silver perimeter missed the inlet feed
 ## Watch out
 A loop thermometer can exist without a flow meter. Never interpret an absent flow sample as a stopped pump. Zero is a real measurement and must stop motion.
 
-In the code: ai_station/dashboard.html uses coreCavity and refCavity to mask both waterVolume and flowRoute. Keep renderGpuArt aligned with the corresponding artwork and preserve the distinction between absent and zero flow_lph in ai_station/cooling.py.
+In the code: ai_station/dashboard.html uses coreCavity and refCavity to mask both waterVolume and flowRoute. Keep renderGpuArt in ai_station/dashboard.js aligned with the corresponding artwork and preserve the distinction between absent and zero flow_lph in ai_station/cooling.py.
