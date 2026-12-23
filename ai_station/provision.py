@@ -7,8 +7,9 @@ import os
 import shutil
 import sys
 import threading
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable
+from typing import Callable, NamedTuple
 
 from . import catalog, gguf_meta, hardware, vram
 from .config import Config, catalog_scan, data_dir, resource_path
@@ -205,6 +206,85 @@ def find_gguf_artifact(config: Config, art_key: str, library: LocalLibrary | Non
     return None
 
 
+@dataclass
+class _Request:
+    """One model on one GPU, as seen by the engine-specific functions below."""
+
+    config: Config  # Already narrowed to the model with Config.for_model
+    mid: str
+    spec: dict
+    library: LocalLibrary | None = None
+    plan: dict | None = None
+    card: dict | None = None
+    host_ram_gib: float = 0.0
+
+    @property
+    def work(self) -> Path:
+        return self.config.resolved_work_dir()
+
+    @property
+    def models(self) -> Path:
+        return self.config.resolved_models_dir()
+
+
+class _Assets:
+    """The file rows of one model and the sibling installations they come from."""
+
+    def __init__(self, work_dir: Path) -> None:
+        self.work_dir = work_dir
+        self.files: list[dict] = []
+        self.reused_from: list[str] = []
+
+    def track(self, path: Path | None) -> str:
+        if path is None:
+            return ""
+        src = _source_label(path, self.work_dir)
+        if src and src not in self.reused_from:
+            self.reused_from.append(src)
+        return src
+
+    def add(self, key: str, name: str, role: str, size: int, path: Path | None, *, digits: int = 2, **extra) -> dict:
+        """Add a downloadable file. It is present when `path` is set."""
+        row = {
+            "key": key,
+            "name": name,
+            "role": role,
+            **extra,
+            "bytes": int(size),
+            "gb": round(int(size) / 1e9, digits),
+            "present": path is not None,
+            "path": str(path) if path else "",
+            "reused_from": self.track(path),
+        }
+        self.files.append(row)
+        return row
+
+    def add_local_step(self, key: str, name: str, role: str = "target", *, path: Path | None = None,
+                       reused_from: str = "") -> None:
+        """Add a file that is built on this machine and costs no download."""
+        self.files.append({
+            "key": key,
+            "name": name,
+            "role": role,
+            "bytes": 0,
+            "gb": 0.0,
+            "present": path is not None,
+            "path": str(path) if path else "",
+            "reused_from": reused_from,
+        })
+
+    def result(self, engine: str, **fields) -> dict:
+        return {
+            "ok": True,
+            "engine": engine,
+            **fields,
+            "installed": all(f["present"] for f in self.files),
+            "files": self.files,
+            "missing": [f for f in self.files if not f["present"]],
+            "reused_from": self.reused_from,
+        }
+
+
 def resolve_model_assets(
     config: Config,
     model_id: str,
@@ -219,870 +299,501 @@ def resolve_model_assets(
     spec = catalog.get_model(mid, library)
     if spec is None:
         return {"ok": False, "error": f"Unknown model: {model_id}", "files": [], "missing": [], "reused_from": []}
-    config = config.for_model(mid)
+    req = _Request(config.for_model(mid), mid, spec, library, plan, card, host_ram_gib)
+    return _ENGINES.get(spec["engine"], _LLAMA_CPP).assets(req)
 
-    engine = spec["engine"]
-    own_work = config.resolved_work_dir()
-    own_models = config.resolved_models_dir()
-    files: list[dict] = []
-    reused_sources: list[str] = []
 
-    def _track_reuse(path: Path | None) -> str:
-        if path is None:
-            return ""
-        src = _source_label(path, own_work)
-        if src and src not in reused_sources:
-            reused_sources.append(src)
-        return src
+# ---- Basalt ----
 
-    # ---- Basalt (Qwen4 NVFP4, MXFP8 & ISTA GSQ-RCO) ----
-    if engine == "basalt":
-        need_loop = basalt_engine.needs_loop_build(config, mid)
-        rt = basalt_engine.find_runtime(own_work, need_loop=need_loop, model_id=mid)
-        rt_src = _track_reuse(rt)
-        py_env = basalt_engine.find_py_env(own_work, rt)
-        spec_pack = basalt_engine.pack_spec(mid)
-        pack_path = basalt_engine.find_model_file(own_models, mid, need_loop=need_loop)
-        pack_src = _track_reuse(pack_path)
-        mdir = pack_path.parent if pack_path is not None else None
-        is_ista = basalt_engine.is_ista_basalt(mid)
-        is_splice = basalt_engine.is_local_nvfp4_splice(mid)
-        is_muse = basalt_engine.is_museglimmer(mid)
-        is_mistral5 = basalt_engine.is_mistral5(mid)
-        is_m5_ckpt = basalt_engine.is_mistral5_checkpoint_build(mid)
-        base_pack_path: Path | None = None
+def _add_basalt_shards(a: _Assets, req: _Request, files: dict | None, find, key: str, *, prefix: str = "",
+                       role: str = "target", digits: int = 3) -> None:
+    for fname, (_remote, size, _sha) in (files or {}).items():
+        a.add(f"{key}_{fname}", prefix + fname, role, size, find(req.models, req.mid, fname), digits=digits)
 
-        if is_m5_ckpt and pack_path is None:
-            for fname, (_rem, fsize, _sha) in (spec_pack.get("checkpoint_files") or {}).items():
-                fp = basalt_engine.find_mistral5_checkpoint_file(own_models, mid, fname)
-                files.append({
-                    "key": f"m5_ckpt_{fname}",
-                    "name": fname,
-                    "role": "target",
-                    "bytes": int(fsize),
-                    "gb": round(int(fsize) / 1e9, 3),
-                    "present": fp is not None,
-                    "path": str(fp) if fp else "",
-                    "reused_from": _track_reuse(fp),
-                })
-            files.append({
-                "key": "basalt_mistral5_pack",
-                "name": f"{spec_pack['file']} (local convert ~4 min)",
-                "role": "target",
-                "bytes": 0,
-                "gb": 0.0,
-                "present": False,
-                "path": "",
-                "reused_from": "",
-            })
-        elif is_muse and pack_path is None:
-            if basalt_engine.muse_gguf_source(mid):
-                base = resolve_model_assets(config, basalt_engine.KEY_MUSE_OFFICIAL, library, card=card,
-                                            host_ram_gib=host_ram_gib)
-                files.extend(dict(row, key="base_" + row["key"]) for row in base["files"])
-            for fname, (_rem, fsize, _sha) in (spec_pack.get("checkpoint_files") or {}).items():
-                fp = basalt_engine.find_muse_checkpoint_file(own_models, mid, fname)
-                files.append({
-                    "key": f"muse_ckpt_{fname}",
-                    "name": fname,
-                    "role": "target",
-                    "bytes": int(fsize),
-                    "gb": round(int(fsize) / 1e9, 3),
-                    "present": fp is not None,
-                    "path": str(fp) if fp else "",
-                    "reused_from": _track_reuse(fp),
-                })
-            draft_files = {} if basalt_engine.muse_gguf_source(mid) else spec_pack.get("drafter_files")
-            for fname, (_rem, fsize, _sha) in (draft_files or {}).items():
-                fp = basalt_engine.find_muse_drafter_file(own_models, mid, fname)
-                files.append({
-                    "key": f"muse_draft_{fname}",
-                    "name": f"assistant-dflash2/{fname}",
-                    "role": "drafter",
-                    "bytes": int(fsize),
-                    "gb": round(int(fsize) / 1e9, 3),
-                    "present": fp is not None,
-                    "path": str(fp) if fp else "",
-                    "reused_from": _track_reuse(fp),
-                })
-            files.append({
-                "key": "basalt_muse_pack",
-                "name": f"{spec_pack['file']} (local conversion)",
-                "role": "target",
-                "bytes": 0,
-                "gb": 0.0,
-                "present": False,
-                "path": "",
-                "reused_from": "",
-            })
-        elif is_splice and pack_path is None:
-            bkey = str(spec_pack.get("base_pack_key") or basalt_engine.KEY)
-            bspec = basalt_engine.pack_spec(bkey)
-            base_pack_path = basalt_engine.find_model_file(own_models, bkey, need_loop=False)
-            files.append({
-                "key": f"basalt_base_{bkey}",
-                "name": bspec["file"],
-                "role": "target",
-                "bytes": int(bspec["size"]),
-                "gb": round(int(bspec["size"]) / 1e9, 2),
-                "present": base_pack_path is not None,
-                "path": str(base_pack_path) if base_pack_path else "",
-                "reused_from": _track_reuse(base_pack_path),
-            })
-            for fname, (_rem, fsize, _sha) in (spec_pack.get("bf16_files") or {}).items():
-                fp = basalt_engine.find_bf16_override_file(own_models, mid, fname)
-                files.append({
-                    "key": f"bf16_ov_{fname}",
-                    "name": fname,
-                    "role": "target",
-                    "bytes": int(fsize),
-                    "gb": round(int(fsize) / 1e9, 2),
-                    "present": fp is not None,
-                    "path": str(fp) if fp else "",
-                    "reused_from": _track_reuse(fp),
-                })
-            files.append({
-                "key": "basalt_splice_pack",
-                "name": f"{spec_pack['file']} (local splice ~1 min)",
-                "role": "target",
-                "bytes": 0,
-                "gb": 0.0,
-                "present": False,
-                "path": "",
-                "reused_from": "",
-            })
-        elif is_ista and pack_path is None:
-            src_key = basalt_engine.ista_source_key(mid)
-            prof = qwen4_engine.GGUF_PROFILES[src_key]
-            base_pack_path = basalt_engine.find_base_pack_for_graft(own_models, model_id=mid)
-            base_has_vis = bool(
-                base_pack_path is not None
-                and "vision/mmproj" in basalt_ista.pack_sections(base_pack_path)
-            )
-            if spec_pack.get("build_mode") == "rezraf_ista_rco":
-                rco_fp = basalt_engine.find_rco_base_file(own_models, mid)
-                rco_sz = int(spec_pack["rco_base_size"])
-                files.append({
-                    "key": "ista_rco_base",
-                    "name": spec_pack["rco_base_file"],
-                    "role": "target",
-                    "bytes": rco_sz,
-                    "gb": round(rco_sz / 1e9, 2),
-                    "present": rco_fp is not None,
-                    "path": str(rco_fp) if rco_fp else "",
-                    "reused_from": _track_reuse(rco_fp),
-                })
-                ple_name = prof["ple"]
-                ple_fp = qwen4_engine.find_profile_file(own_models, src_key, ple_name, library=library)
-                ple_sz = int(prof["files"][ple_name])
-                files.append({
-                    "key": f"ista_src_{ple_name}",
-                    "name": ple_name,
-                    "role": "ple",
-                    "bytes": ple_sz,
-                    "gb": round(ple_sz / 1e9, 2),
-                    "present": ple_fp is not None,
-                    "path": str(ple_fp) if ple_fp else "",
-                    "reused_from": _track_reuse(ple_fp),
-                })
-                d8_key = str(spec_pack.get("dense_i8_pack_key") or "")
-                d8_fp = basalt_engine.find_model_file(own_models, d8_key, need_loop=False) if d8_key else None
-                if d8_fp is None:
-                    for fname, (_rem, fsize, _sha) in (spec_pack.get("lora_files") or {}).items():
-                        lfp = basalt_engine.find_lora_file(own_models, mid, fname)
-                        files.append({
-                            "key": f"lora_ov_{fname}",
-                            "name": fname,
-                            "role": "adapter",
-                            "bytes": int(fsize),
-                            "gb": round(int(fsize) / 1e9, 3),
-                            "present": lfp is not None,
-                            "path": str(lfp) if lfp else "",
-                            "reused_from": _track_reuse(lfp),
-                        })
-                if config.vision and not base_has_vis and prof.get("vision"):
-                    vname = prof["vision"]
-                    vfp = qwen4_engine.find_profile_file(own_models, src_key, vname, library=library)
-                    vsz = int(prof["files"][vname])
-                    files.append({
-                        "key": f"ista_src_{vname}",
-                        "name": vname,
-                        "role": "vision",
-                        "bytes": vsz,
-                        "gb": round(vsz / 1e9, 2),
-                        "present": vfp is not None,
-                        "path": str(vfp) if vfp else "",
-                        "reused_from": _track_reuse(vfp),
-                    })
-            else:
-                req_names = [prof["base"], prof["ple"]]
-                if config.vision and not base_has_vis and prof.get("vision"):
-                    req_names.append(prof["vision"])
-                for fname in req_names:
-                    fsize = int(prof["files"][fname])
-                    fp = qwen4_engine.find_profile_file(own_models, src_key, fname, library=library)
-                    fsrc = _track_reuse(fp)
-                    role = "ple" if fname == prof.get("ple") else ("vision" if fname == prof.get("vision") else "target")
-                    files.append({
-                        "key": f"ista_src_{fname}",
-                        "name": fname,
-                        "role": role,
-                        "bytes": fsize,
-                        "gb": round(fsize / 1e9, 2),
-                        "present": fp is not None,
-                        "path": str(fp) if fp else "",
-                        "reused_from": fsrc,
-                    })
-                for fname, (_rem, fsize, _sha) in (spec_pack.get("bf16_files") or {}).items():
-                    fp = basalt_engine.find_bf16_override_file(own_models, mid, fname)
-                    files.append({
-                        "key": f"bf16_ov_{fname}",
-                        "name": fname,
-                        "role": "target",
-                        "bytes": int(fsize),
-                        "gb": round(int(fsize) / 1e9, 2),
-                        "present": fp is not None,
-                        "path": str(fp) if fp else "",
-                        "reused_from": _track_reuse(fp),
-                    })
-            files.append({
-                "key": "basalt_ista_pack",
-                "name": f"{spec_pack['file']} (local conversion)",
-                "role": "target",
-                "bytes": 0,
-                "gb": 0.0,
-                "present": False,
-                "path": "",
-                "reused_from": "",
-            })
-        else:
-            expected_bytes = (
-                pack_path.stat().st_size if (pack_path and pack_path.is_file()) else int(spec_pack["size"])
-            )
-            files.append({
-                "key": "basalt_pack",
-                "name": spec_pack["file"],
-                "role": "target",
-                "bytes": expected_bytes,
-                "gb": round(expected_bytes / 1e9, 2),
-                "present": pack_path is not None,
-                "path": str(pack_path) if pack_path else "",
-                "reused_from": pack_src,
-            })
-        loop_mode = "off" if (basalt_engine.is_glm5(mid) or is_muse or is_mistral5) else config.basalt_loop
-        loop_path = basalt_engine.find_loop_adapter_path(own_models, loop_mode) if loop_mode != "off" else None
-        if loop_mode != "off":
-            tier = basalt_engine.LOOP_PROFILES[loop_mode]["tier"]
-            lsize = sum(sz for _, sz, _ in basalt_engine.LOOP_ADAPTER_FILES[tier].values())
-            lsrc = _track_reuse(loop_path)
-            files.append({
-                "key": f"basalt_loop_{tier}",
-                "name": f"Looped-Qwen4 ({tier})",
-                "role": "adapter",
-                "bytes": lsize,
-                "gb": round(lsize / 1e9, 3),
-                "present": loop_path is not None,
-                "path": str(loop_path) if loop_path else "",
-                "reused_from": lsrc,
-            })
-        cuda_dir = qwen4_engine.find_executable(own_work)
-        engine_ready = (
-            (rt is not None)
-            and (not is_muse or basalt_engine.supports_museglimmer(rt))
-            and (not is_mistral5 or basalt_engine.supports_mistral5(rt))
-            and (os.name == "nt" or not qwen4_engine.cublas_missing(own_work))
-        )
-        if is_muse:
-            if engine_ready and rt is not None:
-                eng_label = (
-                    f"Basalt {runtime_store.version(rt)} (museglimmer)"
-                    if runtime_store.managed(rt)
-                    else "Basalt 0.10.0+ (museglimmer)"
-                )
-            else:
-                eng_label = "Basalt 0.10.0+ required (museglimmer)"
-        elif is_mistral5:
-            if engine_ready and rt is not None:
-                eng_label = (
-                    f"Basalt {runtime_store.version(rt)} (mistral5)"
-                    if runtime_store.managed(rt)
-                    else "Basalt 0.10.0+ (mistral5)"
-                )
-            else:
-                eng_label = "Basalt 0.10.0+ required (mistral5)"
-        else:
-            if rt and runtime_store.managed(rt):
-                eng_label = f"Basalt {runtime_store.version(rt)}"
-            elif rt:
-                eng_label = "Basalt " + rt.name.removeprefix("basalt-")
-            else:
-                eng_label = basalt_engine.engine_label_for(need_loop=need_loop)
-        return {
-            "ok": True,
-            "engine": engine,
-            "engine_ready": engine_ready,
-            "engine_path": str(rt) if rt else "",
-            "py_env_path": str(py_env) if py_env else "",
-            "engine_reused_from": rt_src,
-            "engine_label": eng_label,
-            "cuda_lib_dir": str(cuda_dir.parent) if cuda_dir else "",
-            "model_dir": str(mdir) if mdir else "",
-            "target_path": str(pack_path) if pack_path else "",
-            "pack_legacy": basalt_engine.is_legacy_nvfp4_pack(pack_path),
-            "graft_base_path": str(base_pack_path) if base_pack_path else "",
-            "loop_adapter_path": str(loop_path) if loop_path else "",
-            "installed": all(f["present"] for f in files),
-            "files": files,
-            "missing": [f for f in files if not f["present"]],
-            "reused_from": reused_sources,
-        }
 
-    # ---- Strata (Qwen4-35B-A3B cross-vendor AMD HIP / NVIDIA CUDA: main `strata` & `strata-q4-lite`) ----
-    if engine == "strata":
-        build = strata_engine.BUILDS[mid]
-        is_gguf = strata_engine.is_gguf_build(mid)
-        pkg = (plan or {}).get("strata_pkg")
-        if pkg is None and card is not None:
-            pkg = strata_engine.select_engine_package(card)
-        if pkg is None and card is None:
-            # Best-effort reuse check when caller didn't pass card/plan
-            cur_plat = strata_engine.current_platform()
-            for (p_plat, _p_be, _p_var), cand_pkg in strata_engine.ENGINE_PACKAGES.items():
-                if p_plat == cur_plat and strata_engine.resolve_runtime(own_work, cand_pkg)[1] is not None:
-                    pkg = cand_pkg
-                    break
-        control, eng_dir, comp_dir, pkg = strata_engine.resolve_runtime(own_work, pkg)
-        ctrl_src = _track_reuse(control)
-        eng_src = _track_reuse(eng_dir)
+def _add_mistral5_build(a: _Assets, req: _Request, pack: dict) -> None:
+    _add_basalt_shards(a, req, pack.get("checkpoint_files"), basalt_engine.find_mistral5_checkpoint_file, "m5_ckpt")
+    a.add_local_step("basalt_mistral5_pack", f"{pack['file']} (local convert ~4 min)")
 
-        backend = str((plan or {}).get("strata_backend") or (pkg["backend"] if pkg else "hip"))
-        variant = str((plan or {}).get("strata_variant") or (pkg["variant"] if pkg else ""))
-        loop_on = (plan.get("strata_loop") == "t2") if (plan and "strata_loop" in plan) else (config.strata_loop == "t2")
-        if is_gguf and backend == "hip":
-            loop_on = False
-        slots = int((plan or {}).get("slots") or (1 if loop_on else max(1, min(4, int(config.slots or 1)))))
-        if is_gguf and backend == "hip":
-            slots = 1
-        req_draft = str(getattr(config, "strata_drafting", "auto") or "auto").strip().lower()
-        if plan and "strata_drafting" in plan:
-            draft_mode = str(plan["strata_drafting"])
-        elif loop_on or not config.spec_enabled or req_draft == "off":
-            draft_mode = "off"
-        elif req_draft == "dflash2" and slots == 1:
-            draft_mode = "dflash2"
-        else:
-            draft_mode = "mtp"
-        dflash2_on = draft_mode == "dflash2"
-        mtp_on = draft_mode == "mtp"
 
-        pack_name = build["file"]
-        pack_size = int(build["bytes"])
-        pack_path = (
-            strata_engine.find_gguf_file(own_models, pack_name)
-            if is_gguf
-            else strata_engine.find_model_file(own_models, pack_name)
-        )
-        files.append({
-            "key": f"strata_pack_{mid}",
-            "name": pack_name,
-            "role": "target",
-            "source": "gguf" if is_gguf else "strata",
-            "bytes": pack_size,
-            "gb": round(pack_size / 1e9, 2),
-            "present": pack_path is not None,
-            "path": str(pack_path) if pack_path else "",
-            "reused_from": _track_reuse(pack_path),
-        })
+def _add_muse_build(a: _Assets, req: _Request, pack: dict) -> None:
+    from_gguf = basalt_engine.muse_gguf_source(req.mid)
+    if from_gguf:
+        base = resolve_model_assets(req.config, basalt_engine.KEY_MUSE_OFFICIAL, req.library, card=req.card,
+                                    host_ram_gib=req.host_ram_gib)
+        a.files.extend(dict(row, key="base_" + row["key"]) for row in base["files"])
+    _add_basalt_shards(a, req, pack.get("checkpoint_files"), basalt_engine.find_muse_checkpoint_file, "muse_ckpt")
+    if not from_gguf:
+        _add_basalt_shards(a, req, pack.get("drafter_files"), basalt_engine.find_muse_drafter_file, "muse_draft",
+                           prefix="assistant-dflash2/", role="drafter")
+    a.add_local_step("basalt_muse_pack", f"{pack['file']} (local conversion)")
 
-        if is_gguf:
-            ple_kind = "q8"
-            ple_name = strata_engine.ISTA_PLE_Q8_FILE
-            ple_size = int(strata_engine.GGUF_FILES[ple_name][3])
-            ple_path = strata_engine.find_gguf_file(
-                own_models, ple_name, alt_names=(strata_engine.ISTA_PLE_Q8_ALT,),
-            )
-        else:
-            if plan and plan.get("strata_ple") in strata_engine.PLE_FILES:
-                ple_kind = str(plan["strata_ple"])
-            else:
-                free_vram_gib = float((card or {}).get("mem_free") or (card or {}).get("mem_total") or 0.0) / 1024.0
-                ple_kind, _ = strata_engine.effective_ple(
-                    config, mid, host_ram_gib, free_vram_gib, own_models_dir=own_models,
-                )
-            ple_name = strata_engine.PLE_FILES[ple_kind]
-            ple_size = int(strata_engine.FILES[ple_name][1])
-            ple_path = strata_engine.find_model_file(own_models, ple_name)
-        files.append({
-            "key": f"strata_ple_{ple_kind}",
-            "name": ple_name,
-            "role": "ple",
-            "source": "gguf" if is_gguf else "strata",
-            "bytes": ple_size,
-            "gb": round(ple_size / 1e9, 2),
-            "present": ple_path is not None,
-            "path": str(ple_path) if ple_path else "",
-            "reused_from": _track_reuse(ple_path),
-        })
 
-        data_root = strata_engine.strata_data_dir(own_work)
-        prep_paths: dict[str, Path] | None = None
-        if is_gguf:
-            eff_route = "main"
-            prep_base = own_models / strata_engine.MODEL_DIR
-            cand_prep = strata_engine.gguf_prep_paths(prep_base, build)
-            prep_ok = strata_engine.is_gguf_prepared(cand_prep, need_mtp=mtp_on)
-            if prep_ok:
-                prep_paths = cand_prep
-            need_gb = strata_engine.gguf_disk_need_bytes(build, mtp=mtp_on) / 1e9
-            files.append({
-                "key": "strata_gguf_prep",
-                "name": f"Strata main pack for {build['build']} (~{need_gb:.1f} GB disk, 0 GB download)",
-                "role": "convert",
-                "bytes": 0,
-                "gb": 0.0,
-                "present": prep_ok,
-                "path": str(cand_prep["gguf"]) if prep_ok else "",
-                "reused_from": "",
-            })
-            tok_dir = (prep_paths["pack"] / "tokenizer") if (prep_paths and (prep_paths["pack"] / "tokenizer" / "vocab.json").is_file()) else None
-        else:
-            existing_any_main = strata_engine.find_main_tier_paths(
-                own_models, pack_path, build["build"], need_mtp=False, need_vision=False,
-            )
-            probe_base = pack_path.parent if pack_path is not None else (own_models / strata_engine.MODEL_DIR)
-            disk_ok = True if existing_any_main is not None else strata_engine.main_disk_ok(
-                probe_base, build["build"], mtp=mtp_on, vision=bool(config.vision),
-            )[0]
-            eff_route, _ = strata_engine.select_route(
-                mid, backend, variant,
-                slots=slots, loop_on=loop_on, engine_dir=eng_dir,
-                extra_env=getattr(config, "extra_env", ""), disk_ok=disk_ok,
-            )
-            if eff_route != "main" and dflash2_on:
-                dflash2_on = False
-                mtp_on = bool(config.spec_enabled) and not loop_on
-            if eff_route == "main":
-                prep_paths = strata_engine.find_main_tier_paths(
-                    own_models, pack_path, build["build"], need_mtp=mtp_on, need_vision=bool(config.vision),
-                )
-                tok_dir = (
-                    strata_engine.find_tokenizer_dir(own_models) or (prep_paths["pack"] / "tokenizer")
-                    if prep_paths is not None
-                    else strata_engine.find_raw_tokenizer_dir(own_models)
-                )
-            else:
-                tok_dir = strata_engine.find_tokenizer_dir(own_models)
-            tok_size = sum(int(sz) for _, sz, _ in strata_engine.TOKENIZER_FILES.values())
-            files.append({
-                "key": "strata_tokenizer",
-                "name": "tokenizer (4 files)",
-                "role": "tokenizer",
-                "bytes": tok_size,
-                "gb": round(tok_size / 1e9, 3),
-                "present": tok_dir is not None,
-                "path": str(tok_dir) if tok_dir else "",
-                "reused_from": _track_reuse(tok_dir),
-            })
-            if eff_route == "main":
-                need_gb = strata_engine.main_disk_need_bytes(
-                    build["build"], mtp=mtp_on, vision=bool(config.vision),
-                ) / 1e9
-                files.append({
-                    "key": "strata_main_prep",
-                    "name": f"Strata main conversion for {build['build']} (~{need_gb:.1f} GB disk, 0 GB download)",
-                    "role": "convert",
-                    "bytes": 0,
-                    "gb": 0.0,
-                    "present": prep_paths is not None,
-                    "path": str(prep_paths["gguf"]) if prep_paths is not None else "",
-                    "reused_from": _track_reuse(prep_paths["dir"]) if prep_paths is not None else "",
-                })
+def _add_splice_build(a: _Assets, req: _Request, pack: dict) -> Path | None:
+    base_key = str(pack.get("base_pack_key") or basalt_engine.KEY)
+    base_spec = basalt_engine.pack_spec(base_key)
+    base_path = basalt_engine.find_model_file(req.models, base_key, need_loop=False)
+    a.add(f"basalt_base_{base_key}", base_spec["file"], "target", base_spec["size"], base_path)
+    _add_basalt_shards(a, req, pack.get("bf16_files"), basalt_engine.find_bf16_override_file, "bf16_ov", digits=2)
+    a.add_local_step("basalt_splice_pack", f"{pack['file']} (local splice ~1 min)")
+    return base_path
 
-        loop_path: Path | None = None
-        mtp_path: Path | None = None
-        vision_path: Path | None = None
-        df2_path: Path | None = None
 
-        if loop_on:
-            lsize = int(strata_engine.FILES[strata_engine.LOOP_FILE][1])
-            loop_path = strata_engine.find_model_file(own_models, strata_engine.LOOP_FILE)
-            files.append({
-                "key": "strata_loop",
-                "name": strata_engine.LOOP_FILE,
-                "role": "adapter",
-                "bytes": lsize,
-                "gb": round(lsize / 1e9, 3),
-                "present": loop_path is not None,
-                "path": str(loop_path) if loop_path else "",
-                "reused_from": _track_reuse(loop_path),
-            })
+def _has_vision_section(pack_path: Path | None) -> bool:
+    return pack_path is not None and "vision/mmproj" in basalt_ista.pack_sections(pack_path)
 
-        if mtp_on and not is_gguf:
-            msize = int(strata_engine.FILES[strata_engine.MTP_FILE][1])
-            mtp_path = strata_engine.find_model_file(own_models, strata_engine.MTP_FILE)
-            files.append({
-                "key": "strata_mtp",
-                "name": strata_engine.MTP_FILE,
-                "role": "drafter",
-                "bytes": msize,
-                "gb": round(msize / 1e9, 3),
-                "present": mtp_path is not None,
-                "path": str(mtp_path) if mtp_path else "",
-                "reused_from": _track_reuse(mtp_path),
-            })
 
-        if dflash2_on and eff_route == "main":
-            df2_path = strata_engine.find_dflash2_pack(data_root)
-            files.append({
-                "key": "strata_dflash2",
-                "name": "Qwen4-35B-A3B DFlash-2 drafter",
-                "role": "drafter",
-                "bytes": strata_engine.DFLASH2_DOWNLOAD_BYTES,
-                "gb": round(strata_engine.DFLASH2_DOWNLOAD_BYTES / 1e9, 2),
-                "present": df2_path is not None,
-                "path": str(df2_path) if df2_path else "",
-                "reused_from": _track_reuse(df2_path),
-            })
+def _ista_gguf_names(req: _Request, pack: dict, prof: dict, base_path: Path | None) -> list[str]:
+    """GGUF files that an ISTA conversion reads. A base pack with a vision section replaces the projector."""
+    names = [prof["ple"]] if pack.get("build_mode") == "rezraf_ista_rco" else [prof["base"], prof["ple"]]
+    if req.config.vision and prof.get("vision") and not _has_vision_section(base_path):
+        names.append(prof["vision"])
+    return names
 
-        if config.vision:
-            if is_gguf:
-                vname = strata_engine.ISTA_VISION_FILE
-                vsize = int(strata_engine.GGUF_FILES[vname][3])
-                vision_path = strata_engine.find_gguf_file(own_models, vname)
-            else:
-                vname = strata_engine.VISION_FILE
-                vsize = int(strata_engine.FILES[vname][1])
-                vision_path = strata_engine.find_model_file(own_models, vname)
-            files.append({
-                "key": "strata_vision",
-                "name": vname,
-                "role": "mmproj",
-                "source": "gguf" if is_gguf else "strata",
-                "bytes": vsize,
-                "gb": round(vsize / 1e9, 3),
-                "present": vision_path is not None,
-                "path": str(vision_path) if vision_path else "",
-                "reused_from": _track_reuse(vision_path),
-            })
 
-        engine_ok = control is not None and eng_dir is not None and comp_dir is not None
-        if engine_ok and is_gguf and not strata_engine.has_main_engine(eng_dir):
-            engine_ok = False
-        return {
-            "ok": True,
-            "engine": engine,
-            "engine_ready": engine_ok,
-            "control_ready": control is not None,
-            "shape_engine_ready": eng_dir is not None and comp_dir is not None and (not is_gguf or strata_engine.has_main_engine(eng_dir)),
-            "control_path": str(control) if control else "",
-            "engine_path": str(eng_dir) if eng_dir else "",
-            "comp_dir": str(comp_dir) if comp_dir else "",
-            "engine_reused_from": eng_src or ctrl_src,
-            "engine_label": pkg["label"] if pkg else strata_engine.ENGINE_LABEL,
-            "strata_pkg": pkg,
-            "strata_ple": ple_kind,
-            "strata_route": eff_route,
-            "strata_data_root": str(data_root),
-            "prep_paths": {k: str(v) for k, v in prep_paths.items()} if prep_paths else {},
-            "dflash2_path": str(df2_path) if df2_path else "",
-            "model_dir": str(pack_path.parent) if pack_path else "",
-            "target_path": str(pack_path) if pack_path else "",
-            "ple_path": str(ple_path) if ple_path else "",
-            "tokenizer_dir": str(tok_dir) if tok_dir else "",
-            "mtp_path": str(mtp_path) if mtp_path else "",
-            "loop_path": str(loop_path) if loop_path else "",
-            "vision_path": str(vision_path) if vision_path else "",
-            "installed": all(f["present"] for f in files),
-            "files": files,
-            "missing": [f for f in files if not f["present"]],
-            "reused_from": reused_sources,
-        }
+def _add_ista_build(a: _Assets, req: _Request, pack: dict) -> Path | None:
+    src_key = basalt_engine.ista_source_key(req.mid)
+    prof = qwen4_engine.GGUF_PROFILES[src_key]
+    base_path = basalt_engine.find_base_pack_for_graft(req.models, model_id=req.mid)
+    names = _ista_gguf_names(req, pack, prof, base_path)
 
-    # ---- Qwen4 llama.cpp ----
-    if engine == "llama_qwen4":
-        rt_backend = (
-            (plan or {}).get("runtime_backend")
-            or qwen4_engine.effective_runtime_backend(mid, getattr(config, "backend", "auto"), card)
-        )
-        exe = qwen4_engine.find_executable(own_work, key=mid, backend=rt_backend)
-        exe_src = _track_reuse(exe)
-        prof = qwen4_engine.GGUF_PROFILES[mid]
-        mdir = qwen4_engine.find_model_dir(own_models, mid, library=library)
-        file_paths: dict[str, str] = {}
-        for fname, fbytes in prof["files"].items():
-            fpath = (mdir / fname) if mdir and (mdir / fname).is_file() else None
-            if fpath is not None:
-                try:
-                    if fpath.stat().st_size != fbytes:
-                        fpath = None
-                except OSError:
-                    fpath = None
-            if fpath is None:
-                fpath = qwen4_engine.find_profile_file(own_models, mid, fname, library=library)
-            if fpath is not None:
-                file_paths[fname] = str(fpath)
-            fsrc = _track_reuse(fpath)
-            low_f = fname.lower()
-            role = (
-                "mmproj" if "mmproj" in low_f
-                else ("drafter" if low_f.startswith("mtp-") else ("ple" if ("ple-" in low_f or "ngram-" in low_f) else "target"))
-            )
-            files.append({
-                "key": fname,
-                "name": fname,
-                "role": role,
-                "bytes": fbytes,
-                "gb": round(fbytes / 1e9, 2),
-                "present": fpath is not None,
-                "path": str(fpath) if fpath else "",
-                "reused_from": fsrc,
-            })
-        want_dflash2 = bool(
-            qwen4_engine.is_ista_profile(mid)
-            and config.spec_enabled
-            and (
-                plan.get("spec_type") in ("ngram-mod,draft-dflash2", "draft-dflash2")
-                if (plan and "spec_type" in plan)
-                else rt_backend == "vulkan"
-            )
-        )
-        if want_dflash2:
-            df_name = qwen4_engine.ISTA_DFLASH2_Q4
-            df_bytes = qwen4_engine.ISTA_DFLASH2_SIZE
-            df_path = (mdir / df_name) if mdir and (mdir / df_name).is_file() else None
-            if df_path is not None:
-                try:
-                    if df_path.stat().st_size != df_bytes:
-                        df_path = None
-                except OSError:
-                    df_path = None
-            if df_path is None:
-                df_path = qwen4_engine.find_dflash2_file(own_models, library=library)
-            if df_path is not None:
-                file_paths[df_name] = str(df_path)
-            files.append({
-                "key": df_name,
-                "name": df_name,
-                "role": "drafter",
-                "bytes": df_bytes,
-                "gb": round(df_bytes / 1e9, 2),
-                "present": df_path is not None,
-                "path": str(df_path) if df_path else "",
-                "reused_from": _track_reuse(df_path),
-            })
-        base_path = file_paths.get(prof["base"], "")
-        resolved_dir = str(Path(base_path).parent) if base_path else (str(mdir) if mdir else "")
-        return {
-            "ok": True,
-            "engine": engine,
-            "engine_ready": exe is not None,
-            "engine_path": str(exe) if exe else "",
-            "engine_reused_from": exe_src,
-            "engine_label": (f"llama.cpp {runtime_store.version(exe.parent)} ({rt_backend})"
-                             if exe and runtime_store.managed(exe.parent)
-                             else qwen4_engine.engine_label_for(mid, rt_backend, card)),
-            "runtime_backend": rt_backend,
-            "model_dir": resolved_dir,
-            "target_path": base_path,
-            "file_paths": file_paths,
-            "installed": all(f["present"] for f in files),
-            "files": files,
-            "missing": [f for f in files if not f["present"]],
-            "reused_from": reused_sources,
-        }
+    def add_gguf(fname: str) -> None:
+        role = "ple" if fname == prof.get("ple") else ("vision" if fname == prof.get("vision") else "target")
+        path = qwen4_engine.find_profile_file(req.models, src_key, fname, library=req.library)
+        a.add(f"ista_src_{fname}", fname, role, prof["files"][fname], path)
 
-    # ---- Qwen3.8 q27 ----
-    if engine == "q27":
-        rt = q27_engine.find_runtime(own_work)
-        rt_src = _track_reuse(rt)
-        wp = q27_engine.WEIGHT_PROFILES[mid]
-        wdir = q27_engine.find_checkpoint_dir(own_models, wp["dir"])
-        wsrc = _track_reuse(wdir)
-        files.append({
-            "key": mid,
-            "name": wp["dir"],
-            "role": "target",
-            "bytes": wp["bytes"],
-            "gb": round(wp["bytes"] / 1e9, 2),
-            "present": wdir is not None,
-            "path": str(wdir) if wdir else "",
-            "reused_from": wsrc,
-        })
-        spec_key = config.q27_spec if config.spec_enabled else "none"
-        sdir = None
-        if spec_key != "none" and spec_key in q27_engine.SPEC_PROFILES:
-            sp = q27_engine.SPEC_PROFILES[spec_key]
-            sdir = q27_engine.find_checkpoint_dir(own_models, sp["dir"])
-            ssrc = _track_reuse(sdir)
-            files.append({
-                "key": f"q27_spec_{spec_key}",
-                "name": sp["dir"],
-                "role": "drafter",
-                "bytes": sp["bytes"],
-                "gb": round(sp["bytes"] / 1e9, 2),
-                "present": sdir is not None,
-                "path": str(sdir) if sdir else "",
-                "reused_from": ssrc,
-            })
-        return {
-            "ok": True,
-            "engine": engine,
-            "engine_ready": rt is not None,
-            "engine_path": str(rt) if rt else "",
-            "engine_reused_from": rt_src,
-            "engine_label": (f"q27 {runtime_store.version(rt)}" if rt and runtime_store.managed(rt)
-                             else q27_engine.ENGINE_LABEL),
-            "model_dir": str(wdir) if wdir else "",
-            "target_path": str(wdir) if wdir else "",
-            "drafter_path": str(sdir) if sdir else "",
-            "installed": all(f["present"] for f in files),
-            "files": files,
-            "missing": [f for f in files if not f["present"]],
-            "reused_from": reused_sources,
-        }
-
-    # ---- Gemma 4 / Inkling 2 Mini / Muse Glimmer 1.5 / Local GGUFs (llama.cpp) ----
-    # Engine binary resolution depends on backend; check cuda or vulkan
-    is_local = bool(spec.get("is_local"))
-    target_path: Path | None = None
-    drafter_path: Path | None = None
-    mmproj_path: Path | None = None
-    lora_path: Path | None = None
-
-    if is_local:
-        lm = spec.get("local_meta") or {}
-        tp = Path(lm["path"]) if lm.get("path") else None
-        if tp and tp.is_file():
-            target_path = tp
-        tsrc = _track_reuse(target_path)
-        files.append({
-            "key": mid,
-            "name": lm.get("filename") or (tp.name if tp else mid),
-            "role": "target",
-            "bytes": int(lm.get("bytes") or 0),
-            "gb": round(int(lm.get("bytes") or 0) / 1e9, 2),
-            "present": target_path is not None,
-            "path": str(target_path) if target_path else "",
-            "reused_from": tsrc or "Local GGUF",
-        })
-        if config.spec_enabled and plan and plan.get("drafter"):
-            dm = plan["drafter"]
-            if dm.get("path") and Path(dm["path"]).is_file():
-                drafter_path = Path(dm["path"])
-            elif dm.get("key"):
-                drafter_path = find_gguf_artifact(config, dm["key"], library)
-            dsrc = _track_reuse(drafter_path)
-            files.append({
-                "key": dm.get("key") or "local_drafter",
-                "name": dm.get("filename") or dm.get("label") or "drafter",
-                "role": "drafter",
-                "bytes": int(dm.get("bytes") or 0),
-                "gb": round(int(dm.get("bytes") or 0) / 1e9, 2),
-                "present": drafter_path is not None,
-                "path": str(drafter_path) if drafter_path else "",
-                "reused_from": dsrc,
-            })
-        if config.vision and library is not None and lm:
-            mm = library.best_mmproj_for(lm)
-            if mm and Path(mm["path"]).is_file():
-                mmproj_path = Path(mm["path"])
-                msrc = _track_reuse(mmproj_path)
-                files.append({
-                    "key": "local_mmproj",
-                    "name": mm["filename"],
-                    "role": "mmproj",
-                    "bytes": int(mm["bytes"]),
-                    "gb": round(int(mm["bytes"]) / 1e9, 2),
-                    "present": True,
-                    "path": str(mmproj_path),
-                    "reused_from": msrc,
-                })
+    if pack.get("build_mode") == "rezraf_ista_rco":
+        a.add("ista_rco_base", pack["rco_base_file"], "target", pack["rco_base_size"],
+              basalt_engine.find_rco_base_file(req.models, req.mid))
+        add_gguf(names[0])
+        dense_key = str(pack.get("dense_i8_pack_key") or "")
+        if not dense_key or basalt_engine.find_model_file(req.models, dense_key, need_loop=False) is None:
+            _add_basalt_shards(a, req, pack.get("lora_files"), basalt_engine.find_lora_file, "lora_ov", role="adapter")
+        for fname in names[1:]:
+            add_gguf(fname)
     else:
-        tkey = spec["target"]
-        tart = catalog.ALL_ARTIFACTS[tkey]
-        target_path = find_gguf_artifact(config, tkey, library)
-        tsrc = _track_reuse(target_path)
-        files.append({
-            "key": tkey,
-            "name": tart["local"],
-            "role": "target",
-            "repo": tart["repo"],
-            "bytes": tart["bytes"],
-            "gb": round(tart["bytes"] / 1e9, 2),
-            "present": target_path is not None,
-            "path": str(target_path) if target_path else "",
-            "reused_from": tsrc,
-        })
-        dkey = None
-        if config.spec_enabled:
-            if plan and plan.get("drafter_dropped"):
-                dkey = None
-            elif plan and isinstance(plan.get("drafter"), dict) and plan["drafter"].get("key"):
-                dkey = plan["drafter"]["key"]
-            elif spec.get("drafter"):
-                dkey = spec["drafter"]
-        if dkey and dkey in catalog.ALL_ARTIFACTS:
-            dart = catalog.ALL_ARTIFACTS[dkey]
-            drafter_path = find_gguf_artifact(config, dkey, library)
-            dsrc = _track_reuse(drafter_path)
-            files.append({
-                "key": dkey,
-                "name": dart["local"],
-                "role": "drafter",
-                "repo": dart["repo"],
-                "bytes": dart["bytes"],
-                "gb": round(dart["bytes"] / 1e9, 2),
-                "present": drafter_path is not None,
-                "path": str(drafter_path) if drafter_path else "",
-                "reused_from": dsrc,
-            })
-        if config.vision and spec.get("mmproj") and spec["mmproj"] in catalog.ALL_ARTIFACTS:
-            mkey = spec["mmproj"]
-            mart = catalog.ALL_ARTIFACTS[mkey]
-            mmproj_path = find_gguf_artifact(config, mkey, library)
-            msrc = _track_reuse(mmproj_path)
-            files.append({
-                "key": mkey,
-                "name": mart["local"],
-                "role": "mmproj",
-                "repo": mart["repo"],
-                "bytes": mart["bytes"],
-                "gb": round(mart["bytes"] / 1e9, 2),
-                "present": mmproj_path is not None,
-                "path": str(mmproj_path) if mmproj_path else "",
-                "reused_from": msrc,
-            })
-        if spec.get("lora") and spec["lora"] in catalog.ALL_ARTIFACTS:
-            lkey = spec["lora"]
-            lart = catalog.ALL_ARTIFACTS[lkey]
-            lora_path = find_gguf_artifact(config, lkey, library)
-            lsrc = _track_reuse(lora_path)
-            files.append({
-                "key": lkey,
-                "name": lart["local"],
-                "role": "adapter",
-                "repo": lart["repo"],
-                "bytes": lart["bytes"],
-                "gb": round(lart["bytes"] / 1e9, 2),
-                "present": lora_path is not None,
-                "path": str(lora_path) if lora_path else "",
-                "reused_from": lsrc,
-            })
+        for fname in names:
+            add_gguf(fname)
+        _add_basalt_shards(a, req, pack.get("bf16_files"), basalt_engine.find_bf16_override_file, "bf16_ov", digits=2)
+    a.add_local_step("basalt_ista_pack", f"{pack['file']} (local conversion)")
+    return base_path
 
-    return {
-        "ok": True,
-        "engine": engine,
-        "engine_ready": None,  # filled by caller once backend is known
-        "engine_label": f"llama.cpp {llamacpp_engine.LLAMA_CPP_TAG}",
-        "target_path": str(target_path) if target_path else "",
-        "drafter_path": str(drafter_path) if drafter_path else "",
-        "mmproj_path": str(mmproj_path) if mmproj_path else "",
-        "lora_path": str(lora_path) if lora_path else "",
-        "installed": all(f["present"] for f in files),
-        "files": files,
-        "missing": [f for f in files if not f["present"]],
-        "reused_from": reused_sources,
-    }
+
+def _basalt_label(rt: Path | None, ready: bool, arch: str, need_loop: bool) -> str:
+    """`arch` names the engine that only Basalt 0.10.0 and later provide."""
+    managed = rt is not None and runtime_store.managed(rt)
+    if arch:
+        if not ready:
+            return f"Basalt 0.10.0+ required ({arch})"
+        return f"Basalt {runtime_store.version(rt)} ({arch})" if managed else f"Basalt 0.10.0+ ({arch})"
+    if managed:
+        return f"Basalt {runtime_store.version(rt)}"
+    return "Basalt " + rt.name.removeprefix("basalt-") if rt else basalt_engine.engine_label_for(need_loop=need_loop)
+
+
+def _basalt_loop_mode(config: Config, mid: str) -> str:
+    unsupported = (
+        basalt_engine.is_glm5(mid) or basalt_engine.is_museglimmer(mid) or basalt_engine.is_mistral5(mid)
+    )
+    return "off" if unsupported else config.basalt_loop
+
+
+def _basalt_assets(req: _Request) -> dict:
+    mid, models = req.mid, req.models
+    a = _Assets(req.work)
+    need_loop = basalt_engine.needs_loop_build(req.config, mid)
+    rt = basalt_engine.find_runtime(req.work, need_loop=need_loop, model_id=mid)
+    rt_src = a.track(rt)
+    py_env = basalt_engine.find_py_env(req.work, rt)
+    pack = basalt_engine.pack_spec(mid)
+    pack_path = basalt_engine.find_model_file(models, mid, need_loop=need_loop)
+    a.track(pack_path)
+    is_muse = basalt_engine.is_museglimmer(mid)
+    is_mistral5 = basalt_engine.is_mistral5(mid)
+    base_path: Path | None = None
+
+    if pack_path is None and basalt_engine.is_mistral5_checkpoint_build(mid):
+        _add_mistral5_build(a, req, pack)
+    elif pack_path is None and is_muse:
+        _add_muse_build(a, req, pack)
+    elif pack_path is None and basalt_engine.is_local_nvfp4_splice(mid):
+        base_path = _add_splice_build(a, req, pack)
+    elif pack_path is None and basalt_engine.is_ista_basalt(mid):
+        base_path = _add_ista_build(a, req, pack)
+    else:
+        size = pack_path.stat().st_size if pack_path and pack_path.is_file() else pack["size"]
+        a.add("basalt_pack", pack["file"], "target", size, pack_path)
+
+    loop_path: Path | None = None
+    loop_mode = _basalt_loop_mode(req.config, mid)
+    if loop_mode != "off":
+        loop_path = basalt_engine.find_loop_adapter_path(models, loop_mode)
+        tier = basalt_engine.LOOP_PROFILES[loop_mode]["tier"]
+        size = sum(sz for _, sz, _ in basalt_engine.LOOP_ADAPTER_FILES[tier].values())
+        a.add(f"basalt_loop_{tier}", f"Looped-Qwen4 ({tier})", "adapter", size, loop_path, digits=3)
+
+    cuda_dir = qwen4_engine.find_executable(req.work)
+    engine_ready = (
+        rt is not None
+        and (not is_muse or basalt_engine.supports_museglimmer(rt))
+        and (not is_mistral5 or basalt_engine.supports_mistral5(rt))
+        and (os.name == "nt" or not qwen4_engine.cublas_missing(req.work))
+    )
+    arch = "museglimmer" if is_muse else ("mistral5" if is_mistral5 else "")
+    return a.result(
+        "basalt",
+        engine_ready=engine_ready,
+        engine_path=str(rt) if rt else "",
+        py_env_path=str(py_env) if py_env else "",
+        engine_reused_from=rt_src,
+        engine_label=_basalt_label(rt, engine_ready, arch, need_loop),
+        cuda_lib_dir=str(cuda_dir.parent) if cuda_dir else "",
+        model_dir=str(pack_path.parent) if pack_path is not None else "",
+        target_path=str(pack_path) if pack_path else "",
+        pack_legacy=basalt_engine.is_legacy_nvfp4_pack(pack_path),
+        graft_base_path=str(base_path) if base_path else "",
+        loop_adapter_path=str(loop_path) if loop_path else "",
+    )
+
+
+# ---- Strata (AMD HIP / NVIDIA CUDA: main `strata` & `strata-q4-lite`) ----
+
+def _strata_package(req: _Request) -> dict | None:
+    pkg = (req.plan or {}).get("strata_pkg")
+    if pkg is None and req.card is not None:
+        return strata_engine.select_engine_package(req.card)
+    if pkg is None:
+        # Best-effort reuse check when the caller didn't pass card/plan
+        platform = strata_engine.current_platform()
+        for (pkg_platform, _backend, _variant), candidate in strata_engine.ENGINE_PACKAGES.items():
+            if pkg_platform == platform and strata_engine.resolve_runtime(req.work, candidate)[1] is not None:
+                return candidate
+    return pkg
+
+
+def _strata_drafting(req: _Request, hip_gguf: bool) -> tuple[bool, int, str]:
+    """Loop switch, slots and drafting mode (off, mtp or dflash2). The plan wins over the settings."""
+    config, plan = req.config, req.plan or {}
+    loop_on = not hip_gguf and plan.get("strata_loop", config.strata_loop) == "t2"
+    slots = int(plan.get("slots") or (1 if loop_on else max(1, min(4, int(config.slots or 1)))))
+    if hip_gguf:
+        slots = 1
+    wanted = str(getattr(config, "strata_drafting", "auto") or "auto").strip().lower()
+    if "strata_drafting" in plan:
+        return loop_on, slots, str(plan["strata_drafting"])
+    if loop_on or not config.spec_enabled or wanted == "off":
+        return loop_on, slots, "off"
+    return loop_on, slots, "dflash2" if wanted == "dflash2" and slots == 1 else "mtp"
+
+
+def _add_strata_ple(a: _Assets, req: _Request, is_gguf: bool) -> tuple[str, Path | None]:
+    if is_gguf:
+        kind, name = "q8", strata_engine.ISTA_PLE_Q8_FILE
+        size = strata_engine.GGUF_FILES[name][3]
+        path = strata_engine.find_gguf_file(req.models, name, alt_names=(strata_engine.ISTA_PLE_Q8_ALT,))
+    else:
+        if req.plan and req.plan.get("strata_ple") in strata_engine.PLE_FILES:
+            kind = str(req.plan["strata_ple"])
+        else:
+            card = req.card or {}
+            free_vram_gib = float(card.get("mem_free") or card.get("mem_total") or 0.0) / 1024.0
+            kind, _ = strata_engine.effective_ple(
+                req.config, req.mid, req.host_ram_gib, free_vram_gib, own_models_dir=req.models,
+            )
+        name = strata_engine.PLE_FILES[kind]
+        size = strata_engine.FILES[name][1]
+        path = strata_engine.find_model_file(req.models, name)
+    a.add(f"strata_ple_{kind}", name, "ple", size, path, source="gguf" if is_gguf else "strata")
+    return kind, path
+
+
+def _add_strata_gguf_prep(a: _Assets, req: _Request, build: dict, mtp_on: bool) -> tuple[dict | None, Path | None]:
+    paths = strata_engine.gguf_prep_paths(req.models / strata_engine.MODEL_DIR, build)
+    ready = strata_engine.is_gguf_prepared(paths, need_mtp=mtp_on)
+    need_gb = strata_engine.gguf_disk_need_bytes(build, mtp=mtp_on) / 1e9
+    a.add_local_step(
+        "strata_gguf_prep", f"Strata main pack for {build['build']} (~{need_gb:.1f} GB disk, 0 GB download)",
+        "convert", path=paths["gguf"] if ready else None,
+    )
+    if not ready:
+        return None, None
+    tokenizer = paths["pack"] / "tokenizer"
+    return paths, tokenizer if (tokenizer / "vocab.json").is_file() else None
+
+
+def _strata_route(req: _Request, build: dict, pack_path: Path | None, engine_dir: Path | None, backend: str,
+                  variant: str, slots: int, loop_on: bool, mtp_on: bool) -> str:
+    prepared = strata_engine.find_main_tier_paths(
+        req.models, pack_path, build["build"], need_mtp=False, need_vision=False,
+    )
+    disk_ok = prepared is not None or strata_engine.main_disk_ok(
+        pack_path.parent if pack_path is not None else req.models / strata_engine.MODEL_DIR,
+        build["build"], mtp=mtp_on, vision=bool(req.config.vision),
+    )[0]
+    return strata_engine.select_route(
+        req.mid, backend, variant, slots=slots, loop_on=loop_on, engine_dir=engine_dir,
+        extra_env=getattr(req.config, "extra_env", ""), disk_ok=disk_ok,
+    )[0]
+
+
+def _add_strata_tokenizer(a: _Assets, req: _Request, build: dict, pack_path: Path | None, route: str,
+                          mtp_on: bool) -> tuple[dict | None, Path | None]:
+    """Add the tokenizer and, on the main route, the local conversion. Returns its paths and the tokenizer folder."""
+    vision = bool(req.config.vision)
+    prep: dict | None = None
+    if route == "main":
+        prep = strata_engine.find_main_tier_paths(
+            req.models, pack_path, build["build"], need_mtp=mtp_on, need_vision=vision,
+        )
+    if prep is not None:
+        tokenizer = strata_engine.find_tokenizer_dir(req.models) or (prep["pack"] / "tokenizer")
+    elif route == "main":
+        tokenizer = strata_engine.find_raw_tokenizer_dir(req.models)
+    else:
+        tokenizer = strata_engine.find_tokenizer_dir(req.models)
+    size = sum(int(sz) for _, sz, _ in strata_engine.TOKENIZER_FILES.values())
+    a.add("strata_tokenizer", "tokenizer (4 files)", "tokenizer", size, tokenizer, digits=3)
+    if route == "main":
+        need_gb = strata_engine.main_disk_need_bytes(build["build"], mtp=mtp_on, vision=vision) / 1e9
+        a.add_local_step(
+            "strata_main_prep",
+            f"Strata main conversion for {build['build']} (~{need_gb:.1f} GB disk, 0 GB download)", "convert",
+            path=prep["gguf"] if prep else None, reused_from=a.track(prep["dir"]) if prep else "",
+        )
+    return prep, tokenizer
+
+
+def _strata_assets(req: _Request) -> dict:
+    mid, models, config = req.mid, req.models, req.config
+    a = _Assets(req.work)
+    build = strata_engine.BUILDS[mid]
+    is_gguf = strata_engine.is_gguf_build(mid)
+    control, eng_dir, comp_dir, pkg = strata_engine.resolve_runtime(req.work, _strata_package(req))
+    ctrl_src = a.track(control)
+    eng_src = a.track(eng_dir)
+    backend = str((req.plan or {}).get("strata_backend") or (pkg["backend"] if pkg else "hip"))
+    variant = str((req.plan or {}).get("strata_variant") or (pkg["variant"] if pkg else ""))
+    loop_on, slots, drafting = _strata_drafting(req, is_gguf and backend == "hip")
+    dflash2_on, mtp_on = drafting == "dflash2", drafting == "mtp"
+
+    find_pack = strata_engine.find_gguf_file if is_gguf else strata_engine.find_model_file
+    source = "gguf" if is_gguf else "strata"
+    pack_path = find_pack(models, build["file"])
+    a.add(f"strata_pack_{mid}", build["file"], "target", build["bytes"], pack_path, source=source)
+    ple_kind, ple_path = _add_strata_ple(a, req, is_gguf)
+
+    if is_gguf:
+        route = "main"
+        prep_paths, tok_dir = _add_strata_gguf_prep(a, req, build, mtp_on)
+    else:
+        route = _strata_route(req, build, pack_path, eng_dir, backend, variant, slots, loop_on, mtp_on)
+        if route != "main" and dflash2_on:
+            dflash2_on = False
+            mtp_on = bool(config.spec_enabled) and not loop_on
+        prep_paths, tok_dir = _add_strata_tokenizer(a, req, build, pack_path, route, mtp_on)
+
+    loop_path = mtp_path = df2_path = vision_path = None
+    if loop_on:
+        name = strata_engine.LOOP_FILE
+        loop_path = strata_engine.find_model_file(models, name)
+        a.add("strata_loop", name, "adapter", strata_engine.FILES[name][1], loop_path, digits=3)
+    if mtp_on and not is_gguf:
+        name = strata_engine.MTP_FILE
+        mtp_path = strata_engine.find_model_file(models, name)
+        a.add("strata_mtp", name, "drafter", strata_engine.FILES[name][1], mtp_path, digits=3)
+    data_root = strata_engine.strata_data_dir(req.work)
+    if dflash2_on and route == "main":
+        df2_path = strata_engine.find_dflash2_pack(data_root)
+        a.add("strata_dflash2", "Qwen4-35B-A3B DFlash-2 drafter", "drafter",
+              strata_engine.DFLASH2_DOWNLOAD_BYTES, df2_path)
+    if config.vision:
+        name = strata_engine.ISTA_VISION_FILE if is_gguf else strata_engine.VISION_FILE
+        size = strata_engine.GGUF_FILES[name][3] if is_gguf else strata_engine.FILES[name][1]
+        vision_path = find_pack(models, name)
+        a.add("strata_vision", name, "mmproj", size, vision_path, digits=3, source=source)
+
+    shape_ready = (
+        eng_dir is not None and comp_dir is not None and (not is_gguf or strata_engine.has_main_engine(eng_dir))
+    )
+    return a.result(
+        "strata",
+        engine_ready=control is not None and shape_ready,
+        control_ready=control is not None,
+        shape_engine_ready=shape_ready,
+        control_path=str(control) if control else "",
+        engine_path=str(eng_dir) if eng_dir else "",
+        comp_dir=str(comp_dir) if comp_dir else "",
+        engine_reused_from=eng_src or ctrl_src,
+        engine_label=pkg["label"] if pkg else strata_engine.ENGINE_LABEL,
+        strata_pkg=pkg,
+        strata_ple=ple_kind,
+        strata_route=route,
+        strata_data_root=str(data_root),
+        prep_paths={k: str(v) for k, v in prep_paths.items()} if prep_paths else {},
+        dflash2_path=str(df2_path) if df2_path else "",
+        model_dir=str(pack_path.parent) if pack_path else "",
+        target_path=str(pack_path) if pack_path else "",
+        ple_path=str(ple_path) if ple_path else "",
+        tokenizer_dir=str(tok_dir) if tok_dir else "",
+        mtp_path=str(mtp_path) if mtp_path else "",
+        loop_path=str(loop_path) if loop_path else "",
+        vision_path=str(vision_path) if vision_path else "",
+    )
+
+
+# ---- Qwen4 on llama.cpp ----
+
+def _file_of_size(folder: Path | None, name: str, size: int) -> Path | None:
+    path = folder / name if folder else None
+    try:
+        return path if path and path.is_file() and path.stat().st_size == size else None
+    except OSError:
+        return None
+
+
+def _wants_qwen4_dflash2(req: _Request, runtime_backend: str) -> bool:
+    if not (qwen4_engine.is_ista_profile(req.mid) and req.config.spec_enabled):
+        return False
+    if req.plan and "spec_type" in req.plan:
+        return req.plan["spec_type"] in ("ngram-mod,draft-dflash2", "draft-dflash2")
+    return runtime_backend == "vulkan"
+
+
+def _qwen4_role(fname: str) -> str:
+    low = fname.lower()
+    if "mmproj" in low:
+        return "mmproj"
+    if low.startswith("mtp-"):
+        return "drafter"
+    return "ple" if "ple-" in low or "ngram-" in low else "target"
+
+
+def _qwen4_assets(req: _Request) -> dict:
+    mid, models = req.mid, req.models
+    a = _Assets(req.work)
+    backend = (req.plan or {}).get("runtime_backend") or qwen4_engine.effective_runtime_backend(
+        mid, getattr(req.config, "backend", "auto"), req.card,
+    )
+    exe = qwen4_engine.find_executable(req.work, key=mid, backend=backend)
+    exe_src = a.track(exe)
+    prof = qwen4_engine.GGUF_PROFILES[mid]
+    folder = qwen4_engine.find_model_dir(models, mid, library=req.library)
+    file_paths: dict[str, str] = {}
+    for fname, size in prof["files"].items():
+        path = _file_of_size(folder, fname, size) or qwen4_engine.find_profile_file(
+            models, mid, fname, library=req.library,
+        )
+        if path is not None:
+            file_paths[fname] = str(path)
+        a.add(fname, fname, _qwen4_role(fname), size, path)
+    if _wants_qwen4_dflash2(req, backend):
+        name, size = qwen4_engine.ISTA_DFLASH2_Q4, qwen4_engine.ISTA_DFLASH2_SIZE
+        path = _file_of_size(folder, name, size) or qwen4_engine.find_dflash2_file(models, library=req.library)
+        if path is not None:
+            file_paths[name] = str(path)
+        a.add(name, name, "drafter", size, path)
+    base_path = file_paths.get(prof["base"], "")
+    managed = exe is not None and runtime_store.managed(exe.parent)
+    return a.result(
+        "llama_qwen4",
+        engine_ready=exe is not None,
+        engine_path=str(exe) if exe else "",
+        engine_reused_from=exe_src,
+        engine_label=(f"llama.cpp {runtime_store.version(exe.parent)} ({backend})" if managed
+                      else qwen4_engine.engine_label_for(mid, backend, req.card)),
+        runtime_backend=backend,
+        model_dir=str(Path(base_path).parent) if base_path else (str(folder) if folder else ""),
+        target_path=base_path,
+        file_paths=file_paths,
+    )
+
+# ---- Qwen3.8 on q27 ----
+
+def _q27_drafter(config: Config) -> tuple[str, dict] | None:
+    key = config.q27_spec if config.spec_enabled else "none"
+    profile = q27_engine.SPEC_PROFILES.get(key) if key != "none" else None
+    return (key, profile) if profile else None
+
+
+def _q27_assets(req: _Request) -> dict:
+    a = _Assets(req.work)
+    rt = q27_engine.find_runtime(req.work)
+    rt_src = a.track(rt)
+    weights = q27_engine.WEIGHT_PROFILES[req.mid]
+    target = q27_engine.find_checkpoint_dir(req.models, weights["dir"])
+    a.add(req.mid, weights["dir"], "target", weights["bytes"], target)
+    drafter_dir = None
+    drafter = _q27_drafter(req.config)
+    if drafter:
+        key, profile = drafter
+        drafter_dir = q27_engine.find_checkpoint_dir(req.models, profile["dir"])
+        a.add(f"q27_spec_{key}", profile["dir"], "drafter", profile["bytes"], drafter_dir)
+    return a.result(
+        "q27",
+        engine_ready=rt is not None,
+        engine_path=str(rt) if rt else "",
+        engine_reused_from=rt_src,
+        engine_label=(f"q27 {runtime_store.version(rt)}" if rt and runtime_store.managed(rt)
+                      else q27_engine.ENGINE_LABEL),
+        model_dir=str(target) if target else "",
+        target_path=str(target) if target else "",
+        drafter_path=str(drafter_dir) if drafter_dir else "",
+    )
+
+# ---- Gemma 4 / Inkling 2 Mini / Muse Glimmer 1.5 / Mistral 5 Nano / local GGUFs on llama.cpp ----
+
+def _add_local_gguf(a: _Assets, req: _Request) -> dict[str, Path | None]:
+    meta = req.spec.get("local_meta") or {}
+    file_path = Path(meta["path"]) if meta.get("path") else None
+    target = file_path if file_path and file_path.is_file() else None
+    row = a.add(req.mid, meta.get("filename") or (file_path.name if file_path else req.mid), "target",
+                meta.get("bytes") or 0, target)
+    row["reused_from"] = row["reused_from"] or "Local GGUF"
+    drafter = mmproj = None
+    if req.config.spec_enabled and req.plan and req.plan.get("drafter"):
+        dm = req.plan["drafter"]
+        if dm.get("path") and Path(dm["path"]).is_file():
+            drafter = Path(dm["path"])
+        elif dm.get("key"):
+            drafter = find_gguf_artifact(req.config, dm["key"], req.library)
+        a.add(dm.get("key") or "local_drafter", dm.get("filename") or dm.get("label") or "drafter", "drafter",
+              dm.get("bytes") or 0, drafter)
+    if req.config.vision and req.library is not None and meta:
+        mm = req.library.best_mmproj_for(meta)
+        if mm and Path(mm["path"]).is_file():
+            mmproj = Path(mm["path"])
+            a.add("local_mmproj", mm["filename"], "mmproj", mm["bytes"], mmproj)
+    return {"target": target, "drafter": drafter, "mmproj": mmproj}
+
+
+def _add_catalog_ggufs(a: _Assets, req: _Request) -> dict[str, Path | None]:
+    spec, plan = req.spec, req.plan or {}
+    keys = {"target": spec["target"]}
+    if req.config.spec_enabled and not plan.get("drafter_dropped"):
+        planned = plan.get("drafter")
+        keys["drafter"] = (planned.get("key") if isinstance(planned, dict) else None) or spec.get("drafter")
+    if req.config.vision:
+        keys["mmproj"] = spec.get("mmproj")
+    keys["lora"] = spec.get("lora")
+    found: dict[str, Path | None] = {}
+    for kind, key in keys.items():
+        if kind != "target" and (not key or key not in catalog.ALL_ARTIFACTS):
+            continue
+        art = catalog.ALL_ARTIFACTS[key]
+        found[kind] = find_gguf_artifact(req.config, key, req.library)
+        a.add(key, art["local"], "adapter" if kind == "lora" else kind, art["bytes"], found[kind], repo=art["repo"])
+    return found
+
+
+def _llama_assets(req: _Request) -> dict:
+    a = _Assets(req.work)
+    found = _add_local_gguf(a, req) if req.spec.get("is_local") else _add_catalog_ggufs(a, req)
+    return a.result(
+        req.spec["engine"],
+        engine_ready=None,  # Filled by check_installation once the backend is known
+        engine_label=f"llama.cpp {llamacpp_engine.LLAMA_CPP_TAG}",
+        **{f"{kind}_path": str(found.get(kind) or "") for kind in ("target", "drafter", "mmproj", "lora")},
+    )
 
 
 def check_installation(
@@ -1210,6 +921,68 @@ def download_gguf_artifact(
     return dest
 
 
+class _Download(NamedTuple):
+    label: str
+    dest: Path
+    url: str
+    size: int
+    sha256: str
+    repo: str
+    step: str = "model"
+
+
+@dataclass
+class _Setup(_Request):
+    """A request that installs what is missing and reports progress."""
+
+    backend: str = "cuda"
+    progress_cb: Callable[[str, int, int, str], None] | None = None
+    cancel_event: threading.Event | None = None
+    log_cb: Callable[[str], None] | None = None
+
+    def cancelled(self) -> bool:
+        return bool(self.cancel_event and self.cancel_event.is_set())
+
+    def check_cancelled(self, message: str = "Cancelled") -> None:
+        if self.cancelled():
+            raise DownloadCancelled(message)
+
+    def log(self, msg: str) -> None:
+        if self.log_cb:
+            self.log_cb(msg)
+
+    def emit(self, step: str, done: int, total: int, detail: str = "") -> None:
+        if self.progress_cb:
+            self.progress_cb(step, done, total, detail)
+
+    def progress(self, step: str, detail: str) -> Callable[[int, int], None]:
+        return lambda done, total: self.emit(step, done, total, detail)
+
+    def download(self, rows: list[_Download], *, skip_existing: bool = False) -> None:
+        """Fetch files one after another and report their combined progress."""
+        total = sum(row.size for row in rows)
+        done = 0
+        for row in rows:
+            self.check_cancelled()
+            if not (skip_existing and _file_of_size(row.dest.parent, row.dest.name, row.size)):
+                row.dest.parent.mkdir(parents=True, exist_ok=True)
+                self.log(f"Downloading {row.label} ({row.size / 1e9:.2f} GB) from {row.repo}")
+                try:
+                    download_file_resumable(
+                        row.url, row.dest,
+                        expected_bytes=row.size,
+                        expected_sha256=row.sha256 or None,
+                        progress=self.log,
+                        on_bytes=lambda d, _t, base=done, r=row: self.emit(r.step, base + d, total, r.label),
+                        cancel_event=self.cancel_event,
+                        label=row.label,
+                    )
+                except TargetExists:
+                    if not (row.dest.is_file() and row.dest.stat().st_size == row.size):
+                        raise
+            done += row.size
+
+
 def provision_model(
     config: Config,
     model_id: str,
@@ -1228,774 +1001,599 @@ def provision_model(
     spec = catalog.get_model(mid, library)
     if spec is None:
         raise ValueError(f"Unknown model: {model_id}")
-    config = config.for_model(mid)
+    setup = _Setup(config.for_model(mid), mid, spec, library, plan, card, host_ram_gib,
+                   backend, progress_cb, cancel_event, log_cb)
+    setup.work.mkdir(parents=True, exist_ok=True)
+    setup.models.mkdir(parents=True, exist_ok=True)
+    engine = _ENGINES.get(spec["engine"], _LLAMA_CPP)
+    engine.install_runtime(setup)
+    setup.check_cancelled("Setup cancelled")
+    engine.fetch_weights(setup)
+    return check_installation(setup.config, mid, backend, library=library, plan=plan, card=card,
+                              host_ram_gib=host_ram_gib)
 
-    def cancelled() -> bool:
-        return bool(cancel_event and cancel_event.is_set())
 
-    def log(msg: str) -> None:
-        if log_cb:
-            log_cb(msg)
+def _hf_url(repo: str, rev: str, remote: str) -> str:
+    return f"https://huggingface.co/{repo}/resolve/{rev}/{remote}?download=true"
 
-    def emit(step: str, done: int, total: int, detail: str = "") -> None:
-        if progress_cb:
-            progress_cb(step, done, total, detail)
 
-    engine = spec["engine"]
-    own_work = config.resolved_work_dir()
-    own_models = config.resolved_models_dir()
-    own_work.mkdir(parents=True, exist_ok=True)
-    own_models.mkdir(parents=True, exist_ok=True)
+# ---- Basalt ----
 
-    # ---- Step 1: Engine runtime ----
-    if engine == "basalt":
-        is_muse = basalt_engine.is_museglimmer(mid)
-        is_mistral5 = basalt_engine.is_mistral5(mid)
-        need_loop = basalt_engine.needs_loop_build(config, mid)
-        if is_muse or is_mistral5:
-            rt_v0100 = basalt_engine.find_runtime(own_work, need_loop=False, model_id=mid)
-            need_v0100 = (
-                rt_v0100 is None
-                or (is_muse and not basalt_engine.supports_museglimmer(rt_v0100))
-                or (is_mistral5 and not basalt_engine.supports_mistral5(rt_v0100))
-            )
-            if need_v0100:
-                emit("engine", 0, 1, f"Installing {basalt_engine.V0100_ENGINE} runtime")
-                basalt_engine.install_v0100(
-                    own_work,
-                    lambda d, t: emit("engine", d, t, basalt_engine.V0100_ENGINE),
-                    cancelled,
-                    log,
-                )
-        else:
-            lbl = basalt_engine.engine_label_for(need_loop=need_loop)
-            if basalt_engine.find_runtime(own_work, need_loop=need_loop, model_id=mid) is None:
-                emit("engine", 0, 1, f"Installing {lbl} runtime")
-                basalt_engine.install(
-                    own_work,
-                    lambda d, t, label=lbl: emit("engine", d, t, label),
-                    cancelled,
-                    log,
-                    need_loop=need_loop,
-                    model_id=mid,
-                )
-        if qwen4_engine.cublas_missing(own_work):
-            emit("engine", 0, 1, "Installing CUDA 13.5 runtime libraries")
-            qwen4_engine.install_runtime(own_work, lambda d, t: emit("engine", d, t, "CUDA 13.5 runtime"), cancelled, log)
-    elif engine == "strata":
-        pkg = (plan or {}).get("strata_pkg") or strata_engine.select_engine_package(card)
-        if pkg is None:
-            raise RuntimeError(strata_engine.unsupported_card_reason(card))
-        control, shape, _, _ = strata_engine.resolve_runtime(own_work, pkg)
-        if control is None:
-            control_label = f"Strata Control {strata_engine.control_version(pkg)}"
-            emit("engine", 0, 1, f"Installing {control_label}")
-            strata_engine.install_control(
-                own_work,
-                lambda d, t: emit("engine", d, t, control_label),
-                cancelled,
-                log,
-                pkg,
-            )
-        if cancelled():
-            raise DownloadCancelled("Setup cancelled")
-        if shape is None:
-            emit("engine", 0, 1, f"Installing {pkg['label']}")
-            strata_engine.install_engine(
-                own_work,
-                pkg,
-                lambda d, t, lbl=pkg["label"]: emit("engine", d, t, lbl),
-                cancelled,
-                log,
-            )
-    elif engine == "llama_qwen4":
-        rt_backend = (plan or {}).get("runtime_backend") or qwen4_engine.effective_runtime_backend(mid, backend, card)
-        if qwen4_engine.find_executable(own_work, key=mid, backend=rt_backend) is None:
-            lbl = qwen4_engine.engine_label_for(mid, rt_backend, card)
-            emit("engine", 0, 1, f"Installing {lbl}")
-            qwen4_engine.install_runtime(
-                own_work,
-                lambda d, t, label=lbl: emit("engine", d, t, label),
-                cancelled, log,
-                key=mid, backend=rt_backend,
-            )
-    elif engine == "q27":
-        if q27_engine.find_runtime(own_work) is None:
-            emit("engine", 0, 1, f"Installing {q27_engine.ENGINE_LABEL}")
-            q27_engine.install_runtime(own_work, lambda d, t: emit("engine", d, t, q27_engine.ENGINE_LABEL), cancelled, log)
-    elif engine == "llama_mistral5":
-        if llamacpp_engine.find_nemochonk_llama_server(config, backend=backend) is None:
-            emit("engine", 0, 1, f"Installing llama.cpp {llamacpp_engine.NEMOCHONK_LLAMA_TAG} ({backend})")
-            llamacpp_engine.install_nemochonk_llama_cpp(
-                config, backend,
-                progress=log,
-                on_bytes=lambda d, t: emit("engine", d, t, f"llama.cpp {llamacpp_engine.NEMOCHONK_LLAMA_TAG}"),
-                cancel_event=cancel_event,
-            )
+def _install_basalt(s: _Setup) -> None:
+    is_muse = basalt_engine.is_museglimmer(s.mid)
+    is_mistral5 = basalt_engine.is_mistral5(s.mid)
+    if is_muse or is_mistral5:
+        rt = basalt_engine.find_runtime(s.work, need_loop=False, model_id=s.mid)
+        if (
+            rt is None
+            or (is_muse and not basalt_engine.supports_museglimmer(rt))
+            or (is_mistral5 and not basalt_engine.supports_mistral5(rt))
+        ):
+            label = basalt_engine.V0100_ENGINE
+            s.emit("engine", 0, 1, f"Installing {label} runtime")
+            basalt_engine.install_v0100(s.work, s.progress("engine", label), s.cancelled, s.log)
     else:
-        if llamacpp_engine.find_llama_server(config, backend=backend) is None:
-            emit("engine", 0, 1, f"Installing llama.cpp {llamacpp_engine.LLAMA_CPP_TAG} ({backend})")
-            llamacpp_engine.install_llama_cpp(
-                config, backend,
-                progress=log,
-                on_bytes=lambda d, t: emit("engine", d, t, f"llama.cpp {llamacpp_engine.LLAMA_CPP_TAG}"),
-                cancel_event=cancel_event,
-            )
+        need_loop = basalt_engine.needs_loop_build(s.config, s.mid)
+        if basalt_engine.find_runtime(s.work, need_loop=need_loop, model_id=s.mid) is None:
+            label = basalt_engine.engine_label_for(need_loop=need_loop)
+            s.emit("engine", 0, 1, f"Installing {label} runtime")
+            basalt_engine.install(s.work, s.progress("engine", label), s.cancelled, s.log,
+                                  need_loop=need_loop, model_id=s.mid)
+    if qwen4_engine.cublas_missing(s.work):
+        s.emit("engine", 0, 1, "Installing CUDA 13.5 runtime libraries")
+        qwen4_engine.install_runtime(s.work, s.progress("engine", "CUDA 13.5 runtime"), s.cancelled, s.log)
 
-    if cancelled():
-        raise DownloadCancelled("Setup cancelled")
 
-    # ---- Step 2: Model & drafter weights ----
-    if engine == "basalt":
-        need_loop = basalt_engine.needs_loop_build(config, mid)
-        spec_pack = basalt_engine.pack_spec(mid)
-        is_ista = basalt_engine.is_ista_basalt(mid)
-        is_splice = basalt_engine.is_local_nvfp4_splice(mid)
-        is_muse = basalt_engine.is_museglimmer(mid)
-        is_mistral5 = basalt_engine.is_mistral5(mid)
-        is_m5_ckpt = basalt_engine.is_mistral5_checkpoint_build(mid)
-        existing = basalt_engine.find_model_file(own_models, mid, need_loop=need_loop)
-
-        def _basalt_python_env() -> tuple[Path, Path, Path | None]:
-            rt = basalt_engine.find_runtime(own_work, need_loop=False, model_id=mid)
-            if rt is None:
-                raise RuntimeError(
-                    "Basalt 0.10.0+ runtime is required for pack conversion."
-                    if (is_muse or is_mistral5)
-                    else "Basalt 0.8.0+ runtime is required for Basalt pack conversion."
-                )
-            py_env = basalt_engine.find_py_env(own_work, rt) or rt
-            if os.name == "nt":
-                py_exe = (rt / "python/python.exe") if (rt / "python/python.exe").is_file() else (py_env / "python/python.exe")
-            else:
-                py_exe = Path(sys.executable)
-            vendor_dir = (rt / "vendor") if (rt / "vendor").is_dir() else ((py_env / "vendor") if (py_env / "vendor").is_dir() else None)
-            return rt, py_exe, vendor_dir
-
-        def _run_downloads(dl_rows: list[tuple[str, Path, str, int, str, str]]) -> None:
-            total_b = sum(r[3] for r in dl_rows)
-            done_b = 0
-            for fname, dest, url, fsize, expected_sha, repo_lbl in dl_rows:
-                if cancelled():
-                    raise DownloadCancelled("Cancelled")
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                log(f"Downloading {fname} ({fsize / 1e9:.2f} GB) from {repo_lbl}")
-                base = done_b
-                try:
-                    download_file_resumable(
-                        url, dest,
-                        expected_bytes=fsize,
-                        expected_sha256=expected_sha or None,
-                        progress=log,
-                        on_bytes=lambda d, _t, b=base, fn=fname: emit("model", b + d, total_b, fn),
-                        cancel_event=cancel_event,
-                        label=fname,
-                    )
-                except TargetExists:
-                    if not (dest.is_file() and dest.stat().st_size == fsize):
-                        raise
-                done_b += fsize
-            if cancelled():
-                raise DownloadCancelled("Cancelled")
-
-        if existing is None and is_m5_ckpt:
-            ckpt_dir = own_models / spec_pack["dir"] / spec_pack.get("checkpoint_subdir", "checkpoint")
-            ckpt_dir.mkdir(parents=True, exist_ok=True)
-            dl_rows = []
-            for fname, (rem, fsize, fsha) in (spec_pack.get("checkpoint_files") or {}).items():
-                dest = ckpt_dir / fname
-                if dest.is_file() and dest.stat().st_size == int(fsize):
-                    continue
-                reused = basalt_engine.find_mistral5_checkpoint_file(own_models, mid, fname)
-                if reused is not None and reused.resolve() != dest.resolve():
-                    try:
-                        os.link(reused, dest)
-                    except OSError:
-                        shutil.copy2(reused, dest)
-                    log(f"Reused verified shard {fname} zero-copy from {reused.parent.name}")
-                    continue
-                url = f"https://huggingface.co/{spec_pack['repo']}/resolve/{spec_pack['rev']}/{rem}?download=true"
-                dl_rows.append((fname, dest, url, int(fsize), str(fsha or ""), spec_pack["repo"]))
-            _run_downloads(dl_rows)
-            rt, py_exe, vendor_dir = _basalt_python_env()
-            if not basalt_engine.supports_mistral5(rt):
-                raise RuntimeError(
-                    "Basalt 0.10.0+ (with mistral5 engine) is required to convert Mistral 5 Nano checkpoints."
-                )
-            conv_root = basalt_engine.find_converter_root(own_work, rt)
-            if conv_root is None:
-                emit("engine", 0, 1, f"Installing {basalt_engine.V0100_ENGINE} converter tools")
-                conv_root = basalt_engine.install_v0100_converter(
-                    own_work,
-                    lambda d, t: emit("engine", d, t, f"{basalt_engine.V0100_ENGINE} converter tools"),
-                    cancelled,
-                    log,
-                    runtime_root=rt,
-                )
-            out_dir = own_models / spec_pack["dir"]
-            out_dir.mkdir(parents=True, exist_ok=True)
-            out_pack = out_dir / spec_pack["file"]
-            log(f"Converting Mistral 5 Nano checkpoint ({ckpt_dir.name}) -> {out_pack.name}")
-            emit("model", 0, 100, f"Converting {out_pack.name}")
-            basalt_engine.convert_mistral5_via_basalt_python(
-                py_exe,
-                vendor_dir,
-                rt,
-                ckpt_dir,
-                out_pack,
-                name=out_pack.stem,
-                converter_root=conv_root,
-                progress_cb=lambda d, t, fn=out_pack.name: emit("model", d, t, f"Converting {fn}"),
-                cancel_event=cancel_event,
-                log_cb=log,
-            )
-        elif existing is None and is_muse:
-            gguf_base = None
-            gguf_source = basalt_engine.muse_gguf_source(mid)
-            if gguf_source:
-                base_key = basalt_engine.KEY_MUSE_OFFICIAL
-                gguf_base = basalt_engine.find_model_file(own_models, base_key, need_loop=False)
-                if gguf_base is None:
-                    provision_model(config, base_key, backend, library, card=card, host_ram_gib=host_ram_gib,
-                                    progress_cb=progress_cb, cancel_event=cancel_event, log_cb=log_cb)
-                    gguf_base = basalt_engine.find_model_file(own_models, base_key, need_loop=False)
-                if gguf_base is None:
-                    raise RuntimeError(f"{spec_pack['file']} requires the official Muse Glimmer Basalt pack")
-                # The base pack already contains the drafter.
-                spec_pack = dict(spec_pack, drafter_files={})
-            ckpt_dir = own_models / spec_pack["dir"] / spec_pack.get("checkpoint_subdir", "checkpoint")
-            draft_dir = own_models / spec_pack["dir"] / spec_pack.get("drafter_subdir", basalt_engine.MUSE_DRAFTER_SUBDIR)
-            ckpt_dir.mkdir(parents=True, exist_ok=True)
-            dl_rows = []
-            for fname, (rem, fsize, fsha) in (spec_pack.get("checkpoint_files") or {}).items():
-                dest = ckpt_dir / fname
-                if dest.is_file() and dest.stat().st_size == int(fsize):
-                    continue
-                reused = basalt_engine.find_muse_checkpoint_file(own_models, mid, fname)
-                if reused is not None and reused.resolve() != dest.resolve():
-                    try:
-                        os.link(reused, dest)
-                    except OSError:
-                        shutil.copy2(reused, dest)
-                    log(f"Reused verified shard {fname} zero-copy from {reused.parent.parent.name}")
-                    continue
-                ckpt_repo = spec_pack.get("checkpoint_repo") or spec_pack["repo"]
-                ckpt_rev = spec_pack.get("checkpoint_rev") or spec_pack["rev"]
-                url = f"https://huggingface.co/{ckpt_repo}/resolve/{ckpt_rev}/{rem}?download=true"
-                dl_rows.append((fname, dest, url, int(fsize), str(fsha or ""), ckpt_repo))
-            reused_drafter_dirs: set[Path] = set()
-            all_drafter_reused = bool(spec_pack.get("drafter_files"))
-            for fname, (rem, fsize, fsha) in (spec_pack.get("drafter_files") or {}).items():
-                fp = basalt_engine.find_muse_drafter_file(own_models, mid, fname)
-                if fp is not None:
-                    reused_drafter_dirs.add(fp.parent)
-                else:
-                    all_drafter_reused = False
-            resolved_draft_dir: Path | None = None
-            if all_drafter_reused and len(reused_drafter_dirs) == 1:
-                resolved_draft_dir = next(iter(reused_drafter_dirs))
-            elif spec_pack.get("drafter_files"):
-                draft_dir.mkdir(parents=True, exist_ok=True)
-                for fname, (rem, fsize, fsha) in (spec_pack.get("drafter_files") or {}).items():
-                    dest = draft_dir / fname
-                    if dest.is_file() and dest.stat().st_size == int(fsize):
-                        continue
-                    reused = basalt_engine.find_muse_drafter_file(own_models, mid, fname)
-                    if reused is not None and reused.resolve() != dest.resolve():
-                        try:
-                            os.link(reused, dest)
-                        except OSError:
-                            shutil.copy2(reused, dest)
-                        continue
-                    url = f"https://huggingface.co/{spec_pack['drafter_repo']}/resolve/{spec_pack['drafter_rev']}/{rem}?download=true"
-                    dl_rows.append((f"assistant-dflash2/{fname}", dest, url, int(fsize), str(fsha or ""), spec_pack["drafter_repo"]))
-                resolved_draft_dir = draft_dir
-            _run_downloads(dl_rows)
-            rt, py_exe, vendor_dir = _basalt_python_env()
-            if not basalt_engine.supports_museglimmer(rt):
-                raise RuntimeError(
-                    "Basalt 0.10.0+ (with museglimmer engine) is required to convert Muse Glimmer 1.5 NVFP4 packs."
-                )
-            conv_root = basalt_engine.find_converter_root(own_work, rt)
-            if conv_root is None:
-                emit("engine", 0, 1, f"Installing {basalt_engine.V0100_ENGINE} converter tools")
-                conv_root = basalt_engine.install_v0100_converter(
-                    own_work,
-                    lambda d, t: emit("engine", d, t, f"{basalt_engine.V0100_ENGINE} converter tools"),
-                    cancelled,
-                    log,
-                    runtime_root=rt,
-                )
-            out_dir = own_models / spec_pack["dir"]
-            out_dir.mkdir(parents=True, exist_ok=True)
-            out_pack = out_dir / spec_pack["file"]
-            log(
-                f"Converting {ckpt_dir.name}"
-                + (f" + DFlash-2 drafter ({resolved_draft_dir.name})" if resolved_draft_dir else "")
-                + f" -> {out_pack.name}"
-            )
-            emit("model", 0, 100, f"Converting {out_pack.name}")
-            basalt_engine.convert_museglimmer_via_basalt_python(
-                py_exe,
-                vendor_dir,
-                rt,
-                ckpt_dir,
-                resolved_draft_dir,
-                out_pack,
-                gguf_base=gguf_base,
-                gguf_source=gguf_source,
-                name=out_pack.stem,
-                converter_root=conv_root,
-                progress_cb=lambda d, t, fn=out_pack.name: emit("model", d, t, f"Converting {fn}"),
-                cancel_event=cancel_event,
-                log_cb=log,
-            )
-        elif existing is None and is_splice:
-            bkey = str(spec_pack.get("base_pack_key") or basalt_engine.KEY)
-            bspec = basalt_engine.pack_spec(bkey)
-            dl_rows: list[tuple[str, Path, str, int, str, str]] = []
-            base_pack = basalt_engine.find_model_file(own_models, bkey, need_loop=False)
-            if base_pack is None:
-                bremote = bspec.get("remote") or bspec["file"]
-                burl = f"https://huggingface.co/{bspec['repo']}/resolve/{bspec['rev']}/{bremote}?download=true"
-                dl_rows.append((
-                    bspec["file"], own_models / bspec["dir"] / bspec["file"], burl,
-                    int(bspec["size"]), str(bspec.get("sha256") or ""), bspec["repo"],
-                ))
-            bf16_dir = own_models / spec_pack["dir"] / spec_pack.get("bf16_subdir", "bf16")
-            for fname, (rem, fsize, fsha) in (spec_pack.get("bf16_files") or {}).items():
-                if basalt_engine.find_bf16_override_file(own_models, mid, fname) is None:
-                    url = f"https://huggingface.co/{spec_pack['bf16_repo']}/resolve/{spec_pack['bf16_rev']}/{rem}?download=true"
-                    dl_rows.append((fname, bf16_dir / fname, url, int(fsize), str(fsha or ""), spec_pack["bf16_repo"]))
-            _run_downloads(dl_rows)
-            base_pack = basalt_engine.find_model_file(own_models, bkey, need_loop=False)
-            sample_bf16 = next(iter((spec_pack.get("bf16_files") or {}).keys()), "")
-            found_bf16 = basalt_engine.find_bf16_override_file(own_models, mid, sample_bf16) if sample_bf16 else None
-            resolved_bf16_dir = found_bf16.parent if found_bf16 is not None else bf16_dir
-            if base_pack is None or not resolved_bf16_dir.is_dir():
-                raise RuntimeError("Missing base NVFP4 pack or BF16 diff shards for Basalt splice.")
-            rt, py_exe, vendor_dir = _basalt_python_env()
-            out_dir = own_models / spec_pack["dir"]
-            out_dir.mkdir(parents=True, exist_ok=True)
-            out_pack = out_dir / spec_pack["file"]
-            log(f"Splicing {resolved_bf16_dir.name} BF16 dense weights onto {base_pack.name} -> {out_pack.name}")
-            emit("model", 0, 100, f"Splicing {out_pack.name}")
-            basalt_ista.splice_via_basalt_python(
-                py_exe,
-                vendor_dir,
-                rt,
-                base_pack,
-                resolved_bf16_dir,
-                out_pack,
-                name=out_pack.stem,
-                script_path=resource_path("engines/basalt_ista.py"),
-                progress_cb=lambda d, t, fn=out_pack.name: emit("model", d, t, f"Splicing {fn}"),
-                cancel_event=cancel_event,
-                log_cb=log,
-            )
-        elif existing is None and is_ista:
-            src_key = basalt_engine.ista_source_key(mid)
-            prof = qwen4_engine.GGUF_PROFILES[src_key]
-            base_pack = basalt_engine.find_base_pack_for_graft(own_models, model_id=mid)
-            base_has_vis = bool(
-                base_pack is not None and "vision/mmproj" in basalt_ista.pack_sections(base_pack)
-            )
-            dl_rows = []
-            dest_src_dir = own_models / prof["dir"]
-            remote_map = prof.get("remote_paths") or {}
-            file_repos = prof.get("file_repos") or {}
-            sha_map = prof.get("sha256s") or {}
-
-            if spec_pack.get("build_mode") == "rezraf_ista_rco":
-                rco_dir = own_models / spec_pack["dir"] / spec_pack.get("rco_base_subdir", "ista-base")
-                if basalt_engine.find_rco_base_file(own_models, mid) is None:
-                    rfile = spec_pack["rco_base_file"]
-                    rurl = f"https://huggingface.co/{spec_pack['rco_base_repo']}/resolve/{spec_pack['rco_base_rev']}/{rfile}?download=true"
-                    dl_rows.append((
-                        rfile, rco_dir / rfile, rurl,
-                        int(spec_pack["rco_base_size"]), str(spec_pack.get("rco_base_sha256") or ""),
-                        spec_pack["rco_base_repo"],
-                    ))
-                req_names = [prof["ple"]]
-                if config.vision and not base_has_vis and prof.get("vision"):
-                    req_names.append(prof["vision"])
-                for fname in req_names:
-                    if qwen4_engine.find_profile_file(own_models, src_key, fname, library=library) is None:
-                        r_repo, r_rev = file_repos.get(fname, (prof["repo"], prof["rev"]))
-                        r_path = remote_map.get(fname, fname)
-                        url = f"https://huggingface.co/{r_repo}/resolve/{r_rev}/{r_path}?download=true"
-                        dl_rows.append((fname, dest_src_dir / fname, url, int(prof["files"][fname]), str(sha_map.get(fname) or ""), r_repo))
-                d8_key = str(spec_pack.get("dense_i8_pack_key") or "")
-                d8_pack = basalt_engine.find_model_file(own_models, d8_key, need_loop=False) if d8_key else None
-                lora_dir = own_models / spec_pack["dir"] / spec_pack.get("lora_subdir", "lora")
-                if d8_pack is None:
-                    for fname, (rem, fsize, fsha) in (spec_pack.get("lora_files") or {}).items():
-                        if basalt_engine.find_lora_file(own_models, mid, fname) is None:
-                            lurl = f"https://huggingface.co/{spec_pack['lora_repo']}/resolve/{spec_pack['lora_rev']}/{rem}?download=true"
-                            dl_rows.append((fname, lora_dir / fname, lurl, int(fsize), str(fsha or ""), spec_pack["lora_repo"]))
-                _run_downloads(dl_rows)
-
-                rco_fp = basalt_engine.find_rco_base_file(own_models, mid)
-                ple_fp = qwen4_engine.find_profile_file(own_models, src_key, prof["ple"], library=library)
-                mmproj = qwen4_engine.find_profile_file(own_models, src_key, prof["vision"], library=library) if prof.get("vision") else None
-                d8_pack = basalt_engine.find_model_file(own_models, d8_key, need_loop=False) if d8_key else None
-                found_lora = basalt_engine.find_lora_file(own_models, mid, "adapter_model.safetensors")
-                resolved_lora_dir = found_lora.parent if found_lora is not None else None
-                if rco_fp is None or ple_fp is None or (d8_pack is None and resolved_lora_dir is None):
-                    raise RuntimeError("Missing required RCO base GGUF, Q8_0 PLE, or rezraf dense/LoRA weights.")
-                rt, py_exe, vendor_dir = _basalt_python_env()
-                out_dir = own_models / spec_pack["dir"]
-                out_dir.mkdir(parents=True, exist_ok=True)
-                out_pack = out_dir / spec_pack["file"]
-                log(
-                    f"Converting {rco_fp.name} + {ple_fp.name} -> {out_pack.name}"
-                    + (f" (dense_i8 from {d8_pack.name})" if d8_pack else " (PEFT LoRA merge)")
-                )
-                emit("model", 0, 100, f"Converting {out_pack.name}")
-                basalt_ista.convert_via_basalt_python(
-                    py_exe,
-                    vendor_dir,
-                    rt,
-                    rco_fp,
-                    None,
-                    out_pack,
-                    name=out_pack.stem,
-                    script_path=resource_path("engines/basalt_ista.py"),
-                    base_pack=base_pack,
-                    mmproj_path=mmproj,
-                    ple_shard=ple_fp,
-                    dense_i8_source_pack=d8_pack,
-                    lora_dir=None if d8_pack is not None else resolved_lora_dir,
-                    progress_cb=lambda d, t, fn=out_pack.name: emit("model", d, t, f"Converting {fn}"),
-                    cancel_event=cancel_event,
-                    log_cb=log,
-                )
-            else:
-                req_names = [prof["base"], prof["ple"]]
-                if config.vision and not base_has_vis and prof.get("vision"):
-                    req_names.append(prof["vision"])
-                for fname in req_names:
-                    if qwen4_engine.find_profile_file(own_models, src_key, fname, library=library) is not None:
-                        continue
-                    r_repo, r_rev = file_repos.get(fname, (prof["repo"], prof["rev"]))
-                    remote_path = remote_map.get(fname, fname)
-                    url = f"https://huggingface.co/{r_repo}/resolve/{r_rev}/{remote_path}?download=true"
-                    dl_rows.append((fname, dest_src_dir / fname, url, int(prof["files"][fname]), str(sha_map.get(fname) or ""), r_repo))
-                bf16_dir = own_models / spec_pack["dir"] / spec_pack.get("bf16_subdir", "bf16")
-                for fname, (rem, fsize, fsha) in (spec_pack.get("bf16_files") or {}).items():
-                    if basalt_engine.find_bf16_override_file(own_models, mid, fname) is None:
-                        url = f"https://huggingface.co/{spec_pack['bf16_repo']}/resolve/{spec_pack['bf16_rev']}/{rem}?download=true"
-                        dl_rows.append((fname, bf16_dir / fname, url, int(fsize), str(fsha or ""), spec_pack["bf16_repo"]))
-                _run_downloads(dl_rows)
-
-                shard1 = qwen4_engine.find_profile_file(own_models, src_key, prof["base"], library=library)
-                shard2 = qwen4_engine.find_profile_file(own_models, src_key, prof["ple"], library=library)
-                mmproj = (
-                    qwen4_engine.find_profile_file(own_models, src_key, prof["vision"], library=library)
-                    if prof.get("vision")
-                    else None
-                )
-                resolved_bf16_dir: Path | None = None
-                if spec_pack.get("bf16_files"):
-                    sample_bf16 = next(iter(spec_pack["bf16_files"].keys()))
-                    found_bf16 = basalt_engine.find_bf16_override_file(own_models, mid, sample_bf16)
-                    resolved_bf16_dir = found_bf16.parent if found_bf16 is not None else bf16_dir
-                if shard1 is None or shard2 is None:
-                    raise RuntimeError("Missing required ISTA GGUF source files for Basalt pack conversion.")
-                rt, py_exe, vendor_dir = _basalt_python_env()
-                out_dir = own_models / spec_pack["dir"]
-                out_dir.mkdir(parents=True, exist_ok=True)
-                out_pack = out_dir / spec_pack["file"]
-                log(
-                    f"Converting {shard1.name} + {shard2.name} -> {out_pack.name}"
-                    + (f" (+ BF16 dense override {resolved_bf16_dir.name})" if resolved_bf16_dir else "")
-                    + (f" (grafting drafters/vision from {base_pack.name})" if base_pack is not None else " (standalone Dec-7 MTP)")
-                )
-                emit("model", 0, 100, f"Converting {out_pack.name}")
-                basalt_ista.convert_via_basalt_python(
-                    py_exe,
-                    vendor_dir,
-                    rt,
-                    shard1,
-                    shard2,
-                    out_pack,
-                    name=out_pack.stem,
-                    script_path=resource_path("engines/basalt_ista.py"),
-                    base_pack=base_pack,
-                    mmproj_path=mmproj,
-                    bf16_override_dir=resolved_bf16_dir,
-                    progress_cb=lambda d, t, fn=out_pack.name: emit("model", d, t, f"Converting {fn}"),
-                    cancel_event=cancel_event,
-                    log_cb=log,
-                )
-        elif existing is None:
-            if need_loop and mid == basalt_engine.KEY:
-                dest_dir = own_models / basalt_engine.LEGACY_PACK_DIR
-                fname = basalt_engine.PACK
-                fsize = basalt_engine.LEGACY_PACK_SIZE
-                fsha = None
-                url = f"https://huggingface.co/{basalt_engine.LEGACY_PACK_REPO}/resolve/{basalt_engine.LEGACY_PACK_REV}/{fname}?download=true"
-            else:
-                dest_dir = own_models / spec_pack["dir"]
-                fname = spec_pack["file"]
-                if not spec_pack.get("repo") or not spec_pack.get("rev"):
-                    hint = spec_pack.get("local_build_hint") or "Convert locally with Basalt's converter."
-                    raise RuntimeError(f"{fname} is a locally built Basalt pack — place it in {dest_dir}. {hint}")
-                remote_path = spec_pack.get("remote") or fname
-                fsize = int(spec_pack["size"])
-                fsha = spec_pack.get("sha256") or None
-                url = f"https://huggingface.co/{spec_pack['repo']}/resolve/{spec_pack['rev']}/{remote_path}?download=true"
-            dest_dir.mkdir(parents=True, exist_ok=True)
-            dest = dest_dir / fname
-            log(f"Downloading {fname} ({fsize / 1e9:.1f} GB)")
-            try:
-                download_file_resumable(
-                    url, dest,
-                    expected_bytes=fsize,
-                    expected_sha256=fsha,
-                    progress=log,
-                    on_bytes=lambda d, t, fn=fname: emit("model", d, t, fn),
-                    cancel_event=cancel_event,
-                    label=fname,
-                )
-            except TargetExists:
-                pass
-        loop_mode = "off" if (basalt_engine.is_glm5(mid) or is_muse or is_mistral5) else config.basalt_loop
-        if loop_mode != "off" and not basalt_engine.loop_adapter_ready(own_models, loop_mode):
-            basalt_engine.install_loop_adapter(
-                own_models, loop_mode,
-                lambda d, t: emit("drafter", d, t, f"Looped-Qwen4 ({loop_mode})"),
-                cancelled, log,
-            )
-    elif engine == "strata":
-        assets = resolve_model_assets(config, mid, library, plan=plan, card=card, host_ram_gib=host_ram_gib)
-        build = strata_engine.BUILDS[mid]
-        is_gguf = strata_engine.is_gguf_build(mid)
-        dest_dir = own_models / strata_engine.MODEL_DIR
-        ista_dest = own_models / strata_engine.ISTA_DIR
-        dest_dir.mkdir(parents=True, exist_ok=True)
-        missing_keys = {item["key"] for item in (assets.get("missing") or [])}
-        downloads: list[tuple[str, Path, str, int, str, str, str]] = []
-        for item in assets.get("missing") or []:
-            key = item["key"]
-            if key in ("strata_main_prep", "strata_gguf_prep", "strata_dflash2"):
-                continue
-            if key == "strata_tokenizer":
-                tok_dir = dest_dir / "tokenizer"
-                tok_dir.mkdir(parents=True, exist_ok=True)
-                for tname, (tremote, tsize, tsha) in strata_engine.TOKENIZER_FILES.items():
-                    tdest = tok_dir / tname
-                    if not (tdest.is_file() and tdest.stat().st_size == tsize):
-                        downloads.append((
-                            "tokenizer", tdest, strata_engine.hf_url(tremote),
-                            int(tsize), tsha, f"tokenizer/{tname}", strata_engine.HF_REPO,
-                        ))
-            elif item.get("source") == "gguf":
-                fname = item["name"]
-                if fname not in strata_engine.GGUF_FILES:
-                    raise RuntimeError(f"Unknown Strata GGUF artifact: {fname}")
-                repo, _rev, _remote, fsize, fsha = strata_engine.GGUF_FILES[fname]
-                ista_dest.mkdir(parents=True, exist_ok=True)
-                downloads.append((
-                    item["role"], ista_dest / fname, strata_engine.gguf_hf_url(fname),
-                    int(fsize), fsha, fname, repo,
-                ))
-            else:
-                fname = item["name"]
-                if fname not in strata_engine.FILES:
-                    raise RuntimeError(f"Unknown Strata model artifact: {fname}")
-                fremote, fsize, fsha = strata_engine.FILES[fname]
-                downloads.append((
-                    item["role"], dest_dir / fname, strata_engine.hf_url(fremote),
-                    int(fsize), fsha, fname, strata_engine.HF_REPO,
-                ))
-        total_b = sum(row[3] for row in downloads)
-        done_b = 0
-        for role, dest, url, fsize, fsha, label, repo_lbl in downloads:
-            if cancelled():
-                raise DownloadCancelled("Cancelled")
-            log(f"Downloading {label} ({fsize / 1e9:.2f} GB) from {repo_lbl}")
-            base = done_b
-            step_name = "model" if role in ("target", "ple", "tokenizer") else role
-            try:
-                download_file_resumable(
-                    url, dest,
-                    expected_bytes=fsize,
-                    expected_sha256=fsha,
-                    progress=log,
-                    on_bytes=lambda d, _t, b=base, fn=label, st=step_name: emit(st, b + d, total_b, fn),
-                    cancel_event=cancel_event,
-                    label=label,
-                )
-            except TargetExists:
-                if not (dest.is_file() and dest.stat().st_size == fsize):
-                    raise
-            done_b += fsize
-
-        ctrl_root, eng_dir, _, _ = strata_engine.resolve_runtime(own_work, pkg)
-        data_root = strata_engine.strata_data_dir(own_work)
-        if ctrl_root is not None and not cancelled():
-            eff_route = str(assets.get("strata_route") or "q4_lite")
-            if is_gguf and "strata_gguf_prep" in missing_keys:
-                shard1 = strata_engine.find_gguf_file(own_models, build["file"])
-                if shard1 is None:
-                    raise RuntimeError(f"Missing downloaded GSQ-RCO shard: {build['file']}")
-                want_mtp = (plan.get("spec_type") != "none") if plan else bool(config.spec_enabled)
-                if str(getattr(config, "strata_drafting", "auto") or "auto").lower() == "dflash2":
-                    want_mtp = False
-                emit("model", 0, 1, f"Preparing {build['build']} for Strata main engine")
-                strata_engine.ensure_gguf_prepared(
-                    ctrl_root,
-                    shard1,
-                    build,
-                    backend=str((pkg or {}).get("backend") or "hip"),
-                    prepare_mtp=want_mtp,
-                    out_base=dest_dir,
-                    data_root=data_root,
-                    log=log,
-                )
-            elif not is_gguf and eff_route == "main" and "strata_main_prep" in missing_keys:
-                model_p = strata_engine.find_model_file(own_models, build["file"])
-                ple_kind = str(assets.get("strata_ple") or "q8")
-                ple_p = strata_engine.find_model_file(own_models, strata_engine.PLE_FILES[ple_kind])
-                raw_tok = strata_engine.find_raw_tokenizer_dir(own_models)
-                mtp_p = strata_engine.find_model_file(own_models, strata_engine.MTP_FILE) if (
-                    bool(config.spec_enabled) and config.strata_loop != "t2" and str(getattr(config, "strata_drafting", "auto") or "auto").lower() != "off"
-                ) else None
-                vis_p = strata_engine.find_model_file(own_models, strata_engine.VISION_FILE) if config.vision else None
-                if model_p is not None and ple_p is not None and raw_tok is not None:
-                    emit("model", 0, 1, f"Preparing Strata {build['build']} for main engine")
-                    prep_res = strata_engine.ensure_main_tier_prepared(
-                        ctrl_root,
-                        model_p,
-                        ple_p,
-                        raw_tok,
-                        build["build"],
-                        mtp_path=mtp_p,
-                        vision_path=vis_p,
-                        out_base=model_p.parent,
-                        data_root=data_root,
-                        log=log,
-                    )
-                    if not prep_res.get("ok"):
-                        if prep_res.get("reason") == "disk" and strata_engine.has_q4lite_engine(eng_dir):
-                            log(f"WARNING: {prep_res.get('message') or 'Not enough disk space for main-engine conversion'}; staying on strata-q4-lite.")
-                        else:
-                            raise RuntimeError(str(prep_res.get("message") or f"Failed to prepare Strata {build['build']} for main engine"))
-            elif not is_gguf:
-                raw_tok = strata_engine.find_tokenizer_dir(own_models)
-                if raw_tok is not None and not strata_engine.is_compiled_tokenizer_dir(raw_tok):
-                    try:
-                        strata_engine.ensure_compiled_tokenizer(ctrl_root, raw_tok, log=log)
-                    except Exception as exc:
-                        log(f"Deferred Strata tokenizer compilation to launch ({exc})")
-
-            if "strata_dflash2" in missing_keys and not cancelled():
-                emit("drafter", 0, 1, "Downloading & packing Qwen4 DFlash-2 drafter")
-                main_exe = (eng_dir / strata_engine.main_engine_exe_name()) if (eng_dir and strata_engine.has_main_engine(eng_dir)) else None
-                strata_engine.ensure_dflash2_pack(ctrl_root, data_root, engine_exe=main_exe, log=log)
-    elif engine == "llama_qwen4":
-        prof = qwen4_engine.GGUF_PROFILES[mid]
-        dest_dir = own_models / prof["dir"]
-        dest_dir.mkdir(parents=True, exist_ok=True)
-        remote_map = prof.get("remote_paths") or {}
-        file_repos = prof.get("file_repos") or {}
-        sha_map = prof.get("sha256s") or {}
-        downloads: list[tuple[str, str, int, str, str, str]] = []
-        for fname, fsize in prof["files"].items():
-            if qwen4_engine.find_profile_file(own_models, mid, fname, library=library) is not None:
-                continue
-            r_repo, r_rev = file_repos.get(fname, (prof["repo"], prof["rev"]))
-            remote_path = remote_map.get(fname, fname)
-            url = f"https://huggingface.co/{r_repo}/resolve/{r_rev}/{remote_path}?download=true"
-            downloads.append((fname, url, int(fsize), str(sha_map.get(fname) or ""), r_repo, "model"))
-        rt_backend = (plan or {}).get("runtime_backend") or qwen4_engine.effective_runtime_backend(mid, backend, card)
-        want_dflash2 = bool(
-            qwen4_engine.is_ista_profile(mid)
-            and config.spec_enabled
-            and (
-                plan.get("spec_type") in ("ngram-mod,draft-dflash2", "draft-dflash2")
-                if (plan and "spec_type" in plan)
-                else rt_backend == "vulkan"
-            )
+def _basalt_python(s: _Setup) -> tuple[Path, Path, Path | None]:
+    """Runtime folder, Python executable and vendor folder for the pack converters."""
+    rt = basalt_engine.find_runtime(s.work, need_loop=False, model_id=s.mid)
+    if rt is None:
+        raise RuntimeError(
+            "Basalt 0.10.0+ runtime is required for pack conversion."
+            if basalt_engine.is_museglimmer(s.mid) or basalt_engine.is_mistral5(s.mid)
+            else "Basalt 0.8.0+ runtime is required for Basalt pack conversion."
         )
-        if want_dflash2 and qwen4_engine.find_dflash2_file(own_models, library=library) is None:
-            downloads.append((
-                qwen4_engine.ISTA_DFLASH2_Q4,
-                qwen4_engine.dflash2_download_url(),
-                qwen4_engine.ISTA_DFLASH2_SIZE,
-                qwen4_engine.ISTA_DFLASH2_SHA256,
-                qwen4_engine.ISTA_DFLASH2_REPO,
-                "drafter",
-            ))
-        total_b = sum(row[2] for row in downloads)
-        done_b = 0
-        for fname, url, fsize, expected_sha, repo_lbl, step_name in downloads:
-            if cancelled():
-                raise DownloadCancelled("Cancelled")
-            dest = dest_dir / fname
-            if dest.is_file() and dest.stat().st_size == fsize:
-                done_b += fsize
-                continue
-            log(f"Downloading {fname} ({fsize / 1e9:.2f} GB) from {repo_lbl}")
-            base = done_b
-            try:
-                download_file_resumable(
-                    url, dest,
-                    expected_bytes=fsize,
-                    expected_sha256=expected_sha or None,
-                    progress=log,
-                    on_bytes=lambda d, _t, b=base, fn=fname, st=step_name: emit(st, b + d, total_b, fn),
-                    cancel_event=cancel_event,
-                    label=fname,
-                )
-            except TargetExists:
-                if not (dest.is_file() and dest.stat().st_size == fsize):
-                    raise
-            done_b += fsize
-    elif engine == "q27":
-        wp = q27_engine.WEIGHT_PROFILES[mid]
-        if q27_engine.find_checkpoint_dir(own_models, wp["dir"]) is None:
-            dest_dir = own_models / wp["dir"]
-            log(f"Downloading {wp['label']} from {wp['repo']}")
-            q27_engine.download_repo(
-                wp["repo"], wp["rev"], dest_dir,
-                progress=lambda d, t, lbl=wp["label"]: emit("model", d, t, lbl),
-                cancelled=cancelled, log=log,
-            )
-        spec_key = config.q27_spec if config.spec_enabled else "none"
-        if spec_key != "none" and spec_key in q27_engine.SPEC_PROFILES:
-            sp = q27_engine.SPEC_PROFILES[spec_key]
-            if q27_engine.find_checkpoint_dir(own_models, sp["dir"]) is None:
-                dest_dir = own_models / sp["dir"]
-                log(f"Downloading {sp['label']} drafter from {sp['repo']}")
-                q27_engine.download_repo(
-                    sp["repo"], sp["rev"], dest_dir,
-                    progress=lambda d, t, lbl=sp["label"]: emit("drafter", d, t, lbl),
-                    cancelled=cancelled, log=log,
-                )
+    roots = (rt, basalt_engine.find_py_env(s.work, rt) or rt)
+    if os.name == "nt":
+        python = next((r / "python/python.exe" for r in roots if (r / "python/python.exe").is_file()),
+                      roots[1] / "python/python.exe")
     else:
-        # Gemma 4 / Inkling 2 Mini / Local GGUF
-        assets = resolve_model_assets(config, mid, library, plan=plan)
-        missing = assets.get("missing") or []
-        total_b = sum(int(f.get("bytes") or 0) for f in missing)
-        done_b = 0
-        for item in missing:
-            if cancelled():
-                raise DownloadCancelled("Cancelled")
-            akey = item["key"]
-            if akey not in catalog.ALL_ARTIFACTS:
-                raise RuntimeError(f"Missing local file: {item['name']}")
-            base = done_b
-            download_gguf_artifact(
-                config, akey,
-                progress_cb=lambda d, _t, b=base, fn=item["name"], r=item["role"]: emit(r, b + d, total_b, fn),
-                cancel_event=cancel_event,
-                log_cb=log,
-            )
-            done_b += int(item.get("bytes") or 0)
+        python = Path(sys.executable)
+    return rt, python, next((r / "vendor" for r in roots if (r / "vendor").is_dir()), None)
 
-    return check_installation(config, mid, backend, library=library, plan=plan, card=card, host_ram_gib=host_ram_gib)
+
+def _basalt_converter(s: _Setup, rt: Path) -> Path:
+    root = basalt_engine.find_converter_root(s.work, rt)
+    if root is None:
+        label = f"{basalt_engine.V0100_ENGINE} converter tools"
+        s.emit("engine", 0, 1, f"Installing {label}")
+        root = basalt_engine.install_v0100_converter(
+            s.work, s.progress("engine", label), s.cancelled, s.log, runtime_root=rt,
+        )
+    return root
+
+
+def _basalt_output(s: _Setup, pack: dict) -> Path:
+    folder = s.models / pack["dir"]
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder / pack["file"]
+
+
+def _conversion_callbacks(s: _Setup, verb: str, out_pack: Path) -> dict:
+    s.emit("model", 0, 100, f"{verb} {out_pack.name}")
+    return {
+        "progress_cb": s.progress("model", f"{verb} {out_pack.name}"),
+        "cancel_event": s.cancel_event,
+        "log_cb": s.log,
+    }
+
+
+def _shard_downloads(s: _Setup, files: dict | None, folder: Path, find, repo: str, rev: str, *, prefix: str = "",
+                     reused_from: Callable[[Path], str] | None = None) -> list[_Download]:
+    """Hardlink shards that another folder already holds and return the rest as downloads."""
+    rows = []
+    for fname, (remote, size, sha) in (files or {}).items():
+        dest = folder / fname
+        if _file_of_size(folder, fname, int(size)):
+            continue
+        existing = find(s.models, s.mid, fname)
+        if existing is not None and existing.resolve() != dest.resolve():
+            try:
+                os.link(existing, dest)
+            except OSError:
+                shutil.copy2(existing, dest)
+            if reused_from:
+                s.log(f"Reused verified shard {fname} zero-copy from {reused_from(existing)}")
+            continue
+        rows.append(_Download(prefix + fname, dest, _hf_url(repo, rev, remote), int(size), str(sha or ""), repo))
+    return rows
+
+
+def _missing_downloads(s: _Setup, files: dict | None, folder: Path, find, repo: str, rev: str) -> list[_Download]:
+    return [
+        _Download(fname, folder / fname, _hf_url(repo, rev, remote), int(size), str(sha or ""), repo)
+        for fname, (remote, size, sha) in (files or {}).items()
+        if find(s.models, s.mid, fname) is None
+    ]
+
+
+def _build_mistral5_pack(s: _Setup, pack: dict) -> None:
+    ckpt_dir = s.models / pack["dir"] / pack.get("checkpoint_subdir", "checkpoint")
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+    s.download(_shard_downloads(
+        s, pack.get("checkpoint_files"), ckpt_dir, basalt_engine.find_mistral5_checkpoint_file,
+        pack["repo"], pack["rev"], reused_from=lambda p: p.parent.name,
+    ))
+    s.check_cancelled()
+    rt, python, vendor = _basalt_python(s)
+    if not basalt_engine.supports_mistral5(rt):
+        raise RuntimeError(
+            "Basalt 0.10.0+ (with mistral5 engine) is required to convert Mistral 5 Nano checkpoints."
+        )
+    converter = _basalt_converter(s, rt)
+    out_pack = _basalt_output(s, pack)
+    s.log(f"Converting Mistral 5 Nano checkpoint ({ckpt_dir.name}) -> {out_pack.name}")
+    basalt_engine.convert_mistral5_via_basalt_python(
+        python, vendor, rt, ckpt_dir, out_pack,
+        name=out_pack.stem, converter_root=converter, **_conversion_callbacks(s, "Converting", out_pack),
+    )
+
+
+def _official_muse_pack(s: _Setup, pack: dict) -> Path:
+    key = basalt_engine.KEY_MUSE_OFFICIAL
+    path = basalt_engine.find_model_file(s.models, key, need_loop=False)
+    if path is None:
+        provision_model(s.config, key, s.backend, s.library, card=s.card, host_ram_gib=s.host_ram_gib,
+                        progress_cb=s.progress_cb, cancel_event=s.cancel_event, log_cb=s.log_cb)
+        path = basalt_engine.find_model_file(s.models, key, need_loop=False)
+    if path is None:
+        raise RuntimeError(f"{pack['file']} requires the official Muse Glimmer Basalt pack")
+    return path
+
+
+def _muse_drafter(s: _Setup, pack: dict) -> tuple[Path | None, list[_Download]]:
+    """Drafter folder and what is missing there. A complete drafter elsewhere is used in place."""
+    files = pack.get("drafter_files")
+    if not files:
+        return None, []
+    found = [basalt_engine.find_muse_drafter_file(s.models, s.mid, fname) for fname in files]
+    folders = {path.parent for path in found if path is not None}
+    if None not in found and len(folders) == 1:
+        return folders.pop(), []
+    folder = s.models / pack["dir"] / pack.get("drafter_subdir", basalt_engine.MUSE_DRAFTER_SUBDIR)
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder, _shard_downloads(
+        s, files, folder, basalt_engine.find_muse_drafter_file, pack["drafter_repo"], pack["drafter_rev"],
+        prefix="assistant-dflash2/",
+    )
+
+
+def _build_muse_pack(s: _Setup, pack: dict) -> None:
+    gguf_source = basalt_engine.muse_gguf_source(s.mid)
+    gguf_base = None
+    if gguf_source:
+        gguf_base = _official_muse_pack(s, pack)
+        # The base pack already contains the drafter.
+        pack = dict(pack, drafter_files={})
+    ckpt_dir = s.models / pack["dir"] / pack.get("checkpoint_subdir", "checkpoint")
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+    rows = _shard_downloads(
+        s, pack.get("checkpoint_files"), ckpt_dir, basalt_engine.find_muse_checkpoint_file,
+        pack.get("checkpoint_repo") or pack["repo"], pack.get("checkpoint_rev") or pack["rev"],
+        reused_from=lambda p: p.parent.parent.name,
+    )
+    drafter_dir, drafter_rows = _muse_drafter(s, pack)
+    s.download(rows + drafter_rows)
+    s.check_cancelled()
+    rt, python, vendor = _basalt_python(s)
+    if not basalt_engine.supports_museglimmer(rt):
+        raise RuntimeError(
+            "Basalt 0.10.0+ (with museglimmer engine) is required to convert Muse Glimmer 1.5 NVFP4 packs."
+        )
+    converter = _basalt_converter(s, rt)
+    out_pack = _basalt_output(s, pack)
+    drafter_note = f" + DFlash-2 drafter ({drafter_dir.name})" if drafter_dir else ""
+    s.log(f"Converting {ckpt_dir.name}{drafter_note} -> {out_pack.name}")
+    basalt_engine.convert_museglimmer_via_basalt_python(
+        python, vendor, rt, ckpt_dir, drafter_dir, out_pack,
+        gguf_base=gguf_base, gguf_source=gguf_source,
+        name=out_pack.stem, converter_root=converter, **_conversion_callbacks(s, "Converting", out_pack),
+    )
+
+
+def _bf16_downloads(s: _Setup, pack: dict) -> tuple[Path, list[_Download]]:
+    folder = s.models / pack["dir"] / pack.get("bf16_subdir", "bf16")
+    if not pack.get("bf16_files"):
+        return folder, []
+    return folder, _missing_downloads(
+        s, pack["bf16_files"], folder, basalt_engine.find_bf16_override_file, pack["bf16_repo"], pack["bf16_rev"],
+    )
+
+
+def _bf16_folder(s: _Setup, pack: dict, default: Path) -> Path:
+    sample = next(iter(pack.get("bf16_files") or {}), "")
+    found = basalt_engine.find_bf16_override_file(s.models, s.mid, sample) if sample else None
+    return found.parent if found is not None else default
+
+
+def _build_spliced_pack(s: _Setup, pack: dict) -> None:
+    base_key = str(pack.get("base_pack_key") or basalt_engine.KEY)
+    base = basalt_engine.pack_spec(base_key)
+    rows = []
+    if basalt_engine.find_model_file(s.models, base_key, need_loop=False) is None:
+        rows.append(_Download(
+            base["file"], s.models / base["dir"] / base["file"],
+            _hf_url(base["repo"], base["rev"], base.get("remote") or base["file"]),
+            int(base["size"]), str(base.get("sha256") or ""), base["repo"],
+        ))
+    bf16_dir, bf16_rows = _bf16_downloads(s, pack)
+    s.download(rows + bf16_rows)
+    s.check_cancelled()
+    base_pack = basalt_engine.find_model_file(s.models, base_key, need_loop=False)
+    bf16_dir = _bf16_folder(s, pack, bf16_dir)
+    if base_pack is None or not bf16_dir.is_dir():
+        raise RuntimeError("Missing base NVFP4 pack or BF16 diff shards for Basalt splice.")
+    rt, python, vendor = _basalt_python(s)
+    out_pack = _basalt_output(s, pack)
+    s.log(f"Splicing {bf16_dir.name} BF16 dense weights onto {base_pack.name} -> {out_pack.name}")
+    basalt_ista.splice_via_basalt_python(
+        python, vendor, rt, base_pack, bf16_dir, out_pack,
+        name=out_pack.stem, script_path=resource_path("engines/basalt_ista.py"),
+        **_conversion_callbacks(s, "Splicing", out_pack),
+    )
+
+
+def _profile_download(models: Path, prof: dict, fname: str) -> _Download:
+    repo, rev = (prof.get("file_repos") or {}).get(fname, (prof["repo"], prof["rev"]))
+    remote = (prof.get("remote_paths") or {}).get(fname, fname)
+    sha = (prof.get("sha256s") or {}).get(fname)
+    return _Download(fname, models / prof["dir"] / fname, _hf_url(repo, rev, remote),
+                     int(prof["files"][fname]), str(sha or ""), repo)
+
+
+def _build_ista_pack(s: _Setup, pack: dict) -> None:
+    src_key = basalt_engine.ista_source_key(s.mid)
+    prof = qwen4_engine.GGUF_PROFILES[src_key]
+    base_pack = basalt_engine.find_base_pack_for_graft(s.models, model_id=s.mid)
+    from_rco = pack.get("build_mode") == "rezraf_ista_rco"
+
+    def find_gguf(fname: str | None) -> Path | None:
+        return qwen4_engine.find_profile_file(s.models, src_key, fname, library=s.library) if fname else None
+
+    rows = [_profile_download(s.models, prof, fname) for fname in _ista_gguf_names(s, pack, prof, base_pack)
+            if find_gguf(fname) is None]
+    if from_rco:
+        sources, note, options = _fetch_rco_sources(s, pack, rows, lambda: find_gguf(prof["ple"]))
+    else:
+        bf16_dir, bf16_rows = _bf16_downloads(s, pack)
+        s.download(rows + bf16_rows)
+        s.check_cancelled()
+        sources = (find_gguf(prof["base"]), find_gguf(prof["ple"]))
+        if None in sources:
+            raise RuntimeError("Missing required ISTA GGUF source files for Basalt pack conversion.")
+        override = _bf16_folder(s, pack, bf16_dir) if pack.get("bf16_files") else None
+        note = f" (+ BF16 dense override {override.name})" if override else ""
+        note += f" (grafting drafters/vision from {base_pack.name})" if base_pack else " (standalone Dec-7 MTP)"
+        options = {"bf16_override_dir": override}
+    rt, python, vendor = _basalt_python(s)
+    out_pack = _basalt_output(s, pack)
+    s.log(f"Converting {sources[0].name} + {sources[1].name} -> {out_pack.name}{note}")
+    basalt_ista.convert_via_basalt_python(
+        python, vendor, rt, sources[0], None if from_rco else sources[1], out_pack,
+        name=out_pack.stem, script_path=resource_path("engines/basalt_ista.py"),
+        base_pack=base_pack, mmproj_path=find_gguf(prof.get("vision")), **options,
+        **_conversion_callbacks(s, "Converting", out_pack),
+    )
+
+
+def _fetch_rco_sources(s: _Setup, pack: dict, rows: list[_Download], find_ple) -> tuple[tuple, str, dict]:
+    """Sources, log note and converter options for a rezraf pack: RCO base, Q8_0 PLE and dense weights or LoRA."""
+    folder = s.models / pack["dir"]
+    if basalt_engine.find_rco_base_file(s.models, s.mid) is None:
+        name = pack["rco_base_file"]
+        rows.insert(0, _Download(
+            name, folder / pack.get("rco_base_subdir", "ista-base") / name,
+            _hf_url(pack["rco_base_repo"], pack["rco_base_rev"], name),
+            int(pack["rco_base_size"]), str(pack.get("rco_base_sha256") or ""), pack["rco_base_repo"],
+        ))
+    dense_key = str(pack.get("dense_i8_pack_key") or "")
+
+    def find_dense() -> Path | None:
+        return basalt_engine.find_model_file(s.models, dense_key, need_loop=False) if dense_key else None
+
+    if find_dense() is None and pack.get("lora_files"):
+        rows += _missing_downloads(s, pack["lora_files"], folder / pack.get("lora_subdir", "lora"),
+                                   basalt_engine.find_lora_file, pack["lora_repo"], pack["lora_rev"])
+    s.download(rows)
+    s.check_cancelled()
+    base, ple, dense = basalt_engine.find_rco_base_file(s.models, s.mid), find_ple(), find_dense()
+    lora = basalt_engine.find_lora_file(s.models, s.mid, "adapter_model.safetensors")
+    if base is None or ple is None or (dense is None and lora is None):
+        raise RuntimeError("Missing required RCO base GGUF, Q8_0 PLE, or rezraf dense/LoRA weights.")
+    return (base, ple), f" (dense_i8 from {dense.name})" if dense else " (PEFT LoRA merge)", {
+        "ple_shard": ple,
+        "dense_i8_source_pack": dense,
+        "lora_dir": None if dense is not None else lora.parent,
+    }
+
+
+def _download_basalt_pack(s: _Setup, pack: dict) -> None:
+    if basalt_engine.needs_loop_build(s.config, s.mid) and s.mid == basalt_engine.KEY:
+        folder = s.models / basalt_engine.LEGACY_PACK_DIR
+        fname, size, sha = basalt_engine.PACK, basalt_engine.LEGACY_PACK_SIZE, None
+        url = _hf_url(basalt_engine.LEGACY_PACK_REPO, basalt_engine.LEGACY_PACK_REV, fname)
+    else:
+        folder = s.models / pack["dir"]
+        fname = pack["file"]
+        if not pack.get("repo") or not pack.get("rev"):
+            hint = pack.get("local_build_hint") or "Convert locally with Basalt's converter."
+            raise RuntimeError(f"{fname} is a locally built Basalt pack — place it in {folder}. {hint}")
+        size, sha = int(pack["size"]), pack.get("sha256") or None
+        url = _hf_url(pack["repo"], pack["rev"], pack.get("remote") or fname)
+    folder.mkdir(parents=True, exist_ok=True)
+    s.log(f"Downloading {fname} ({size / 1e9:.1f} GB)")
+    try:
+        download_file_resumable(
+            url, folder / fname,
+            expected_bytes=size,
+            expected_sha256=sha,
+            progress=s.log,
+            on_bytes=s.progress("model", fname),
+            cancel_event=s.cancel_event,
+            label=fname,
+        )
+    except TargetExists:
+        pass
+
+
+def _fetch_basalt(s: _Setup) -> None:
+    need_loop = basalt_engine.needs_loop_build(s.config, s.mid)
+    if basalt_engine.find_model_file(s.models, s.mid, need_loop=need_loop) is None:
+        if basalt_engine.is_mistral5_checkpoint_build(s.mid):
+            build = _build_mistral5_pack
+        elif basalt_engine.is_museglimmer(s.mid):
+            build = _build_muse_pack
+        elif basalt_engine.is_local_nvfp4_splice(s.mid):
+            build = _build_spliced_pack
+        elif basalt_engine.is_ista_basalt(s.mid):
+            build = _build_ista_pack
+        else:
+            build = _download_basalt_pack
+        build(s, basalt_engine.pack_spec(s.mid))
+    loop_mode = _basalt_loop_mode(s.config, s.mid)
+    if loop_mode != "off" and not basalt_engine.loop_adapter_ready(s.models, loop_mode):
+        basalt_engine.install_loop_adapter(
+            s.models, loop_mode, s.progress("drafter", f"Looped-Qwen4 ({loop_mode})"), s.cancelled, s.log,
+        )
+
+
+# ---- Strata ----
+
+def _install_strata(s: _Setup) -> None:
+    pkg = (s.plan or {}).get("strata_pkg") or strata_engine.select_engine_package(s.card)
+    if pkg is None:
+        raise RuntimeError(strata_engine.unsupported_card_reason(s.card))
+    control, shape, _, _ = strata_engine.resolve_runtime(s.work, pkg)
+    if control is None:
+        label = f"Strata Control {strata_engine.control_version(pkg)}"
+        s.emit("engine", 0, 1, f"Installing {label}")
+        strata_engine.install_control(s.work, s.progress("engine", label), s.cancelled, s.log, pkg)
+    s.check_cancelled("Setup cancelled")
+    if shape is None:
+        s.emit("engine", 0, 1, f"Installing {pkg['label']}")
+        strata_engine.install_engine(s.work, pkg, s.progress("engine", pkg["label"]), s.cancelled, s.log)
+
+
+def _strata_downloads(s: _Setup, missing: list[dict]) -> list[_Download]:
+    folder = s.models / strata_engine.MODEL_DIR
+    rows = []
+    for item in missing:
+        name = item["name"]
+        step = "model" if item["role"] in ("target", "ple") else item["role"]
+        if item["key"] in ("strata_main_prep", "strata_gguf_prep", "strata_dflash2"):
+            continue
+        if item["key"] == "strata_tokenizer":
+            for fname, (remote, size, sha) in strata_engine.TOKENIZER_FILES.items():
+                if not _file_of_size(folder / "tokenizer", fname, size):
+                    rows.append(_Download(f"tokenizer/{fname}", folder / "tokenizer" / fname,
+                                          strata_engine.hf_url(remote), int(size), sha, strata_engine.HF_REPO))
+        elif item.get("source") == "gguf":
+            if name not in strata_engine.GGUF_FILES:
+                raise RuntimeError(f"Unknown Strata GGUF artifact: {name}")
+            repo, _rev, _remote, size, sha = strata_engine.GGUF_FILES[name]
+            rows.append(_Download(name, s.models / strata_engine.ISTA_DIR / name, strata_engine.gguf_hf_url(name),
+                                  int(size), sha, repo, step))
+        else:
+            if name not in strata_engine.FILES:
+                raise RuntimeError(f"Unknown Strata model artifact: {name}")
+            remote, size, sha = strata_engine.FILES[name]
+            rows.append(_Download(name, folder / name, strata_engine.hf_url(remote), int(size), sha,
+                                  strata_engine.HF_REPO, step))
+    return rows
+
+
+def _prepare_strata_gguf(s: _Setup, control: Path, build: dict, pkg: dict | None, wanted_drafter: str) -> None:
+    shard = strata_engine.find_gguf_file(s.models, build["file"])
+    if shard is None:
+        raise RuntimeError(f"Missing downloaded GSQ-RCO shard: {build['file']}")
+    want_mtp = (s.plan.get("spec_type") != "none") if s.plan else bool(s.config.spec_enabled)
+    s.emit("model", 0, 1, f"Preparing {build['build']} for Strata main engine")
+    strata_engine.ensure_gguf_prepared(
+        control, shard, build,
+        backend=str((pkg or {}).get("backend") or "hip"),
+        prepare_mtp=want_mtp and wanted_drafter != "dflash2",
+        out_base=s.models / strata_engine.MODEL_DIR,
+        data_root=strata_engine.strata_data_dir(s.work),
+        log=s.log,
+    )
+
+
+def _prepare_strata_main(s: _Setup, control: Path, build: dict, ple_kind: str, eng_dir: Path | None,
+                         wanted_drafter: str) -> None:
+    model = strata_engine.find_model_file(s.models, build["file"])
+    ple = strata_engine.find_model_file(s.models, strata_engine.PLE_FILES[ple_kind])
+    tokenizer = strata_engine.find_raw_tokenizer_dir(s.models)
+    want_mtp = bool(s.config.spec_enabled) and s.config.strata_loop != "t2" and wanted_drafter != "off"
+    mtp = strata_engine.find_model_file(s.models, strata_engine.MTP_FILE) if want_mtp else None
+    vision = strata_engine.find_model_file(s.models, strata_engine.VISION_FILE) if s.config.vision else None
+    if model is None or ple is None or tokenizer is None:
+        return
+    s.emit("model", 0, 1, f"Preparing Strata {build['build']} for main engine")
+    res = strata_engine.ensure_main_tier_prepared(
+        control, model, ple, tokenizer, build["build"],
+        mtp_path=mtp, vision_path=vision, out_base=model.parent,
+        data_root=strata_engine.strata_data_dir(s.work), log=s.log,
+    )
+    if res.get("ok"):
+        return
+    if res.get("reason") != "disk" or not strata_engine.has_q4lite_engine(eng_dir):
+        raise RuntimeError(str(res.get("message") or f"Failed to prepare Strata {build['build']} for main engine"))
+    s.log(f"WARNING: {res.get('message') or 'Not enough disk space for main-engine conversion'}; "
+          "staying on strata-q4-lite.")
+
+
+def _fetch_strata(s: _Setup) -> None:
+    pkg = (s.plan or {}).get("strata_pkg") or strata_engine.select_engine_package(s.card)
+    assets = resolve_model_assets(s.config, s.mid, s.library, plan=s.plan, card=s.card, host_ram_gib=s.host_ram_gib)
+    build = strata_engine.BUILDS[s.mid]
+    (s.models / strata_engine.MODEL_DIR).mkdir(parents=True, exist_ok=True)
+    missing = {item["key"] for item in assets["missing"]}
+    s.download(_strata_downloads(s, assets["missing"]))
+
+    control, eng_dir, _, _ = strata_engine.resolve_runtime(s.work, pkg)
+    if control is None or s.cancelled():
+        return
+    wanted_drafter = str(getattr(s.config, "strata_drafting", "auto") or "auto").lower()
+    if strata_engine.is_gguf_build(s.mid):
+        if "strata_gguf_prep" in missing:
+            _prepare_strata_gguf(s, control, build, pkg, wanted_drafter)
+    elif assets.get("strata_route") == "main" and "strata_main_prep" in missing:
+        _prepare_strata_main(s, control, build, str(assets.get("strata_ple") or "q8"), eng_dir, wanted_drafter)
+    else:
+        tokenizer = strata_engine.find_tokenizer_dir(s.models)
+        if tokenizer is not None and not strata_engine.is_compiled_tokenizer_dir(tokenizer):
+            try:
+                strata_engine.ensure_compiled_tokenizer(control, tokenizer, log=s.log)
+            except Exception as exc:
+                s.log(f"Deferred Strata tokenizer compilation to launch ({exc})")
+
+    if "strata_dflash2" in missing and not s.cancelled():
+        s.emit("drafter", 0, 1, "Downloading & packing Qwen4 DFlash-2 drafter")
+        has_main = eng_dir and strata_engine.has_main_engine(eng_dir)
+        strata_engine.ensure_dflash2_pack(
+            control, strata_engine.strata_data_dir(s.work),
+            engine_exe=eng_dir / strata_engine.main_engine_exe_name() if has_main else None, log=s.log,
+        )
+
+
+# ---- Qwen4 on llama.cpp ----
+
+def _qwen4_backend(s: _Setup) -> str:
+    return (s.plan or {}).get("runtime_backend") or qwen4_engine.effective_runtime_backend(s.mid, s.backend, s.card)
+
+
+def _install_qwen4(s: _Setup) -> None:
+    backend = _qwen4_backend(s)
+    if qwen4_engine.find_executable(s.work, key=s.mid, backend=backend) is None:
+        label = qwen4_engine.engine_label_for(s.mid, backend, s.card)
+        s.emit("engine", 0, 1, f"Installing {label}")
+        qwen4_engine.install_runtime(s.work, s.progress("engine", label), s.cancelled, s.log,
+                                     key=s.mid, backend=backend)
+
+
+def _fetch_qwen4(s: _Setup) -> None:
+    prof = qwen4_engine.GGUF_PROFILES[s.mid]
+    folder = s.models / prof["dir"]
+    folder.mkdir(parents=True, exist_ok=True)
+    rows = [
+        _profile_download(s.models, prof, fname) for fname in prof["files"]
+        if qwen4_engine.find_profile_file(s.models, s.mid, fname, library=s.library) is None
+    ]
+    if (_wants_qwen4_dflash2(s, _qwen4_backend(s))
+            and qwen4_engine.find_dflash2_file(s.models, library=s.library) is None):
+        name = qwen4_engine.ISTA_DFLASH2_Q4
+        rows.append(_Download(
+            name, folder / name, qwen4_engine.dflash2_download_url(), qwen4_engine.ISTA_DFLASH2_SIZE,
+            qwen4_engine.ISTA_DFLASH2_SHA256, qwen4_engine.ISTA_DFLASH2_REPO, "drafter",
+        ))
+    s.download(rows, skip_existing=True)
+
+
+# ---- Qwen3.8 on q27 ----
+
+def _install_q27(s: _Setup) -> None:
+    if q27_engine.find_runtime(s.work) is None:
+        s.emit("engine", 0, 1, f"Installing {q27_engine.ENGINE_LABEL}")
+        q27_engine.install_runtime(s.work, s.progress("engine", q27_engine.ENGINE_LABEL), s.cancelled, s.log)
+
+
+def _fetch_q27(s: _Setup) -> None:
+    drafter = _q27_drafter(s.config)
+    wanted = [("model", "", q27_engine.WEIGHT_PROFILES[s.mid])]
+    if drafter:
+        wanted.append(("drafter", " drafter", drafter[1]))
+    for step, suffix, profile in wanted:
+        if q27_engine.find_checkpoint_dir(s.models, profile["dir"]) is None:
+            s.log(f"Downloading {profile['label']}{suffix} from {profile['repo']}")
+            q27_engine.download_repo(
+                profile["repo"], profile["rev"], s.models / profile["dir"],
+                progress=s.progress(step, profile["label"]), cancelled=s.cancelled, log=s.log,
+            )
+
+
+# ---- Other llama.cpp models ----
+
+def _install_nemochonk(s: _Setup) -> None:
+    if llamacpp_engine.find_nemochonk_llama_server(s.config, backend=s.backend) is None:
+        label = f"llama.cpp {llamacpp_engine.NEMOCHONK_LLAMA_TAG}"
+        s.emit("engine", 0, 1, f"Installing {label} ({s.backend})")
+        llamacpp_engine.install_nemochonk_llama_cpp(
+            s.config, s.backend, progress=s.log, on_bytes=s.progress("engine", label), cancel_event=s.cancel_event,
+        )
+
+
+def _install_llama_cpp(s: _Setup) -> None:
+    if llamacpp_engine.find_llama_server(s.config, backend=s.backend) is None:
+        label = f"llama.cpp {llamacpp_engine.LLAMA_CPP_TAG}"
+        s.emit("engine", 0, 1, f"Installing {label} ({s.backend})")
+        llamacpp_engine.install_llama_cpp(
+            s.config, s.backend, progress=s.log, on_bytes=s.progress("engine", label), cancel_event=s.cancel_event,
+        )
+
+
+def _fetch_ggufs(s: _Setup) -> None:
+    missing = resolve_model_assets(s.config, s.mid, s.library, plan=s.plan)["missing"]
+    total = sum(item["bytes"] for item in missing)
+    done = 0
+    for item in missing:
+        s.check_cancelled()
+        if item["key"] not in catalog.ALL_ARTIFACTS:
+            raise RuntimeError(f"Missing local file: {item['name']}")
+        download_gguf_artifact(
+            s.config, item["key"],
+            progress_cb=lambda d, _t, base=done, i=item: s.emit(i["role"], base + d, total, i["name"]),
+            cancel_event=s.cancel_event,
+            log_cb=s.log,
+        )
+        done += item["bytes"]
+
+
+class _Engine(NamedTuple):
+    assets: Callable[[_Request], dict]
+    install_runtime: Callable[[_Setup], None]
+    fetch_weights: Callable[[_Setup], None]
+
+
+# A new engine needs three functions and one entry here. Every other llama.cpp model uses the default.
+_LLAMA_CPP = _Engine(_llama_assets, _install_llama_cpp, _fetch_ggufs)
+_ENGINES = {
+    "basalt": _Engine(_basalt_assets, _install_basalt, _fetch_basalt),
+    "strata": _Engine(_strata_assets, _install_strata, _fetch_strata),
+    "llama_qwen4": _Engine(_qwen4_assets, _install_qwen4, _fetch_qwen4),
+    "q27": _Engine(_q27_assets, _install_q27, _fetch_q27),
+    "llama_mistral5": _Engine(_llama_assets, _install_nemochonk, _fetch_ggufs),
+}
+
 
 
 @catalog_scan()
