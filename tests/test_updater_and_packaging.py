@@ -9,6 +9,7 @@ import io
 import json
 import os
 import shutil
+import re
 import subprocess
 import sys
 import tempfile
@@ -21,7 +22,7 @@ from pathlib import Path
 from unittest import mock
 
 import make_icon
-from ai_station import app, installer, updater
+from ai_station import __version__, app, installer, updater
 from ai_station.config import Config
 from tests.isolation import isolated_env
 
@@ -715,6 +716,19 @@ class UpdaterAndPackagingTests(unittest.TestCase):
         self.assertIn("vulkan-loader", flake)
         self.assertIn("/run/opengl-driver/lib", flake)
         self.assertIn("run-station.py", flake)
+
+    def test_release_files_carry_the_app_version(self) -> None:
+        root = Path(__file__).resolve().parents[1]
+        found = {
+            "flake.nix": re.findall(r'^\s*version = "([^"]+)";', (root / "flake.nix").read_text(encoding="utf-8"), re.M),
+            "ai-station.iss": re.findall(
+                r'#define MyAppVersion "([^"]+)"', (root / "windows" / "ai-station.iss").read_text(encoding="utf-8")),
+            "README.md": re.findall(
+                r"(?:Download AI Station v|AI-Station-Setup-|AI-Station-)(\d+\.\d+\.\d+)",
+                (root / "README.md").read_text(encoding="utf-8")),
+        }
+        for name, versions in found.items():
+            self.assertEqual(set(versions), {__version__}, name)
 
 
 if __name__ == "__main__":

@@ -42,7 +42,7 @@ def _bootstrap_basalt_paths() -> None:
 
 
 _bootstrap_basalt_paths()
-from model_file import ModelFile, ModelWriter, SECTION_ALIGN, Stream  # noqa: E402
+from model_file import ModelFile, ModelWriter  # noqa: E402
 
 ALIGN = 32
 GGML_F32 = 0
@@ -166,7 +166,6 @@ def _pack_scales_k4(sc: np.ndarray, mn: np.ndarray) -> np.ndarray:
 
 def _quantize_k4_k5_subblocks(sub: np.ndarray, nmax: int) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Quantize (n, 8, 32) float32 sub-blocks into (d_f16, dmin_f16, sc_u8, mn_u8, u_u8[n, 8, 32])."""
-    n = sub.shape[0]
     xmin = np.minimum(sub.min(axis=2), np.float32(0.0))
     xmax = np.maximum(sub.max(axis=2), np.float32(0.0))
     bmin = -xmin

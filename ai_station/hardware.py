@@ -282,7 +282,7 @@ def recommend_for_hardware(
             model_id = "qwen4-ista-iq3xxs"
             recommended_preset = "qwen4_precision"
             reason = (
-                f"32 GB GPU: Qwen4 35B A3B ISTA GSQ-RCO IQ3_XXS fits 40/40 layers 100% in VRAM with near-BF16 accuracy, "
+                "32 GB GPU: Qwen4 35B A3B ISTA GSQ-RCO IQ3_XXS fits 40/40 layers 100% in VRAM with near-BF16 accuracy, "
                 "1M context, Q8_0 KV, and embedded MTP. Inkling 2 Mini Q4_K_XL is 1 click away; Gemma 4 31B for chat & prose."
             )
         headline = f"Ideal for {gpu_name} ({vram_text}, {ram_text})"
@@ -306,7 +306,7 @@ def recommend_for_hardware(
             model_id = "qwen4-ista-iq3xxs"
             recommended_preset = "qwen4_balanced"
             reason = (
-                f"24 GB GPU: Qwen4 35B A3B ISTA GSQ-RCO IQ3_XXS (14.0 GB GPU, near-BF16) fits ~95–100% in VRAM with "
+                "24 GB GPU: Qwen4 35B A3B ISTA GSQ-RCO IQ3_XXS (14.0 GB GPU, near-BF16) fits ~95–100% in VRAM with "
                 "Q8_0 PLE (0 GiB VRAM) and embedded MTP. Inkling 2 Mini IQ4_XS (262K) is 1 click away; Gemma 4 26B for chat & prose."
             )
         headline = f"Ideal for {gpu_name} ({vram_text}, {ram_text})"
@@ -345,14 +345,14 @@ def recommend_for_hardware(
             model_id = "qwen4-ista-iq3xxs"
             recommended_preset = "qwen4_balanced"
             reason = (
-                f"16 GB NVIDIA GPU: Qwen4 35B A3B ISTA GSQ-RCO IQ3_XXS (14.0 GB GPU, near-BF16) on CUDA 13.5 + Dec 7 MTP "
+                "16 GB NVIDIA GPU: Qwen4 35B A3B ISTA GSQ-RCO IQ3_XXS (14.0 GB GPU, near-BF16) on CUDA 13.5 + Dec 7 MTP "
                 "and Q8_0 PLE (0 GiB VRAM). Qwen4 Strata Compact (100% VRAM + Loop) and Inkling 2 Mini UD-IQ3_XXS are 1 click away."
             )
         else:
             model_id = "qwen4-ista-iq2s"
             recommended_preset = "qwen4_balanced"
             reason = (
-                f"16 GB GPU: Qwen4 35B A3B ISTA GSQ-RCO IQ2_S (11.9 GB GPU) via Vulkan + Q8_0 PLE and embedded MTP. "
+                "16 GB GPU: Qwen4 35B A3B ISTA GSQ-RCO IQ2_S (11.9 GB GPU) via Vulkan + Q8_0 PLE and embedded MTP. "
                 "Inkling 2 Mini UD-IQ3_XXS (100% VRAM coding) is also 1 click away."
             )
         family_picks = {
@@ -369,7 +369,7 @@ def recommend_for_hardware(
             model_id = "qwen4-strata-compact"
             recommended_preset = "qwen4_fast"
             reason = (
-                f"12 GB AMD GPU: Qwen4 35B A3B Strata Compact via native AMD HIP + dynamic GPU expert cache + MTP. "
+                "12 GB AMD GPU: Qwen4 35B A3B Strata Compact via native AMD HIP + dynamic GPU expert cache + MTP. "
                 "Qwen4 ISTA IQ2_S (Vulkan) and Inkling 2 Mini UD-Q2_K_XL are 1 click away; Gemma 4 12B for chat & prose."
             )
         else:
@@ -384,7 +384,7 @@ def recommend_for_hardware(
                 )
             else:
                 reason = (
-                    f"12 GB GPU: Qwen4 35B A3B ISTA GSQ-RCO IQ2_S (11.9 GB GPU) keeps ~70–80% of experts on-GPU with dynamic CPU MoE, "
+                    "12 GB GPU: Qwen4 35B A3B ISTA GSQ-RCO IQ2_S (11.9 GB GPU) keeps ~70–80% of experts on-GPU with dynamic CPU MoE, "
                     "Q8_0 PLE (0 GiB VRAM), and fast drafting. Inkling 2 Mini UD-Q2_K_XL is 1 click away; Gemma 4 12B for chat & prose."
                 )
         family_picks = {

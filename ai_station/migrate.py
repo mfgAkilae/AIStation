@@ -8,7 +8,6 @@ downloaded models, engines, and legacy JSON configs 100% intact for zero-copy re
 
 from __future__ import annotations
 
-import copy
 import json
 import logging
 import os
@@ -24,7 +23,6 @@ from .config import (
     API_KEY_PATTERN,
     BASALT_LOOP_MODES,
     BASALT_MEMORY_MODES,
-    CONFIG_NAME,
     DRAFT_SAMPLING_MODES,
     KV_CACHE_CHOICES,
     LOCAL_HOST,
@@ -35,7 +33,6 @@ from .config import (
     MIN_FIT_CONTEXT,
     MIN_SUBAGENT_CONTEXT,
     NATIVE_MAX_CONTEXT,
-    PER_MODEL_KEYS,
     Q27_KV_TYPES,
     Q27_SPEC_MODES,
     QWEN4_PROFILES,

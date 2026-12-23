@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from ai_station import benchmark as b, measured as m, model_pool as mp, routing
+from ai_station import benchmark as b, measured as m, model_pool as mp
 from ai_station.config import Config
 
 

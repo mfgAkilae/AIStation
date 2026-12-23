@@ -14,7 +14,6 @@ import shlex
 import shutil
 import stat
 import subprocess
-import sys
 import tempfile
 from pathlib import Path
 from typing import Callable
@@ -676,7 +675,7 @@ def unsupported_card_reason(card: dict | None) -> str:
     name = str(card.get("name") or "this GPU")
     vendor = str(card.get("vendor") or "").lower()
     if vendor == "intel" or "intel" in name.lower() or "arc" in name.lower():
-        return f"Strata Qwen4 .strata packs require an AMD Radeon (RX 6000/7000/9000, Strix Halo) or NVIDIA CUDA GPU (no Intel SYCL .strata host yet)."
+        return "Strata Qwen4 .strata packs require an AMD Radeon (RX 6000/7000/9000, Strix Halo) or NVIDIA CUDA GPU (no Intel SYCL .strata host yet)."
     if vendor == "amd" or "radeon" in name.lower():
         return f"{name} is not supported by Strata Qwen4 HIP packages (requires RX 6000 RDNA2, RX 7000 RDNA3, Strix Halo 8060S, or RX 9000 RDNA4)."
     return f"{name} is not supported by Strata Qwen4 prebuilt packages."
@@ -1689,9 +1688,7 @@ def plan_strata(
     build = BUILDS[model_id]
     pkg = select_engine_package(card, p)
     free_mib = float(card.get("mem_free") or 0.0) if card else 0.0
-    total_mib = float(card.get("mem_total") or 0.0) if card else 0.0
     free_gib = free_mib / 1024.0
-    total_gib = total_mib / 1024.0
     notes: list[str] = []
     warnings: list[str] = []
 

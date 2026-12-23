@@ -43,7 +43,7 @@ def install(prefix: Path, key: str, release: feeds.Release, progress, cancelled)
             path = work / asset.name
             progress(asset.name, 0, asset.size)
             download_verified(asset.url, path, asset.sha256,
-                              lambda n, total: progress(asset.name, n, total or asset.size), cancelled)
+                              lambda n, total, asset=asset: progress(asset.name, n, total or asset.size), cancelled)
             if path.stat().st_size != asset.size:
                 raise ValueError(f"Incorrect size for {asset.name}")
             if key.startswith("llama-"):

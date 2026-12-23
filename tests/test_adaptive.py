@@ -15,7 +15,7 @@ class AdaptiveTests(unittest.TestCase):
             for expr, ok in [("min(9, max(x, 0))", True), ("max(0,min(9,x))", True),
                              ("min(0,max(9,x))", False), ("x + 1", False), ("other()", False)]:
                 with self.subTest(expr=expr):
-                    def answer(prompt):
+                    def answer(prompt, expr=expr):
                         return {"line": 2, "replacement": "    return " + expr}
                     if expr in ("x + 1", "other()"):
                         with self.assertRaises(ValueError):

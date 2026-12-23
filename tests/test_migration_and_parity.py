@@ -6,7 +6,6 @@ import hashlib
 import importlib.util
 import json
 import os
-import sys
 import threading
 import time
 import unittest
@@ -15,7 +14,7 @@ import urllib.request
 from pathlib import Path
 from unittest import mock
 
-from ai_station import app, catalog, clients, config as config_mod, installer, migrate, settings as settings_mod, updater, vram
+from ai_station import app, clients, config as config_mod, installer, migrate, updater, vram
 from ai_station.config import Config
 from ai_station.engines import q27
 from tests.isolation import isolated_env

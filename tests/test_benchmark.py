@@ -181,7 +181,7 @@ class Benchmarks(unittest.TestCase):
             with self.subTest(ctx=ctx, mode=mode), patch.object(b, "request") as request, \
                     patch.object(b, "check", return_value=True), patch.object(b, "Sensors") as sensors:
                 sensors.metrics.return_value = {}
-                request.side_effect = lambda *a, **k: dict(outputs=limit, stream=None, answer=None, no_loop=None,
+                request.side_effect = lambda *a, limit=limit, **k: dict(outputs=limit, stream=None, answer=None, no_loop=None,
                                                           ttft=0.1, cached=0)
                 row = b.measure(worker, threading.Event(), 4096, False, sensors)
                 self.assertEqual([c.kwargs["max_tokens"] for c in request.call_args_list], [limit, limit])

@@ -13,7 +13,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from unittest import mock
 
-from ai_station import app, autotune, catalog, clients, config as cfg_mod, gguf_meta, hardware, model_pool, provision, supervisor, vram
+from ai_station import app, autotune, catalog, clients, config as cfg_mod, gguf_meta, hardware, model_pool, provision, vram
 from ai_station.engines import basalt as basalt_engine, llamacpp as llamacpp_engine
 
 RTX_5090 = {
@@ -53,8 +53,7 @@ def isolated_env():
         with mock.patch("ai_station.engines.qwen4._system_cublas", return_value=True), \
              mock.patch("ai_station.config.discover_sibling_assets", return_value={"qwen_prefixes": [], "model_dirs": [], "llama_bins": [], "llama_bin_roots": []}), \
              mock.patch("ai_station.engines.basalt.discover_sibling_assets", return_value={"qwen_prefixes": [], "model_dirs": [], "llama_bins": [], "llama_bin_roots": []}), \
-             mock.patch("ai_station.engines.llamacpp.discover_sibling_assets", return_value={"qwen_prefixes": [], "model_dirs": [], "llama_bins": [], "llama_bin_roots": []}), \
-             mock.patch("ai_station.provision.discover_sibling_assets", return_value={"qwen_prefixes": [], "model_dirs": [], "llama_bins": [], "llama_bin_roots": []}):
+             mock.patch("ai_station.engines.llamacpp.discover_sibling_assets", return_value={"qwen_prefixes": [], "model_dirs": [], "llama_bins": [], "llama_bin_roots": []}):
             try:
                 yield tmp
             finally:
@@ -297,7 +296,7 @@ class Mistral5NanoTests(unittest.TestCase):
             res_derisk = provision.resolve_model_assets(cfg, "mistral5-nano-basalt-derisked")
             self.assertTrue(any(f["key"] == "basalt_mistral5_pack" for f in res_derisk["files"]))
 
-            rt10 = _make_fake_basalt_runtime(work_dir / "engine" / "basalt-0.10.0", with_mistral5=True)
+            _make_fake_basalt_runtime(work_dir / "engine" / "basalt-0.10.0", with_mistral5=True)
             res10 = provision.resolve_model_assets(cfg, "mistral5-nano-basalt")
             self.assertTrue(res10["engine_ready"])
 

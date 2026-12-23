@@ -682,8 +682,6 @@ class AppIntegrationTests(unittest.TestCase):
             station = app.Station(cfg)
             try:
                 # 1. Active async switch blocks non-forced unload with 409 and cancels cleanly on force=True
-                started = threading.Event()
-                release = threading.Event()
                 calls: list[str] = []
 
                 def fake_start(mid, **_kw):

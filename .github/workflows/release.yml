@@ -11,13 +11,35 @@ on:
         required: true
 
 permissions:
-  contents: write
+  contents: read
+
+env:
+  TAG: ${{ inputs.tag || github.ref_name }}
 
 jobs:
+  version:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - name: Tag matches the app version
+        run: |
+          python3 -c "import os, ai_station; tag, want = os.environ['TAG'], 'v' + ai_station.__version__; assert tag == want, f'Tag {tag} does not match {want}'"
+
+  # Runs beside the builds. Nothing is published unless it passes.
+  checks:
+    uses: ./.github/workflows/ci.yml
+    with:
+      ref: ${{ inputs.tag || github.ref }}
+
   build-windows:
+    needs: version
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -112,9 +134,12 @@ jobs:
             dist/AI-Station-Setup-*.exe.sha256
 
   build-linux:
+    needs: version
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -130,18 +155,30 @@ jobs:
             dist/AI-Station-*-x86_64.AppImage.sha256
 
   publish:
-    needs: [build-windows, build-linux]
+    needs: [checks, build-windows, build-linux]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+      artifact-metadata: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
       - uses: actions/download-artifact@v4
         with:
           path: release-assets
           merge-multiple: true
+      - name: Sign build provenance
+        uses: actions/attest@v4
+        with:
+          subject-path: |
+            release-assets/*.exe
+            release-assets/*.AppImage
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ inputs.tag || github.ref_name }}
         run: |
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" release-assets/* --clobber
@@ -151,7 +188,6 @@ jobs:
       - name: Publish migration bridge releases to QwenStation & InklingStation (if token configured)
         env:
           GH_TOKEN: ${{ secrets.CROSS_REPO_RELEASE_TOKEN }}
-          TAG: ${{ inputs.tag || github.ref_name }}
         run: |
           if [ -n "$GH_TOKEN" ]; then
             python3 packaging/publish_migration_releases.py --version "$TAG" --assets-dir release-assets

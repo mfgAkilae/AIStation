@@ -1,0 +1,6 @@
+target-version = "py310"
+line-length = 120
+
+[lint]
+# Real defects only: undefined names, unused code, late-binding closures and lost exception causes.
+select = ["E9", "F", "B023", "B904", "PLE"]

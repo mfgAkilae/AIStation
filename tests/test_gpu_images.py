@@ -2,6 +2,7 @@
 
 import json
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import threading
@@ -43,6 +44,15 @@ class GPUImageTests(unittest.TestCase):
                     urllib.request.urlopen(base + path, timeout=5)
                 self.assertEqual(error.exception.code, 404)
                 error.exception.close()
+
+    @unittest.skipUnless(shutil.which("node"), "Node.js required to exercise dashboard JavaScript")
+    def test_dashboard_scripts_parse(self):
+        html = (ROOT / "dashboard.html").read_text(encoding="utf-8")
+        scripts = re.findall(r"<script>(.*?)</script>", html, re.DOTALL)
+        self.assertTrue(scripts)
+        for script in scripts:
+            subprocess.run(["node", "--check", "-"], input=script, text=True, encoding="utf-8",
+                           capture_output=True, check=True, timeout=60)
 
     @unittest.skipUnless(shutil.which("node"), "Node.js required to exercise dashboard JavaScript")
     def test_dashboard_matches_driver_names_to_images(self):
