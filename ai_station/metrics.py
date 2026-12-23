@@ -314,6 +314,90 @@ def _trim_per_pos(per_pos: dict[int, float], drafts: float, max_positions: int =
     return pcts
 
 
+def _latency(samples: dict, metric: str) -> dict:
+    """Sum, count, mean, median and p95 of one Prometheus histogram in seconds."""
+    total, count = _num(samples, metric + "_sum"), _num(samples, metric + "_count")
+    return {
+        "sum": total,
+        "count": count,
+        "avg": _r(total / count, 2) if count > 0 else None,
+        "p50": _r(histogram_quantile(samples, metric + "_bucket", 0.50), 2),
+        "p95": _r(histogram_quantile(samples, metric + "_bucket", 0.95), 2),
+    }
+
+
+def _best_tps(best: dict, phase: str) -> float:
+    return to_float(best[phase].get("tok_s") or 0.0) if isinstance(best.get(phase), dict) else 0.0
+
+
+def _accept_series(slot: dict) -> tuple[list[float], list[float]]:
+    """Acceptance per draft position in percent, and the recent acceptance history of one slot."""
+    per_pos, hist = slot.get("accept_pos"), slot.get("accept_hist")
+    return (
+        [round(to_float(x) * 100.0 if to_float(x) <= 1.0 else to_float(x), 1)
+         for x in per_pos[:16] if isinstance(x, (int, float))] if isinstance(per_pos, list) else [],
+        [round(to_float(x), 2) for x in hist[-60:] if isinstance(x, (int, float))] if isinstance(hist, list) else [],
+    )
+
+
+def _slot_row(sid: int, phase: str, busy: bool, *, n_ctx: int, ctx_used: int, prompt: int, cached: int, fed: int,
+              out: int, max_new: int, tok_s: float, ttft_s: float | None, draft_len: float | None,
+              offered: int, accepted: int) -> dict:
+    return {
+        "id": sid,
+        "rid": f"Slot {sid + 1}",
+        "role": "agent",
+        "state": "running" if busy else ("warm" if ctx_used > 0 else "idle"),
+        "phase": phase if busy else ("cached" if ctx_used > 0 else "idle"),
+        "n_ctx": n_ctx,
+        "n_past": ctx_used,
+        "ctx_used": ctx_used,
+        "prompt": prompt,
+        "cached": cached,
+        "fed": fed,
+        "out": out,
+        "max_new": max_new,
+        "tok_s": _r(tok_s, 1) if tok_s > 0 else None,
+        "ttft_s": _r(ttft_s, 2),
+        "draft_len": _r(draft_len, 2),
+        "accept_pct": _r(100.0 * accepted / offered, 1) if offered > 0 else None,
+    }
+
+
+def _mark_slot_prefill(row: dict, done: int, total: int, rate: float | None) -> None:
+    row["prefill_progress"] = _r(min(1.0, done / total), 3)
+    row["prefill_done"] = int(done)
+    row["prefill_total"] = int(total)
+    row["prefill_total_approx"] = False
+    row["prefill_tps"] = _r(rate, 1) if rate and rate > 0 else None
+    row["prefill_eta_s"] = _estimate_prefill_eta(done, total, rate)
+
+
+def _request_row(rid: str, when, *, prompt: int, cached: int, prompt_tps: float | None, ttft_s, out: int,
+                 gen_tps: float | None, duration_s, offered: int, accepted: int, draft_len: float | None,
+                 finish: str, slot: int = 0) -> dict:
+    return {
+        "id": rid,
+        "t": _fmt_time(when),
+        "slot": slot,
+        "prompt_tokens": prompt,
+        "cached_tokens": cached,
+        "new_prompt_tokens": max(0, prompt - cached),
+        "cache_hit_pct": _r(100.0 * cached / prompt, 1) if prompt > 0 else None,
+        "prompt_tps": prompt_tps,
+        "ttft_s": _r(ttft_s, 2),
+        "gen_tokens": out,
+        "gen_tps": gen_tps,
+        "tpot_ms": _r(1000.0 / gen_tps, 2) if gen_tps and gen_tps > 0 else None,
+        "duration_s": _r(duration_s, 2),
+        "drafted": offered,
+        "accepted": accepted,
+        "accept_pct": _r(100.0 * accepted / offered, 1) if offered > 0 else None,
+        "draft_len": draft_len,
+        "finish": finish,
+    }
+
+
 class Tracker:
     """Thread-safe telemetry aggregator normalizing Basalt, q27, and llama.cpp metrics."""
 
@@ -492,6 +576,142 @@ class Tracker:
         if activity != self._activity:
             self._activity = activity
             self._activity_since = now
+
+    def _detect_restart_locked(self, requests: float, generated: float) -> None:
+        """Counters that run backwards mean a new Basalt or Strata process. Drop what belongs to the old one."""
+        if (
+            (self._basalt_prev_reqs is not None and requests < self._basalt_prev_reqs)
+            or (self._basalt_prev_gen is not None and generated < self._basalt_prev_gen)
+        ):
+            self._basalt_req_ids.clear()
+            self._strata_finish.clear()
+            self._basalt_mark = None
+            self._totals["peak_gen_tps"] = 0.0
+            self._totals["peak_prompt_tps"] = 0.0
+        self._basalt_prev_reqs = to_float(requests)
+        self._basalt_prev_gen = to_float(generated)
+
+    def _new_requests_locked(self, rows: list) -> list[dict]:
+        """Requests that were not recorded before, oldest first so the newest ends up on top."""
+        fresh = []
+        for raw in reversed(rows):
+            if not isinstance(raw, dict):
+                continue
+            rid = str(raw.get("id") or "")
+            if rid and rid in self._basalt_req_ids:
+                continue
+            if rid:
+                self._basalt_req_ids.add(rid)
+            fresh.append(raw)
+        return fresh
+
+    def _record_engine_request_locked(self, raw: dict, gen_tps: float | None, ttft_s) -> None:
+        prompt, cached = to_int(raw.get("prompt_tokens") or 0), to_int(raw.get("reused") or 0)
+        prompt_s = to_float(raw.get("prompt_ms") or 0.0) / 1000.0
+        self._requests.append(_request_row(
+            str(raw.get("id") or ""), raw.get("time"), slot=to_int(raw.get("slot") or 0),
+            prompt=prompt, cached=cached, prompt_tps=_r(_safe_prompt_tps(max(0, prompt - cached), prompt_s), 0),
+            ttft_s=ttft_s, out=to_int(raw.get("output_tokens") or 0), gen_tps=gen_tps,
+            duration_s=raw.get("duration_s"),
+            offered=to_int(raw.get("drafts_offered") or 0), accepted=to_int(raw.get("drafts_accepted") or 0),
+            draft_len=_r(to_float(raw["draft_len"]), 2) if raw.get("draft_len") is not None else None,
+            finish=str(raw.get("finish") or "stop"),
+        ))
+
+    def _speed_records_locked(self, live_gen: float, live_prompt: float, best: dict, last_gen: float = 0.0) -> dict:
+        """Peak and latest speeds from finished requests and live rates, never from counter jumps."""
+        gen = [to_float(r["gen_tps"]) for r in self._requests if r.get("gen_tps")]
+        prompt = [to_float(r["prompt_tps"]) for r in self._requests if r.get("prompt_tps")]
+        last = self._requests[-1] if self._requests else {}
+        old = self._totals
+        return {
+            "peak_gen_tps": round(max(to_float(old.get("peak_gen_tps") or 0.0), _best_tps(best, "decode"),
+                                      live_gen, last_gen, *gen), 1),
+            "peak_prompt_tps": round(max(to_float(old.get("peak_prompt_tps") or 0.0), _best_tps(best, "prefill"),
+                                         live_prompt, *prompt), 1),
+            "last_gen_tps": round(to_float(
+                last.get("gen_tps") or max(live_gen, 0.0) or max(last_gen, 0.0) or old.get("last_gen_tps") or 0.0), 1),
+            "last_prompt_tps": round(to_float(
+                last.get("prompt_tps") or max(live_prompt, 0.0) or old.get("last_prompt_tps") or 0.0), 1),
+        }
+
+    def _publish_locked(
+        self,
+        now: float,
+        *,
+        activity: str,
+        phase: str,
+        running: int,
+        waiting: int,
+        gen_tps: float,
+        prompt_tps: float,
+        prefill: tuple[float | None, int, int] | None,
+        prefill_rate: float | None,
+        kv: tuple[int, int, int, int],
+        kv_dtype: str,
+        accept_pct: float,
+        mean_accept: float,
+        totals: dict,
+        gpu: dict | None,
+        hw_ext: dict,
+    ) -> None:
+        """Publish one Basalt or Strata sample. `prefill` is (progress, done, total), `kv` is (used, active, cache, size)."""
+        used, active, cache, size = (to_int(x) for x in kv)
+        pct, active_pct, cache_pct = ((100.0 * x / size) if size > 0 else 0.0 for x in (used, active, cache))
+        progress, done, total = prefill or (None, 0, 0)
+        self._live = {
+            "gen_tps": round(gen_tps, 1),
+            "prompt_tps": round(prompt_tps, 1),
+            "running": running,
+            "waiting": waiting,
+            "activity": activity,
+            "activity_seconds": round(now - self._activity_since, 1),
+            "phase": phase if running > 0 else "",
+            "prefill_progress": _r(progress, 3),
+            "prefill_done": int(done) if total > 0 else None,
+            "prefill_total": int(total) if total > 0 else None,
+            "prefill_total_approx": False,
+            "prefill_eta_s": _estimate_prefill_eta(done, total, prefill_rate) if total > 0 else None,
+            "prefill_elapsed_s": round(now - self._activity_since, 1) if activity == "prefill" else None,
+            "kv_pct": round(pct, 1),
+            "kv_active_pct": round(active_pct, 1),
+            "kv_cache_pct": round(cache_pct, 1),
+            "kv_tokens": used,
+            "kv_active_tokens": active,
+            "kv_cache_tokens": cache,
+            "kv_capacity": size,
+            "accept_pct": accept_pct,
+            "mean_accept": mean_accept,
+            "t": round(now, 3),
+        }
+        self._totals = totals
+        self._kv_pool = {
+            "used": used,
+            "active_tokens": active,
+            "cache_tokens": cache,
+            "free_tokens": max(0, size - used),
+            "total": size,
+            "pct": round(pct, 1),
+            "active_pct": round(active_pct, 1),
+            "cache_pct": round(cache_pct, 1),
+            "checkpoints": None,
+            "evicted": None,
+            "kv_dtype": kv_dtype,
+        }
+        self._hardware_ext = hw_ext
+        self._append_history_locked(
+            now,
+            gen_tps=gen_tps,
+            prompt_tps=prompt_tps,
+            kv_pct=pct,
+            kv_active_pct=active_pct,
+            kv_cache_pct=cache_pct,
+            running=running,
+            waiting=waiting,
+            draft_len=mean_accept if running > 0 and mean_accept > 0 else None,
+            gpu=gpu,
+            hw_ext=hw_ext,
+        )
 
     def _append_history_locked(
         self,
@@ -896,36 +1116,13 @@ class Tracker:
                 else:
                     cache_kv += min(n_ctx, max(0, ctx_used))
 
-                ap = s.get("accept_pos")
-                if isinstance(ap, list) and ap and not new_per_pos:
-                    new_per_pos = [
-                        round(float(x) * 100.0 if float(x) <= 1.0 else float(x), 1)
-                        for x in ap[:16]
-                        if isinstance(x, (int, float))
-                    ]
-                ah = s.get("accept_hist")
-                if isinstance(ah, list) and ah and not new_accept_hist:
-                    new_accept_hist = [round(float(x), 2) for x in ah[-60:] if isinstance(x, (int, float))]
-
-                seqs.append({
-                    "id": sid,
-                    "rid": f"Slot {sid + 1}",
-                    "role": "agent",
-                    "state": "running" if is_proc else ("warm" if ctx_used > 0 else "idle"),
-                    "phase": st_str if is_proc else ("cached" if ctx_used > 0 else "idle"),
-                    "n_ctx": n_ctx,
-                    "n_past": ctx_used,
-                    "ctx_used": ctx_used,
-                    "prompt": pt,
-                    "cached": reused,
-                    "fed": pf_done,
-                    "out": gen,
-                    "max_new": max_new,
-                    "tok_s": _r(s_tps, 1) if s_tps > 0 else None,
-                    "ttft_s": _r(s_ttft, 2),
-                    "draft_len": _r(s_dlen, 2),
-                    "accept_pct": _r(100.0 * s_dacc / s_doff, 1) if s_doff > 0 else None,
-                })
+                per_pos, accept_hist = _accept_series(s)
+                new_per_pos = new_per_pos or per_pos
+                new_accept_hist = new_accept_hist or accept_hist
+                seqs.append(_slot_row(
+                    sid, st_str, is_proc, n_ctx=n_ctx, ctx_used=ctx_used, prompt=pt, cached=reused, fed=pf_done, out=gen,
+                    max_new=max_new, tok_s=s_tps, ttft_s=s_ttft, draft_len=s_dlen, offered=s_doff, accepted=s_dacc,
+                ))
 
         running = max(running, slot_running)
 
@@ -944,10 +1141,6 @@ class Tracker:
             )
             active_kv = kv_used if running > 0 else 0
             cache_kv = 0 if running > 0 else kv_used
-
-        kv_pct = (100.0 * kv_used / kv_cap) if kv_cap > 0 else 0.0
-        kv_active_pct = (100.0 * active_kv / kv_cap) if kv_cap > 0 else 0.0
-        kv_cache_pct = (100.0 * cache_kv / kv_cap) if kv_cap > 0 else 0.0
 
         # Live ZERO-SPIKE decode & prefill speeds (never from counter deltas!)
         prom_decode_gauge = _num(samples, "basalt_decode_tokens_per_second")
@@ -974,13 +1167,7 @@ class Tracker:
         if prefill_slot_indices:
             fallback_pf_tps = prom_prefill_gauge or slot_prefill_tps or jlive_pf
             for seq_idx, s_done, s_pt, s_pf_rate in prefill_slot_indices:
-                rate_use = s_pf_rate or fallback_pf_tps
-                seqs[seq_idx]["prefill_progress"] = _r(min(1.0, s_done / s_pt), 3)
-                seqs[seq_idx]["prefill_done"] = int(s_done)
-                seqs[seq_idx]["prefill_total"] = int(s_pt)
-                seqs[seq_idx]["prefill_total_approx"] = False
-                seqs[seq_idx]["prefill_tps"] = _r(rate_use, 1) if rate_use and rate_use > 0 else None
-                seqs[seq_idx]["prefill_eta_s"] = _estimate_prefill_eta(s_done, s_pt, rate_use)
+                _mark_slot_prefill(seqs[seq_idx], s_done, s_pt, s_pf_rate or fallback_pf_tps)
 
         # Session averages & latencies from exact server totals + histograms
         prompt_s = _num(samples, "basalt_prompt_seconds_total") or (float(jtotals.get("prompt_ms") or 0) / 1000.0)
@@ -990,18 +1177,8 @@ class Tracker:
             _clamp_tps(jlive_pf, MAX_PROMPT_TPS), 1
         )
 
-        ttft_sum = _num(samples, "basalt_time_to_first_token_seconds_sum")
-        ttft_cnt = _num(samples, "basalt_time_to_first_token_seconds_count")
-        ttft_avg = _r(ttft_sum / ttft_cnt, 2) if ttft_cnt > 0 else None
-        ttft_p50 = _r(histogram_quantile(samples, "basalt_time_to_first_token_seconds_bucket", 0.50), 2)
-        ttft_p95 = _r(histogram_quantile(samples, "basalt_time_to_first_token_seconds_bucket", 0.95), 2)
-
-        e2e_sum = _num(samples, "basalt_request_duration_seconds_sum")
-        e2e_cnt = _num(samples, "basalt_request_duration_seconds_count")
-        e2e_avg = _r(e2e_sum / e2e_cnt, 2) if e2e_cnt > 0 else None
-        e2e_p50 = _r(histogram_quantile(samples, "basalt_request_duration_seconds_bucket", 0.50), 2)
-        e2e_p95 = _r(histogram_quantile(samples, "basalt_request_duration_seconds_bucket", 0.95), 2)
-
+        ttft = _latency(samples, "basalt_time_to_first_token_seconds")
+        e2e = _latency(samples, "basalt_request_duration_seconds")
         tpot_sum = _num(samples, "basalt_time_per_output_token_seconds_sum")
         tpot_cnt = _num(samples, "basalt_time_per_output_token_seconds_count")
         tpot_avg_ms = _r((tpot_sum / tpot_cnt) * 1000.0, 2) if tpot_cnt > 0 else (
@@ -1022,9 +1199,6 @@ class Tracker:
         gaps_over_bar = int(_num(samples, "basalt_decode_gaps_over_bar_total"))
         preemptions = int(eng_meta.get("preemptions") or 0)
 
-        best_dec = float((jbest.get("decode") or {}).get("tok_s") or 0.0) if isinstance(jbest.get("decode"), dict) else 0.0
-        best_pf = float((jbest.get("prefill") or {}).get("tok_s") or 0.0) if isinstance(jbest.get("prefill"), dict) else 0.0
-
         if drafted <= 0 and live_slot_doff > 0:
             drafted = float(live_slot_doff)
             accepted = float(live_slot_dacc)
@@ -1038,16 +1212,7 @@ class Tracker:
 
         with self._lock:
             self._engine = "Basalt"
-            if (
-                (self._basalt_prev_reqs is not None and reqs_count < self._basalt_prev_reqs)
-                or (self._basalt_prev_gen is not None and gen_total < self._basalt_prev_gen)
-            ):
-                self._basalt_req_ids.clear()
-                self._basalt_mark = None
-                self._totals["peak_gen_tps"] = 0.0
-                self._totals["peak_prompt_tps"] = 0.0
-            self._basalt_prev_reqs = float(reqs_count)
-            self._basalt_prev_gen = float(gen_total)
+            self._detect_restart_locked(reqs_count, gen_total)
             self._set_activity_locked(activity, now)
             self._seqs = seqs
             if new_per_pos:
@@ -1055,49 +1220,13 @@ class Tracker:
             if new_accept_hist:
                 self._accept_hist = new_accept_hist
 
-            # Merge completed Basalt requests from JSON /metrics (oldest->newest so newest ends up on top)
             if jreqs:
-                for raw in reversed(jreqs):
-                    if not isinstance(raw, dict):
-                        continue
-                    rid = str(raw.get("id") or "")
-                    if rid and rid in self._basalt_req_ids:
-                        continue
-                    if rid:
-                        self._basalt_req_ids.add(rid)
-                    pt = int(raw.get("prompt_tokens") or 0)
-                    reused = int(raw.get("reused") or 0)
-                    new_pt = max(0, pt - reused)
-                    out_tok = int(raw.get("output_tokens") or 0)
-                    p_ms = float(raw.get("prompt_ms") or 0.0)
-                    pf_tps = _r(_safe_prompt_tps(new_pt, p_ms / 1000.0), 0)
+                for raw in self._new_requests_locked(jreqs):
                     dec_tps = (
-                        _r(_clamp_tps(float(raw["decode_tok_s"]), MAX_DECODE_TPS), 1)
+                        _r(_clamp_tps(to_float(raw["decode_tok_s"]), MAX_DECODE_TPS), 1)
                         if raw.get("decode_tok_s") is not None else None
                     )
-                    d_off = int(raw.get("drafts_offered") or 0)
-                    d_acc = int(raw.get("drafts_accepted") or 0)
-                    d_len = _r(float(raw["draft_len"]), 2) if raw.get("draft_len") is not None else None
-                    self._requests.append({
-                        "id": rid,
-                        "t": _fmt_time(raw.get("time")),
-                        "slot": int(raw.get("slot") or 0),
-                        "prompt_tokens": pt,
-                        "cached_tokens": reused,
-                        "new_prompt_tokens": new_pt,
-                        "cache_hit_pct": _r(100.0 * reused / pt, 1) if pt > 0 else None,
-                        "prompt_tps": pf_tps,
-                        "ttft_s": _r(raw.get("ttft_s"), 2),
-                        "gen_tokens": out_tok,
-                        "gen_tps": dec_tps,
-                        "tpot_ms": _r(1000.0 / dec_tps, 2) if dec_tps and dec_tps > 0 else None,
-                        "duration_s": _r(raw.get("duration_s"), 2),
-                        "drafted": d_off,
-                        "accepted": d_acc,
-                        "accept_pct": _r(100.0 * d_acc / d_off, 1) if d_off > 0 else None,
-                        "draft_len": d_len,
-                        "finish": str(raw.get("finish") or "stop"),
-                    })
+                    self._record_engine_request_locked(raw, dec_tps, raw.get("ttft_s"))
             elif reqs_count > 0:
                 # Fallback if only Prometheus /metrics was supplied
                 snap_cur = {
@@ -1107,10 +1236,10 @@ class Tracker:
                     "gen_tokens": gen_total,
                     "prompt_s": prompt_s,
                     "decode_s": decode_s,
-                    "ttft_sum": ttft_sum,
-                    "ttft_cnt": ttft_cnt,
-                    "e2e_sum": e2e_sum,
-                    "e2e_cnt": e2e_cnt,
+                    "ttft_sum": ttft["sum"],
+                    "ttft_cnt": ttft["count"],
+                    "e2e_sum": e2e["sum"],
+                    "e2e_cnt": e2e["count"],
                     "drafted": drafted,
                     "accepted": accepted,
                 }
@@ -1119,35 +1248,23 @@ class Tracker:
                     cnt = max(1, reqs_count - m0["requests"])
                     d_pt = max(0, int(round(prompt_total - m0["prompt_tokens"])))
                     d_cached = max(0, int(round(cached_total - m0["cached_tokens"])))
-                    d_new = max(0, d_pt - d_cached)
                     d_out = max(0, int(round(gen_total - m0["gen_tokens"])))
                     d_ps = max(0.0, prompt_s - m0["prompt_s"])
                     d_ds = max(0.0, decode_s - m0["decode_s"])
-                    d_ttft = (ttft_sum - m0["ttft_sum"]) / max(1.0, ttft_cnt - m0["ttft_cnt"]) if ttft_cnt > m0["ttft_cnt"] else None
-                    d_e2e = (e2e_sum - m0["e2e_sum"]) / max(1.0, e2e_cnt - m0["e2e_cnt"]) if e2e_cnt > m0["e2e_cnt"] else None
-                    d_off = max(0, int(round(drafted - m0["drafted"])))
-                    d_acc = max(0, int(round(accepted - m0["accepted"])))
-                    dec_tps = _r(_safe_decode_tps(d_out, d_ds), 1)
-                    self._requests.append({
-                        "id": f"r_{reqs_count:04d}",
-                        "t": _fmt_time(now),
-                        "slot": 0,
-                        "prompt_tokens": d_pt,
-                        "cached_tokens": d_cached,
-                        "new_prompt_tokens": d_new,
-                        "cache_hit_pct": _r(100.0 * d_cached / d_pt, 1) if d_pt > 0 else None,
-                        "prompt_tps": _r(_safe_prompt_tps(d_new, d_ps), 0),
-                        "ttft_s": _r(d_ttft, 2),
-                        "gen_tokens": d_out,
-                        "gen_tps": dec_tps,
-                        "tpot_ms": _r(1000.0 / dec_tps, 2) if dec_tps and dec_tps > 0 else None,
-                        "duration_s": _r(d_e2e, 2),
-                        "drafted": d_off,
-                        "accepted": d_acc,
-                        "accept_pct": _r(100.0 * d_acc / d_off, 1) if d_off > 0 else None,
-                        "draft_len": None,
-                        "finish": f"{cnt} reqs" if cnt > 1 else "stop",
-                    })
+                    means = {
+                        name: (hist["sum"] - m0[name + "_sum"]) / max(1.0, hist["count"] - m0[name + "_cnt"])
+                        if hist["count"] > m0[name + "_cnt"] else None
+                        for name, hist in (("ttft", ttft), ("e2e", e2e))
+                    }
+                    self._requests.append(_request_row(
+                        f"r_{reqs_count:04d}", now, prompt=d_pt, cached=d_cached,
+                        prompt_tps=_r(_safe_prompt_tps(max(0, d_pt - d_cached), d_ps), 0),
+                        ttft_s=means["ttft"], out=d_out, gen_tps=_r(_safe_decode_tps(d_out, d_ds), 1),
+                        duration_s=means["e2e"],
+                        offered=max(0, int(round(drafted - m0["drafted"]))),
+                        accepted=max(0, int(round(accepted - m0["accepted"]))),
+                        draft_len=None, finish=f"{cnt} reqs" if cnt > 1 else "stop",
+                    ))
                 self._basalt_mark = snap_cur
 
             # Mean tokens/step (real draft_len, or exact 1 + accepted / pos1_offered from live Prometheus counters)
@@ -1178,85 +1295,28 @@ class Tracker:
                 else (live_mean_accept if live_mean_accept > 0 else None)
             )
 
-            # Real peak decode/prefill (never counter-dump spikes)
-            req_dec_peaks = [float(r["gen_tps"]) for r in self._requests if r.get("gen_tps")]
-            req_pf_peaks = [float(r["prompt_tps"]) for r in self._requests if r.get("prompt_tps")]
-            peak_gen = max(
-                float(self._totals.get("peak_gen_tps") or 0.0),
-                best_dec,
-                live_gen,
-                max(req_dec_peaks, default=0.0),
-            )
-            peak_pf = max(
-                float(self._totals.get("peak_prompt_tps") or 0.0),
-                best_pf,
-                live_prompt,
-                max(req_pf_peaks, default=0.0),
-            )
-            last_req = self._requests[-1] if self._requests else None
-            last_gen = float(last_req["gen_tps"]) if (last_req and last_req.get("gen_tps")) else (
-                live_gen if live_gen > 0 else float(self._totals.get("last_gen_tps") or 0.0)
-            )
-            last_pf = float(last_req["prompt_tps"]) if (last_req and last_req.get("prompt_tps")) else (
-                live_prompt if live_prompt > 0 else float(self._totals.get("last_prompt_tps") or 0.0)
-            )
-
-            self._live = {
-                "gen_tps": round(live_gen, 1),
-                "prompt_tps": round(live_prompt, 1),
-                "running": running,
-                "waiting": waiting,
-                "activity": activity,
-                "activity_seconds": round(now - self._activity_since, 1),
-                "phase": jlive_phase if running > 0 else "",
-                "prefill_progress": _r(slot_prefill_prog, 3) if slot_prefilling else None,
-                "prefill_done": int(slot_prefill_done_sum) if (slot_prefilling and slot_prefill_total_sum > 0) else None,
-                "prefill_total": int(slot_prefill_total_sum) if (slot_prefilling and slot_prefill_total_sum > 0) else None,
-                "prefill_total_approx": False,
-                "prefill_eta_s": _estimate_prefill_eta(
-                    slot_prefill_done_sum, slot_prefill_total_sum, live_prompt or prom_prefill_gauge or jlive_pf
-                ) if (slot_prefilling and slot_prefill_total_sum > 0) else None,
-                "prefill_elapsed_s": round(now - self._activity_since, 1) if activity == "prefill" else None,
-                "kv_pct": round(kv_pct, 1),
-                "kv_active_pct": round(kv_active_pct, 1),
-                "kv_cache_pct": round(kv_cache_pct, 1),
-                "kv_tokens": int(kv_used),
-                "kv_active_tokens": int(active_kv),
-                "kv_cache_tokens": int(cache_kv),
-                "kv_capacity": int(kv_cap),
-                "accept_pct": live_accept_pct,
-                "mean_accept": live_mean_accept,
-                "t": round(now, 3),
-            }
-            self._totals = {
-                "gen_tokens": int(round(gen_total)),
-                "prompt_tokens": int(round(prompt_total)),
-                "new_prompt_tokens": int(round(new_prompt_total)),
-                "cached_tokens": int(round(cached_total)),
+            totals = {
+                "gen_tokens": to_int(round(gen_total)),
+                "prompt_tokens": to_int(round(prompt_total)),
+                "new_prompt_tokens": to_int(round(new_prompt_total)),
+                "cached_tokens": to_int(round(cached_total)),
                 "prefix_hit_rate_pct": prefix_hit_pct,
                 "cache_saved_s": cache_saved_s,
-                "requests": int(reqs_count),
+                "requests": to_int(reqs_count),
                 "finish_reasons": finish_map,
                 "preemptions": preemptions,
                 "drafts": 0,
-                "drafted": int(round(drafted)),
-                "accepted": int(round(accepted)),
+                "drafted": to_int(round(drafted)),
+                "accepted": to_int(round(accepted)),
                 "accept_pct": accept_pct,
                 "mean_accept": sess_mean_accept,
                 "avg_gen_tps": avg_gen_tps,
                 "avg_prompt_tps": avg_prompt_tps,
-                "peak_gen_tps": round(peak_gen, 1),
-                "peak_prompt_tps": round(peak_pf, 1),
-                "last_gen_tps": round(last_gen, 1),
-                "last_prompt_tps": round(last_pf, 1),
+                **self._speed_records_locked(live_gen, live_prompt, jbest),
                 "avg_prompt_tokens": round(prompt_total / reqs_count) if reqs_count > 0 else None,
                 "avg_gen_tokens": round(gen_total / reqs_count) if reqs_count > 0 else None,
-                "ttft_avg_s": ttft_avg,
-                "ttft_p50_s": ttft_p50,
-                "ttft_p95_s": ttft_p95,
-                "e2e_avg_s": e2e_avg,
-                "e2e_p50_s": e2e_p50,
-                "e2e_p95_s": e2e_p95,
+                **{f"{name}_{stat}_s": hist[stat] for name, hist in (("ttft", ttft), ("e2e", e2e))
+                   for stat in ("avg", "p50", "p95")},
                 "tpot_avg_ms": tpot_avg_ms,
                 "decode_busy_s": decode_busy_s if decode_busy_s and decode_busy_s > 0 else None,
                 "decode_gap_last_ms": _r(gap_last, 1),
@@ -1282,19 +1342,6 @@ class Tracker:
                 or spill_meta.get("total")
                 or 0
             )
-            self._kv_pool = {
-                "used": int(kv_used),
-                "active_tokens": int(active_kv),
-                "cache_tokens": int(cache_kv),
-                "free_tokens": max(0, int(kv_cap) - int(kv_used)),
-                "total": int(kv_cap),
-                "pct": round(kv_pct, 1),
-                "active_pct": round(kv_active_pct, 1),
-                "cache_pct": round(kv_cache_pct, 1),
-                "checkpoints": None,
-                "evicted": None,
-                "kv_dtype": kv_dtype,
-            }
             if eng_meta or hw_exp_mib or hw_ram_mib:
                 self._engine_info = {
                     "engine": "Basalt",
@@ -1309,19 +1356,13 @@ class Tracker:
                     "pool_workers": int(eng_meta.get("pool_workers") or 0),
                     "vram_free_mib": int(eng_meta.get("vram_free_mib") or 0),
                 }
-            self._hardware_ext = hw_ext
-            self._append_history_locked(
-                now,
-                gen_tps=live_gen,
-                prompt_tps=live_prompt,
-                kv_pct=kv_pct,
-                kv_active_pct=kv_active_pct,
-                kv_cache_pct=kv_cache_pct,
-                running=running,
-                waiting=waiting,
-                draft_len=live_mean_accept if running > 0 and live_mean_accept > 0 else None,
-                gpu=gpu,
-                hw_ext=hw_ext,
+            self._publish_locked(
+                now, activity=activity, phase=jlive_phase, running=running, waiting=waiting,
+                gen_tps=live_gen, prompt_tps=live_prompt,
+                prefill=(slot_prefill_prog, slot_prefill_done_sum, slot_prefill_total_sum) if slot_prefilling else None,
+                prefill_rate=live_prompt or prom_prefill_gauge or jlive_pf, kv=(kv_used, active_kv, cache_kv, kv_cap),
+                kv_dtype=kv_dtype, accept_pct=live_accept_pct, mean_accept=live_mean_accept, totals=totals,
+                gpu=gpu, hw_ext=hw_ext,
             )
 
     # =========================================================================
@@ -1471,36 +1512,15 @@ class Tracker:
             else:
                 cache_kv += min(n_ctx, max(0, ctx_used))
 
-            ap = s.get("accept_pos")
-            if isinstance(ap, list) and ap and not new_per_pos:
-                new_per_pos = [
-                    round(to_float(x) * 100.0 if to_float(x) <= 1.0 else to_float(x), 1)
-                    for x in ap[:16]
-                    if isinstance(x, (int, float))
-                ]
-            ah = s.get("accept_hist")
-            if isinstance(ah, list) and ah and not new_accept_hist:
-                new_accept_hist = [round(to_float(x), 2) for x in ah[-60:] if isinstance(x, (int, float))]
-
-            seqs.append({
-                "id": sid,
-                "rid": f"Slot {sid + 1}",
-                "role": "agent",
-                "state": "running" if is_proc else ("warm" if ctx_used > 0 else "idle"),
-                "phase": st_str if is_proc else ("cached" if ctx_used > 0 else "idle"),
-                "n_ctx": n_ctx,
-                "n_past": ctx_used,
-                "ctx_used": ctx_used,
-                "prompt": pt,
-                "cached": reused,
-                "fed": pf_done,
-                "out": gen,
-                "max_new": to_int(s.get("max_tokens") or 0),
-                "tok_s": _r(s_tps, 1) if s_tps > 0 else None,
-                "ttft_s": _r(to_float(s["ttft_s"]), 2) if s.get("ttft_s") is not None else None,
-                "draft_len": _r(s_dlen, 2),
-                "accept_pct": _r(100.0 * s_dacc / s_doff, 1) if s_doff > 0 else None,
-            })
+            per_pos, accept_hist = _accept_series(s)
+            new_per_pos = new_per_pos or per_pos
+            new_accept_hist = new_accept_hist or accept_hist
+            seqs.append(_slot_row(
+                sid, st_str, is_proc, n_ctx=n_ctx, ctx_used=ctx_used, prompt=pt, cached=reused, fed=pf_done, out=gen,
+                max_new=to_int(s.get("max_tokens") or 0), tok_s=s_tps,
+                ttft_s=to_float(s["ttft_s"]) if s.get("ttft_s") is not None else None,
+                draft_len=s_dlen, offered=s_doff, accepted=s_dacc,
+            ))
 
         running = max(running, slot_running)
 
@@ -1532,10 +1552,6 @@ class Tracker:
             active_kv = kv_used if running > 0 else 0
             cache_kv = 0 if running > 0 else kv_used
 
-        kv_pct = (100.0 * kv_used / kv_cap) if kv_cap > 0 else 0.0
-        kv_active_pct = (100.0 * active_kv / kv_cap) if kv_cap > 0 else 0.0
-        kv_cache_pct = (100.0 * cache_kv / kv_cap) if kv_cap > 0 else 0.0
-
         # Live zero-spike decode / prefill speed
         jlive_tps = to_float(jlive.get("tok_s") or 0.0) or _num(samples, "strata:live_tok_s")
         jlive_pf = to_float(jlive.get("prefill_tok_s") or jlive.get("prefill_tok_s_mean") or 0.0) or _num(samples, "strata:live_prefill_tok_s_mean")
@@ -1565,13 +1581,7 @@ class Tracker:
 
         if prefill_slot_indices:
             for seq_idx, s_done, s_pt, rate in prefill_slot_indices:
-                strata_pf_rate = rate or live_prompt or jlive_pf
-                seqs[seq_idx]["prefill_progress"] = _r(min(1.0, s_done / s_pt), 3)
-                seqs[seq_idx]["prefill_done"] = int(s_done)
-                seqs[seq_idx]["prefill_total"] = int(s_pt)
-                seqs[seq_idx]["prefill_total_approx"] = False
-                seqs[seq_idx]["prefill_tps"] = _r(strata_pf_rate, 1) if strata_pf_rate and strata_pf_rate > 0 else None
-                seqs[seq_idx]["prefill_eta_s"] = _estimate_prefill_eta(s_done, s_pt, strata_pf_rate)
+                _mark_slot_prefill(seqs[seq_idx], s_done, s_pt, rate or live_prompt or jlive_pf)
 
         prompt_s = _num(samples, "strata:totals_prompt_seconds_total") or (to_float(jtotals.get("prompt_ms") or 0) / 1000.0)
         decode_s = _num(samples, "strata:totals_decode_seconds_total") or (to_float(jtotals.get("decode_ms") or 0) / 1000.0)
@@ -1580,18 +1590,8 @@ class Tracker:
             _clamp_tps(jlive_pf, MAX_PROMPT_TPS), 1
         )
 
-        ttft_sum = _num(samples, "vllm:time_to_first_token_seconds_sum")
-        ttft_cnt = _num(samples, "vllm:time_to_first_token_seconds_count")
-        ttft_avg = _r(ttft_sum / ttft_cnt, 2) if ttft_cnt > 0 else None
-        ttft_p50 = _r(histogram_quantile(samples, "vllm:time_to_first_token_seconds_bucket", 0.50), 2)
-        ttft_p95 = _r(histogram_quantile(samples, "vllm:time_to_first_token_seconds_bucket", 0.95), 2)
-
-        e2e_sum = _num(samples, "vllm:e2e_request_latency_seconds_sum")
-        e2e_cnt = _num(samples, "vllm:e2e_request_latency_seconds_count")
-        e2e_avg = _r(e2e_sum / e2e_cnt, 2) if e2e_cnt > 0 else None
-        e2e_p50 = _r(histogram_quantile(samples, "vllm:e2e_request_latency_seconds_bucket", 0.50), 2)
-        e2e_p95 = _r(histogram_quantile(samples, "vllm:e2e_request_latency_seconds_bucket", 0.95), 2)
-
+        ttft = _latency(samples, "vllm:time_to_first_token_seconds")
+        e2e = _latency(samples, "vllm:e2e_request_latency_seconds")
         itl_sum = _num(samples, "vllm:inter_token_latency_seconds_sum")
         itl_cnt = _num(samples, "vllm:inter_token_latency_seconds_count")
         tpot_avg_ms = _r((itl_sum / itl_cnt) * 1000.0, 2) if itl_cnt > 0 else (
@@ -1610,8 +1610,6 @@ class Tracker:
             else (round(sum(new_per_pos) / len(new_per_pos), 1) if new_per_pos else 0.0)
         )
 
-        best_dec = to_float((jbest.get("decode") or {}).get("tok_s") or 0.0) if isinstance(jbest.get("decode"), dict) else 0.0
-        best_pf = to_float((jbest.get("prefill") or {}).get("tok_s") or 0.0) if isinstance(jbest.get("prefill"), dict) else 0.0
         last_hit_rate = _total(samples, "strata:last_hit_rate")
         if last_hit_rate is None and jreqs and isinstance(jreqs[0], dict) and jreqs[0].get("hit_rate") is not None:
             last_hit_rate = to_float(jreqs[0]["hit_rate"])
@@ -1619,17 +1617,7 @@ class Tracker:
 
         with self._lock:
             self._engine = "Strata"
-            if (
-                (self._basalt_prev_reqs is not None and reqs_count < self._basalt_prev_reqs)
-                or (self._basalt_prev_gen is not None and gen_total < self._basalt_prev_gen)
-            ):
-                self._basalt_req_ids.clear()
-                self._strata_finish.clear()
-                self._basalt_mark = None
-                self._totals["peak_gen_tps"] = 0.0
-                self._totals["peak_prompt_tps"] = 0.0
-            self._basalt_prev_reqs = to_float(reqs_count)
-            self._basalt_prev_gen = to_float(gen_total)
+            self._detect_restart_locked(reqs_count, gen_total)
             self._set_activity_locked(activity, now)
             self._seqs = seqs
             if new_per_pos:
@@ -1637,60 +1625,25 @@ class Tracker:
             if new_accept_hist:
                 self._accept_hist = new_accept_hist
 
-            if jreqs:
-                for raw in reversed(jreqs):
-                    if not isinstance(raw, dict):
-                        continue
-                    rid = str(raw.get("id") or "")
-                    if rid and rid in self._basalt_req_ids:
-                        continue
-                    if rid:
-                        self._basalt_req_ids.add(rid)
-                    pt = to_int(raw.get("prompt_tokens") or 0)
-                    reused = to_int(raw.get("reused") or 0)
-                    new_pt = max(0, pt - reused)
-                    out_tok = to_int(raw.get("output_tokens") or 0)
-                    p_ms = to_float(raw.get("prompt_ms") or 0.0)
-                    pf_tps = _r(_safe_prompt_tps(new_pt, p_ms / 1000.0), 0)
-                    ttft = raw.get("ttft_s") if raw.get("ttft_s") is not None else raw.get("first_engine_token_s")
-                    d_ms = to_float(raw.get("decode_ms"))
-                    dur_s = to_float(raw.get("duration_s"))
-                    if raw.get("decode_tok_s") is not None:
-                        dec_tps = _r(_clamp_tps(to_float(raw["decode_tok_s"]), MAX_DECODE_TPS), 1)
-                    elif out_tok >= 2 and d_ms > 0:
-                        dec_tps = _r(_clamp_tps(out_tok / (d_ms / 1000.0), MAX_DECODE_TPS), 1)
-                    elif out_tok >= 8 and _opt_float(ttft) is not None and dur_s - to_float(ttft) >= 0.5:
-                        # No engine decode timer: wall clock after the first token is the closest honest figure.
-                        # Without a TTFT the duration includes prefill, so no rate is derived at all.
-                        dec_tps = _r(_clamp_tps((out_tok - 1) / (dur_s - to_float(ttft)), MAX_DECODE_TPS), 1)
-                    else:
-                        dec_tps = None
-                    d_off = to_int(raw.get("drafts_offered") or 0)
-                    d_acc = to_int(raw.get("drafts_accepted") or 0)
-                    d_len = _r(to_float(raw["draft_len"]), 2) if raw.get("draft_len") is not None else None
-                    self._requests.append({
-                        "id": rid,
-                        "t": _fmt_time(raw.get("time")),
-                        "slot": to_int(raw.get("slot") or 0),
-                        "prompt_tokens": pt,
-                        "cached_tokens": reused,
-                        "new_prompt_tokens": new_pt,
-                        "cache_hit_pct": _r(100.0 * reused / pt, 1) if pt > 0 else None,
-                        "prompt_tps": pf_tps,
-                        "ttft_s": _r(ttft, 2),
-                        "gen_tokens": out_tok,
-                        "gen_tps": dec_tps,
-                        "tpot_ms": _r(1000.0 / dec_tps, 2) if dec_tps and dec_tps > 0 else None,
-                        "duration_s": _r(raw.get("duration_s"), 2),
-                        "drafted": d_off,
-                        "accepted": d_acc,
-                        "accept_pct": _r(100.0 * d_acc / d_off, 1) if d_off > 0 else None,
-                        "draft_len": d_len,
-                        "finish": str(raw.get("finish") or "stop"),
-                    })
-                    if raw.get("finish"):
-                        reason = str(raw["finish"])
-                        self._strata_finish[reason] = self._strata_finish.get(reason, 0) + 1
+            for raw in self._new_requests_locked(jreqs):
+                out_tok = to_int(raw.get("output_tokens") or 0)
+                first_token_s = raw.get("ttft_s") if raw.get("ttft_s") is not None else raw.get("first_engine_token_s")
+                d_ms = to_float(raw.get("decode_ms"))
+                dur_s = to_float(raw.get("duration_s"))
+                if raw.get("decode_tok_s") is not None:
+                    dec_tps = _r(_clamp_tps(to_float(raw["decode_tok_s"]), MAX_DECODE_TPS), 1)
+                elif out_tok >= 2 and d_ms > 0:
+                    dec_tps = _r(_clamp_tps(out_tok / (d_ms / 1000.0), MAX_DECODE_TPS), 1)
+                elif out_tok >= 8 and _opt_float(first_token_s) is not None and dur_s - to_float(first_token_s) >= 0.5:
+                    # No engine decode timer: wall clock after the first token is the closest honest figure.
+                    # Without a TTFT the duration includes prefill, so no rate is derived at all.
+                    dec_tps = _r(_clamp_tps((out_tok - 1) / (dur_s - to_float(first_token_s)), MAX_DECODE_TPS), 1)
+                else:
+                    dec_tps = None
+                self._record_engine_request_locked(raw, dec_tps, first_token_s)
+                if raw.get("finish"):
+                    reason = str(raw["finish"])
+                    self._strata_finish[reason] = self._strata_finish.get(reason, 0) + 1
 
             recent_dlens = [r["draft_len"] for r in self._requests if r.get("draft_len")]
             live_mean_accept = (
@@ -1715,59 +1668,7 @@ class Tracker:
             # Only reasons the engine reported since its last start; requests it did not describe stay uncounted.
             finish_reasons = dict(self._strata_finish)
 
-            req_dec_peaks = [to_float(r["gen_tps"]) for r in self._requests if r.get("gen_tps")]
-            req_pf_peaks = [to_float(r["prompt_tps"]) for r in self._requests if r.get("prompt_tps")]
-            last_prom_dec = _num(samples, "strata:last_decode_tok_s")
-            peak_gen = max(
-                to_float(self._totals.get("peak_gen_tps") or 0.0),
-                best_dec,
-                live_gen,
-                last_prom_dec,
-                max(req_dec_peaks, default=0.0),
-            )
-            peak_pf = max(
-                to_float(self._totals.get("peak_prompt_tps") or 0.0),
-                best_pf,
-                live_prompt,
-                max(req_pf_peaks, default=0.0),
-            )
-            last_req = self._requests[-1] if self._requests else None
-            last_gen = to_float(last_req["gen_tps"]) if (last_req and last_req.get("gen_tps")) else (
-                live_gen if live_gen > 0 else (last_prom_dec if last_prom_dec > 0 else to_float(self._totals.get("last_gen_tps") or 0.0))
-            )
-            last_pf = to_float(last_req["prompt_tps"]) if (last_req and last_req.get("prompt_tps")) else (
-                live_prompt if live_prompt > 0 else to_float(self._totals.get("last_prompt_tps") or 0.0)
-            )
-
-            kv_label = str(eng_meta.get("kv") or eng_meta.get("kv_dtype") or "INT8").upper()
-            self._live = {
-                "gen_tps": round(live_gen, 1),
-                "prompt_tps": round(live_prompt, 1),
-                "running": running,
-                "waiting": waiting,
-                "activity": activity,
-                "activity_seconds": round(now - self._activity_since, 1),
-                "phase": jlive_phase if running > 0 else "",
-                "prefill_progress": _r(slot_prefill_prog, 3) if slot_prefilling else None,
-                "prefill_done": int(slot_prefill_done_sum) if (slot_prefilling and slot_prefill_total_sum > 0) else None,
-                "prefill_total": int(slot_prefill_total_sum) if (slot_prefilling and slot_prefill_total_sum > 0) else None,
-                "prefill_total_approx": False,
-                "prefill_eta_s": _estimate_prefill_eta(
-                    slot_prefill_done_sum, slot_prefill_total_sum, live_prompt or jlive_pf
-                ) if (slot_prefilling and slot_prefill_total_sum > 0) else None,
-                "prefill_elapsed_s": round(now - self._activity_since, 1) if activity == "prefill" else None,
-                "kv_pct": round(kv_pct, 1),
-                "kv_active_pct": round(kv_active_pct, 1),
-                "kv_cache_pct": round(kv_cache_pct, 1),
-                "kv_tokens": to_int(kv_used),
-                "kv_active_tokens": to_int(active_kv),
-                "kv_cache_tokens": to_int(cache_kv),
-                "kv_capacity": to_int(kv_cap),
-                "accept_pct": live_accept_pct,
-                "mean_accept": live_mean_accept,
-                "t": round(now, 3),
-            }
-            self._totals = {
+            totals = {
                 "gen_tokens": to_int(round(gen_total)),
                 "prompt_tokens": to_int(round(prompt_total)),
                 "new_prompt_tokens": to_int(round(new_prompt_total)),
@@ -1784,36 +1685,17 @@ class Tracker:
                 "mean_accept": sess_mean_accept,
                 "avg_gen_tps": avg_gen_tps,
                 "avg_prompt_tps": avg_prompt_tps,
-                "peak_gen_tps": round(peak_gen, 1),
-                "peak_prompt_tps": round(peak_pf, 1),
-                "last_gen_tps": round(last_gen, 1),
-                "last_prompt_tps": round(last_pf, 1),
+                **self._speed_records_locked(live_gen, live_prompt, jbest, _num(samples, "strata:last_decode_tok_s")),
                 "avg_prompt_tokens": round(prompt_total / reqs_count) if reqs_count > 0 else None,
                 "avg_gen_tokens": round(gen_total / reqs_count) if reqs_count > 0 else None,
-                "ttft_avg_s": ttft_avg,
-                "ttft_p50_s": ttft_p50,
-                "ttft_p95_s": ttft_p95,
-                "e2e_avg_s": e2e_avg,
-                "e2e_p50_s": e2e_p50,
-                "e2e_p95_s": e2e_p95,
+                **{f"{name}_{stat}_s": hist[stat] for name, hist in (("ttft", ttft), ("e2e", e2e))
+                   for stat in ("avg", "p50", "p95")},
                 "tpot_avg_ms": tpot_avg_ms,
                 "decode_busy_s": _r(decode_s, 1) if decode_s > 0 else None,
                 "decode_gap_last_ms": None,
                 "decode_gaps_over_bar": 0,
             }
-            self._kv_pool = {
-                "used": to_int(kv_used),
-                "active_tokens": to_int(active_kv),
-                "cache_tokens": to_int(cache_kv),
-                "free_tokens": max(0, to_int(kv_cap) - to_int(kv_used)),
-                "total": to_int(kv_cap),
-                "pct": round(kv_pct, 1),
-                "active_pct": round(kv_active_pct, 1),
-                "cache_pct": round(kv_cache_pct, 1),
-                "checkpoints": None,
-                "evicted": None,
-                "kv_dtype": kv_label,
-            }
+            kv_label = str(eng_meta.get("kv") or eng_meta.get("kv_dtype") or "INT8").upper()
             hit_pct = (
                 round(last_hit_rate * 100.0, 1)
                 if last_hit_rate is not None and last_hit_rate <= 1.0
@@ -1833,19 +1715,13 @@ class Tracker:
                 "ram_experts_mib": to_int(eng_meta.get("ram_experts_mib") or 0),
                 "expert_hit_rate_pct": hit_pct,
             }
-            self._hardware_ext = hw_ext
-            self._append_history_locked(
-                now,
-                gen_tps=live_gen,
-                prompt_tps=live_prompt,
-                kv_pct=kv_pct,
-                kv_active_pct=kv_active_pct,
-                kv_cache_pct=kv_cache_pct,
-                running=running,
-                waiting=waiting,
-                draft_len=live_mean_accept if running > 0 and live_mean_accept > 0 else None,
-                gpu=gpu,
-                hw_ext=hw_ext,
+            self._publish_locked(
+                now, activity=activity, phase=jlive_phase, running=running, waiting=waiting,
+                gen_tps=live_gen, prompt_tps=live_prompt,
+                prefill=(slot_prefill_prog, slot_prefill_done_sum, slot_prefill_total_sum) if slot_prefilling else None,
+                prefill_rate=live_prompt or jlive_pf, kv=(kv_used, active_kv, cache_kv, kv_cap),
+                kv_dtype=kv_label, accept_pct=live_accept_pct, mean_accept=live_mean_accept, totals=totals,
+                gpu=gpu, hw_ext=hw_ext,
             )
 
     # =========================================================================
