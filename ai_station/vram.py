@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import os
-from pathlib import Path
+from dataclasses import dataclass
 
 from . import catalog
 from .config import (
@@ -751,1103 +751,1186 @@ def basalt_headroom_mib(loop_mode: str) -> int:
     return 6656 if loop_mode != "off" else 6144
 
 
-def plan_fit(
-    config: Config,
-    model_id: str,
-    card: dict | None,
-    *,
-    host_ram_gib: float = 0.0,
-    avail_ram_gib: float = 0.0,
-    second_card: dict | None = None,
-    library: LocalLibrary | None = None,
-    extra_vram_reserve_mib: int = 0,
-    require_split: bool = False,
-) -> dict:
-    """Compute the exact launch plan & VRAM budget for any model across all 4 engines."""
-    mid = catalog.resolve_model_id(model_id)
-    spec = catalog.get_model(mid, library)
-    if spec is None:
-        return {"ok": False, "model_id": mid, "error": f"Unknown model: {model_id}"}
-    config = config.for_model(mid)
+@dataclass(frozen=True)
+class _FitRequest:
+    """Inputs every engine planner shares. `notes` and `warnings` collect messages for the returned plan."""
 
-    family = spec["family"]
-    engine = spec["engine"]
-    if card is None:
+    config: Config
+    mid: str
+    spec: dict
+    family: str
+    engine: str
+    card: dict
+    free_mib: float
+    total_mib: float
+    host_ram_gib: float
+    avail_ram_gib: float
+    second_card: dict | None
+    library: LocalLibrary | None
+    extra_vram_reserve_mib: int
+    require_split: bool
+    notes: list[str]
+    warnings: list[str]
+
+
+def _plan_basalt_muse(req: _FitRequest) -> dict:
+    """Basalt Muse Glimmer 1.5 (NVFP4)."""
+    config = req.config
+    mid = req.mid
+    family = req.family
+    engine = req.engine
+    card = req.card
+    free_mib = req.free_mib
+    total_mib = req.total_mib
+    host_ram_gib = req.host_ram_gib
+    second_card = req.second_card
+    extra_vram_reserve_mib = req.extra_vram_reserve_mib
+    notes = req.notes
+    warnings = req.warnings
+    spec_pack = basalt_engine.pack_spec(mid)
+    blackwell = is_blackwell(card)
+    if card and not blackwell:
+        warnings.append("Basalt Muse Glimmer 1.5 NVFP4 requires an RTX 50-series Blackwell GPU (sm_120).")
+    slots = max(1, min(basalt_engine.MAX_SLOTS, int(config.slots)))
+    raw_kv = str(config.basalt_kv or "auto").strip().lower()
+    kv_mode = basalt_engine.effective_kv(config, slots, model_id=mid, is_v073=True)
+    kv_downgraded = False
+    use_split = bool(
+        config.second_gpu
+        and second_card
+        and is_blackwell(second_card)
+        and (second_card.get("mem_free") or 0) >= MIN_SECOND_GPU_FREE_MIB
+        and (not card or second_card.get("index") != card.get("index"))
+    )
+    if config.second_gpu and second_card and not is_blackwell(second_card):
+        warnings.append(
+            f"2nd GPU {second_card.get('name', 'GPU 1')} skipped for Basalt Muse split "
+            "(--gpu-mode split requires a Blackwell sm_120 2nd GPU)."
+        )
+    eff_free_mib = free_mib + (
+        float(second_card.get("mem_free") or 0.0) if use_split and second_card else 0.0
+    )
+    eff_free_gib = eff_free_mib / 1024.0
+    single_16g_offload = (not use_split) and total_mib >= 15_000 and total_mib < 22_000
+
+    # Measured from Basalt 0.10.0 `basalt --gpu-plan` on Muse-Glimmer-1.5-30B-NVFP4.basalt:
+    # - weights on GPU: 17,162 MiB text/embed/head + 1,826 MiB DFlash-2 = 18,988 MiB (18.54 GiB)
+    # - workspace (prompt + batch window scratch): 854 (1 slot), 1,018 (2), 1,082 (3), ~1,146.5 + 0.9*(slots-4)
+    # - reserve: --vram-reserve-mib (1024 MiB) + 230 MiB when --vision dynamic is enabled (+1024 MiB per split peer)
+    # - kv.full(ctx): kv_base_mib (39 SWA rings + drafter ring) + ctx * bytes_per_tok
+    weights_mib = 17_162.0 + (1_826.0 if config.spec_enabled else 0.0)
+    if slots <= 1:
+        workspace_mib = 854.0
+    elif slots == 2:
+        workspace_mib = 1_018.0
+    elif slots == 3:
+        workspace_mib = 1_082.0
+    else:
+        workspace_mib = 1_146.5 + (slots - 4) * 0.9
+    fixed_mib = weights_mib + workspace_mib
+    base_reserve_mib = float(spec_pack.get("vram_reserve_mib", 1024))
+    vision_reserve_mib = 230.0 if config.vision else 0.0
+    split_reserve_mib = base_reserve_mib if use_split else 0.0
+    reserve_mib = base_reserve_mib + vision_reserve_mib + split_reserve_mib + float(extra_vram_reserve_mib)
+    fit_margin_mib = 256.0  # WDDM / cudaMemGetInfo vs nvidia-smi drift headroom
+
+    kv_bytes_table = {"nvfp4": 3744, "fp8": 6656, "int8": 7072, "fp16": 13312}
+    kv_base_table = {"nvfp4": 227.0, "fp8": 148.5, "int8": 153.5, "fp16": 227.0}
+    drafter_ring_delta = 0.0 if config.spec_enabled else 41.2
+
+    def _muse_kv_mib(ctx_tok: int, mode_name: str) -> float:
+        bpt = kv_bytes_table.get(mode_name, 7072)
+        base = kv_base_table.get(mode_name, 153.5) - drafter_ring_delta
+        return base + (ctx_tok * bpt) / (1024.0 ** 2)
+
+    def _muse_total_mib(ctx_tok: int, mode_name: str) -> float:
+        return fixed_mib + reserve_mib + _muse_kv_mib(ctx_tok, mode_name)
+
+    def _muse_max_ctx_for(mode_name: str, budget_mib: float, cap_tok: int) -> int:
+        bpt = kv_bytes_table.get(mode_name, 7072)
+        base = kv_base_table.get(mode_name, 153.5) - drafter_ring_delta
+        avail_kv_mib = budget_mib - fixed_mib - reserve_mib - fit_margin_mib - base
+        if avail_kv_mib <= 0:
+            return 0
+        raw_tok = int((avail_kv_mib * (1024.0 ** 2)) / bpt)
+        if raw_tok >= cap_tok:
+            return cap_tok
+        for step_ctx in (
+            1_048_576, 786_432, 655_360, 524_288, 393_216,
+            262_144, 196_608, 131_072, 98_304, 65_536, 32_768, 16_384, 8_192,
+        ):
+            if step_ctx <= cap_tok and raw_tok >= step_ctx:
+                return step_ctx
+        return 0
+
+    req_ctx = int(config.context_size or 0)
+    target_ctx = max(8192, min(1_048_576, req_ctx)) if req_ctx > 0 else 1_048_576
+    vram_insufficient = False
+    min_needed_mib = _muse_total_mib(8_192, "nvfp4" if raw_kv == "auto" else kv_mode)
+
+    if single_16g_offload:
+        # 16 GB Blackwell uses PR #3363 host-RAM layer offload (64K–128K default).
+        basalt_ctx = target_ctx if req_ctx > 0 else 65_536
+    else:
+        need_target_mib = _muse_total_mib(target_ctx, kv_mode)
+        # When KV is Auto and the preferred mode (int8/fp8) does not fit target_ctx in VRAM,
+        # step down to Basalt 0.10.0's native hybrid NVFP4 KV (3.7 KiB/pos) to keep full context.
+        if (
+            raw_kv == "auto"
+            and kv_mode != "nvfp4"
+            and (config.fit_context or req_ctx == 0)
+            and (need_target_mib + fit_margin_mib) > eff_free_mib
+        ):
+            orig_kv = kv_mode
+            kv_mode = "nvfp4"
+            kv_downgraded = True
+            notes.append(
+                f"Auto-switched Muse KV from {orig_kv.upper()} to NVFP4 (3.7 KiB/pos) "
+                f"to fit {target_ctx:,} context in {eff_free_gib:.1f} GiB free VRAM"
+            )
+            need_target_mib = _muse_total_mib(target_ctx, kv_mode)
+
+        if (need_target_mib + fit_margin_mib) <= eff_free_mib:
+            basalt_ctx = target_ctx
+        elif config.fit_context or req_ctx == 0:
+            fitted_ctx = _muse_max_ctx_for(kv_mode, eff_free_mib, target_ctx)
+            if fitted_ctx >= 8_192:
+                basalt_ctx = fitted_ctx
+                kv_hint = (
+                    " (select NVFP4 KV for full 1M context)"
+                    if kv_mode != "nvfp4"
+                    else ""
+                )
+                warnings.append(
+                    f"Fitted Muse context {target_ctx:,} → {fitted_ctx:,} for {kv_mode.upper()} KV "
+                    f"in {eff_free_gib:.1f} GiB free VRAM{kv_hint}."
+                )
+            else:
+                basalt_ctx = 8_192
+                vram_insufficient = True
+        else:
+            basalt_ctx = target_ctx
+            warnings.append(
+                f"Auto-fit context is off; requesting {target_ctx:,} tokens with {kv_mode.upper()} KV "
+                f"(~{need_target_mib / 1024.0:.1f} GiB needed vs {eff_free_gib:.1f} GiB free)."
+            )
+            if eff_free_mib < _muse_total_mib(8_192, kv_mode):
+                vram_insufficient = True
+
+    kv_gib = round(_muse_kv_mib(basalt_ctx, kv_mode) / 1024.0, 2)
+    fixed_gib = round(fixed_mib / 1024.0, 2)
+    needed_gib = round(
+        (12.84 + kv_gib + 0.5) if single_16g_offload else (_muse_total_mib(basalt_ctx, kv_mode) / 1024.0),
+        1,
+    )
+    min_total_req = float(spec_pack.get("min_total_mib", 15_000))
+    min_free_req = float(spec_pack.get("min_free_mib", 11_000))
+    ok = (not card) or (
+        blackwell
+        and total_mib >= min_total_req
+        and (free_mib >= min_free_req or use_split)
+        and not vram_insufficient
+    )
+    if single_16g_offload:
+        notes.append(
+            "16 GB Blackwell single-card host-RAM layer offload (~12.8 GiB VRAM + ~3.5 GiB pinned RAM; requires Basalt 0.10.0 + PR #3363)"
+        )
+    elif use_split and second_card:
+        notes.append(
+            f"2-GPU layer split active (--gpu-mode split): {second_card.get('name', 'GPU 1')} "
+            f"(~{float(second_card.get('mem_free') or 0) / 1024.0:.1f} GiB free)"
+        )
+    if config.vision:
+        notes.append("Vision & video tower (1.7 GiB) streams from host RAM via --vision dynamic (0 GiB VRAM idle)")
+    basalt_spec = basalt_engine.effective_drafter(config, model_id=mid, is_v073=True)
+    kv_note = f"{kv_mode.upper()} elastic" + (" batched" if slots > 1 else "")
+    notes.insert(
+        0,
+        f"Basalt 0.10.0 Muse Glimmer 1.5 NVFP4 · 30B dense · {slots} slot(s) · {kv_note} KV"
+        + (" · DFlash-2 (--spec 16)" if basalt_spec == "dflash2" else " · plain decode"),
+    )
+    conv_gib = basalt_engine.conversation_cache_gib(config, host_ram_gib, "ram", model_id=mid)
+    if conv_gib:
+        notes.append(
+            f"Conversation cache: {conv_gib} GiB RAM, up to "
+            f"{basalt_engine.conversation_cache_slots(conv_gib)} parked conversations"
+        )
+    return {
+        "ok": ok,
+        "model_id": mid,
+        "family": family,
+        "engine": engine,
+        "context": basalt_ctx,
+        "slots": slots,
+        "kv_k": kv_mode,
+        "kv_v": kv_mode,
+        "kv_label": kv_note,
+        "kv_downgraded": kv_downgraded,
+        "fixed_gib": round(12.84 if single_16g_offload else fixed_gib, 1),
+        "kv_gib": kv_gib,
+        "needed_gib": needed_gib,
+        "free_gib": round(free_mib / 1024.0, 2),
+        "spec_type": basalt_spec,
+        "basalt_memory_effective": "ram",
+        "basalt_cache_slots": 0,
+        "basalt_loop": "off",
+        "basalt_kv_effective": kv_mode,
+        "basalt_conversation_cache_gib": conv_gib,
+        "basalt_v073": True,
+        "muse_offload": single_16g_offload,
+        "split": use_split,
+        "second_gpu": second_card if use_split else None,
+        "notes": notes,
+        "warnings": warnings,
+        "error": "" if ok else (
+            "Requires 16 GB+ RTX 50-series Blackwell GPU (sm_120)"
+            if not blackwell or total_mib < min_total_req
+            else (
+                f"Only {eff_free_gib:.1f} GiB VRAM free (Muse Glimmer 1.5 needs >= {min_needed_mib / 1024.0:.1f} GiB for weights + workspace + reserve)"
+                if vram_insufficient
+                else f"Only {free_mib / 1024:.1f} GiB VRAM free"
+            )
+        ),
+    }
+
+
+def _plan_basalt_mistral5(req: _FitRequest) -> dict:
+    """Basalt Mistral 5 Nano (MXFP4)."""
+    config = req.config
+    mid = req.mid
+    family = req.family
+    engine = req.engine
+    card = req.card
+    free_mib = req.free_mib
+    total_mib = req.total_mib
+    host_ram_gib = req.host_ram_gib
+    avail_ram_gib = req.avail_ram_gib
+    second_card = req.second_card
+    notes = req.notes
+    warnings = req.warnings
+    spec_pack = basalt_engine.pack_spec(mid)
+    blackwell = is_blackwell(card)
+    if card and not blackwell:
+        warnings.append("Basalt Mistral 5 Nano MXFP4 requires an RTX 50-series Blackwell GPU (sm_120).")
+    slots = max(1, min(basalt_engine.MAX_SLOTS, int(config.slots)))
+    kv_mode = basalt_engine.effective_kv(config, slots, model_id=mid, is_v073=True)
+    raw_kv = str(config.basalt_kv or "").strip().lower()
+    if raw_kv in ("nvfp4", "fp16"):
+        notes.append(f"Mistral 5 Nano uses FP8/INT8 KV on Basalt 0.10.0 (mapped {raw_kv} -> {kv_mode})")
+    use_peer = bool(
+        config.second_gpu
+        and second_card
+        and (second_card.get("mem_free") or 0) >= MIN_BASALT_PEER_FREE_MIB
+        and (not card or second_card.get("index") != card.get("index"))
+    )
+    mem_mode = config.basalt_memory
+    ram_thresh = float(spec_pack.get("ram_thresh_gib", 56.0))
+    if mem_mode == "auto":
+        effective_mem = "ram" if (host_ram_gib <= 0 or host_ram_gib >= ram_thresh) else "ssd"
+    else:
+        effective_mem = mem_mode
+    if host_ram_gib > 0 and host_ram_gib < ram_thresh:
+        warnings.append(
+            f"Mistral 5 Nano MXFP4 holds ~46.2 GiB of routed experts in host RAM (detected {host_ram_gib:.0f} GiB); "
+            "below 64 GiB RAM, cold experts spill to SSD and slow decode."
+        )
+    elif avail_ram_gib > 0 and avail_ram_gib < 46.0:
+        warnings.append(
+            f"Only {avail_ram_gib:.0f} GiB host RAM currently free (~48 GiB ideal for all 46.2 GiB routed experts in RAM)."
+        )
+    # Basalt 0.10.0 mistral5: ~5.9 GiB projections/head + 0.3 GiB MTP non-expert + 0.201 GiB DeltaProduct state/slot.
+    proj_gib = 5.9 + (0.3 if config.spec_enabled else 0.0)
+    state_gib = 0.201 * slots
+    fixed_gib = round(proj_gib + state_gib, 2)
+    reserve_gib = float(spec_pack.get("vram_reserve_mib", 512)) / 1024.0
+    kv_kib_per_pos = 6.4  # 528 B attn + 132 B indexer per position (both fp8 & int8)
+    req_ctx = int(config.context_size or 0)
+    at_mode = str(config.autotune_mode or "balanced").strip().lower()
+    if req_ctx > 0:
+        basalt_ctx = max(8192, min(1_048_576, req_ctx))
+    elif at_mode == "max_speed":
+        basalt_ctx = 65_536
+    elif total_mib >= 27_500:
+        basalt_ctx = 1_048_576
+    elif total_mib >= 14_500:
+        basalt_ctx = 262_144
+    else:
+        basalt_ctx = 65_536
+    kv_gib = round((basalt_ctx * kv_kib_per_pos) / (1024.0 ** 2), 2)
+    free_gib = free_mib / 1024.0
+    avail_experts_gib = max(0.0, free_gib - fixed_gib - kv_gib - reserve_gib)
+    experts_per_layer = min(512, int((avail_experts_gib / 44.6) * 512)) if avail_experts_gib > 0 else 0
+    cache_slots = experts_per_layer * 28
+    # Basalt caches as many hot experts as fit into remaining VRAM up to the card's usable budget.
+    needed_gib = round(min(free_gib, fixed_gib + kv_gib + reserve_gib + min(44.6, avail_experts_gib)) if card else (fixed_gib + kv_gib + reserve_gib + 18.0), 1)
+    min_total_req = float(spec_pack.get("min_total_mib", 11_500))
+    min_free_req = float(spec_pack.get("min_free_mib", 8_500))
+    min_fit_gib = fixed_gib + kv_gib + reserve_gib + 1.5
+    ok = (not card) or (
+        blackwell
+        and total_mib >= min_total_req
+        and (free_mib >= min_free_req or use_peer)
+        and (free_gib >= min_fit_gib or use_peer)
+    )
+    if use_peer and second_card:
+        notes.append(
+            f"2-GPU peer offload active (--gpu-mode peer): {second_card.get('name', 'GPU 1')} "
+            f"(~{float(second_card.get('mem_free') or 0) / 1024.0:.1f} GiB free)"
+        )
+    if config.vision:
+        notes.append("Pixtral vision encoder (3.1 GiB) streams from host RAM via --vision dynamic (0 GiB VRAM idle)")
+    basalt_spec = basalt_engine.effective_drafter(config, model_id=mid, is_v073=True)
+    kv_note = f"{kv_mode.upper()} elastic" + (" batched" if slots > 1 else "")
+    notes.insert(
+        0,
+        f"Basalt 0.10.0 Mistral 5 Nano MXFP4 · 95B-A7B MoE · ~{experts_per_layer}/512 hot experts/layer in VRAM · "
+        f"{slots} slot(s) · {kv_note} KV"
+        + (" · MTP (--spec 4)" if basalt_spec == "mtp" else " · plain decode"),
+    )
+    conv_gib = basalt_engine.conversation_cache_gib(config, host_ram_gib, effective_mem, model_id=mid)
+    if conv_gib:
+        notes.append(
+            f"Conversation cache: {conv_gib} GiB RAM, up to "
+            f"{basalt_engine.conversation_cache_slots(conv_gib)} parked conversations"
+        )
+    return {
+        "ok": ok,
+        "model_id": mid,
+        "family": family,
+        "engine": engine,
+        "context": basalt_ctx,
+        "slots": slots,
+        "kv_k": kv_mode,
+        "kv_v": kv_mode,
+        "kv_label": kv_note,
+        "kv_downgraded": False,
+        "fixed_gib": round(fixed_gib, 1),
+        "kv_gib": kv_gib,
+        "needed_gib": needed_gib,
+        "free_gib": round(free_gib, 2),
+        "spec_type": basalt_spec,
+        "basalt_memory_effective": effective_mem,
+        "basalt_cache_slots": cache_slots,
+        "basalt_experts_per_layer": experts_per_layer,
+        "basalt_loop": "off",
+        "basalt_kv_effective": kv_mode,
+        "basalt_conversation_cache_gib": conv_gib,
+        "basalt_v073": True,
+        "peer": use_peer,
+        "split": use_peer,
+        "second_gpu": second_card if use_peer else None,
+        "notes": notes,
+        "warnings": warnings,
+        "error": "" if ok else (
+            "Requires 12 GB+ RTX 50-series Blackwell GPU (sm_120)"
+            if not blackwell or total_mib < min_total_req
+            else f"Only {free_gib:.1f} GiB VRAM free (need >= {min_fit_gib:.1f} GiB for projections + KV)"
+        ),
+    }
+
+
+def _plan_basalt(req: _FitRequest) -> dict:
+    """Basalt Qwen4 (NVFP4 / MXFP8 / ISTA) and GLM-5.3 Flash & Steam 320B."""
+    config = req.config
+    mid = req.mid
+    family = req.family
+    engine = req.engine
+    card = req.card
+    free_mib = req.free_mib
+    total_mib = req.total_mib
+    host_ram_gib = req.host_ram_gib
+    avail_ram_gib = req.avail_ram_gib
+    second_card = req.second_card
+    notes = req.notes
+    warnings = req.warnings
+    is_mxfp8 = basalt_engine.is_mxfp8(mid)
+    is_ista = basalt_engine.is_ista_basalt(mid)
+    is_glm5 = basalt_engine.is_glm5(mid)
+    is_glm5_exl3 = basalt_engine.is_glm5_exl3(mid)
+    is_glm5_hybrid = basalt_engine.is_glm5_exl3_hybrid(mid)
+    spec_pack = basalt_engine.pack_spec(mid)
+    blackwell = is_blackwell(card)
+    if card and not blackwell:
+        warnings.append("Basalt requires an RTX 50-series Blackwell GPU (sm_120).")
+    mem_mode = config.basalt_memory
+    ram_thresh = float(spec_pack.get("ram_thresh_gib", 56.0 if is_mxfp8 else 48.0))
+    if is_glm5:
+        effective_mem = "ram"
+        if is_glm5_hybrid:
+            need_total, need_free, need_lbl, variant_lbl = 96.0, 92.0, "96", "EXL3 Hybrid 3.14/2.0"
+        elif is_glm5_exl3:
+            need_total, need_free, need_lbl, variant_lbl = 120.0, 112.0, "116", "EXL3 3.14bpw"
+        else:
+            need_total, need_free, need_lbl, variant_lbl = 180.0, 165.0, "168", "NVFP4"
+        if host_ram_gib > 0 and host_ram_gib < need_total:
+            warnings.append(
+                f"{basalt_engine.glm5_name(mid)} {variant_lbl} needs ~{need_lbl} GiB host RAM for routed experts (detected {host_ram_gib:.0f} GiB total)."
+            )
+        elif avail_ram_gib > 0 and avail_ram_gib < need_free:
+            warnings.append(
+                f"Only {avail_ram_gib:.0f} GiB host RAM currently free (~{need_lbl} GiB needed for 100% RAM-resident routed experts; close heavy apps/WSL if loading spills)."
+            )
+    elif mem_mode == "auto":
+        effective_mem = "ram" if host_ram_gib >= ram_thresh else "ssd"
+    else:
+        effective_mem = mem_mode
+    if not is_glm5 and effective_mem == "ram" and host_ram_gib > 0 and host_ram_gib < (ram_thresh - 4.0):
+        warnings.append(
+            f"RAM placement selected with {host_ram_gib:.0f} GiB RAM; >= {ram_thresh:.0f} GiB recommended (use SSD mode if tight)."
+        )
+    loop_mode = "off" if is_glm5 else config.basalt_loop
+    is_v073 = True
+    reserve_mib = basalt_headroom_mib(loop_mode)
+    cache_slots = (
+        max(1, min(10240, (int(free_mib) - reserve_mib) * 16 // 27))
+        if (not is_mxfp8 and not is_ista and not is_glm5 and free_mib > reserve_mib)
+        else 0
+    )
+    min_total_req = float(spec_pack.get("min_total_mib", 28_000))
+    min_free_req = float(spec_pack.get("min_free_mib", 12_000 if (is_mxfp8 or is_glm5) else 10_000))
+    ok = (not card) or (blackwell and free_mib >= min_free_req and total_mib >= min_total_req)
+    slots = 1 if is_glm5 else max(1, min(basalt_engine.MAX_SLOTS, int(config.slots)))
+    kv_mode = basalt_engine.effective_kv(config, slots, model_id=mid, is_v073=is_v073)
+    batched = (not is_glm5) and slots > 1
+    kv_note = ("FP16 KDA/MLA" if is_glm5 else f"{kv_mode.upper()} elastic" + (" batched" if batched else ""))
+    if is_glm5:
+        if is_glm5_hybrid:
+            pack_label = "GLM5-Next EXL3 Hybrid (2.30 bpw)"
+        elif is_glm5_exl3:
+            pack_label = "GLM5-Next EXL3 3.14bpw"
+        else:
+            pack_label = "GLM5-Next NVFP4"
+    elif is_mxfp8:
+        pack_label = "MXFP8 8-bit"
+    elif basalt_engine.is_nvidia_nvfp4(mid):
+        pack_label = "NVIDIA NVFP4 (BF16 PLE)"
+    elif mid == basalt_engine.KEY_ISTA_IQ2:
+        pack_label = "ISTA IQ2_S"
+    elif is_ista:
+        pack_label = "ISTA IQ3_XXS"
+    else:
+        pack_label = "NVFP4"
+    eng_ver = "Basalt Loop" if loop_mode != "off" else "Basalt"
+    notes.append(f"{eng_ver} {pack_label} · placement: {effective_mem.upper()} · {slots} slot(s) · {kv_note} KV")
+    if is_glm5:
+        if is_glm5_hybrid:
+            notes.append("320B A18B MoE: ~6.6 GiB Q5_K/Q6_K dense + hot EXL3 experts cached in VRAM, 81.9 GiB routed experts in host RAM (EXL3 v8: top 84/288 at 3–4 bpw, cold 2.0 bpw; AVX2 CPU path; requires Basalt 0.9.0-loop2+)")
+        elif is_glm5_exl3:
+            notes.append("320B A18B MoE: ~6.6 GiB Q5_K/Q6_K dense + hot EXL3 experts cached in VRAM, 107.6 GiB routed experts in host RAM (fits under Windows 50% pin cap on 256 GB RAM; AVX2 CPU path)")
+        elif mid == basalt_engine.KEY_GLM_FLASH_NVFP4:
+            notes.append("320B A18B MoE: Q8_0 dense layers + hot NVFP4 experts cached in VRAM, 159.5 GiB routed experts in host RAM")
+        else:
+            notes.append("320B A18B MoE: ~6.0 GiB Q5_K/Q6_K dense + hot NVFP4 experts cached in VRAM, 159.5 GiB routed experts in host RAM")
+        notes.append("GLM5-Next allocates internal KDA/MLA caches in FP32; keep --max-context at 32K–64K on 32 GB GPUs to maximize VRAM expert residency.")
+        ts = int(getattr(config, "basalt_route_tail_skip", 0) or 0)
+        if ts in (6, 7):
+            notes.append(f"MoE speed boost active: --route-tail-skip {ts} (opt-in; skips cold tail misses)")
+        rp = float(getattr(config, "basalt_route_prior", 0.0) or 0.0)
+        if rp > 0.0:
+            notes.append(f"MoE routing prior active: --route-prior {rp:g} (opt-in; biases router toward GPU-held experts)")
+    elif is_mxfp8:
+        notes.append("8-bit MXFP8 experts (~86% GPU + adaptive RAM cache) + Q8_0 dense/PLE (KLD 0.039 · 95.4% Top-1)")
+    elif basalt_engine.is_nvidia_nvfp4(mid):
+        notes.append(
+            "NVIDIA ModelOpt NVFP4 routed experts + BF16 PLE (direct NVMe or >= 64 GiB RAM) + INT8 dense/head + RadixArk DFlash-2"
+        )
+    elif is_ista:
+        notes.append(
+            f"Native ISTA GSQ-RCO ({pack_label.replace('ISTA ', '')}) bit-identical routed experts + Q8_0 PLE + Dec-7 MTP"
+        )
+    if loop_mode != "off":
+        lp = basalt_engine.LOOP_PROFILES.get(loop_mode, {})
+        notes.append(f"Looped-Qwen4 v2.2 active on Basalt: {lp.get('label', loop_mode)}")
+    conv_gib = basalt_engine.conversation_cache_gib(config, host_ram_gib, effective_mem, model_id=mid)
+    if conv_gib:
+        notes.append(f"Conversation cache: {conv_gib} GiB RAM, up to "
+                     f"{basalt_engine.conversation_cache_slots(conv_gib)} parked conversations")
+        conv_room = basalt_engine.ram_beside_model_gib(host_ram_gib, effective_mem, model_id=mid)
+        if config.basalt_conversation_cache_gib > 0 and host_ram_gib > 0 and conv_gib > conv_room:
+            warnings.append(
+                f"Conversation cache {conv_gib} GiB is more than the {max(0.0, conv_room):.0f} GiB RAM left beside "
+                "the model and a 16 GiB OS headroom; it can crowd out other programs "
+                "(Basalt parks only while 2.5 GiB RAM stay free)."
+            )
+    elif config.basalt_conversation_cache_gib < 0:
+        notes.append("Conversation cache: off (host RAM unknown)" if host_ram_gib <= 0
+                     else "Conversation cache: off (not enough RAM beside the model)")
+    basalt_ctx = basalt_engine.effective_context(config, model_id=mid)
+    if is_glm5 and basalt_ctx > 65_536:
+        warnings.append(
+            f"GLM5-Next --max-context {basalt_ctx:,} exceeds 64K: larger FP32 KDA/MLA cache & indexer scratch reduce VRAM expert cache and prefill speed (64K recommended on 32 GB GPUs)."
+        )
+    basalt_spec = basalt_engine.effective_drafter(config, model_id=mid, is_v073=is_v073)
+    use_peer = bool(
+        (is_glm5 or is_mxfp8)
+        and config.second_gpu
+        and second_card
+        and (second_card.get("mem_free") or 0) >= MIN_BASALT_PEER_FREE_MIB
+        and (not card or second_card.get("index") != card.get("index"))
+    )
+    if use_peer:
+        notes.append(
+            f"2nd GPU peer active: {second_card.get('name', 'GPU 1')} "
+            f"(~{float(second_card.get('mem_free') or 0) / 1024.0:.1f} GiB free VRAM for hot experts + dual PCIe bus)"
+        )
+        if is_glm5_exl3:
+            notes.append("EXL3 peer mode requires Basalt 0.9.0-loop2+ (older runtimes fall back to solo GPU 0).")
+    est_need = float(spec_pack.get("est_vram_gib", 29.0 if is_mxfp8 else 26.5))
+    min_gib_lbl = "12 GB" if min_total_req <= 11_000 else ("16 GB" if min_total_req <= 15_000 else "32 GB")
+    return {
+        "ok": ok,
+        "model_id": mid,
+        "family": family,
+        "engine": engine,
+        "context": basalt_ctx,
+        "slots": slots,
+        "kv_k": kv_mode,
+        "kv_v": kv_mode,
+        "kv_label": kv_note,
+        "kv_downgraded": False,
+        "fixed_gib": round(min(est_need, max(8.0, free_mib / 1024.0 - 0.7)), 1) if free_mib else est_need,
+        "kv_gib": 0.0,
+        "needed_gib": est_need,
+        "free_gib": round(free_mib / 1024.0, 2),
+        "spec_type": basalt_spec,
+        "basalt_memory_effective": effective_mem,
+        "basalt_cache_slots": cache_slots,
+        "basalt_loop": loop_mode,
+        "basalt_kv_effective": kv_mode,
+        "basalt_conversation_cache_gib": conv_gib,
+        "basalt_v073": is_v073,
+        "split": use_peer,
+        "second_gpu": second_card if use_peer else None,
+        "notes": notes,
+        "warnings": warnings,
+        "error": "" if ok else (f"Requires {min_gib_lbl}+ RTX 50-series Blackwell GPU" if not blackwell or total_mib < min_total_req else f"Only {free_mib / 1024:.1f} GiB VRAM free"),
+    }
+
+
+def _plan_strata(req: _FitRequest) -> dict:
+    """Qwen4 Strata (AMD HIP RDNA2/3/4/Halo & NVIDIA CUDA)."""
+    config = req.config
+    mid = req.mid
+    card = req.card
+    host_ram_gib = req.host_ram_gib
+    avail_ram_gib = req.avail_ram_gib
+    return strata_engine.plan_strata(
+        config,
+        mid,
+        card,
+        host_ram_gib=host_ram_gib,
+        avail_ram_gib=avail_ram_gib,
+        own_models_dir=config.resolved_models_dir(),
+    )
+
+
+def _plan_llama_qwen4(req: _FitRequest) -> dict:
+    """Qwen4 on llama.cpp."""
+    config = req.config
+    mid = req.mid
+    spec = req.spec
+    family = req.family
+    engine = req.engine
+    card = req.card
+    free_mib = req.free_mib
+    host_ram_gib = req.host_ram_gib
+    avail_ram_gib = req.avail_ram_gib
+    extra_vram_reserve_mib = req.extra_vram_reserve_mib
+    notes = req.notes
+    warnings = req.warnings
+    if qwen4_engine.is_ista_profile(mid):
+        return qwen4_engine.plan_ista(
+            config, mid, card,
+            host_ram_gib=host_ram_gib,
+            avail_ram_gib=avail_ram_gib,
+            extra_vram_reserve_mib=extra_vram_reserve_mib,
+        )
+    prof = qwen4_engine.GGUF_PROFILES[mid]
+    q4_mode = config.qwen4_profile
+    tuning = prof["modes"][q4_mode]
+    slots = max(1, min(tuning.max_slots, int(config.slots)))
+    ctx = tuning.slot_context(slots)
+    if config.context_size > 0:
+        ctx = min(ctx, config.context_size)
+    cpu_layers, min_free_mib = qwen4_engine.expert_placement(mid, q4_mode, free_mib if card else None)
+    is_nvidia = (card is None) or (card.get("vendor") == "nvidia")
+    blackwell_ok = (not spec.get("blackwell_required")) or (card is None) or is_blackwell(card)
+    ok = is_nvidia and blackwell_ok and ((not card) or free_mib >= min_free_mib)
+    if not is_nvidia:
+        warnings.append("Qwen4 llama.cpp b13588-nvfp4kv requires an NVIDIA CUDA GPU.")
+    if not blackwell_ok:
+        warnings.append("Qwen4 NVFP4 GGUF requires an RTX 50-series Blackwell GPU; use Qwen4 Q4_K_M on non-Blackwell CUDA.")
+    if host_ram_gib > 0 and cpu_layers > 0:
+        est_ram = round(cpu_layers * prof["expert_layer_mib"] / 1024.0 + 12.0, 1)
+        notes.append(f"Dynamic MoE split: {40 - cpu_layers}/40 expert layers on GPU, {cpu_layers}/40 in RAM (~{est_ram:.0f} GiB host RAM)")
+        if avail_ram_gib > 0 and avail_ram_gib < est_ram * 0.75:
+            warnings.append(f"Low available host RAM ({avail_ram_gib:.0f} GiB free vs ~{est_ram:.0f} GiB needed for CPU experts).")
+    notes.append(f"Profile: {q4_mode} · {ctx:,} ctx · {slots} slot(s) · {tuning.kv_label} KV")
+    return {
+        "ok": ok,
+        "model_id": mid,
+        "family": family,
+        "engine": engine,
+        "context": ctx,
+        "pool_context": ctx if tuning.shared_pool else ctx * slots,
+        "slots": slots,
+        "kv_k": tuning.cache_k,
+        "kv_v": tuning.cache_v,
+        "kv_label": tuning.kv_label,
+        "kv_downgraded": False,
+        "fixed_gib": round(min_free_mib / 1024.0, 1),
+        "kv_gib": 0.0,
+        "needed_gib": round(min_free_mib / 1024.0, 1),
+        "free_gib": round(free_mib / 1024.0, 2),
+        "cpu_layers": cpu_layers,
+        "spec_type": "draft-mtp" if (config.spec_enabled and tuning.draft_tokens) else "none",
+        "split": False,
+        "notes": notes,
+        "warnings": warnings,
+        "error": "" if ok else (warnings[0] if warnings else f"Needs >= {min_free_mib / 1024:.1f} GiB free VRAM ({free_mib / 1024:.1f} GiB free)"),
+    }
+
+
+def _plan_q27(req: _FitRequest) -> dict:
+    """Qwen3.8 on q27."""
+    config = req.config
+    mid = req.mid
+    spec = req.spec
+    family = req.family
+    engine = req.engine
+    card = req.card
+    free_mib = req.free_mib
+    total_mib = req.total_mib
+    notes = req.notes
+    warnings = req.warnings
+    blackwell = (card is None) or is_blackwell(card)
+    target_ctx = min(q27_engine.NATIVE_CONTEXT, config.context_size or q27_engine.NATIVE_CONTEXT)
+    kv_type = config.q27_kv
+    wp = q27_engine.WEIGHT_PROFILES.get(mid) or q27_engine.WEIGHT_PROFILES["qwen38-gittensor"]
+    fit = fit_q27_context(free_mib if card else 31_000.0, mid, max_context=target_ctx, kv_type=kv_type, card=card)
+    if not config.fit_context and blackwell and (fit is None or fit["context"] < target_ctx):
+        kv_gib = round(q27_kv_pool_bytes(target_ctx, kv_type) / (2 ** 30), 2)
+        reserve_gib = float(wp.get("reserve_gib", 17.5))
+        fit = {
+            "context": target_ctx,
+            "kv_gib": kv_gib,
+            "fixed_gib": round(reserve_gib, 2),
+            "needed_gib": round(reserve_gib + kv_gib + Q27_WDDM_MARGIN_GIB, 2),
+            "kv_k": kv_type,
+            "kv_v": kv_type,
+            "kv_downgraded": False,
+            "split": False,
+        }
+        warnings.append(
+            f"Auto-fit context is off; requesting full {target_ctx:,} tokens (~{fit['needed_gib']:.1f} GiB needed vs {free_mib / 1024:.1f} GiB free)."
+        )
+    if not blackwell:
+        warnings.append("q27 0.13.1 native NVFP4 requires an RTX 50-series Blackwell GPU (sm_120, 32 GB).")
+    slots = max(1, min(8, int(config.slots)))
+    if fit is None:
         return {
             "ok": False,
             "model_id": mid,
             "family": family,
             "engine": engine,
             "context": 0,
-            "slots": max(1, int(config.slots)),
-            "kv_k": "",
-            "kv_v": "",
-            "kv_label": "auto",
-            "kv_downgraded": False,
-            "fixed_gib": round(float(spec.get("vram_gib") or 0.0), 1),
-            "kv_gib": 0.0,
-            "needed_gib": round(float(spec.get("vram_gib") or 0.0), 1),
-            "free_gib": 0.0,
-            "spec_type": "none",
-            "split": False,
-            "notes": [],
-            "warnings": ["No GPU detected — cannot verify VRAM or hardware compatibility."],
-            "error": "No GPU detected — check GPU drivers or GPU selection.",
-        }
-    free_mib = float(card.get("mem_free") or 0.0)
-    total_mib = float(card.get("mem_total") or 0.0)
-    notes: list[str] = []
-    warnings: list[str] = []
-
-    # ---- 1. Basalt (Qwen4 NVFP4 / MXFP8 / ISTA, Muse Glimmer 1.5 NVFP4, GLM-5.3 Flash & Steam 320B) ----
-    if engine == "basalt":
-        is_muse = basalt_engine.is_museglimmer(mid)
-        if is_muse:
-            spec_pack = basalt_engine.pack_spec(mid)
-            blackwell = is_blackwell(card)
-            if card and not blackwell:
-                warnings.append("Basalt Muse Glimmer 1.5 NVFP4 requires an RTX 50-series Blackwell GPU (sm_120).")
-            slots = max(1, min(basalt_engine.MAX_SLOTS, int(config.slots)))
-            raw_kv = str(config.basalt_kv or "auto").strip().lower()
-            kv_mode = basalt_engine.effective_kv(config, slots, model_id=mid, is_v073=True)
-            kv_downgraded = False
-            use_split = bool(
-                config.second_gpu
-                and second_card
-                and is_blackwell(second_card)
-                and (second_card.get("mem_free") or 0) >= MIN_SECOND_GPU_FREE_MIB
-                and (not card or second_card.get("index") != card.get("index"))
-            )
-            if config.second_gpu and second_card and not is_blackwell(second_card):
-                warnings.append(
-                    f"2nd GPU {second_card.get('name', 'GPU 1')} skipped for Basalt Muse split "
-                    "(--gpu-mode split requires a Blackwell sm_120 2nd GPU)."
-                )
-            eff_free_mib = free_mib + (
-                float(second_card.get("mem_free") or 0.0) if use_split and second_card else 0.0
-            )
-            eff_free_gib = eff_free_mib / 1024.0
-            single_16g_offload = (not use_split) and total_mib >= 15_000 and total_mib < 22_000
-
-            # Measured from Basalt 0.10.0 `basalt --gpu-plan` on Muse-Glimmer-1.5-30B-NVFP4.basalt:
-            # - weights on GPU: 17,162 MiB text/embed/head + 1,826 MiB DFlash-2 = 18,988 MiB (18.54 GiB)
-            # - workspace (prompt + batch window scratch): 854 (1 slot), 1,018 (2), 1,082 (3), ~1,146.5 + 0.9*(slots-4)
-            # - reserve: --vram-reserve-mib (1024 MiB) + 230 MiB when --vision dynamic is enabled (+1024 MiB per split peer)
-            # - kv.full(ctx): kv_base_mib (39 SWA rings + drafter ring) + ctx * bytes_per_tok
-            weights_mib = 17_162.0 + (1_826.0 if config.spec_enabled else 0.0)
-            if slots <= 1:
-                workspace_mib = 854.0
-            elif slots == 2:
-                workspace_mib = 1_018.0
-            elif slots == 3:
-                workspace_mib = 1_082.0
-            else:
-                workspace_mib = 1_146.5 + (slots - 4) * 0.9
-            fixed_mib = weights_mib + workspace_mib
-            base_reserve_mib = float(spec_pack.get("vram_reserve_mib", 1024))
-            vision_reserve_mib = 230.0 if config.vision else 0.0
-            split_reserve_mib = base_reserve_mib if use_split else 0.0
-            reserve_mib = base_reserve_mib + vision_reserve_mib + split_reserve_mib + float(extra_vram_reserve_mib)
-            fit_margin_mib = 256.0  # WDDM / cudaMemGetInfo vs nvidia-smi drift headroom
-
-            kv_bytes_table = {"nvfp4": 3744, "fp8": 6656, "int8": 7072, "fp16": 13312}
-            kv_base_table = {"nvfp4": 227.0, "fp8": 148.5, "int8": 153.5, "fp16": 227.0}
-            drafter_ring_delta = 0.0 if config.spec_enabled else 41.2
-
-            def _muse_kv_mib(ctx_tok: int, mode_name: str) -> float:
-                bpt = kv_bytes_table.get(mode_name, 7072)
-                base = kv_base_table.get(mode_name, 153.5) - drafter_ring_delta
-                return base + (ctx_tok * bpt) / (1024.0 ** 2)
-
-            def _muse_total_mib(ctx_tok: int, mode_name: str) -> float:
-                return fixed_mib + reserve_mib + _muse_kv_mib(ctx_tok, mode_name)
-
-            def _muse_max_ctx_for(mode_name: str, budget_mib: float, cap_tok: int) -> int:
-                bpt = kv_bytes_table.get(mode_name, 7072)
-                base = kv_base_table.get(mode_name, 153.5) - drafter_ring_delta
-                avail_kv_mib = budget_mib - fixed_mib - reserve_mib - fit_margin_mib - base
-                if avail_kv_mib <= 0:
-                    return 0
-                raw_tok = int((avail_kv_mib * (1024.0 ** 2)) / bpt)
-                if raw_tok >= cap_tok:
-                    return cap_tok
-                for step_ctx in (
-                    1_048_576, 786_432, 655_360, 524_288, 393_216,
-                    262_144, 196_608, 131_072, 98_304, 65_536, 32_768, 16_384, 8_192,
-                ):
-                    if step_ctx <= cap_tok and raw_tok >= step_ctx:
-                        return step_ctx
-                return 0
-
-            req_ctx = int(config.context_size or 0)
-            target_ctx = max(8192, min(1_048_576, req_ctx)) if req_ctx > 0 else 1_048_576
-            vram_insufficient = False
-            min_needed_mib = _muse_total_mib(8_192, "nvfp4" if raw_kv == "auto" else kv_mode)
-
-            if single_16g_offload:
-                # 16 GB Blackwell uses PR #3363 host-RAM layer offload (64K–128K default).
-                basalt_ctx = target_ctx if req_ctx > 0 else 65_536
-            else:
-                need_target_mib = _muse_total_mib(target_ctx, kv_mode)
-                # When KV is Auto and the preferred mode (int8/fp8) does not fit target_ctx in VRAM,
-                # step down to Basalt 0.10.0's native hybrid NVFP4 KV (3.7 KiB/pos) to keep full context.
-                if (
-                    raw_kv == "auto"
-                    and kv_mode != "nvfp4"
-                    and (config.fit_context or req_ctx == 0)
-                    and (need_target_mib + fit_margin_mib) > eff_free_mib
-                ):
-                    orig_kv = kv_mode
-                    kv_mode = "nvfp4"
-                    kv_downgraded = True
-                    notes.append(
-                        f"Auto-switched Muse KV from {orig_kv.upper()} to NVFP4 (3.7 KiB/pos) "
-                        f"to fit {target_ctx:,} context in {eff_free_gib:.1f} GiB free VRAM"
-                    )
-                    need_target_mib = _muse_total_mib(target_ctx, kv_mode)
-
-                if (need_target_mib + fit_margin_mib) <= eff_free_mib:
-                    basalt_ctx = target_ctx
-                elif config.fit_context or req_ctx == 0:
-                    fitted_ctx = _muse_max_ctx_for(kv_mode, eff_free_mib, target_ctx)
-                    if fitted_ctx >= 8_192:
-                        basalt_ctx = fitted_ctx
-                        kv_hint = (
-                            " (select NVFP4 KV for full 1M context)"
-                            if kv_mode != "nvfp4"
-                            else ""
-                        )
-                        warnings.append(
-                            f"Fitted Muse context {target_ctx:,} → {fitted_ctx:,} for {kv_mode.upper()} KV "
-                            f"in {eff_free_gib:.1f} GiB free VRAM{kv_hint}."
-                        )
-                    else:
-                        basalt_ctx = 8_192
-                        vram_insufficient = True
-                else:
-                    basalt_ctx = target_ctx
-                    warnings.append(
-                        f"Auto-fit context is off; requesting {target_ctx:,} tokens with {kv_mode.upper()} KV "
-                        f"(~{need_target_mib / 1024.0:.1f} GiB needed vs {eff_free_gib:.1f} GiB free)."
-                    )
-                    if eff_free_mib < _muse_total_mib(8_192, kv_mode):
-                        vram_insufficient = True
-
-            kv_gib = round(_muse_kv_mib(basalt_ctx, kv_mode) / 1024.0, 2)
-            fixed_gib = round(fixed_mib / 1024.0, 2)
-            needed_gib = round(
-                (12.84 + kv_gib + 0.5) if single_16g_offload else (_muse_total_mib(basalt_ctx, kv_mode) / 1024.0),
-                1,
-            )
-            min_total_req = float(spec_pack.get("min_total_mib", 15_000))
-            min_free_req = float(spec_pack.get("min_free_mib", 11_000))
-            ok = (not card) or (
-                blackwell
-                and total_mib >= min_total_req
-                and (free_mib >= min_free_req or use_split)
-                and not vram_insufficient
-            )
-            if single_16g_offload:
-                notes.append(
-                    "16 GB Blackwell single-card host-RAM layer offload (~12.8 GiB VRAM + ~3.5 GiB pinned RAM; requires Basalt 0.10.0 + PR #3363)"
-                )
-            elif use_split and second_card:
-                notes.append(
-                    f"2-GPU layer split active (--gpu-mode split): {second_card.get('name', 'GPU 1')} "
-                    f"(~{float(second_card.get('mem_free') or 0) / 1024.0:.1f} GiB free)"
-                )
-            if config.vision:
-                notes.append("Vision & video tower (1.7 GiB) streams from host RAM via --vision dynamic (0 GiB VRAM idle)")
-            basalt_spec = basalt_engine.effective_drafter(config, model_id=mid, is_v073=True)
-            kv_note = f"{kv_mode.upper()} elastic" + (" batched" if slots > 1 else "")
-            notes.insert(
-                0,
-                f"Basalt 0.10.0 Muse Glimmer 1.5 NVFP4 · 30B dense · {slots} slot(s) · {kv_note} KV"
-                + (" · DFlash-2 (--spec 16)" if basalt_spec == "dflash2" else " · plain decode"),
-            )
-            conv_gib = basalt_engine.conversation_cache_gib(config, host_ram_gib, "ram", model_id=mid)
-            if conv_gib:
-                notes.append(
-                    f"Conversation cache: {conv_gib} GiB RAM, up to "
-                    f"{basalt_engine.conversation_cache_slots(conv_gib)} parked conversations"
-                )
-            return {
-                "ok": ok,
-                "model_id": mid,
-                "family": family,
-                "engine": engine,
-                "context": basalt_ctx,
-                "slots": slots,
-                "kv_k": kv_mode,
-                "kv_v": kv_mode,
-                "kv_label": kv_note,
-                "kv_downgraded": kv_downgraded,
-                "fixed_gib": round(12.84 if single_16g_offload else fixed_gib, 1),
-                "kv_gib": kv_gib,
-                "needed_gib": needed_gib,
-                "free_gib": round(free_mib / 1024.0, 2),
-                "spec_type": basalt_spec,
-                "basalt_memory_effective": "ram",
-                "basalt_cache_slots": 0,
-                "basalt_loop": "off",
-                "basalt_kv_effective": kv_mode,
-                "basalt_conversation_cache_gib": conv_gib,
-                "basalt_v073": True,
-                "muse_offload": single_16g_offload,
-                "split": use_split,
-                "second_gpu": second_card if use_split else None,
-                "notes": notes,
-                "warnings": warnings,
-                "error": "" if ok else (
-                    "Requires 16 GB+ RTX 50-series Blackwell GPU (sm_120)"
-                    if not blackwell or total_mib < min_total_req
-                    else (
-                        f"Only {eff_free_gib:.1f} GiB VRAM free (Muse Glimmer 1.5 needs >= {min_needed_mib / 1024.0:.1f} GiB for weights + workspace + reserve)"
-                        if vram_insufficient
-                        else f"Only {free_mib / 1024:.1f} GiB VRAM free"
-                    )
-                ),
-            }
-
-        is_mistral5 = basalt_engine.is_mistral5(mid)
-        if is_mistral5:
-            spec_pack = basalt_engine.pack_spec(mid)
-            blackwell = is_blackwell(card)
-            if card and not blackwell:
-                warnings.append("Basalt Mistral 5 Nano MXFP4 requires an RTX 50-series Blackwell GPU (sm_120).")
-            slots = max(1, min(basalt_engine.MAX_SLOTS, int(config.slots)))
-            kv_mode = basalt_engine.effective_kv(config, slots, model_id=mid, is_v073=True)
-            raw_kv = str(config.basalt_kv or "").strip().lower()
-            if raw_kv in ("nvfp4", "fp16"):
-                notes.append(f"Mistral 5 Nano uses FP8/INT8 KV on Basalt 0.10.0 (mapped {raw_kv} -> {kv_mode})")
-            use_peer = bool(
-                config.second_gpu
-                and second_card
-                and (second_card.get("mem_free") or 0) >= MIN_BASALT_PEER_FREE_MIB
-                and (not card or second_card.get("index") != card.get("index"))
-            )
-            mem_mode = config.basalt_memory
-            ram_thresh = float(spec_pack.get("ram_thresh_gib", 56.0))
-            if mem_mode == "auto":
-                effective_mem = "ram" if (host_ram_gib <= 0 or host_ram_gib >= ram_thresh) else "ssd"
-            else:
-                effective_mem = mem_mode
-            if host_ram_gib > 0 and host_ram_gib < ram_thresh:
-                warnings.append(
-                    f"Mistral 5 Nano MXFP4 holds ~46.2 GiB of routed experts in host RAM (detected {host_ram_gib:.0f} GiB); "
-                    "below 64 GiB RAM, cold experts spill to SSD and slow decode."
-                )
-            elif avail_ram_gib > 0 and avail_ram_gib < 46.0:
-                warnings.append(
-                    f"Only {avail_ram_gib:.0f} GiB host RAM currently free (~48 GiB ideal for all 46.2 GiB routed experts in RAM)."
-                )
-            # Basalt 0.10.0 mistral5: ~5.9 GiB projections/head + 0.3 GiB MTP non-expert + 0.201 GiB DeltaProduct state/slot.
-            proj_gib = 5.9 + (0.3 if config.spec_enabled else 0.0)
-            state_gib = 0.201 * slots
-            fixed_gib = round(proj_gib + state_gib, 2)
-            reserve_gib = float(spec_pack.get("vram_reserve_mib", 512)) / 1024.0
-            kv_kib_per_pos = 6.4  # 528 B attn + 132 B indexer per position (both fp8 & int8)
-            req_ctx = int(config.context_size or 0)
-            at_mode = str(config.autotune_mode or "balanced").strip().lower()
-            if req_ctx > 0:
-                basalt_ctx = max(8192, min(1_048_576, req_ctx))
-            elif at_mode == "max_speed":
-                basalt_ctx = 65_536
-            elif total_mib >= 27_500:
-                basalt_ctx = 1_048_576
-            elif total_mib >= 14_500:
-                basalt_ctx = 262_144
-            else:
-                basalt_ctx = 65_536
-            kv_gib = round((basalt_ctx * kv_kib_per_pos) / (1024.0 ** 2), 2)
-            free_gib = free_mib / 1024.0
-            avail_experts_gib = max(0.0, free_gib - fixed_gib - kv_gib - reserve_gib)
-            experts_per_layer = min(512, int((avail_experts_gib / 44.6) * 512)) if avail_experts_gib > 0 else 0
-            cache_slots = experts_per_layer * 28
-            # Basalt caches as many hot experts as fit into remaining VRAM up to the card's usable budget.
-            needed_gib = round(min(free_gib, fixed_gib + kv_gib + reserve_gib + min(44.6, avail_experts_gib)) if card else (fixed_gib + kv_gib + reserve_gib + 18.0), 1)
-            min_total_req = float(spec_pack.get("min_total_mib", 11_500))
-            min_free_req = float(spec_pack.get("min_free_mib", 8_500))
-            min_fit_gib = fixed_gib + kv_gib + reserve_gib + 1.5
-            ok = (not card) or (
-                blackwell
-                and total_mib >= min_total_req
-                and (free_mib >= min_free_req or use_peer)
-                and (free_gib >= min_fit_gib or use_peer)
-            )
-            if use_peer and second_card:
-                notes.append(
-                    f"2-GPU peer offload active (--gpu-mode peer): {second_card.get('name', 'GPU 1')} "
-                    f"(~{float(second_card.get('mem_free') or 0) / 1024.0:.1f} GiB free)"
-                )
-            if config.vision:
-                notes.append("Pixtral vision encoder (3.1 GiB) streams from host RAM via --vision dynamic (0 GiB VRAM idle)")
-            basalt_spec = basalt_engine.effective_drafter(config, model_id=mid, is_v073=True)
-            kv_note = f"{kv_mode.upper()} elastic" + (" batched" if slots > 1 else "")
-            notes.insert(
-                0,
-                f"Basalt 0.10.0 Mistral 5 Nano MXFP4 · 95B-A7B MoE · ~{experts_per_layer}/512 hot experts/layer in VRAM · "
-                f"{slots} slot(s) · {kv_note} KV"
-                + (" · MTP (--spec 4)" if basalt_spec == "mtp" else " · plain decode"),
-            )
-            conv_gib = basalt_engine.conversation_cache_gib(config, host_ram_gib, effective_mem, model_id=mid)
-            if conv_gib:
-                notes.append(
-                    f"Conversation cache: {conv_gib} GiB RAM, up to "
-                    f"{basalt_engine.conversation_cache_slots(conv_gib)} parked conversations"
-                )
-            return {
-                "ok": ok,
-                "model_id": mid,
-                "family": family,
-                "engine": engine,
-                "context": basalt_ctx,
-                "slots": slots,
-                "kv_k": kv_mode,
-                "kv_v": kv_mode,
-                "kv_label": kv_note,
-                "kv_downgraded": False,
-                "fixed_gib": round(fixed_gib, 1),
-                "kv_gib": kv_gib,
-                "needed_gib": needed_gib,
-                "free_gib": round(free_gib, 2),
-                "spec_type": basalt_spec,
-                "basalt_memory_effective": effective_mem,
-                "basalt_cache_slots": cache_slots,
-                "basalt_experts_per_layer": experts_per_layer,
-                "basalt_loop": "off",
-                "basalt_kv_effective": kv_mode,
-                "basalt_conversation_cache_gib": conv_gib,
-                "basalt_v073": True,
-                "peer": use_peer,
-                "split": use_peer,
-                "second_gpu": second_card if use_peer else None,
-                "notes": notes,
-                "warnings": warnings,
-                "error": "" if ok else (
-                    "Requires 12 GB+ RTX 50-series Blackwell GPU (sm_120)"
-                    if not blackwell or total_mib < min_total_req
-                    else f"Only {free_gib:.1f} GiB VRAM free (need >= {min_fit_gib:.1f} GiB for projections + KV)"
-                ),
-            }
-
-        is_mxfp8 = basalt_engine.is_mxfp8(mid)
-        is_ista = basalt_engine.is_ista_basalt(mid)
-        is_glm5 = basalt_engine.is_glm5(mid)
-        is_glm5_exl3 = basalt_engine.is_glm5_exl3(mid)
-        is_glm5_hybrid = basalt_engine.is_glm5_exl3_hybrid(mid)
-        spec_pack = basalt_engine.pack_spec(mid)
-        blackwell = is_blackwell(card)
-        if card and not blackwell:
-            warnings.append("Basalt requires an RTX 50-series Blackwell GPU (sm_120).")
-        mem_mode = config.basalt_memory
-        ram_thresh = float(spec_pack.get("ram_thresh_gib", 56.0 if is_mxfp8 else 48.0))
-        if is_glm5:
-            effective_mem = "ram"
-            if is_glm5_hybrid:
-                need_total, need_free, need_lbl, variant_lbl = 96.0, 92.0, "96", "EXL3 Hybrid 3.14/2.0"
-            elif is_glm5_exl3:
-                need_total, need_free, need_lbl, variant_lbl = 120.0, 112.0, "116", "EXL3 3.14bpw"
-            else:
-                need_total, need_free, need_lbl, variant_lbl = 180.0, 165.0, "168", "NVFP4"
-            if host_ram_gib > 0 and host_ram_gib < need_total:
-                warnings.append(
-                    f"{basalt_engine.glm5_name(mid)} {variant_lbl} needs ~{need_lbl} GiB host RAM for routed experts (detected {host_ram_gib:.0f} GiB total)."
-                )
-            elif avail_ram_gib > 0 and avail_ram_gib < need_free:
-                warnings.append(
-                    f"Only {avail_ram_gib:.0f} GiB host RAM currently free (~{need_lbl} GiB needed for 100% RAM-resident routed experts; close heavy apps/WSL if loading spills)."
-                )
-        elif mem_mode == "auto":
-            effective_mem = "ram" if host_ram_gib >= ram_thresh else "ssd"
-        else:
-            effective_mem = mem_mode
-        if not is_glm5 and effective_mem == "ram" and host_ram_gib > 0 and host_ram_gib < (ram_thresh - 4.0):
-            warnings.append(
-                f"RAM placement selected with {host_ram_gib:.0f} GiB RAM; >= {ram_thresh:.0f} GiB recommended (use SSD mode if tight)."
-            )
-        loop_mode = "off" if is_glm5 else config.basalt_loop
-        is_v073 = True
-        reserve_mib = basalt_headroom_mib(loop_mode)
-        cache_slots = (
-            max(1, min(10240, (int(free_mib) - reserve_mib) * 16 // 27))
-            if (not is_mxfp8 and not is_ista and not is_glm5 and free_mib > reserve_mib)
-            else 0
-        )
-        min_total_req = float(spec_pack.get("min_total_mib", 28_000))
-        min_free_req = float(spec_pack.get("min_free_mib", 12_000 if (is_mxfp8 or is_glm5) else 10_000))
-        ok = (not card) or (blackwell and free_mib >= min_free_req and total_mib >= min_total_req)
-        slots = 1 if is_glm5 else max(1, min(basalt_engine.MAX_SLOTS, int(config.slots)))
-        kv_mode = basalt_engine.effective_kv(config, slots, model_id=mid, is_v073=is_v073)
-        batched = (not is_glm5) and slots > 1
-        kv_note = ("FP16 KDA/MLA" if is_glm5 else f"{kv_mode.upper()} elastic" + (" batched" if batched else ""))
-        if is_glm5:
-            if is_glm5_hybrid:
-                pack_label = "GLM5-Next EXL3 Hybrid (2.30 bpw)"
-            elif is_glm5_exl3:
-                pack_label = "GLM5-Next EXL3 3.14bpw"
-            else:
-                pack_label = "GLM5-Next NVFP4"
-        elif is_mxfp8:
-            pack_label = "MXFP8 8-bit"
-        elif basalt_engine.is_nvidia_nvfp4(mid):
-            pack_label = "NVIDIA NVFP4 (BF16 PLE)"
-        elif mid == basalt_engine.KEY_ISTA_IQ2:
-            pack_label = "ISTA IQ2_S"
-        elif is_ista:
-            pack_label = "ISTA IQ3_XXS"
-        else:
-            pack_label = "NVFP4"
-        eng_ver = "Basalt Loop" if loop_mode != "off" else "Basalt"
-        notes.append(f"{eng_ver} {pack_label} · placement: {effective_mem.upper()} · {slots} slot(s) · {kv_note} KV")
-        if is_glm5:
-            if is_glm5_hybrid:
-                notes.append("320B A18B MoE: ~6.6 GiB Q5_K/Q6_K dense + hot EXL3 experts cached in VRAM, 81.9 GiB routed experts in host RAM (EXL3 v8: top 84/288 at 3–4 bpw, cold 2.0 bpw; AVX2 CPU path; requires Basalt 0.9.0-loop2+)")
-            elif is_glm5_exl3:
-                notes.append("320B A18B MoE: ~6.6 GiB Q5_K/Q6_K dense + hot EXL3 experts cached in VRAM, 107.6 GiB routed experts in host RAM (fits under Windows 50% pin cap on 256 GB RAM; AVX2 CPU path)")
-            elif mid == basalt_engine.KEY_GLM_FLASH_NVFP4:
-                notes.append("320B A18B MoE: Q8_0 dense layers + hot NVFP4 experts cached in VRAM, 159.5 GiB routed experts in host RAM")
-            else:
-                notes.append("320B A18B MoE: ~6.0 GiB Q5_K/Q6_K dense + hot NVFP4 experts cached in VRAM, 159.5 GiB routed experts in host RAM")
-            notes.append("GLM5-Next allocates internal KDA/MLA caches in FP32; keep --max-context at 32K–64K on 32 GB GPUs to maximize VRAM expert residency.")
-            ts = int(getattr(config, "basalt_route_tail_skip", 0) or 0)
-            if ts in (6, 7):
-                notes.append(f"MoE speed boost active: --route-tail-skip {ts} (opt-in; skips cold tail misses)")
-            rp = float(getattr(config, "basalt_route_prior", 0.0) or 0.0)
-            if rp > 0.0:
-                notes.append(f"MoE routing prior active: --route-prior {rp:g} (opt-in; biases router toward GPU-held experts)")
-        elif is_mxfp8:
-            notes.append("8-bit MXFP8 experts (~86% GPU + adaptive RAM cache) + Q8_0 dense/PLE (KLD 0.039 · 95.4% Top-1)")
-        elif basalt_engine.is_nvidia_nvfp4(mid):
-            notes.append(
-                "NVIDIA ModelOpt NVFP4 routed experts + BF16 PLE (direct NVMe or >= 64 GiB RAM) + INT8 dense/head + RadixArk DFlash-2"
-            )
-        elif is_ista:
-            notes.append(
-                f"Native ISTA GSQ-RCO ({pack_label.replace('ISTA ', '')}) bit-identical routed experts + Q8_0 PLE + Dec-7 MTP"
-            )
-        if loop_mode != "off":
-            lp = basalt_engine.LOOP_PROFILES.get(loop_mode, {})
-            notes.append(f"Looped-Qwen4 v2.2 active on Basalt: {lp.get('label', loop_mode)}")
-        conv_gib = basalt_engine.conversation_cache_gib(config, host_ram_gib, effective_mem, model_id=mid)
-        if conv_gib:
-            notes.append(f"Conversation cache: {conv_gib} GiB RAM, up to "
-                         f"{basalt_engine.conversation_cache_slots(conv_gib)} parked conversations")
-            conv_room = basalt_engine.ram_beside_model_gib(host_ram_gib, effective_mem, model_id=mid)
-            if config.basalt_conversation_cache_gib > 0 and host_ram_gib > 0 and conv_gib > conv_room:
-                warnings.append(
-                    f"Conversation cache {conv_gib} GiB is more than the {max(0.0, conv_room):.0f} GiB RAM left beside "
-                    "the model and a 16 GiB OS headroom; it can crowd out other programs "
-                    "(Basalt parks only while 2.5 GiB RAM stay free)."
-                )
-        elif config.basalt_conversation_cache_gib < 0:
-            notes.append("Conversation cache: off (host RAM unknown)" if host_ram_gib <= 0
-                         else "Conversation cache: off (not enough RAM beside the model)")
-        basalt_ctx = basalt_engine.effective_context(config, model_id=mid)
-        if is_glm5 and basalt_ctx > 65_536:
-            warnings.append(
-                f"GLM5-Next --max-context {basalt_ctx:,} exceeds 64K: larger FP32 KDA/MLA cache & indexer scratch reduce VRAM expert cache and prefill speed (64K recommended on 32 GB GPUs)."
-            )
-        basalt_spec = basalt_engine.effective_drafter(config, model_id=mid, is_v073=is_v073)
-        use_peer = bool(
-            (is_glm5 or is_mxfp8)
-            and config.second_gpu
-            and second_card
-            and (second_card.get("mem_free") or 0) >= MIN_BASALT_PEER_FREE_MIB
-            and (not card or second_card.get("index") != card.get("index"))
-        )
-        if use_peer:
-            notes.append(
-                f"2nd GPU peer active: {second_card.get('name', 'GPU 1')} "
-                f"(~{float(second_card.get('mem_free') or 0) / 1024.0:.1f} GiB free VRAM for hot experts + dual PCIe bus)"
-            )
-            if is_glm5_exl3:
-                notes.append("EXL3 peer mode requires Basalt 0.9.0-loop2+ (older runtimes fall back to solo GPU 0).")
-        est_need = float(spec_pack.get("est_vram_gib", 29.0 if is_mxfp8 else 26.5))
-        min_gib_lbl = "12 GB" if min_total_req <= 11_000 else ("16 GB" if min_total_req <= 15_000 else "32 GB")
-        return {
-            "ok": ok,
-            "model_id": mid,
-            "family": family,
-            "engine": engine,
-            "context": basalt_ctx,
             "slots": slots,
-            "kv_k": kv_mode,
-            "kv_v": kv_mode,
-            "kv_label": kv_note,
-            "kv_downgraded": False,
-            "fixed_gib": round(min(est_need, max(8.0, free_mib / 1024.0 - 0.7)), 1) if free_mib else est_need,
-            "kv_gib": 0.0,
-            "needed_gib": est_need,
-            "free_gib": round(free_mib / 1024.0, 2),
-            "spec_type": basalt_spec,
-            "basalt_memory_effective": effective_mem,
-            "basalt_cache_slots": cache_slots,
-            "basalt_loop": loop_mode,
-            "basalt_kv_effective": kv_mode,
-            "basalt_conversation_cache_gib": conv_gib,
-            "basalt_v073": is_v073,
-            "split": use_peer,
-            "second_gpu": second_card if use_peer else None,
-            "notes": notes,
-            "warnings": warnings,
-            "error": "" if ok else (f"Requires {min_gib_lbl}+ RTX 50-series Blackwell GPU" if not blackwell or total_mib < min_total_req else f"Only {free_mib / 1024:.1f} GiB VRAM free"),
-        }
-
-    # ---- 1b. Qwen4 Strata (AMD HIP RDNA2/3/4/Halo & NVIDIA CUDA) ----
-    if engine == "strata":
-        return strata_engine.plan_strata(
-            config,
-            mid,
-            card,
-            host_ram_gib=host_ram_gib,
-            avail_ram_gib=avail_ram_gib,
-            own_models_dir=config.resolved_models_dir(),
-        )
-
-    # ---- 2. Qwen4 llama.cpp ----
-    if engine == "llama_qwen4":
-        if qwen4_engine.is_ista_profile(mid):
-            return qwen4_engine.plan_ista(
-                config, mid, card,
-                host_ram_gib=host_ram_gib,
-                avail_ram_gib=avail_ram_gib,
-                extra_vram_reserve_mib=extra_vram_reserve_mib,
-            )
-        prof = qwen4_engine.GGUF_PROFILES[mid]
-        q4_mode = config.qwen4_profile
-        tuning = prof["modes"][q4_mode]
-        slots = max(1, min(tuning.max_slots, int(config.slots)))
-        ctx = tuning.slot_context(slots)
-        if config.context_size > 0:
-            ctx = min(ctx, config.context_size)
-        cpu_layers, min_free_mib = qwen4_engine.expert_placement(mid, q4_mode, free_mib if card else None)
-        is_nvidia = (card is None) or (card.get("vendor") == "nvidia")
-        blackwell_ok = (not spec.get("blackwell_required")) or (card is None) or is_blackwell(card)
-        ok = is_nvidia and blackwell_ok and ((not card) or free_mib >= min_free_mib)
-        if not is_nvidia:
-            warnings.append("Qwen4 llama.cpp b13588-nvfp4kv requires an NVIDIA CUDA GPU.")
-        if not blackwell_ok:
-            warnings.append("Qwen4 NVFP4 GGUF requires an RTX 50-series Blackwell GPU; use Qwen4 Q4_K_M on non-Blackwell CUDA.")
-        if host_ram_gib > 0 and cpu_layers > 0:
-            est_ram = round(cpu_layers * prof["expert_layer_mib"] / 1024.0 + 12.0, 1)
-            notes.append(f"Dynamic MoE split: {40 - cpu_layers}/40 expert layers on GPU, {cpu_layers}/40 in RAM (~{est_ram:.0f} GiB host RAM)")
-            if avail_ram_gib > 0 and avail_ram_gib < est_ram * 0.75:
-                warnings.append(f"Low available host RAM ({avail_ram_gib:.0f} GiB free vs ~{est_ram:.0f} GiB needed for CPU experts).")
-        notes.append(f"Profile: {q4_mode} · {ctx:,} ctx · {slots} slot(s) · {tuning.kv_label} KV")
-        return {
-            "ok": ok,
-            "model_id": mid,
-            "family": family,
-            "engine": engine,
-            "context": ctx,
-            "pool_context": ctx if tuning.shared_pool else ctx * slots,
-            "slots": slots,
-            "kv_k": tuning.cache_k,
-            "kv_v": tuning.cache_v,
-            "kv_label": tuning.kv_label,
-            "kv_downgraded": False,
-            "fixed_gib": round(min_free_mib / 1024.0, 1),
-            "kv_gib": 0.0,
-            "needed_gib": round(min_free_mib / 1024.0, 1),
-            "free_gib": round(free_mib / 1024.0, 2),
-            "cpu_layers": cpu_layers,
-            "spec_type": "draft-mtp" if (config.spec_enabled and tuning.draft_tokens) else "none",
-            "split": False,
-            "notes": notes,
-            "warnings": warnings,
-            "error": "" if ok else (warnings[0] if warnings else f"Needs >= {min_free_mib / 1024:.1f} GiB free VRAM ({free_mib / 1024:.1f} GiB free)"),
-        }
-
-    # ---- 3. Qwen3.8 q27 ----
-    if engine == "q27":
-        blackwell = (card is None) or is_blackwell(card)
-        target_ctx = min(q27_engine.NATIVE_CONTEXT, config.context_size or q27_engine.NATIVE_CONTEXT)
-        kv_type = config.q27_kv
-        wp = q27_engine.WEIGHT_PROFILES.get(mid) or q27_engine.WEIGHT_PROFILES["qwen38-gittensor"]
-        fit = fit_q27_context(free_mib if card else 31_000.0, mid, max_context=target_ctx, kv_type=kv_type, card=card)
-        if not config.fit_context and blackwell and (fit is None or fit["context"] < target_ctx):
-            kv_gib = round(q27_kv_pool_bytes(target_ctx, kv_type) / (2 ** 30), 2)
-            reserve_gib = float(wp.get("reserve_gib", 17.5))
-            fit = {
-                "context": target_ctx,
-                "kv_gib": kv_gib,
-                "fixed_gib": round(reserve_gib, 2),
-                "needed_gib": round(reserve_gib + kv_gib + Q27_WDDM_MARGIN_GIB, 2),
-                "kv_k": kv_type,
-                "kv_v": kv_type,
-                "kv_downgraded": False,
-                "split": False,
-            }
-            warnings.append(
-                f"Auto-fit context is off; requesting full {target_ctx:,} tokens (~{fit['needed_gib']:.1f} GiB needed vs {free_mib / 1024:.1f} GiB free)."
-            )
-        if not blackwell:
-            warnings.append("q27 0.13.1 native NVFP4 requires an RTX 50-series Blackwell GPU (sm_120, 32 GB).")
-        slots = max(1, min(8, int(config.slots)))
-        if fit is None:
-            return {
-                "ok": False,
-                "model_id": mid,
-                "family": family,
-                "engine": engine,
-                "context": 0,
-                "slots": slots,
-                "kv_k": kv_type,
-                "kv_v": kv_type,
-                "kv_label": kv_type.upper(),
-                "fixed_gib": float(wp.get("reserve_gib", 17.5)),
-                "kv_gib": 0.0,
-                "needed_gib": round(float(wp.get("reserve_gib", 17.5)) + 3.0, 1),
-                "free_gib": round(free_mib / 1024.0, 2),
-                "spec_type": config.q27_spec if config.spec_enabled else "none",
-                "split": False,
-                "notes": notes,
-                "warnings": warnings,
-                "error": warnings[0] if warnings else f"Not enough free VRAM for {spec['short']} ({free_mib / 1024:.1f} GiB free)",
-            }
-        kv_bytes = q27_estimated_kv_pool_bytes(free_mib if card else 31_000.0, total_mib if card else 32_607.0, float(wp["reserve_gib"]))
-        sub_ctx, sub_fits = (
-            q27_subagent_context(kv_bytes, fit["context"], kv_type, config.subagent_context)
-            if (config.main_first and slots > 1) else (0, False)
-        )
-        notes.append(f"q27 {q27_engine.Q27_VERSION} · {fit['context']:,} ctx · {kv_type.upper()} KV · {config.q27_spec if config.spec_enabled else 'no spec'}")
-        if config.vision:
-            notes.append("Vision tower streams from pinned host RAM (0 GiB VRAM)")
-        return {
-            "ok": True,
-            "model_id": mid,
-            "family": family,
-            "engine": engine,
-            "context": fit["context"],
-            "slots": slots,
-            "subagent_context": sub_ctx,
-            "subagent_fits": sub_fits,
             "kv_k": kv_type,
             "kv_v": kv_type,
             "kv_label": kv_type.upper(),
-            "kv_downgraded": False,
-            "fixed_gib": fit["fixed_gib"],
-            "kv_gib": fit["kv_gib"],
-            "needed_gib": fit["needed_gib"],
+            "fixed_gib": float(wp.get("reserve_gib", 17.5)),
+            "kv_gib": 0.0,
+            "needed_gib": round(float(wp.get("reserve_gib", 17.5)) + 3.0, 1),
             "free_gib": round(free_mib / 1024.0, 2),
             "spec_type": config.q27_spec if config.spec_enabled else "none",
             "split": False,
             "notes": notes,
             "warnings": warnings,
-            "error": "",
+            "error": warnings[0] if warnings else f"Not enough free VRAM for {spec['short']} ({free_mib / 1024:.1f} GiB free)",
         }
+    kv_bytes = q27_estimated_kv_pool_bytes(free_mib if card else 31_000.0, total_mib if card else 32_607.0, float(wp["reserve_gib"]))
+    sub_ctx, sub_fits = (
+        q27_subagent_context(kv_bytes, fit["context"], kv_type, config.subagent_context)
+        if (config.main_first and slots > 1) else (0, False)
+    )
+    notes.append(f"q27 {q27_engine.Q27_VERSION} · {fit['context']:,} ctx · {kv_type.upper()} KV · {config.q27_spec if config.spec_enabled else 'no spec'}")
+    if config.vision:
+        notes.append("Vision tower streams from pinned host RAM (0 GiB VRAM)")
+    return {
+        "ok": True,
+        "model_id": mid,
+        "family": family,
+        "engine": engine,
+        "context": fit["context"],
+        "slots": slots,
+        "subagent_context": sub_ctx,
+        "subagent_fits": sub_fits,
+        "kv_k": kv_type,
+        "kv_v": kv_type,
+        "kv_label": kv_type.upper(),
+        "kv_downgraded": False,
+        "fixed_gib": fit["fixed_gib"],
+        "kv_gib": fit["kv_gib"],
+        "needed_gib": fit["needed_gib"],
+        "free_gib": round(free_mib / 1024.0, 2),
+        "spec_type": config.q27_spec if config.spec_enabled else "none",
+        "split": False,
+        "notes": notes,
+        "warnings": warnings,
+        "error": "",
+    }
 
-    # ---- 4. Inkling 2 Mini (llama.cpp b13588) ----
-    if engine == "llama_inkling":
-        slots = max(1, min(4, int(config.slots)))
-        kv_explicit = config.kv_cache != "auto" and "/" in config.kv_cache
-        default_k, default_v = kv_for_card(spec.get("kv_k", "q8_0"), spec.get("kv_v", "q4_0"), card)
-        kv_pair = parse_kv_cache(config.kv_cache, default_k, default_v)
-        if not has_fp4(card) and "nvfp4" in kv_pair:
-            kv_pair = kv_for_card(kv_pair[0], kv_pair[1], card)
-            notes.append("NVFP4 KV swapped to Q4_0 on non-Blackwell GPU/backend")
-        explicit_ctx = config.context_size > 0
-        at_mode = str(config.autotune_mode or "balanced").strip().lower()
-        total_gib = total_mib / 1024.0
-        tight_vram = (total_gib > 0.0 and total_gib < 14.5) or (free_mib / 1024.0 < 12.2)
 
-        if explicit_ctx:
-            target_ctx = min(NATIVE_MAX_CONTEXT, int(config.context_size))
-        elif at_mode == "max_context":
-            target_ctx = 262_144 if tight_vram else NATIVE_MAX_CONTEXT
-            if not kv_explicit:
-                kv_pair = kv_for_card("nvfp4", "nvfp4", card)
-        elif tight_vram:
-            target_ctx = min(65_536, int(spec.get("context", 65_536)))
-            if not kv_explicit:
-                kv_pair = kv_for_card("nvfp4", "nvfp4", card)
-        else:
-            target_ctx = int(spec.get("context", 262_144))
+def _plan_llama_inkling(req: _FitRequest) -> dict:
+    """Inkling 2 Mini on llama.cpp."""
+    config = req.config
+    mid = req.mid
+    spec = req.spec
+    family = req.family
+    engine = req.engine
+    card = req.card
+    free_mib = req.free_mib
+    total_mib = req.total_mib
+    avail_ram_gib = req.avail_ram_gib
+    notes = req.notes
+    warnings = req.warnings
+    slots = max(1, min(4, int(config.slots)))
+    kv_explicit = config.kv_cache != "auto" and "/" in config.kv_cache
+    default_k, default_v = kv_for_card(spec.get("kv_k", "q8_0"), spec.get("kv_v", "q4_0"), card)
+    kv_pair = parse_kv_cache(config.kv_cache, default_k, default_v)
+    if not has_fp4(card) and "nvfp4" in kv_pair:
+        kv_pair = kv_for_card(kv_pair[0], kv_pair[1], card)
+        notes.append("NVFP4 KV swapped to Q4_0 on non-Blackwell GPU/backend")
+    explicit_ctx = config.context_size > 0
+    at_mode = str(config.autotune_mode or "balanced").strip().lower()
+    total_gib = total_mib / 1024.0
+    tight_vram = (total_gib > 0.0 and total_gib < 14.5) or (free_mib / 1024.0 < 12.2)
 
-        eff_free = free_mib if card else 16_000.0
-        has_neural_drafter = bool(config.spec_enabled and spec.get("drafter"))
+    if explicit_ctx:
+        target_ctx = min(NATIVE_MAX_CONTEXT, int(config.context_size))
+    elif at_mode == "max_context":
+        target_ctx = 262_144 if tight_vram else NATIVE_MAX_CONTEXT
+        if not kv_explicit:
+            kv_pair = kv_for_card("nvfp4", "nvfp4", card)
+    elif tight_vram:
+        target_ctx = min(65_536, int(spec.get("context", 65_536)))
+        if not kv_explicit:
+            kv_pair = kv_for_card("nvfp4", "nvfp4", card)
+    else:
+        target_ctx = int(spec.get("context", 262_144))
 
-        def _fit_ink(cpu_n: int, *, use_spec: bool) -> dict | None:
-            return fit_inkling_context(
-                eff_free, spec,
-                target_ctx=target_ctx,
-                kv_override=kv_pair,
-                kv_explicit=kv_explicit,
-                vision=config.vision,
-                slots=slots,
-                spec_enabled=use_spec,
-                card=card,
-                cpu_layers=cpu_n,
-            )
+    eff_free = free_mib if card else 16_000.0
+    has_neural_drafter = bool(config.spec_enabled and spec.get("drafter"))
 
-        def _search_prelude_coda(goal_ctx: int, *, use_spec: bool) -> dict | None:
-            best_c: dict | None = None
-            for n_cpu in range(0, INK_MAX_AUTO_CPU_BLOCKS + 1):
-                cand = _fit_ink(n_cpu, use_spec=use_spec)
-                if cand is None:
-                    continue
-                if cand["context"] >= goal_ctx:
-                    return cand
-                if best_c is None or cand["context"] > best_c["context"]:
-                    best_c = cand
-            return best_c
+    def _fit_ink(cpu_n: int, *, use_spec: bool) -> dict | None:
+        return fit_inkling_context(
+            eff_free, spec,
+            target_ctx=target_ctx,
+            kv_override=kv_pair,
+            kv_explicit=kv_explicit,
+            vision=config.vision,
+            slots=slots,
+            spec_enabled=use_spec,
+            card=card,
+            cpu_layers=cpu_n,
+        )
 
-        fit = _fit_ink(0, use_spec=config.spec_enabled)
-        drafter_dropped = False
+    def _search_prelude_coda(goal_ctx: int, *, use_spec: bool) -> dict | None:
+        best_c: dict | None = None
+        for n_cpu in range(0, INK_MAX_AUTO_CPU_BLOCKS + 1):
+            cand = _fit_ink(n_cpu, use_spec=use_spec)
+            if cand is None:
+                continue
+            if cand["context"] >= goal_ctx:
+                return cand
+            if best_c is None or cand["context"] > best_c["context"]:
+                best_c = cand
+        return best_c
 
-        if config.fit_context:
-            goal_ctx = (
-                target_ctx if (explicit_ctx or at_mode == "max_context")
-                else min(target_ctx, 65_536)
-            )
-            need_offload = (
+    fit = _fit_ink(0, use_spec=config.spec_enabled)
+    drafter_dropped = False
+
+    if config.fit_context:
+        goal_ctx = (
+            target_ctx if (explicit_ctx or at_mode == "max_context")
+            else min(target_ctx, 65_536)
+        )
+        need_offload = (
+            fit is None
+            or fit["context"] < goal_ctx
+        )
+        if need_offload:
+            offloaded = _search_prelude_coda(goal_ctx, use_spec=config.spec_enabled)
+            if offloaded is not None and (fit is None or offloaded["context"] > fit["context"]):
+                fit = offloaded
+
+        # Automatic drafter fallback (DFlash2 -> zero-VRAM ngram-mod) when tight VRAM still fails
+        # or prevents reaching the requested / max_context goal even after Prelude+Coda offload.
+        if has_neural_drafter and (
+            fit is None
+            or ((at_mode == "max_context" or explicit_ctx) and fit["context"] < goal_ctx)
+            or (fit["context"] < MIN_COMFORT_CONTEXT)
+        ):
+            no_draft = _search_prelude_coda(goal_ctx, use_spec=False)
+            if no_draft is not None and (
                 fit is None
-                or fit["context"] < goal_ctx
-            )
-            if need_offload:
-                offloaded = _search_prelude_coda(goal_ctx, use_spec=config.spec_enabled)
-                if offloaded is not None and (fit is None or offloaded["context"] > fit["context"]):
-                    fit = offloaded
-
-            # Automatic drafter fallback (DFlash2 -> zero-VRAM ngram-mod) when tight VRAM still fails
-            # or prevents reaching the requested / max_context goal even after Prelude+Coda offload.
-            if has_neural_drafter and (
-                fit is None
-                or ((at_mode == "max_context" or explicit_ctx) and fit["context"] < goal_ctx)
-                or (fit["context"] < MIN_COMFORT_CONTEXT)
+                or (fit["context"] < goal_ctx and no_draft["context"] >= goal_ctx)
+                or (fit["context"] < MIN_COMFORT_CONTEXT and no_draft["context"] > fit["context"])
             ):
-                no_draft = _search_prelude_coda(goal_ctx, use_spec=False)
-                if no_draft is not None and (
-                    fit is None
-                    or (fit["context"] < goal_ctx and no_draft["context"] >= goal_ctx)
-                    or (fit["context"] < MIN_COMFORT_CONTEXT and no_draft["context"] > fit["context"])
-                ):
-                    fit = no_draft
-                    drafter_dropped = True
+                fit = no_draft
+                drafter_dropped = True
 
-        if not config.fit_context and (fit is None or fit["context"] < target_ctx):
-            b, ub = inkling_effective_batch_sizes(spec, target_ctx)
-            weight_bytes = catalog.ALL_ARTIFACTS[spec["target"]]["bytes"] if spec.get("target") in catalog.ALL_ARTIFACTS else int(spec.get("bytes") or 0)
-            drafter_key = spec.get("drafter") if config.spec_enabled else None
-            drafter_bytes = catalog.ALL_ARTIFACTS[drafter_key]["bytes"] if drafter_key in catalog.ALL_ARTIFACTS else 0
-            runtime = (INK_RUNTIME_SHORT_CTX_GIB if target_ctx <= 65_536 else INK_RUNTIME_BASE_GIB) + (1.75 * ((ub - 512) / 512.0) if ub > 512 else 0.0)
-            if drafter_bytes:
-                runtime += INK_DRAFTER_RUNTIME_GIB
-            if config.vision:
-                runtime += INK_VISION_RUNTIME_GIB
-            runtime += max(0, slots - 1) * INK_EXTRA_SLOT_GIB
-            fixed_gib = (weight_bytes + drafter_bytes) / (1024 ** 3) + runtime
-            dflash2 = config.spec_enabled and ("dflash" in str(spec.get("spec_type") or "").lower())
-            kv_gib = (target_ctx * inkling_kv_bytes_per_token(kv_pair[0], kv_pair[1], dflash2=dflash2)) / (1024 ** 3)
-            headroom = INK_OS_HEADROOM_WIN_GIB if os.name == "nt" else INK_OS_HEADROOM_LINUX_GIB
-            fit = {
-                "context": target_ctx,
-                "kv_gib": round(kv_gib, 2),
-                "fixed_gib": round(fixed_gib, 2),
-                "needed_gib": round(fixed_gib + kv_gib + headroom, 2),
-                "kv_k": kv_pair[0],
-                "kv_v": kv_pair[1],
-                "kv_downgraded": False,
-                "batch_size": b,
-                "ubatch_size": ub,
-                "cpu_layers": 0,
-                "cpu_moe_blocks": (),
-                "gpu_expert_pct": 100,
-                "offload_gib": 0.0,
-                "split": False,
-            }
-            warnings.append(
-                f"Auto-fit context is off; forcing {target_ctx:,} tokens (~{fit['needed_gib']:.1f} GiB needed vs {free_mib / 1024:.1f} GiB free)."
-            )
-        if fit is None:
-            return {
-                "ok": False,
-                "model_id": mid,
-                "family": family,
-                "engine": engine,
-                "context": 0,
-                "slots": slots,
-                "kv_k": kv_pair[0],
-                "kv_v": kv_pair[1],
-                "kv_label": f"{kv_pair[0]}/{kv_pair[1]}",
-                "fixed_gib": round(spec.get("bytes", 0) / (1024 ** 3) + INK_RUNTIME_BASE_GIB, 2),
-                "kv_gib": 0.0,
-                "needed_gib": round(spec.get("bytes", 0) / (1024 ** 3) + INK_RUNTIME_BASE_GIB + 1.5, 2),
-                "free_gib": round(free_mib / 1024.0, 2),
-                "cpu_layers": 0,
-                "cpu_moe_blocks": (),
-                "gpu_expert_pct": 0,
-                "spec_type": spec.get("spec_type", "none") if config.spec_enabled else "none",
-                "drafter_dropped": False,
-                "split": False,
-                "notes": notes,
-                "warnings": warnings,
-                "error": f"Not enough free VRAM for {spec['short']} ({free_mib / 1024:.1f} GiB free)",
-            }
-        if not config.spec_enabled:
-            spec_type = "none"
-        elif drafter_dropped:
-            spec_type = "ngram-mod"
-            notes.append("DFlash2 drafter skipped to preserve context/VRAM; using zero-VRAM ngram-mod")
-        else:
-            spec_type = str(spec.get("spec_type") or "none")
-        cpu_layers = int(fit.get("cpu_layers") or 0)
-        cpu_moe_blocks = tuple(fit.get("cpu_moe_blocks") or ())
-        gpu_pct = int(fit.get("gpu_expert_pct") if fit.get("gpu_expert_pct") is not None else 100)
-        if cpu_layers > 0:
-            pre_n = sum(1 for b_idx in cpu_moe_blocks if b_idx < 6)
-            coda_n = sum(1 for b_idx in cpu_moe_blocks if b_idx >= 18)
-            where = f"{pre_n} Prelude" + (f" + {coda_n} Coda" if coda_n else "")
-            notes.append(
-                f"Looped-aware MoE offload: {where} block(s) in RAM ({gpu_pct}% GPU); "
-                "all 12 Loop Core blocks (blk.6..17, 3× compute) stay 100% on GPU"
-            )
-            offload_gib = float(fit.get("offload_gib") or 0.0)
-            if avail_ram_gib > 0 and avail_ram_gib < offload_gib + 2.0:
-                warnings.append(
-                    f"Low available host RAM ({avail_ram_gib:.1f} GiB free vs ~{offload_gib:.1f} GiB offloaded MoE blocks)."
-                )
-        if fit.get("kv_downgraded"):
-            notes.append(f"KV cache stepped down to {fit['kv_k']}/{fit['kv_v']} to fit {fit['context']:,} tokens")
-        if "dflash" in spec_type.lower():
-            notes.append("DFlash2 draft KV pinned to F16/F16 (+26.8% draft acceptance)")
-        sub_ctx, sub_fits = compute_subagent_context(fit["context"], slots, config.main_first, config.subagent_context)
-        default_draft_n = DEFAULT_NGRAM_DRAFT_TOKENS if drafter_dropped else int(spec.get("draft_n_max", 7))
+    if not config.fit_context and (fit is None or fit["context"] < target_ctx):
+        b, ub = inkling_effective_batch_sizes(spec, target_ctx)
+        weight_bytes = catalog.ALL_ARTIFACTS[spec["target"]]["bytes"] if spec.get("target") in catalog.ALL_ARTIFACTS else int(spec.get("bytes") or 0)
+        drafter_key = spec.get("drafter") if config.spec_enabled else None
+        drafter_bytes = catalog.ALL_ARTIFACTS[drafter_key]["bytes"] if drafter_key in catalog.ALL_ARTIFACTS else 0
+        runtime = (INK_RUNTIME_SHORT_CTX_GIB if target_ctx <= 65_536 else INK_RUNTIME_BASE_GIB) + (1.75 * ((ub - 512) / 512.0) if ub > 512 else 0.0)
+        if drafter_bytes:
+            runtime += INK_DRAFTER_RUNTIME_GIB
+        if config.vision:
+            runtime += INK_VISION_RUNTIME_GIB
+        runtime += max(0, slots - 1) * INK_EXTRA_SLOT_GIB
+        fixed_gib = (weight_bytes + drafter_bytes) / (1024 ** 3) + runtime
+        dflash2 = config.spec_enabled and ("dflash" in str(spec.get("spec_type") or "").lower())
+        kv_gib = (target_ctx * inkling_kv_bytes_per_token(kv_pair[0], kv_pair[1], dflash2=dflash2)) / (1024 ** 3)
+        headroom = INK_OS_HEADROOM_WIN_GIB if os.name == "nt" else INK_OS_HEADROOM_LINUX_GIB
+        fit = {
+            "context": target_ctx,
+            "kv_gib": round(kv_gib, 2),
+            "fixed_gib": round(fixed_gib, 2),
+            "needed_gib": round(fixed_gib + kv_gib + headroom, 2),
+            "kv_k": kv_pair[0],
+            "kv_v": kv_pair[1],
+            "kv_downgraded": False,
+            "batch_size": b,
+            "ubatch_size": ub,
+            "cpu_layers": 0,
+            "cpu_moe_blocks": (),
+            "gpu_expert_pct": 100,
+            "offload_gib": 0.0,
+            "split": False,
+        }
+        warnings.append(
+            f"Auto-fit context is off; forcing {target_ctx:,} tokens (~{fit['needed_gib']:.1f} GiB needed vs {free_mib / 1024:.1f} GiB free)."
+        )
+    if fit is None:
         return {
-            "ok": True,
+            "ok": False,
             "model_id": mid,
             "family": family,
             "engine": engine,
-            "context": fit["context"],
+            "context": 0,
             "slots": slots,
-            "subagent_context": sub_ctx,
-            "subagent_fits": sub_fits,
-            "kv_k": fit["kv_k"],
-            "kv_v": fit["kv_v"],
-            "kv_label": f"{fit['kv_k']}/{fit['kv_v']}",
-            "kv_downgraded": fit["kv_downgraded"],
-            "batch_size": fit["batch_size"],
-            "ubatch_size": fit["ubatch_size"],
-            "fixed_gib": fit["fixed_gib"],
-            "kv_gib": fit["kv_gib"],
-            "needed_gib": fit["needed_gib"],
+            "kv_k": kv_pair[0],
+            "kv_v": kv_pair[1],
+            "kv_label": f"{kv_pair[0]}/{kv_pair[1]}",
+            "fixed_gib": round(spec.get("bytes", 0) / (1024 ** 3) + INK_RUNTIME_BASE_GIB, 2),
+            "kv_gib": 0.0,
+            "needed_gib": round(spec.get("bytes", 0) / (1024 ** 3) + INK_RUNTIME_BASE_GIB + 1.5, 2),
             "free_gib": round(free_mib / 1024.0, 2),
-            "cpu_layers": cpu_layers,
-            "cpu_moe_blocks": cpu_moe_blocks,
-            "gpu_expert_pct": gpu_pct,
-            "spec_type": spec_type,
-            "drafter_dropped": drafter_dropped,
-            "draft_max": config.draft_tokens or default_draft_n,
+            "cpu_layers": 0,
+            "cpu_moe_blocks": (),
+            "gpu_expert_pct": 0,
+            "spec_type": spec.get("spec_type", "none") if config.spec_enabled else "none",
+            "drafter_dropped": False,
             "split": False,
             "notes": notes,
             "warnings": warnings,
-            "error": "",
+            "error": f"Not enough free VRAM for {spec['short']} ({free_mib / 1024:.1f} GiB free)",
         }
-
-    # ---- 4b. Mistral 5 Nano GGUFs (llama.cpp b13525+, 40 blocks / 28 MoE layers with dynamic CPU MoE offload) ----
-    if engine == "llama_mistral5":
-        slots = max(1, min(4, int(config.slots)))
-        local_meta = spec.get("local_meta")
-        geom = catalog.geometry_for_model(mid, local_meta)
-        weight_bytes = int(local_meta["bytes"]) if local_meta else int(catalog.ALL_ARTIFACTS[spec["target"]]["bytes"])
-        weight_gib = weight_bytes / (1024.0 ** 3)
-        trunk_gib = min(weight_gib, float(spec.get("trunk_gib") or 5.3))
-        n_moe_layers = len(llamacpp_engine.NEMOCHONK_MOE_BLOCKS)
-        moe_total_gib = max(0.0, weight_gib - trunk_gib)
-        moe_layer_gib = moe_total_gib / n_moe_layers if n_moe_layers else 0.0
-
-        drafter_meta, spec_type = _resolve_gemma_drafter(config, mid, spec, geom, library)
-        drafter_bytes = int(drafter_meta["bytes"]) if drafter_meta else 0
-        drafter_gib = (drafter_bytes / (1024.0 ** 3) + 0.35) if (config.spec_enabled and drafter_bytes > 0) else 0.0
-
-        mmproj_bytes = 0
-        if spec.get("mmproj") and spec["mmproj"] in catalog.ALL_ARTIFACTS:
-            mmproj_bytes = int(catalog.ALL_ARTIFACTS[spec["mmproj"]]["bytes"])
-        elif local_meta and library is not None:
-            mm = library.best_mmproj_for(local_meta)
-            if mm:
-                mmproj_bytes = int(mm["bytes"])
-        vision_gib = ((mmproj_bytes / (1024.0 ** 3)) + 0.35) if (config.vision and mmproj_bytes > 0) else 0.0
-
-        kv_explicit = config.kv_cache != "auto" and "/" in config.kv_cache
-        default_k, default_v = kv_for_card(spec.get("kv_k", "q8_0"), spec.get("kv_v", "q8_0"), card)
-        kv_k, kv_v = parse_kv_cache(config.kv_cache, default_k, default_v)
-        if not has_fp4(card) and ("nvfp4" in (kv_k, kv_v)):
-            kv_k, kv_v = kv_for_card(kv_k, kv_v, card)
-            notes.append("NVFP4 KV swapped to Q4_0 on non-Blackwell GPU/backend")
-
-        use_split = bool(
-            config.second_gpu
-            and second_card
-            and (second_card.get("mem_free") or 0) >= MIN_SECOND_GPU_FREE_MIB
-            and (not card or second_card.get("index") != card.get("index"))
+    if not config.spec_enabled:
+        spec_type = "none"
+    elif drafter_dropped:
+        spec_type = "ngram-mod"
+        notes.append("DFlash2 drafter skipped to preserve context/VRAM; using zero-VRAM ngram-mod")
+    else:
+        spec_type = str(spec.get("spec_type") or "none")
+    cpu_layers = int(fit.get("cpu_layers") or 0)
+    cpu_moe_blocks = tuple(fit.get("cpu_moe_blocks") or ())
+    gpu_pct = int(fit.get("gpu_expert_pct") if fit.get("gpu_expert_pct") is not None else 100)
+    if cpu_layers > 0:
+        pre_n = sum(1 for b_idx in cpu_moe_blocks if b_idx < 6)
+        coda_n = sum(1 for b_idx in cpu_moe_blocks if b_idx >= 18)
+        where = f"{pre_n} Prelude" + (f" + {coda_n} Coda" if coda_n else "")
+        notes.append(
+            f"Looped-aware MoE offload: {where} block(s) in RAM ({gpu_pct}% GPU); "
+            "all 12 Loop Core blocks (blk.6..17, 3× compute) stay 100% on GPU"
         )
-        eff_free_gib = (free_mib / 1024.0 if card else 30.0) + (
-            float(second_card.get("mem_free") or 0.0) / 1024.0 if (use_split and second_card) else 0.0
-        )
-        headroom_gib = 1.15 if os.name == "nt" else 0.45
-        runtime_gib = 1.25 + 0.21 * slots + 0.25 * max(0, slots - 1)
-
-        at_mode = str(config.autotune_mode or "balanced").strip().lower()
-        explicit_ctx = int(config.context_size or 0) > 0
-        if explicit_ctx:
-            target_ctx = max(8192, min(1_048_576, int(config.context_size)))
-        elif at_mode == "max_context":
-            target_ctx = 1_048_576 if eff_free_gib >= 20.0 else 524_288
-            if not kv_explicit:
-                kv_k, kv_v = kv_for_card("q4_0", "q4_0", card)
-        elif at_mode == "max_speed":
-            target_ctx = 65_536
-        else:
-            target_ctx = int(spec.get("context") or 262_144)
-
-        def _m5_kv_bpt(ck: str, cv: str) -> float:
-            bpt_map = {"f16": 10_240.0, "bf16": 10_240.0, "q8_0": 6_554.0, "f8_e4m3": 6_554.0, "q4_0": 4_096.0, "nvfp4": 4_096.0}
-            return 0.5 * (bpt_map.get(ck, 6_554.0) + bpt_map.get(cv, 6_554.0))
-
-        def _cpu_layers_for(ctx_val: int, ck: str, cv: str, d_gib: float) -> tuple[int, float, float]:
-            kv_g = (ctx_val * _m5_kv_bpt(ck, cv)) / (1024.0 ** 3)
-            base_gpu = trunk_gib + runtime_gib + vision_gib + d_gib
-            avail_for_moe = eff_free_gib - base_gpu - kv_g - headroom_gib
-            if avail_for_moe < 0.0:
-                return n_moe_layers + 1, base_gpu, kv_g
-            if moe_layer_gib <= 0.0 or avail_for_moe >= moe_total_gib:
-                return 0, base_gpu + moe_total_gib, kv_g
-            fit_layers = min(n_moe_layers, int(avail_for_moe / moe_layer_gib))
-            cpu_n = max(0, n_moe_layers - fit_layers)
-            return cpu_n, base_gpu + fit_layers * moe_layer_gib, kv_g
-
-        # Decide whether standalone 3.53 GB MTP drafter stays active or yields VRAM for MoE layers.
-        drafter_dropped = False
-        eff_drafter_gib = drafter_gib
-        cpu_n_with, fixed_with, kv_with = _cpu_layers_for(target_ctx, kv_k, kv_v, drafter_gib)
-        cpu_n_no, fixed_no, kv_no = _cpu_layers_for(target_ctx, kv_k, kv_v, 0.0)
-        if drafter_gib > 0.0 and (
-            cpu_n_with > n_moe_layers
-            or (cpu_n_no == 0 and cpu_n_with > 0)
-            or (cpu_n_with - cpu_n_no >= 3)
-        ):
-            drafter_dropped = True
-            eff_drafter_gib = 0.0
-            cpu_layers, fixed_gib, kv_gib = cpu_n_no, fixed_no, kv_no
-        else:
-            cpu_layers, fixed_gib, kv_gib = cpu_n_with, fixed_with, kv_with
-
-        # If tight VRAM still exceeds all 28 MoE layers offloaded, step context down if fit_context is on.
-        kv_downgraded = False
-        if cpu_layers > n_moe_layers and config.fit_context:
-            if not kv_explicit and (kv_k != "q4_0" or kv_v != "q4_0"):
-                kv_k, kv_v = "q4_0", "q4_0"
-                kv_downgraded = True
-            for step_ctx in (262_144, 131_072, 65_536, 32_768, 16_384, 8_192):
-                if step_ctx > target_ctx:
-                    continue
-                c_n, f_g, k_g = _cpu_layers_for(step_ctx, kv_k, kv_v, eff_drafter_gib)
-                if c_n <= n_moe_layers:
-                    target_ctx, cpu_layers, fixed_gib, kv_gib = step_ctx, c_n, f_g, k_g
-                    break
-
-        ok = cpu_layers <= n_moe_layers
-        if not ok:
-            min_trunk_req = round(trunk_gib + runtime_gib + vision_gib + headroom_gib + 0.5, 1)
-            return {
-                "ok": False,
-                "model_id": mid,
-                "family": family,
-                "engine": engine,
-                "context": 0,
-                "slots": slots,
-                "kv_k": kv_k,
-                "kv_v": kv_v,
-                "kv_label": f"{kv_k}/{kv_v}",
-                "fixed_gib": round(trunk_gib + runtime_gib, 1),
-                "kv_gib": 0.0,
-                "needed_gib": min_trunk_req,
-                "free_gib": round(free_mib / 1024.0, 2),
-                "cpu_layers": n_moe_layers,
-                "gpu_expert_pct": 0,
-                "spec_type": "none",
-                "drafter_dropped": drafter_dropped,
-                "split": use_split,
-                "notes": notes,
-                "warnings": warnings,
-                "error": f"Not enough free VRAM for Mistral 5 Nano trunk ({free_mib / 1024:.1f} GiB free, need >= {min_trunk_req:.1f} GiB)",
-            }
-
-        gpu_pct = round(100 * (n_moe_layers - cpu_layers) / n_moe_layers) if n_moe_layers else 100
-        offload_gib = round(cpu_layers * moe_layer_gib, 1)
-        if not config.spec_enabled:
-            eff_spec = "none"
-        elif drafter_dropped:
-            eff_spec = "ngram-mod"
-            notes.append("Standalone L40 MTP (3.53 GB) skipped to keep more MoE layers in VRAM; using zero-VRAM ngram-mod")
-        else:
-            eff_spec = str(spec_type or "ngram-mod")
-
-        if use_split and second_card:
-            notes.append(
-                f"2-GPU layer split active (--split-mode layer --fit on): {second_card.get('name', 'GPU 1')} "
-                f"(~{float(second_card.get('mem_free') or 0) / 1024.0:.1f} GiB free)"
+        offload_gib = float(fit.get("offload_gib") or 0.0)
+        if avail_ram_gib > 0 and avail_ram_gib < offload_gib + 2.0:
+            warnings.append(
+                f"Low available host RAM ({avail_ram_gib:.1f} GiB free vs ~{offload_gib:.1f} GiB offloaded MoE blocks)."
             )
-        elif cpu_layers > 0:
-            notes.append(
-                f"Dynamic MoE offload: {cpu_layers}/{n_moe_layers} MoE blocks in host RAM (~{offload_gib:.1f} GiB), "
-                f"{n_moe_layers - cpu_layers}/{n_moe_layers} ({gpu_pct}%) + all dense/attn/GDP layers on GPU"
-            )
-            if host_ram_gib > 0 and host_ram_gib < offload_gib + 6.0:
-                warnings.append(
-                    f"Host RAM ({host_ram_gib:.0f} GiB) is tight for ~{offload_gib:.1f} GiB offloaded MoE layers; "
-                    "close heavy apps or choose a smaller 2-bit quant."
-                )
-            elif avail_ram_gib > 0 and avail_ram_gib < offload_gib + 2.0:
-                warnings.append(
-                    f"Low available host RAM ({avail_ram_gib:.1f} GiB free vs ~{offload_gib:.1f} GiB offloaded MoE blocks)."
-                )
-        else:
-            notes.append("100% VRAM resident (all 28/28 MoE layers + dense/attn/GDP layers on GPU, 0 CPU offload)")
+    if fit.get("kv_downgraded"):
+        notes.append(f"KV cache stepped down to {fit['kv_k']}/{fit['kv_v']} to fit {fit['context']:,} tokens")
+    if "dflash" in spec_type.lower():
+        notes.append("DFlash2 draft KV pinned to F16/F16 (+26.8% draft acceptance)")
+    sub_ctx, sub_fits = compute_subagent_context(fit["context"], slots, config.main_first, config.subagent_context)
+    default_draft_n = DEFAULT_NGRAM_DRAFT_TOKENS if drafter_dropped else int(spec.get("draft_n_max", 7))
+    return {
+        "ok": True,
+        "model_id": mid,
+        "family": family,
+        "engine": engine,
+        "context": fit["context"],
+        "slots": slots,
+        "subagent_context": sub_ctx,
+        "subagent_fits": sub_fits,
+        "kv_k": fit["kv_k"],
+        "kv_v": fit["kv_v"],
+        "kv_label": f"{fit['kv_k']}/{fit['kv_v']}",
+        "kv_downgraded": fit["kv_downgraded"],
+        "batch_size": fit["batch_size"],
+        "ubatch_size": fit["ubatch_size"],
+        "fixed_gib": fit["fixed_gib"],
+        "kv_gib": fit["kv_gib"],
+        "needed_gib": fit["needed_gib"],
+        "free_gib": round(free_mib / 1024.0, 2),
+        "cpu_layers": cpu_layers,
+        "cpu_moe_blocks": cpu_moe_blocks,
+        "gpu_expert_pct": gpu_pct,
+        "spec_type": spec_type,
+        "drafter_dropped": drafter_dropped,
+        "draft_max": config.draft_tokens or default_draft_n,
+        "split": False,
+        "notes": notes,
+        "warnings": warnings,
+        "error": "",
+    }
 
-        if kv_downgraded:
-            notes.append(f"KV stepped down to {kv_k}/{kv_v} to fit {target_ctx:,} tokens")
-        if config.vision and mmproj_bytes > 0:
-            notes.append(f"Pixtral vision projector loaded (~{mmproj_bytes / (1024.0 ** 3):.1f} GiB)")
 
-        needed_gib = round(fixed_gib + kv_gib + headroom_gib, 1)
-        sub_ctx, sub_fits = compute_subagent_context(target_ctx, slots, config.main_first, config.subagent_context)
-        default_draft_n = DEFAULT_NGRAM_DRAFT_TOKENS if eff_spec == "ngram-mod" else int(spec.get("draft_n_max") or 3)
+def _plan_llama_mistral5(req: _FitRequest) -> dict:
+    """Mistral 5 Nano GGUFs: 40 blocks / 28 MoE layers with dynamic CPU MoE offload."""
+    config = req.config
+    mid = req.mid
+    spec = req.spec
+    family = req.family
+    engine = req.engine
+    card = req.card
+    free_mib = req.free_mib
+    host_ram_gib = req.host_ram_gib
+    avail_ram_gib = req.avail_ram_gib
+    second_card = req.second_card
+    library = req.library
+    notes = req.notes
+    warnings = req.warnings
+    slots = max(1, min(4, int(config.slots)))
+    local_meta = spec.get("local_meta")
+    geom = catalog.geometry_for_model(mid, local_meta)
+    weight_bytes = int(local_meta["bytes"]) if local_meta else int(catalog.ALL_ARTIFACTS[spec["target"]]["bytes"])
+    weight_gib = weight_bytes / (1024.0 ** 3)
+    trunk_gib = min(weight_gib, float(spec.get("trunk_gib") or 5.3))
+    n_moe_layers = len(llamacpp_engine.NEMOCHONK_MOE_BLOCKS)
+    moe_total_gib = max(0.0, weight_gib - trunk_gib)
+    moe_layer_gib = moe_total_gib / n_moe_layers if n_moe_layers else 0.0
+
+    drafter_meta, spec_type = _resolve_gemma_drafter(config, mid, spec, geom, library)
+    drafter_bytes = int(drafter_meta["bytes"]) if drafter_meta else 0
+    drafter_gib = (drafter_bytes / (1024.0 ** 3) + 0.35) if (config.spec_enabled and drafter_bytes > 0) else 0.0
+
+    mmproj_bytes = 0
+    if spec.get("mmproj") and spec["mmproj"] in catalog.ALL_ARTIFACTS:
+        mmproj_bytes = int(catalog.ALL_ARTIFACTS[spec["mmproj"]]["bytes"])
+    elif local_meta and library is not None:
+        mm = library.best_mmproj_for(local_meta)
+        if mm:
+            mmproj_bytes = int(mm["bytes"])
+    vision_gib = ((mmproj_bytes / (1024.0 ** 3)) + 0.35) if (config.vision and mmproj_bytes > 0) else 0.0
+
+    kv_explicit = config.kv_cache != "auto" and "/" in config.kv_cache
+    default_k, default_v = kv_for_card(spec.get("kv_k", "q8_0"), spec.get("kv_v", "q8_0"), card)
+    kv_k, kv_v = parse_kv_cache(config.kv_cache, default_k, default_v)
+    if not has_fp4(card) and ("nvfp4" in (kv_k, kv_v)):
+        kv_k, kv_v = kv_for_card(kv_k, kv_v, card)
+        notes.append("NVFP4 KV swapped to Q4_0 on non-Blackwell GPU/backend")
+
+    use_split = bool(
+        config.second_gpu
+        and second_card
+        and (second_card.get("mem_free") or 0) >= MIN_SECOND_GPU_FREE_MIB
+        and (not card or second_card.get("index") != card.get("index"))
+    )
+    eff_free_gib = (free_mib / 1024.0 if card else 30.0) + (
+        float(second_card.get("mem_free") or 0.0) / 1024.0 if (use_split and second_card) else 0.0
+    )
+    headroom_gib = 1.15 if os.name == "nt" else 0.45
+    runtime_gib = 1.25 + 0.21 * slots + 0.25 * max(0, slots - 1)
+
+    at_mode = str(config.autotune_mode or "balanced").strip().lower()
+    explicit_ctx = int(config.context_size or 0) > 0
+    if explicit_ctx:
+        target_ctx = max(8192, min(1_048_576, int(config.context_size)))
+    elif at_mode == "max_context":
+        target_ctx = 1_048_576 if eff_free_gib >= 20.0 else 524_288
+        if not kv_explicit:
+            kv_k, kv_v = kv_for_card("q4_0", "q4_0", card)
+    elif at_mode == "max_speed":
+        target_ctx = 65_536
+    else:
+        target_ctx = int(spec.get("context") or 262_144)
+
+    def _m5_kv_bpt(ck: str, cv: str) -> float:
+        bpt_map = {"f16": 10_240.0, "bf16": 10_240.0, "q8_0": 6_554.0, "f8_e4m3": 6_554.0, "q4_0": 4_096.0, "nvfp4": 4_096.0}
+        return 0.5 * (bpt_map.get(ck, 6_554.0) + bpt_map.get(cv, 6_554.0))
+
+    def _cpu_layers_for(ctx_val: int, ck: str, cv: str, d_gib: float) -> tuple[int, float, float]:
+        kv_g = (ctx_val * _m5_kv_bpt(ck, cv)) / (1024.0 ** 3)
+        base_gpu = trunk_gib + runtime_gib + vision_gib + d_gib
+        avail_for_moe = eff_free_gib - base_gpu - kv_g - headroom_gib
+        if avail_for_moe < 0.0:
+            return n_moe_layers + 1, base_gpu, kv_g
+        if moe_layer_gib <= 0.0 or avail_for_moe >= moe_total_gib:
+            return 0, base_gpu + moe_total_gib, kv_g
+        fit_layers = min(n_moe_layers, int(avail_for_moe / moe_layer_gib))
+        cpu_n = max(0, n_moe_layers - fit_layers)
+        return cpu_n, base_gpu + fit_layers * moe_layer_gib, kv_g
+
+    # Decide whether standalone 3.53 GB MTP drafter stays active or yields VRAM for MoE layers.
+    drafter_dropped = False
+    eff_drafter_gib = drafter_gib
+    cpu_n_with, fixed_with, kv_with = _cpu_layers_for(target_ctx, kv_k, kv_v, drafter_gib)
+    cpu_n_no, fixed_no, kv_no = _cpu_layers_for(target_ctx, kv_k, kv_v, 0.0)
+    if drafter_gib > 0.0 and (
+        cpu_n_with > n_moe_layers
+        or (cpu_n_no == 0 and cpu_n_with > 0)
+        or (cpu_n_with - cpu_n_no >= 3)
+    ):
+        drafter_dropped = True
+        eff_drafter_gib = 0.0
+        cpu_layers, fixed_gib, kv_gib = cpu_n_no, fixed_no, kv_no
+    else:
+        cpu_layers, fixed_gib, kv_gib = cpu_n_with, fixed_with, kv_with
+
+    # If tight VRAM still exceeds all 28 MoE layers offloaded, step context down if fit_context is on.
+    kv_downgraded = False
+    if cpu_layers > n_moe_layers and config.fit_context:
+        if not kv_explicit and (kv_k != "q4_0" or kv_v != "q4_0"):
+            kv_k, kv_v = "q4_0", "q4_0"
+            kv_downgraded = True
+        for step_ctx in (262_144, 131_072, 65_536, 32_768, 16_384, 8_192):
+            if step_ctx > target_ctx:
+                continue
+            c_n, f_g, k_g = _cpu_layers_for(step_ctx, kv_k, kv_v, eff_drafter_gib)
+            if c_n <= n_moe_layers:
+                target_ctx, cpu_layers, fixed_gib, kv_gib = step_ctx, c_n, f_g, k_g
+                break
+
+    ok = cpu_layers <= n_moe_layers
+    if not ok:
+        min_trunk_req = round(trunk_gib + runtime_gib + vision_gib + headroom_gib + 0.5, 1)
         return {
-            "ok": True,
+            "ok": False,
             "model_id": mid,
             "family": family,
             "engine": engine,
-            "context": target_ctx,
+            "context": 0,
             "slots": slots,
-            "subagent_context": sub_ctx,
-            "subagent_fits": sub_fits,
             "kv_k": kv_k,
             "kv_v": kv_v,
             "kv_label": f"{kv_k}/{kv_v}",
-            "kv_downgraded": kv_downgraded,
-            "batch_size": int(spec.get("batch_size") or 2048),
-            "ubatch_size": int(spec.get("ubatch_size") or 512),
-            "fixed_gib": round(fixed_gib, 1),
-            "kv_gib": round(kv_gib, 2),
-            "needed_gib": needed_gib,
+            "fixed_gib": round(trunk_gib + runtime_gib, 1),
+            "kv_gib": 0.0,
+            "needed_gib": min_trunk_req,
             "free_gib": round(free_mib / 1024.0, 2),
-            "cpu_layers": 0 if use_split else cpu_layers,
-            "gpu_expert_pct": 100 if use_split else gpu_pct,
-            "offload_gib": 0.0 if use_split else offload_gib,
-            "spec_type": eff_spec,
+            "cpu_layers": n_moe_layers,
+            "gpu_expert_pct": 0,
+            "spec_type": "none",
             "drafter_dropped": drafter_dropped,
-            "draft_max": config.draft_tokens or default_draft_n,
             "split": use_split,
-            "second_gpu": second_card if use_split else None,
             "notes": notes,
             "warnings": warnings,
-            "error": "",
+            "error": f"Not enough free VRAM for Mistral 5 Nano trunk ({free_mib / 1024:.1f} GiB free, need >= {min_trunk_req:.1f} GiB)",
         }
 
-    # ---- 5. Gemma 4, Muse Glimmer 1.5 GGUFs & Generic Local GGUFs (llama.cpp) ----
+    gpu_pct = round(100 * (n_moe_layers - cpu_layers) / n_moe_layers) if n_moe_layers else 100
+    offload_gib = round(cpu_layers * moe_layer_gib, 1)
+    if not config.spec_enabled:
+        eff_spec = "none"
+    elif drafter_dropped:
+        eff_spec = "ngram-mod"
+        notes.append("Standalone L40 MTP (3.53 GB) skipped to keep more MoE layers in VRAM; using zero-VRAM ngram-mod")
+    else:
+        eff_spec = str(spec_type or "ngram-mod")
+
+    if use_split and second_card:
+        notes.append(
+            f"2-GPU layer split active (--split-mode layer --fit on): {second_card.get('name', 'GPU 1')} "
+            f"(~{float(second_card.get('mem_free') or 0) / 1024.0:.1f} GiB free)"
+        )
+    elif cpu_layers > 0:
+        notes.append(
+            f"Dynamic MoE offload: {cpu_layers}/{n_moe_layers} MoE blocks in host RAM (~{offload_gib:.1f} GiB), "
+            f"{n_moe_layers - cpu_layers}/{n_moe_layers} ({gpu_pct}%) + all dense/attn/GDP layers on GPU"
+        )
+        if host_ram_gib > 0 and host_ram_gib < offload_gib + 6.0:
+            warnings.append(
+                f"Host RAM ({host_ram_gib:.0f} GiB) is tight for ~{offload_gib:.1f} GiB offloaded MoE layers; "
+                "close heavy apps or choose a smaller 2-bit quant."
+            )
+        elif avail_ram_gib > 0 and avail_ram_gib < offload_gib + 2.0:
+            warnings.append(
+                f"Low available host RAM ({avail_ram_gib:.1f} GiB free vs ~{offload_gib:.1f} GiB offloaded MoE blocks)."
+            )
+    else:
+        notes.append("100% VRAM resident (all 28/28 MoE layers + dense/attn/GDP layers on GPU, 0 CPU offload)")
+
+    if kv_downgraded:
+        notes.append(f"KV stepped down to {kv_k}/{kv_v} to fit {target_ctx:,} tokens")
+    if config.vision and mmproj_bytes > 0:
+        notes.append(f"Pixtral vision projector loaded (~{mmproj_bytes / (1024.0 ** 3):.1f} GiB)")
+
+    needed_gib = round(fixed_gib + kv_gib + headroom_gib, 1)
+    sub_ctx, sub_fits = compute_subagent_context(target_ctx, slots, config.main_first, config.subagent_context)
+    default_draft_n = DEFAULT_NGRAM_DRAFT_TOKENS if eff_spec == "ngram-mod" else int(spec.get("draft_n_max") or 3)
+    return {
+        "ok": True,
+        "model_id": mid,
+        "family": family,
+        "engine": engine,
+        "context": target_ctx,
+        "slots": slots,
+        "subagent_context": sub_ctx,
+        "subagent_fits": sub_fits,
+        "kv_k": kv_k,
+        "kv_v": kv_v,
+        "kv_label": f"{kv_k}/{kv_v}",
+        "kv_downgraded": kv_downgraded,
+        "batch_size": int(spec.get("batch_size") or 2048),
+        "ubatch_size": int(spec.get("ubatch_size") or 512),
+        "fixed_gib": round(fixed_gib, 1),
+        "kv_gib": round(kv_gib, 2),
+        "needed_gib": needed_gib,
+        "free_gib": round(free_mib / 1024.0, 2),
+        "cpu_layers": 0 if use_split else cpu_layers,
+        "gpu_expert_pct": 100 if use_split else gpu_pct,
+        "offload_gib": 0.0 if use_split else offload_gib,
+        "spec_type": eff_spec,
+        "drafter_dropped": drafter_dropped,
+        "draft_max": config.draft_tokens or default_draft_n,
+        "split": use_split,
+        "second_gpu": second_card if use_split else None,
+        "notes": notes,
+        "warnings": warnings,
+        "error": "",
+    }
+
+
+def _plan_llama_gguf(req: _FitRequest) -> dict:
+    """Gemma 4, Muse Glimmer 1.5 GGUFs and generic local GGUFs on llama.cpp."""
+    config = req.config
+    mid = req.mid
+    spec = req.spec
+    family = req.family
+    engine = req.engine
+    card = req.card
+    free_mib = req.free_mib
+    total_mib = req.total_mib
+    second_card = req.second_card
+    library = req.library
+    require_split = req.require_split
+    notes = req.notes
+    warnings = req.warnings
     slots = max(1, min(4, int(config.slots)))
     local_meta = spec.get("local_meta")
     geom = catalog.geometry_for_model(mid, local_meta)
@@ -2031,6 +2114,87 @@ def plan_fit(
         "warnings": warnings,
         "error": "",
     }
+
+
+_ENGINE_PLANNERS = {
+    "basalt": _plan_basalt,
+    "strata": _plan_strata,
+    "llama_qwen4": _plan_llama_qwen4,
+    "q27": _plan_q27,
+    "llama_inkling": _plan_llama_inkling,
+    "llama_mistral5": _plan_llama_mistral5,
+}
+
+
+def plan_fit(
+    config: Config,
+    model_id: str,
+    card: dict | None,
+    *,
+    host_ram_gib: float = 0.0,
+    avail_ram_gib: float = 0.0,
+    second_card: dict | None = None,
+    library: LocalLibrary | None = None,
+    extra_vram_reserve_mib: int = 0,
+    require_split: bool = False,
+) -> dict:
+    """Compute the exact launch plan & VRAM budget for any model across all 4 engines."""
+    mid = catalog.resolve_model_id(model_id)
+    spec = catalog.get_model(mid, library)
+    if spec is None:
+        return {"ok": False, "model_id": mid, "error": f"Unknown model: {model_id}"}
+    config = config.for_model(mid)
+
+    family = spec["family"]
+    engine = spec["engine"]
+    if card is None:
+        return {
+            "ok": False,
+            "model_id": mid,
+            "family": family,
+            "engine": engine,
+            "context": 0,
+            "slots": max(1, int(config.slots)),
+            "kv_k": "",
+            "kv_v": "",
+            "kv_label": "auto",
+            "kv_downgraded": False,
+            "fixed_gib": round(float(spec.get("vram_gib") or 0.0), 1),
+            "kv_gib": 0.0,
+            "needed_gib": round(float(spec.get("vram_gib") or 0.0), 1),
+            "free_gib": 0.0,
+            "spec_type": "none",
+            "split": False,
+            "notes": [],
+            "warnings": ["No GPU detected — cannot verify VRAM or hardware compatibility."],
+            "error": "No GPU detected — check GPU drivers or GPU selection.",
+        }
+    free_mib = float(card.get("mem_free") or 0.0)
+    total_mib = float(card.get("mem_total") or 0.0)
+
+    planner = _ENGINE_PLANNERS.get(engine, _plan_llama_gguf)
+    if engine == "basalt" and basalt_engine.is_museglimmer(mid):
+        planner = _plan_basalt_muse
+    elif engine == "basalt" and basalt_engine.is_mistral5(mid):
+        planner = _plan_basalt_mistral5
+    return planner(_FitRequest(
+        config=config,
+        mid=mid,
+        spec=spec,
+        family=family,
+        engine=engine,
+        card=card,
+        free_mib=free_mib,
+        total_mib=total_mib,
+        host_ram_gib=host_ram_gib,
+        avail_ram_gib=avail_ram_gib,
+        second_card=second_card,
+        library=library,
+        extra_vram_reserve_mib=extra_vram_reserve_mib,
+        require_split=require_split,
+        notes=[],
+        warnings=[],
+    ))
 
 
 def describe_plan(plan: dict) -> str:
