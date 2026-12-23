@@ -44,3 +44,18 @@ jobs:
         run: python -m tests
       - name: Verify icon generation
         run: python make_icon.py
+
+  # The app itself must work without packages, so only this job installs NumPy. Nothing may be skipped here.
+  converters-and-dashboard:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install NumPy for the weight-pack converters
+        run: python -m pip install numpy==2.2.6
+      - name: Test converters and dashboard
+        run: python -m tests --no-skips test_converters test_cyber_basalt test_muse_glimmer test_dashboard_browser
