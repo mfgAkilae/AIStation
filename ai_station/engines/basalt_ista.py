@@ -681,7 +681,11 @@ def convert_ista_to_basalt(
         if shard.path not in mmaps:
             mmaps[shard.path] = np.memmap(shard.path, dtype=np.uint8, mode="r")
         a = shard.data_start + t.offset
-        return mmaps[shard.path][a:a + t.expected_bytes()]
+        data = mmaps[shard.path][a:a + t.expected_bytes()]
+        # A slice past the end of the file is silently short and would shift every expert behind it.
+        if len(data) != t.expected_bytes():
+            raise ValueError(f"{shard.path.name} is truncated: {t.name} has {len(data)} of {t.expected_bytes()} bytes")
+        return data
 
     kv: dict = {}
     for sh in shards:

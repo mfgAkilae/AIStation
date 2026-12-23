@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import struct
-import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -15,6 +14,7 @@ from ai_station.config import Config
 from ai_station.engines import basalt as basalt_engine
 from ai_station.engines import basalt_ista
 from ai_station.engines import qwen4 as qwen4_engine
+from tests import basalt_tools
 
 
 RTX_5090 = {
@@ -344,12 +344,11 @@ class CyberBasaltSpliceTests(unittest.TestCase):
         except ImportError:
             self.skipTest("NumPy not installed in system Python (runs under Basalt bundled Python)")
 
-        basalt_tools_src = Path(r"E:\AIStation\engine\basalt-0.7.3-loop2\tools\model_file.py")
-        if not basalt_tools_src.is_file():
-            self.skipTest("Basalt 0.7.3 tools not installed on this host")
-
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as tmp, basalt_tools.isolated_imports():
             tdir = Path(tmp)
+            # The real Basalt tools where installed, the stand-ins everywhere else.
+            real = basalt_tools.REAL_TOOLS
+            basalt_root = real.parent if (real / "model_file.py").is_file() else basalt_tools.install(tdir / "basalt")
             base_pack = tdir / "base_nvfp4.basalt"
             out_pack = tdir / "spliced_nvfp4.basalt"
             bf16_dir = tdir / "bf16"
@@ -426,7 +425,7 @@ class CyberBasaltSpliceTests(unittest.TestCase):
                 base_pack=base_pack,
                 bf16_dir=bf16_dir,
                 out_path=out_pack,
-                basalt_root=basalt_tools_src.parent.parent,
+                basalt_root=basalt_root,
                 name="spliced-test",
             )
             self.assertEqual(res, out_pack)
@@ -434,7 +433,6 @@ class CyberBasaltSpliceTests(unittest.TestCase):
                 basalt_ista.verify_pack_header(out_pack, min_bytes=65536, required_sections=basalt_ista.REQUIRED_NVFP4_SECTIONS)
             )
             # Verify untouched sections copied byte-for-byte & spliced weights updated cleanly
-            sys.path.insert(0, str(basalt_tools_src.parent))
             from model_file import ModelFile
             mf = ModelFile(str(out_pack))
             self.assertEqual(mf.read("experts"), experts_sentinel)
