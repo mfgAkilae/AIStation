@@ -752,13 +752,21 @@ def _engine_complete(folder: Path) -> bool:
     return (has_main_engine(folder) or has_q4lite_engine(folder)) and (folder / "engine-component.json").is_file()
 
 
-def _locate_engine_root(folder: Path) -> Path | None:
-    if _engine_complete(folder):
+def _engine_usable(folder: Path, pkg: dict) -> bool:
+    """AMD needs `strata-q4-lite` for several slots and for Loop. Strata 0.1.84 and later no longer contain it."""
+    return _engine_complete(folder) and (pkg["backend"] != "hip" or has_q4lite_engine(folder))
+
+
+def _locate_engine_root(folder: Path, pkg: dict | None = None) -> Path | None:
+    def usable(path: Path) -> bool:
+        return _engine_usable(path, pkg) if pkg else _engine_complete(path)
+
+    if usable(folder):
         return folder
     if not folder.is_dir():
         return None
     for child in sorted(folder.iterdir()):
-        if child.is_dir() and _engine_complete(child):
+        if child.is_dir() and usable(child):
             return child
     return None
 
@@ -792,6 +800,8 @@ def find_control(own_prefix: Path, pkg: dict | None = None) -> Path | None:
         if not term.is_dir():
             continue
         for cand in sorted(term.iterdir(), reverse=True):
+            if pkg and pkg["backend"] == "hip" and HIP_CONTROL_VERSION not in cand.name:
+                continue  # A newer Control cannot start the pinned AMD engine.
             found = _locate_control_root(cand)
             if found is not None:
                 return found
@@ -809,7 +819,7 @@ def find_engine(own_prefix: Path, pkg: dict | None) -> tuple[Path | None, Path |
         return None, None
     own_comp = components_root(own_prefix)
     own_dir = engine_install_dir(own_prefix, pkg)
-    found = _locate_engine_root(own_dir)
+    found = _locate_engine_root(own_dir, pkg)
     if found is not None:
         return found, own_comp
 
@@ -822,7 +832,7 @@ def find_engine(own_prefix: Path, pkg: dict | None) -> tuple[Path | None, Path |
             continue
         for cand in sorted(shape_eng.iterdir(), reverse=True):
             if cand.is_dir() and cand.name.endswith(tag_suffix):
-                found = _locate_engine_root(cand)
+                found = _locate_engine_root(cand, pkg)
                 if found is not None:
                     return found, comp
     return None, None
@@ -833,10 +843,13 @@ def update_key(pkg: dict) -> str:
 
 
 def resolve_runtime(prefix: Path, pkg: dict | None):
-    """Select Control and q4_lite together, including during an atomic update."""
+    """Select Control and q4_lite together, including during an atomic update.
+
+    An AMD update without `strata-q4-lite` is ignored, so the pinned pair is used or installed instead.
+    """
     if pkg:
         root = runtime_store.selected(prefix, update_key(pkg))
-        if root and _control_complete(root / "control") and _engine_complete(root / "shape"):
+        if root and _control_complete(root / "control") and _engine_usable(root / "shape", pkg):
             control, version = runtime_store.version(root).split("-")
             label = f"Strata q4_lite {version} ({pkg['variant']}) / Control {control}"
             return root / "control", root / "shape", root, dict(pkg, version=version, label=label)

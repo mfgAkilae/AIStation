@@ -9,6 +9,7 @@ import re
 from dataclasses import dataclass
 
 from . import updater
+from .engines import strata
 
 WIN = os.name == "nt"
 PLATFORM = "windows" if WIN else "linux"
@@ -144,6 +145,14 @@ def llama_release(backend: str, releases: list[dict]) -> Release:
 
 
 def strata_release(pkg: dict, account=None) -> Release:
+    if pkg.get("backend") == "hip":
+        # Later releases lack `strata-q4-lite`, which several slots and Loop need on AMD. Stay on the tested pair.
+        version = strata.HIP_CONTROL_VERSION
+        name, size, sha = strata.CONTROL_ASSETS[version]["windows" if WIN else "linux"]
+        return Release(f"{version}-{pkg['version']}", (
+            Asset(f"{strata.CONTROL_RELEASES[version]}/{name}", sha, size),
+            Asset(pkg["url"], pkg["sha256"], pkg["size"]),
+        ))
     release = _latest(STRATA, account)
     feed = _asset(STRATA, release, "strata-feed.json")
     data = _json(feed.url, feed.sha256)

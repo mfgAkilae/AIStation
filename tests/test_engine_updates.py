@@ -69,7 +69,7 @@ class DiscoveryTests(unittest.TestCase):
                 feeds.strata_release(pkg)
         self.assertFalse(updates._newer("strata-cuda-cuda13", "0.2.1-0.1.9", "0.2.0-0.2.0"))
 
-    def test_strata_feed_picks_highest_semver_for_cuda_and_hip(self):
+    def test_strata_feed_picks_highest_semver_for_cuda_and_keeps_hip_pinned(self):
         cuda_pkg = strata.ENGINE_PACKAGES[(feeds.PLATFORM, "cuda", "cuda13")]
         hip_pkg = strata.ENGINE_PACKAGES[(feeds.PLATFORM, "hip", "rx9070")]
         plat = cuda_pkg["platform_tag"]
@@ -92,7 +92,7 @@ class DiscoveryTests(unittest.TestCase):
                 entry("cuda", "cuda13", "0.1.77", tag="v0.2.29"),
                 entry("cuda", "cuda13", "0.1.79", tag="v0.2.30"),
                 entry("hip", "rx9070", "0.1.76", tag="v0.2.28"),
-                entry("hip", "rx9070", "0.1.83", features=["strata_on_main", "strata_q4s_tier"]),
+                entry("hip", "rx9070", "0.1.85", tag="v0.2.35", features=["strata_on_main", "strata_q4s_tier"]),
             ]},
         }
         with patch.object(feeds, "_latest", return_value=release("v0.2.33", "strata-feed.json")), \
@@ -246,6 +246,40 @@ class UpdateTests(unittest.TestCase):
             self.config.mock = True
             m.periodic()
             start.assert_not_called()
+
+    def test_amd_update_without_q4_lite_falls_back_to_the_pinned_engine(self):
+        pkg = strata.ENGINE_PACKAGES[(feeds.PLATFORM, "hip", "rdna2" if feeds.WIN else "rx6000")]
+        key = strata.update_key(pkg)
+        name = "0.1.85-0.1.85-" + "a" * 12
+        update = store.directory(self.root, key) / name
+        pinned = strata.engine_install_dir(self.root, pkg)
+        control = self.root / "engine" / f"strata-control-{strata.HIP_CONTROL_VERSION}"
+
+        def files(folder, *names):
+            for item in names:
+                (folder / item).parent.mkdir(parents=True, exist_ok=True)
+                (folder / item).touch()
+
+        for root in (update / "control", control):
+            files(root, "serve/server.py", "strata_control/qwen4_family.py")
+            files(strata.control_python(root).parent, strata.control_python(root).name)
+        files(update / "shape", strata.main_engine_exe_name(), "engine-component.json")
+        store.save(self.root, key, {"active": name, "previous": None})
+        with patch.object(strata, "_sibling_strata_roots", return_value=[]):
+            # Nothing usable is installed, so the next start downloads the pinned engine
+            self.assertIsNone(strata.resolve_runtime(self.root, pkg)[1])
+            files(pinned, strata.main_engine_exe_name(), strata.engine_exe_name(), "engine-component.json")
+            found = strata.resolve_runtime(self.root, pkg)
+            self.assertEqual(found[:2], (control, pinned))
+            for options in ({"slots": 1}, {"slots": 2}, {"loop_on": True}):
+                with self.subTest(options):
+                    route, _ = strata.select_route("qwen4-strata-compact", "hip", pkg["variant"],
+                                                   engine_dir=found[1], **options)
+                    exe = strata.main_engine_exe_name() if route == "main" else strata.engine_exe_name()
+                    self.assertTrue((found[1] / exe).is_file(), route)
+            # A complete update stays selected
+            files(update / "shape", strata.engine_exe_name())
+            self.assertEqual(strata.resolve_runtime(self.root, pkg)[1], update / "shape")
 
     def test_strata_selection_never_mixes_partial_components(self):
         pkg = strata.ENGINE_PACKAGES[(feeds.PLATFORM, "cuda", "cuda13")]
