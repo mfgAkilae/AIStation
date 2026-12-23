@@ -106,6 +106,26 @@ Use **Install** or **Update** to select a build for the next model start. Runnin
 continue using their current files. **Roll Back** restores the previous selection and
 turns off automatic installation for that channel.
 
+A new engine version cannot take your models down:
+
+- **Check before activation.** After the download, AI Station compares the new version with
+  the one in use, for every installed model: programs, launch arguments and the places our
+  runner scripts hook into. If something is missing, the old version stays selected and the
+  row names the reason. Automatic updates skip that release until AI Station itself is newer.
+- **Trial at the first start.** The first start of a model family on a new version includes
+  one short test answer. If the engine fails, AI Station starts the same model on the last
+  working version and says so on the dashboard. Only this family stays on the old version.
+  **Try Again** in its row gives the new version another chance. Lack of memory, missing
+  model files and an occupied port do not count against the engine.
+- **Old versions.** Once the current version has answered a model, a dialog offers to delete
+  versions that are no longer needed and remains of unfinished downloads. Nothing is deleted
+  without your confirmation. The current and the previous version stay, and so does the
+  version that last answered each model family. The dialog appears from 2 GB on, smaller amounts
+  are listed under Engine Updates.
+
+The check cannot see slower or worse answers. Use **Recheck updated engines** in
+**Optimize** for that.
+
 With **Check GitHub for updates** enabled, AI Station checks at startup and every 24 hours
 while running. The **Auto** switch saves immediately for each channel and defaults to off.
 Automatic checks install newer builds only for opted-in, installed engines. Manual checks
@@ -123,7 +143,7 @@ checksums appear in the affected row.
 
 Downloads require SHA-256 from the publisher's GitHub release metadata or the verified
 Strata feed. AI Station stages updates under `engine/updates/<channel>` in the storage
-directory. Each channel has an atomic `selection.json`. Older downloads remain on disk.
+directory. Each channel has an atomic `selection.json`.
 The versions in the model tables are the tested setup defaults and remain usable after rollback.
 No model weights or sibling installations are replaced.
 

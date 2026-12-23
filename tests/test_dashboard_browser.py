@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import threading
+import time
 import unittest
 import urllib.request
+from unittest import mock
 
 from ai_station import app
 from ai_station.config import Config
+from ai_station.engines import runtime_store
 from tests.browser import Page, find_browser
 from tests.isolation import isolated_env
 
@@ -113,6 +116,40 @@ class DashboardBrowserTests(unittest.TestCase):
         self.assertTrue(self.page.run("document.getElementById('btnStart').classList.contains('hidden')"))
         self.click("btnStop")
         self.page.wait("document.getElementById('btnStop').classList.contains('hidden')", 60)
+
+    def test_old_engine_versions_are_deleted_only_after_confirmation(self) -> None:
+        updates = self.station.engine_updates
+        updates.config = Config(storage_dir=self.station.config.storage_dir, check_updates=False)
+        updates.seen = runtime_store.generation  # No scan of its own.
+        self.addCleanup(setattr, updates, "config", self.station.config)
+        self.addCleanup(setattr, updates, "surplus", [])
+        actions = []
+        for name in ("_clean", "_keep"):
+            patcher = mock.patch.object(updates, name, side_effect=lambda listed, name=name: actions.append((name, listed)) or "Done")
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        updates.surplus = [{"id": "llama-cuda", "label": "<b>CUDA</b>", "names": ["b1", "b2", "tmpabcdefgh"],
+                            "versions": 2, "bytes": 21 * 10**9, "new_bytes": 21 * 10**9}]
+        self.page.wait("document.getElementById('cleanupDialog').open")
+        text = self.page.run("document.getElementById('cleanupRows').textContent")
+        self.assertEqual(text, "<b>CUDA</b> · 2 old versions, 1 unfinished download · 21.0 GB")
+        self.assertEqual(self.page.run("document.getElementById('cleanupDelete').textContent"), "Delete 21.0 GB")
+        self.page.run("document.getElementById('cleanupDialog').close()")
+        self.page.wait("!document.getElementById('engineCleanup').classList.contains('hidden')")
+        self.assertEqual(actions, [])
+        self.page.run("new Promise(done => setTimeout(done, 2500))")
+        self.assertFalse(self.page.run("document.getElementById('cleanupDialog').open"), "it asks once per visit")
+        for button, action in (("cleanupKeep", "_keep"), ("cleanupDelete", "_clean")):
+            with self.subTest(button):
+                self.page.wait("!document.getElementById('engineCleanupOpen').disabled")
+                self.click("engineCleanupOpen")
+                self.click(button)
+                self.page.wait("!document.getElementById('cleanupDialog').open")
+                deadline = time.monotonic() + 10
+                listed = {"llama-cuda": ["b1", "b2", "tmpabcdefgh"]}
+                while (action, listed) not in actions and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                self.assertEqual(actions[-1:], [(action, listed)])
 
     def test_engine_errors_are_shown_as_text(self) -> None:
         self.addCleanup(setattr, self.station.supervisor, "error", self.station.supervisor.error)

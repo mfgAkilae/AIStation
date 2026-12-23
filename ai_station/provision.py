@@ -300,7 +300,8 @@ def resolve_model_assets(
     if spec is None:
         return {"ok": False, "error": f"Unknown model: {model_id}", "files": [], "missing": [], "reused_from": []}
     req = _Request(config.for_model(mid), mid, spec, library, plan, card, host_ram_gib)
-    return _ENGINES.get(spec["engine"], _LLAMA_CPP).assets(req)
+    with runtime_store.for_family(spec["family"]):
+        return _ENGINES.get(spec["engine"], _LLAMA_CPP).assets(req)
 
 
 # ---- Basalt ----
@@ -780,7 +781,14 @@ def _llama_assets(req: _Request) -> dict:
     )
 
 
-def check_installation(
+def check_installation(config: Config, model_id: str, backend: str, library: LocalLibrary | None = None, **kwargs) -> dict:
+    """Complete installation status for the engine selected for this model's family and its weight files."""
+    spec = catalog.get_model(catalog.resolve_model_id(model_id), library) or {}
+    with runtime_store.for_family(spec.get("family", "")):
+        return _check_installation(config, model_id, backend, library, **kwargs)
+
+
+def _check_installation(
     config: Config,
     model_id: str,
     backend: str,
@@ -790,7 +798,6 @@ def check_installation(
     card: dict | None = None,
     host_ram_gib: float = 0.0,
 ) -> dict:
-    """Complete installation status for both the model's engine runtime and its weight files."""
     assets = resolve_model_assets(config, model_id, library, plan=plan, card=card, host_ram_gib=host_ram_gib)
     if not assets.get("ok"):
         return {
@@ -990,9 +997,10 @@ def provision_model(
     setup.work.mkdir(parents=True, exist_ok=True)
     setup.models.mkdir(parents=True, exist_ok=True)
     engine = _ENGINES.get(spec["engine"], _LLAMA_CPP)
-    engine.install_runtime(setup)
-    setup.check_cancelled("Setup cancelled")
-    engine.fetch_weights(setup)
+    with runtime_store.for_family(spec["family"]):
+        engine.install_runtime(setup)
+        setup.check_cancelled("Setup cancelled")
+        engine.fetch_weights(setup)
     return check_installation(setup.config, mid, backend, library=library, plan=plan, card=card,
                               host_ram_gib=host_ram_gib)
 
@@ -1606,15 +1614,21 @@ def build_catalog(
     strata_pkg = strata_engine.select_engine_package(card)
     control, shape, _, _ = strata_engine.resolve_runtime(own_work, strata_pkg)
     strata_ready = control is not None and shape is not None
-    server = llamacpp_engine.installed_server(config, backend)
-    nemochonk_server = llamacpp_engine.installed_nemochonk_server(config, backend)
+    find_server = llamacpp_engine.installed_server
+    find_nemochonk = llamacpp_engine.installed_nemochonk_server
+    servers: dict[tuple, Path | None] = {}
+
+    def server_for(family: str, find) -> Path | None:
+        if (family, find) not in servers:
+            with runtime_store.for_family(family):
+                servers[family, find] = find(config, backend)
+        return servers[family, find]
+
     engine_ready_map = {
         "basalt": basalt_engine.ready(own_work, need_loop=need_pinned),
         "strata": strata_ready,
         "llama_qwen4": qwen4_engine.find_executable(own_work) is not None,
         "q27": q27_engine.find_runtime(own_work) is not None,
-        "llama_mistral5": nemochonk_server is not None,
-        "llama": server is not None,
     }
 
     items: list[dict] = []
@@ -1637,9 +1651,10 @@ def build_catalog(
         if engine in ("llama_qwen4", "basalt"):
             eng_ready = bool(assets.get("engine_ready"))
         else:
-            eng_key = engine if engine in engine_ready_map else "llama"
-            eng_ready = engine_ready_map[eng_key]
-            if eng_key == "llama_mistral5":
+            nemochonk_server = server_for(family, find_nemochonk) if engine == "llama_mistral5" else None
+            server = None if engine in engine_ready_map or nemochonk_server else server_for(family, find_server)
+            eng_ready = engine_ready_map.get(engine, (nemochonk_server if engine == "llama_mistral5" else server) is not None)
+            if engine == "llama_mistral5":
                 if nemochonk_server is not None:
                     if runtime_store.managed(nemochonk_server.parent):
                         assets["engine_label"] = f"llama.cpp {runtime_store.version(nemochonk_server.parent)}"
@@ -1648,7 +1663,7 @@ def build_catalog(
                         assets["engine_label"] = f"llama.cpp b{bno}" if bno else f"llama.cpp {llamacpp_engine.NEMOCHONK_LLAMA_TAG}"
                 else:
                     assets["engine_label"] = f"llama.cpp {llamacpp_engine.NEMOCHONK_LLAMA_TAG}+ required (nemochonk)"
-            elif eng_key == "llama" and server and runtime_store.managed(server.parent):
+            elif server and runtime_store.managed(server.parent):
                 assets["engine_label"] = f"llama.cpp {runtime_store.version(server.parent)}"
 
         missing_bytes = sum(int(f.get("bytes") or 0) for f in assets.get("missing") or [])

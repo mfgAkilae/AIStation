@@ -338,6 +338,24 @@ class PoolTests(unittest.TestCase):
         self.assertFalse(pool.live)
         return pool
 
+    def test_admission_uses_the_launch_of_the_version_that_took_over(self):
+        other = self.file.with_name("other.gguf")
+        other.write_bytes(b"x")
+        launch = {"engine": "llama_gemma", "assets": {"target_path": str(other)}, "plan": {"slots": 3}, "cmd": []}
+
+        def worker(cfg, on_log_line=None):
+            made = self.worker(cfg)
+            made.launch, made.notice = launch, "Running on b100"
+            return made
+
+        self.patch(mp.supervisor, "Supervisor", side_effect=worker)
+        pool = self.dynamic_pool()
+        with pool.lease("a"):
+            slot = pool.live["a"]
+            self.assertEqual(slot.plan["slots"], 3)
+            self.assertEqual([p.name for p in slot.paths], ["other.gguf"])
+            self.assertIn("Running on b100", [e["message"] for e in pool.events])
+
     def test_adaptive_reload_waits_for_idle_and_preserves_settings(self):
         pool = self.automatic_pool()
         with pool.lease(MAIN) as original:

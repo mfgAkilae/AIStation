@@ -401,6 +401,20 @@ def installed_server(config: Config, backend: str) -> Path | None:
     return Path(server)
 
 
+def server_help(server_bin: Path, backend: str = "cuda") -> str:
+    """Text of `llama-server --help`, or "" if it does not run."""
+    env = dict(os.environ)
+    if sys.platform != "win32":
+        env["LD_LIBRARY_PATH"] = linux_ld_library_path(env.get("LD_LIBRARY_PATH"), server_bin.parent)
+    elif backend == "vulkan":
+        env.setdefault("VK_LOADER_LAYERS_DISABLE", "~implicit~")
+    try:
+        res = subprocess.run([str(server_bin), "--help"], capture_output=True, text=True, timeout=8, creationflags=NO_WINDOW, env=env)
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    return (res.stdout or "") + "\n" + (res.stderr or "")
+
+
 def server_supports_kv_type(server_bin: Path, kv_type: str, backend: str = "cuda") -> bool:
     if kv_type in ("f16", "f32", "bf16", "q8_0", "q4_0", "q4_1", "q5_0", "q5_1", "iq4_nl"):
         return True
@@ -414,15 +428,8 @@ def server_supports_kv_type(server_bin: Path, kv_type: str, backend: str = "cuda
     cached = _kv_support_cache.get(cache_key)
     if cached is not None:
         return cached
-    env = dict(os.environ)
-    if sys.platform != "win32":
-        env["LD_LIBRARY_PATH"] = linux_ld_library_path(env.get("LD_LIBRARY_PATH"), server_bin.parent)
-    elif backend == "vulkan":
-        env.setdefault("VK_LOADER_LAYERS_DISABLE", "~implicit~")
-    try:
-        res = subprocess.run([str(server_bin), "--help"], capture_output=True, text=True, timeout=8, creationflags=NO_WINDOW, env=env)
-        text = (res.stdout or "") + "\n" + (res.stderr or "")
-    except (OSError, subprocess.TimeoutExpired):
+    text = server_help(server_bin, backend)
+    if not text:
         return False
     m = re.search(r"--cache-type-k\b[^\n]*\n(?:[ \t]+[^\n]*\n){0,4}", text)
     block = m.group(0) if m else text

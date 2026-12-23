@@ -11,6 +11,7 @@ import time
 import uuid
 from pathlib import Path
 
+from . import __version__, catalog, engine_preflight
 from . import engine_releases as feeds
 from .config import Config
 from .engines import basalt, llamacpp, q27, qwen4, strata
@@ -137,11 +138,26 @@ def _newer(key: str, latest: str, current: str) -> bool:
     return feeds.numbers(latest) > feeds.numbers(current)
 
 
+def _folder_size(path: Path) -> int:
+    total = 0
+    for root, _, files in os.walk(path):
+        for file in files:
+            try:
+                total += os.lstat(os.path.join(root, file)).st_size
+            except OSError:
+                continue
+    return total
+
+
 class EngineUpdates:
     INTERVAL = 24 * 3600
+    ASK_BYTES = 2 * 10**9  # Old versions below this size only show up in the settings, without a dialog.
 
-    def __init__(self, config: Config, card, changed, *, account=None):
+    def __init__(self, config: Config, card, changed, *, account=None, library=lambda: None):
         self.account = account
+        self.library = library
+        self.surplus: list[dict] = []
+        self.seen = -1
         self.config = config
         self.card = card
         self.changed = changed
@@ -157,53 +173,76 @@ class EngineUpdates:
     def snapshot(self):
         with self.lock:
             return {"busy": self.busy, "message": self.message,
-                    "engines": [dict(row) for row in self.rows.values()]}
+                    "engines": [dict(row) for row in self.rows.values()],
+                    "cleanup": {"engines": [dict(row) for row in self.surplus],
+                                "bytes": sum(row["bytes"] for row in self.surplus),
+                                "ask": sum(row["new_bytes"] for row in self.surplus) >= self.ASK_BYTES}}
 
     def periodic(self):
+        if not self.config.mock and self.seen != store.generation:
+            self.start("scan")
         if self.config.mock or not self.config.check_updates or time.monotonic() < self.next_check:
             return
         self.start("check", automatic=True)
 
-    def start(self, action, key="", *, automatic=False, enabled=None):
+    def start(self, action, key="", *, automatic=False, enabled=None, confirmed=None):
         with self.lock:
             if self.busy:
                 return False
             if self.config.mock:
                 raise ValueError("Runtime updates are unavailable in mock mode")
-            if action not in ("check", "install", "rollback", "auto"):
+            if action not in ("check", "install", "rollback", "auto", "retry", "scan", "clean", "keep"):
                 raise ValueError("Unknown update action")
-            if action != "check" and (not isinstance(key, str) or key not in self.rows):
+            if action in ("install", "rollback", "auto", "retry") and (not isinstance(key, str) or key not in self.rows):
                 raise ValueError("Check engines first")
+            if action in ("clean", "keep") and not (isinstance(confirmed, dict) and all(
+                    isinstance(names, list) and all(isinstance(n, str) for n in names) for names in confirmed.values())):
+                raise ValueError("Expected the listed versions")
             if action == "auto" and not isinstance(enabled, bool):
                 raise ValueError("Expected a boolean auto-update preference")
             if action == "install" and not self.rows[key].get("available"):
                 raise ValueError("No compatible update available")
             self.cancel.clear()
             self.busy = True
-            self.message = "Checking releases…" if action == "check" else "Updating…"
+            if action != "scan":
+                self.message = {"check": "Checking releases…", "clean": "Deleting old versions…"}.get(action, "Updating…")
             if action == "check" and automatic:
                 self.next_check = time.monotonic() + self.INTERVAL
-            threading.Thread(target=self._run, args=(action, key, automatic, enabled),
+            threading.Thread(target=self._run, args=(action, key, automatic, enabled, confirmed),
                              name="engine-updates", daemon=True).start()
             return True
 
-    def _run(self, action, key, automatic, enabled):
+    def _run(self, action, key, automatic, enabled, confirmed=None):
         try:
             if action == "check":
                 self._check(automatic)
             elif action == "install":
                 self._activate(key)
+            elif action == "scan":
+                self._scan()
+                return
+            elif action == "clean":
+                self.message = self._clean(confirmed)
+                return
+            elif action == "keep":
+                self._keep(confirmed)
+                self.message = "Old versions kept"
+                return
             else:
                 prefix = self.config.resolved_work_dir()
-                state = store.read(prefix, key)
-                if action == "auto":
-                    state["auto"] = enabled
-                else:
-                    if "previous" not in state:
-                        raise ValueError("No rollback available")
-                    state["active"] = state.pop("previous")
-                    state["auto"] = False
-                store.save(prefix, key, state)
+
+                def change(state):
+                    if action == "auto":
+                        state["auto"] = enabled
+                    elif action == "retry":
+                        state.pop("bad", None)
+                    else:
+                        if "previous" not in state:
+                            raise ValueError("No rollback available")
+                        state["active"] = state.pop("previous")
+                        state["auto"] = False
+
+                store.update(prefix, key, change)
                 self._refresh(key)
                 self.changed()
             if self.cancel.is_set():
@@ -229,7 +268,80 @@ class EngineUpdates:
         with self.lock:
             self.rows[key].update(current=current, latest=latest, auto=bool(state.get("auto")),
                                   rollback="previous" in state, available=bool(latest and _newer(key, latest, current)),
-                                  size=sum(a.size for a in release.assets) if release else 0)
+                                  size=sum(a.size for a in release.assets) if release else 0,
+                                  held=self._held(key))
+            if state.get("rejected") and self._rejected(state, latest):
+                self.rows[key]["error"] = f"{latest} was not activated. {state['rejected'].get('reason', '')}"
+
+    @staticmethod
+    def _rejected(state, latest):
+        """The same release with the same app would fail the same check again."""
+        rejected = state.get("rejected")
+        return (isinstance(rejected, dict) and rejected.get("version") == latest
+                and rejected.get("app") == __version__)
+
+    def _held(self, key):
+        """Model families that stay on another version because the selected one failed for them."""
+        prefix = self.config.resolved_work_dir()
+        held = []
+        for family in store.held_back(prefix, key):
+            with store.for_family(family):
+                used = store.selected(prefix, key)
+            held.append({"family": catalog.FAMILIES.get(family, {}).get("short", family),
+                         "version": store.version(used) if used else ""})
+        return held
+
+    def _custom_paths(self):
+        paths = (self.config.llama_server_bin, os.getenv("AI_STATION_Q27_DIR"), os.getenv("QWEN_STATION_Q27_DIR"))
+        return tuple(Path(p) for p in paths if p)
+
+    def _channels(self):
+        folder = self.config.resolved_work_dir() / "engine" / "updates"
+        try:
+            return sorted(p.name for p in folder.iterdir() if p.is_dir() and re.fullmatch(r"[a-z0-9-]+", p.name))
+        except OSError:
+            return []
+
+    def _scan(self):
+        """Look for old versions, after a start and after every trial result."""
+        self.seen = store.generation
+        prefix = self.config.resolved_work_dir()
+        found = []
+        for key in self._channels():
+            kept = store.read(prefix, key).get("kept")
+            kept = kept if isinstance(kept, list) else []
+            sizes = {p.name: _folder_size(p) for p in store.surplus(prefix, key, self._custom_paths())}
+            if sizes:
+                found.append({"id": key, "label": self.rows.get(key, {}).get("label") or key,
+                              "names": list(sizes), "bytes": sum(sizes.values()),
+                              "versions": sum(not n.startswith("tmp") for n in sizes),
+                              "new_bytes": sum(size for name, size in sizes.items() if name not in kept)})
+        with self.lock:
+            self.surplus = found
+        for key in list(self.rows):
+            if "current" in self.rows[key]:
+                self._refresh(key)
+
+    def _confirmed(self, names):
+        """Only what the user saw in the dialog and what is still listed."""
+        return [dict(row, names=[n for n in row["names"] if n in names.get(row["id"], ())]) for row in self.surplus]
+
+    def _clean(self, confirmed):
+        """Delete what the dialog listed. The store checks every folder again."""
+        prefix = self.config.resolved_work_dir()
+        rows = list(self.surplus)
+        chosen = self._confirmed(confirmed)
+        done = sum(store.clean(prefix, row["id"], row["names"], self._custom_paths()) for row in chosen)
+        left = sum(len(row["names"]) for row in chosen) - done
+        self._scan()
+        freed = (sum(row["bytes"] for row in rows) - sum(row["bytes"] for row in self.surplus)) / 1e9
+        return f"Freed {freed:.1f} GB" + (f". {left} folders are still in use and stay for now" if left else "")
+
+    def _keep(self, confirmed):
+        prefix = self.config.resolved_work_dir()
+        for row in self._confirmed(confirmed):
+            store.update(prefix, row["id"], lambda state, names=row["names"]: state.update(kept=names))
+        self._scan()
 
     def _check(self, automatic):
         if platform.machine().lower() not in ("x86_64", "amd64"):
@@ -276,7 +388,8 @@ class EngineUpdates:
             for key, row in self.rows.items():
                 if self.cancel.is_set() or not self.config.check_updates:
                     break
-                if row["auto"] and row["current"] and row["available"]:
+                state = store.read(self.config.resolved_work_dir(), key)
+                if row["auto"] and row["current"] and row["available"] and not self._rejected(state, row["latest"]):
                     try:
                         self._activate(key)
                     except Exception as exc:
@@ -293,10 +406,32 @@ class EngineUpdates:
             self.message = f"{name} · {done / total:.0%}" if total else name
 
         name = install(prefix, key, self.releases[key], progress, self.cancel.is_set)
-        if self.cancel.is_set():
-            raise InterruptedError("Update cancelled")
-        state = store.read(prefix, key)
-        state.update(previous=state.get("active"), active=name)
-        store.save(prefix, key, state)
+        version = self.releases[key].version
+        try:
+            self.message = f"Checking {version} against your models…"
+            reason = engine_preflight.check(self.config, self.card(), self.library(), key, name, self.cancel.is_set)
+            if self.cancel.is_set():
+                raise InterruptedError("Update cancelled")
+        except BaseException:
+            store.discard(prefix, key, name)
+            raise
+        if reason:
+            store.discard(prefix, key, name)
+            store.update(prefix, key, lambda state: state.update(
+                rejected={"version": version, "app": __version__, "reason": reason}))
+            self._refresh(key)
+            raise ValueError(f"{version} was not activated. {reason}")
+
+        def activate(state):
+            state.pop("rejected", None)
+            old, before = state.get("active"), state.get("previous")
+            # Go back to a version that has answered a model, not to one nobody ever started.
+            if before and before in store.answered(state) and old not in store.answered(state):
+                old = before
+            state.update(previous=old, active=name)
+
+        store.update(prefix, key, activate)
+        with self.lock:
+            self.rows[key].pop("error", None)
         self._refresh(key)
         self.changed()

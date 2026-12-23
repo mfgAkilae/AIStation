@@ -21,12 +21,13 @@ import urllib.request
 from collections import deque
 from pathlib import Path
 
-from . import catalog, clients, hardware, provision, vram
+from . import catalog, clients, engine_trial, hardware, provision, vram
 from .config import Config, data_dir, resource_path
 from .engines import basalt as basalt_engine
 from .engines import llamacpp as llamacpp_engine
 from .engines import q27 as q27_engine
 from .engines import qwen4 as qwen4_engine
+from .engines import runtime_store
 from .engines import strata as strata_engine
 from .gguf_meta import LocalLibrary
 
@@ -168,7 +169,14 @@ def _wait_for_basalt_experts(plan: dict, mode: str, card: dict | None, cancel: t
             return
 
 
-def build_launch_spec(
+def build_launch_spec(config: Config, model_id: str, *args, library: LocalLibrary | None = None, **kwargs) -> dict:
+    """Plan a start with the engine selected for this model's family."""
+    spec = catalog.get_model(catalog.resolve_model_id(model_id), library) or {}
+    with runtime_store.for_family(spec.get("family", "")):
+        return _build_launch_spec(config, model_id, *args, library=library, **kwargs)
+
+
+def _build_launch_spec(
     config: Config,
     model_id: str,
     backend: str,
@@ -964,6 +972,8 @@ class Supervisor:
         self.plan: dict | None = None
         self.error: str = ""
         self.hint: str = ""
+        self.notice: str = ""
+        self.launch: dict | None = None
         self.external: bool = False
         self.started_at: float = 0.0
         self.ready_at: float = 0.0
@@ -987,6 +997,13 @@ class Supervisor:
             except Exception as exc:
                 _warn(f"log-line:{type(exc).__name__}", "Telemetry could not read an engine log line: %.200s", clean,
                       exc_info=True)
+
+    def _attempt_log(self) -> list[str]:
+        """Log lines of the current engine, without those of a failed one before it."""
+        with self._lock:
+            lines = list(self.log)
+        first = max((i for i, line in enumerate(lines) if line.startswith("=== AI Station launching")), default=0)
+        return lines[first:]
 
     def _diagnose(self, returncode: int | None, tail_lines: list[str]) -> tuple[str, str]:
         recent = tail_lines[-60:]
@@ -1081,6 +1098,7 @@ class Supervisor:
             self.external = adopted_pid is None
             self.error = ""
             self.hint = ""
+            self.notice = ""
             if adopted_pid is not None and saved and saved.get("pid") == adopted_pid:
                 self.model_id = str(saved.get("model_id") or self.model_id)
                 self.api_model_id = str(saved.get("api_model_id") or self.api_model_id)
@@ -1171,11 +1189,15 @@ class Supervisor:
         sec_min = vram.MIN_BASALT_PEER_FREE_MIB if basalt_engine.is_glm5(resolved_mid) or basalt_engine.is_mxfp8(resolved_mid) else vram.MIN_SECOND_GPU_FREE_MIB
         sec = hardware.second_card(rows, card, min_free_mib=sec_min) if model_cfg.second_gpu else None
 
-        launch = prepared_launch or build_launch_spec(
-            model_cfg, model_id, backend, card,
-            second_card=sec, host_ram_gib=host_ram_gib, avail_ram_gib=avail_ram_gib, library=library,
-            extra_vram_reserve_mib=extra_vram_reserve_mib,
-        )
+        def plan_again() -> dict:
+            return build_launch_spec(
+                model_cfg, model_id, backend, card,
+                second_card=sec, host_ram_gib=host_ram_gib, avail_ram_gib=avail_ram_gib, library=library,
+                extra_vram_reserve_mib=extra_vram_reserve_mib,
+            )
+
+        launch = prepared_launch or plan_again()
+        plan_again = launch.get("plan_again") or plan_again
         if not launch.get("ok"):
             err = launch.get("error") or "Unable to start model"
             with self._lock:
@@ -1199,6 +1221,8 @@ class Supervisor:
             self.plan = launch["plan"]
             self.error = ""
             self.hint = ""
+            self.notice = ""
+            self.launch = launch
             self.external = False
             self._adopted_pid = None
             self.started_at = time.time()
@@ -1217,7 +1241,27 @@ class Supervisor:
             except Exception:
                 pass
 
-        def worker() -> None:
+        def settle(proc, launch, trial, failed_trial) -> tuple[str, dict | None] | None:
+            """Let a new engine answer once. Return (error, replacement) if the start has to be given up."""
+            verdict, detail = engine_trial.probe(self.config, launch["api_model_id"], proc)
+            if _stale():
+                return None
+            if verdict == "answered":
+                if failed_trial:
+                    failed_trial.failed()
+                if trial:
+                    trial.passed()
+                return None
+            self._append_log(f"[station] {detail}")
+            replacement = None
+            if verdict == "failed" and trial and not failed_trial:
+                replacement = engine_trial.spare(launch, trial, plan_again, "\n".join(self._attempt_log()))
+            if proc.poll() is None and replacement is None:
+                return None  # A live engine is better than none.
+            return detail, replacement
+
+        def attempt(launch: dict, failed_trial=None) -> tuple[str, str, dict | None] | None:
+            """Run one engine until it ends. Return (error, hint, replacement) if it never became ready."""
             proc: subprocess.Popen | None = None
             job: _WinJobObject | None = None
             t_read: threading.Thread | None = None
@@ -1248,6 +1292,14 @@ class Supervisor:
                     while exiting() and not cancel_ev.wait(0.1):
                         pass
                 _wait_for_basalt_experts(launch["plan"], model_cfg.autotune_mode, card, cancel_ev, self._append_log)
+                if _stale():
+                    return
+                trial = engine_trial.pending(launch)
+                if (trial or failed_trial) and not engine_trial.port_free(
+                        self.config.local_host, self.config.api_port, timeout=10.0):
+                    if failed_trial:
+                        return f"Port {self.config.api_port} is still occupied.", "", None
+                    trial = None
                 if _stale():
                     return
                 proc = subprocess.Popen(launch["cmd"], **popen_kw)
@@ -1287,6 +1339,7 @@ class Supervisor:
                                 ready_ev.set()
                                 wake_ev.set()
                     finally:
+                        proc.stdout.close()
                         wake_ev.set()
 
                 t_read = threading.Thread(target=reader, name="engine-stdout", daemon=True)
@@ -1330,7 +1383,8 @@ class Supervisor:
                     _clear_engine_state(self.config, expected_pid=proc.pid)
                     return
 
-                if became_ready:
+                gave_up = settle(proc, launch, trial, failed_trial) if became_ready and (trial or failed_trial) else None
+                if became_ready and gave_up is None and not _stale():
                     ctx = int(launch["plan"].get("context") or 131_072)
                     sub_ctx = int(launch["plan"].get("subagent_context") or 0)
                     agent_res = clients.sync_agents(
@@ -1370,21 +1424,20 @@ class Supervisor:
                     t_read.join(timeout=2.0)
                     _clear_engine_state(self.config, expected_pid=proc.pid)
                     job.close()
+                    tail = self._attempt_log()
                     with self._lock:
                         if self._job is job:
                             self._job = None
                         if _stale():
                             return
-                        err, hint = self._diagnose(rc, list(self.log))
+                        err, hint = self._diagnose(rc, tail)
                         if rc is None:
-                            err = "Timed out waiting for inference engine to become ready."
-                        self.state = "error"
-                        self.error = err
-                        self.hint = hint
+                            err = gave_up[0] if gave_up else "Timed out waiting for inference engine to become ready."
                         if self._proc is proc:
                             self._proc = None
-                        self.free_before = {}
-                    _notify_state()
+                    if gave_up:
+                        return err, hint, gave_up[1]
+                    return err, hint, _replacement(launch, trial, failed_trial, "\n".join(tail))
             except Exception as exc:
                 if proc is not None:
                     if proc.poll() is None:
@@ -1404,12 +1457,46 @@ class Supervisor:
                         self._job = None
                     if _stale():
                         return
-                    self.state = "error"
-                    self.error = str(exc)
                     if proc is None or self._proc is proc:
                         self._proc = None
-                    self.free_before = {}
-                _notify_state()
+                return str(exc), "", _replacement(launch, engine_trial.pending(launch), failed_trial, str(exc))
+
+        def _replacement(launch, trial, failed_trial, log: str) -> dict | None:
+            return engine_trial.spare(launch, trial, plan_again, log) if trial and not failed_trial else None
+
+        def worker() -> None:
+            try:
+                failed = attempt(launch)
+                if failed is None:
+                    return
+                error, hint, other = failed
+                if other is not None and not _stale():
+                    old, new = other["engine_label"], launch["engine_label"]
+                    self._append_log(f"[station] {new} did not start: {error}")
+                    self._append_log(f"[station] Starting the same model with {old} instead.")
+                    with self._lock:
+                        if _stale():
+                            return
+                        self.launch = other
+                        self.engine_label = old
+                        self.plan = other["plan"]
+                        self.notice = f"Running on {old} because {new} did not start: {error}"
+                    second = attempt(other, engine_trial.install(launch))
+                    if second is None:
+                        return
+                    error = f"{error.rstrip('.')}. {old} did not start either: {second[0]}"
+            except Exception as exc:
+                LOG.exception("Engine start failed")
+                error, hint = str(exc), ""
+            with self._lock:
+                if _stale():
+                    return
+                self.state = "error"
+                self.error = error
+                self.hint = hint
+                self.notice = ""
+                self.free_before = {}
+            _notify_state()
 
         threading.Thread(target=worker, name="supervisor-start", daemon=True).start()
         return True, "Starting"
@@ -1473,6 +1560,7 @@ class Supervisor:
             self.external = False
             self.error = ""
             self.hint = ""
+            self.notice = ""
         return True, "Stopped"
 
     def snapshot(self) -> dict:
@@ -1491,6 +1579,7 @@ class Supervisor:
                 "plan_text": vram.describe_plan(self.plan) if self.plan else "",
                 "error": self.error,
                 "hint": self.hint,
+                "notice": self.notice,
                 "external": self.external,
                 "uptime": uptime,
                 "agents": list(self.agent_results),

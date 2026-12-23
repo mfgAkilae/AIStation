@@ -331,7 +331,7 @@ class Station:
         self.setup = setup_mod.SetupManager(config)
         self.github = github_account.GitHubAccount(persist=not config.mock)
         self.engine_updates = engine_updates.EngineUpdates(
-            config, self.current_card, self._on_engine_update, account=self.github,
+            config, self.current_card, self._on_engine_update, account=self.github, library=self.get_library,
         )
         self.updates = updater.UpdateChecker(
             enabled=config.check_updates and not config.mock, config=config, account=self.github,
@@ -3227,7 +3227,8 @@ def make_http_server(station: Station, on_quit=None) -> ThreadingHTTPServer:
                     if body.get("action") == "cancel":
                         station.engine_updates.cancel.set()
                     elif not station.engine_updates.start(
-                        body.get("action"), body.get("engine", ""), enabled=body.get("enabled")
+                        body.get("action"), body.get("engine", ""), enabled=body.get("enabled"),
+                        confirmed=body.get("confirmed"),
                     ):
                         self._send_json(409, {"ok": False, "error": "An engine update is in progress"})
                         return

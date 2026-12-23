@@ -383,6 +383,8 @@ def _prepare_backend(cfg: Config, route: Route, library, cards: list[dict], rese
     needed = plan.get("needed_mib") or float(plan["needed_gib"]) * 1024
     if not 0 < needed <= capacity:
         raise RuntimeError(f"Plan needs {needed:.0f} MiB VRAM, only {capacity:.0f} MiB available after reserve")
+    # Same model, card and settings. The supervisor uses it when a new engine version does not start.
+    launch["plan_again"] = lambda: _prepare_backend(cfg, route, library, cards, reserve)
     return launch
 
 
@@ -1336,6 +1338,12 @@ class Pool:
         except BaseException:
             self._stop(name)
             raise
+        if isinstance(worker.launch, dict) and worker.launch is not launch:
+            # Another engine version took over, so admission has to use its slots, files and abilities.
+            launch = worker.launch
+            slot.paths, slot.plan = weight_paths(launch["assets"]), launch["plan"]
+            slot.vision = routing.can_see(launch["engine"], launch["assets"], cfg, launch["cmd"])
+            self._event(name, worker.notice)
         if self._sizing.get(name, (1, 0))[1] and cfg.slots > 1:
             slot.plan["adaptive_context"] = True
         slot.last_used = time.perf_counter()
@@ -1498,6 +1506,7 @@ class Pool:
                 if cancel.is_set() or self.closing.is_set():
                     raise Cancelled
                 if seen is None or signature not in seen:
+                    launch["trial"] = False  # Measure exactly this engine.
                     slot = self._activate(name, cfg, cards, launch)
                     slot.active += 1
             except BaseException:

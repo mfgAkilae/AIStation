@@ -739,6 +739,18 @@
     </div>
   </dialog>
 
+  <!-- OLD ENGINE VERSIONS (nothing is deleted without this confirmation) -->
+  <dialog class="as-dialog cleanup-dialog" id="cleanupDialog" aria-labelledby="cleanupTitle">
+    <h3 id="cleanupTitle">Delete old engine versions?</h3>
+    <p>The current version has answered a model, so AI Station no longer needs these:</p>
+    <ul id="cleanupRows"></ul>
+    <p class="help">The current and the previous version stay, and so does the version that last answered each model family. Models are not touched.</p>
+    <div class="cleanup-actions">
+      <button type="button" class="btn sm" id="cleanupKeep">Keep Them</button>
+      <button type="button" class="btn sm danger" id="cleanupDelete">Delete</button>
+    </div>
+  </dialog>
+
   <!-- SETTINGS DIALOG (native accessible <dialog> with context-aware progressive disclosure) -->
   <dialog class="as-dialog settings-dialog" id="settingsModal" aria-labelledby="settingsDialogTitle">
     <div class="dlg-head">
@@ -1300,9 +1312,13 @@
               <button type="button" class="btn sm" id="engineCheck">Check Engines</button>
             </div>
             <div class="s-card">
-              <span class="help">Checks daily while GitHub checks are enabled. Auto-update is per engine and only downloads updates for installed runtimes. Changes take effect on the next model start.</span>
+              <span class="help">Checks daily while GitHub checks are enabled. Auto-update is per engine and only downloads updates for installed runtimes. A new version is checked against your models first. If a model does not start on it, AI Station starts the model on the last working version.</span>
               <span class="help">CUDA and Vulkan use numbered llama.cpp builds, including rolling prereleases. Legacy Qwen4 NVFP4 has its own channel. Custom paths take precedence.</span>
               <div id="engineRows" style="display:grid;gap:12px"></div>
+              <div class="switch-row hidden" id="engineCleanup">
+                <span class="switch-copy" id="engineCleanupText"></span>
+                <button type="button" class="btn sm" id="engineCleanupOpen">Review and Delete</button>
+              </div>
               <span class="help" id="engineMessage" role="status" style="overflow-wrap:anywhere"></span>
             </div>
           </div>

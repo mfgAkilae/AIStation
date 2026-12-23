@@ -180,6 +180,7 @@ class UpdateTests(unittest.TestCase):
         self.addCleanup(env.__exit__, None, None, None)
         self.config = Config(storage_dir=str(self.root), scan_dirs=[])
         self.manager = updates.EngineUpdates(self.config, lambda: None, lambda: None)
+        self.manager.seen = store.generation
         self.key = "llama-vulkan"
         self.exe = "llama-server.exe" if os.name == "nt" else "llama-server"
 

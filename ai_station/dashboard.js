@@ -1218,6 +1218,9 @@
       if (d.server.error) {
         err.classList.remove("hidden");
         err.innerHTML = `<strong>Engine Error:</strong> ${esc(d.server.error)}` + (d.server.hint ? `<div style="margin-top:4px;color:var(--warn)">${esc(d.server.hint)}</div>` : "");
+      } else if (d.server.notice) {
+        err.classList.remove("hidden");
+        err.innerHTML = `<strong>Engine Update Not Used:</strong> ${esc(d.server.notice)}<div style="margin-top:4px;color:var(--warn)">Settings &gt; App &amp; Advanced &gt; Engine Updates shows which models stay on an older version.</div>`;
       } else if (setupErr) {
         err.classList.remove("hidden");
         const detail = setupErr.detail ? ` (${esc(setupErr.detail)})` : "";
@@ -1247,11 +1250,11 @@
     }
 
     let lastEngineRows = "";
-    async function engineAction(action, engine, enabled) {
+    async function engineAction(action, engine, enabled, confirmed) {
       try {
         await api("/api/engines/update", {
           method: "POST", headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ action, engine, enabled }),
+          body: JSON.stringify({ action, engine, enabled, confirmed }),
         });
       } catch (e) { toast(e.message, "bad"); }
       lastEngineRows = "";
@@ -1267,11 +1270,49 @@
       if (input.dataset.engine) engineAction("auto", input.dataset.engine, input.checked);
     };
 
+    const gigabytes = (bytes) => (bytes / 1e9).toFixed(1) + " GB";
+    let cleanupAsked = false;
+    let cleanupListed = {};
+    function openCleanup() {
+      const dialog = $("cleanupDialog");
+      if (dialog.open) return;
+      const rows = state.data.engine_updates.cleanup.engines;
+      cleanupListed = Object.fromEntries(rows.map(e => [e.id, e.names]));
+      $("cleanupRows").innerHTML = rows.map(e => {
+        const leftovers = e.names.length - e.versions;
+        const parts = [
+          e.versions ? `${e.versions} old version${e.versions > 1 ? "s" : ""}` : "",
+          leftovers ? `${leftovers} unfinished download${leftovers > 1 ? "s" : ""}` : "",
+        ].filter(Boolean).join(", ");
+        return `<li><strong>${esc(e.label)}</strong> · ${esc(parts)} · ${gigabytes(e.bytes)}</li>`;
+      }).join("");
+      $("cleanupDelete").textContent = `Delete ${gigabytes(state.data.engine_updates.cleanup.bytes)}`;
+      dialog.showModal();
+    }
+    $("engineCleanupOpen").onclick = openCleanup;
+    $("cleanupDelete").onclick = () => { $("cleanupDialog").close(); engineAction("clean", "", undefined, cleanupListed); };
+    $("cleanupKeep").onclick = () => { $("cleanupDialog").close(); engineAction("keep", "", undefined, cleanupListed); };
+
+    function renderEngineCleanup(u) {
+      const old = u.cleanup;
+      const found = Boolean(old && old.engines.length);
+      $("engineCleanup").classList.toggle("hidden", !found);
+      if (!found) return;
+      $("engineCleanupText").textContent = `Old versions and unfinished downloads use ${gigabytes(old.bytes)}.`;
+      $("engineCleanupOpen").disabled = u.busy;
+      // Ask once per visit, and never on top of another dialog.
+      if (old.ask && !u.busy && !cleanupAsked && !document.querySelector("dialog[open]")) {
+        cleanupAsked = true;
+        openCleanup();
+      }
+    }
+
     function renderEngineUpdates(u) {
       if (!u) return;
       $("engineMessage").textContent = u.message || "Check for available releases to manage engines.";
       $("engineCheck").textContent = u.busy ? "Cancel" : "Check Engines";
       $("engineCheck").dataset.action = u.busy ? "cancel" : "check";
+      renderEngineCleanup(u);
       const signature = JSON.stringify([u.busy, u.engines]);
       if (signature === lastEngineRows) return;
       lastEngineRows = signature;
@@ -1284,7 +1325,9 @@
           <span class="switch-copy" style="flex:1 1 190px;overflow-wrap:anywhere">
             <strong>${esc(e.label)}</strong><span>${esc(version + latest)}</span>
             ${e.error ? `<span>${esc(e.error)}</span>` : ""}
+            ${(e.held || []).map(h => `<span>${esc(h.family)} stays on ${esc(h.version || "the built-in version")} because ${esc(version)} did not start</span>`).join("")}
           </span>
+          ${(e.held || []).length ? `<button type="button" class="btn sm" data-action="retry" data-engine="${id}" ${disabled}>Try Again</button>` : ""}
           ${e.rollback ? `<button type="button" class="btn sm" data-action="rollback" data-engine="${id}" ${disabled}>Roll Back</button>` : ""}
           ${e.available ? `<button type="button" class="btn sm primary" data-action="install" data-engine="${id}" ${disabled}>${e.current ? "Update" : "Install"} · ${Math.ceil(e.size / 1e6)} MB</button>` : ""}
           <label style="display:flex;align-items:center;gap:6px;font-size:12px">Auto
