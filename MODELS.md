@@ -1,6 +1,6 @@
 # AI Station — Model Catalog
 
-AI Station includes **104 curated models** across **7 model families** plus automatic discovery of arbitrary **Local GGUFs**.
+AI Station includes **108 curated models** across **7 model families** plus automatic discovery of arbitrary **Local GGUFs**.
 
 ## 1. Qwen4 35B A3B (25 models · 1M Context)
 
@@ -55,13 +55,13 @@ Mistral AI & NVIDIA Nemotron Coalition's 95.2B total / 6.7B active hybrid MoE ar
 | `mistral5-nano-cyber-derisked-iq3` | llama.cpp b13525+ (CUDA / Vulkan / ROCm) | Cybersecurity | Zapdev / Blackfrost Cyber Derisked `UD-IQ3_XXS` (40.0 GB, 68/68 DWM trunk pinned Q8_0) + L40 MTP + Vision | **24–32 GB Non-Blackwell · Cybersecurity** — **Cyber-10 0 refusals**, SecEval-150 94.67%, Pareto-verified DWM protection |
 | `mistral5-nano-cyber-derisked-iq2` | llama.cpp b13525+ (CUDA / Vulkan / ROCm) | Cybersecurity | Zapdev / Blackfrost Cyber Derisked `UD-IQ2_XXS` (28.3 GB, 68/68 DWM trunk pinned Q8_0) + L40 MTP + Vision | **12–32 GB GPUs · Fast Cybersecurity GGUF** — **Cyber-10 0 refusals** verified, fits **100% in 32 GB VRAM** |
 
-## 3. Muse Glimmer 1.5 (18 curated models · Basalt 0.10.0 NVFP4 & llama.cpp · 1M Context · Vision + Video)
+## 3. Muse Glimmer 1.5 (22 curated models · Basalt 0.10.0 NVFP4 & llama.cpp · 1M Context · Vision + Video)
 
 Meta Superintelligence Labs' 30B dense hybrid-attention architecture (52 layers: 39 SWA w=2048 + 13 global layers, 2 KV heads, 1M context, native vision + video, Meta DFlash-2 speculative drafter). Includes 4 hardware-adapted 1-click presets (**Speed**, **Official · 1M**, **Uncensored**, **Security / Red-Team**).
 
 | Model ID | Engine | Category | Quant | Best For |
 | :--- | :--- | :--- | :--- | :--- |
-| `betta-30b-v1e-basalt` | Basalt 0.10.0+ | Standard | [BeaverAI Betta 30B v1e](https://net.beaverai.org/models?model=drummer%2FBetta-30B-v1e) | [Pinned Q8_0 GGUF](https://huggingface.co/BeaverAI/Betta-30B-v1e-GGUF/tree/d126151a7cc3c4219837219aed117a72386be376) requantized locally to NVFP4. Reuses the official Muse pack for scales, tokenizer, vision and DFlash-2. Allow 90 GB for a fresh setup or 50 GB with the base pack. Blackwell required. |
+| `amuse-glummer-30b-v1-basalt` | Basalt 0.10.0+ (`museglimmer`) | Fine-Tune | [TheDrummer Amuse Glummer 30B v1](https://huggingface.co/TheDrummer/Amuse-Glummer-30B-v1) calibrated ModelOpt NVFP4 + Meta DFlash-2 & Vision (19.3 GB direct `.basalt` pack, [`waldie/Amuse-Glummer-30B-v1-NVFP4-Basalt`](https://huggingface.co/waldie/Amuse-Glummer-30B-v1-NVFP4-Basalt)) | **16–32 GB Blackwell · Creative Writing Fine-Tune** — public release of the former `Betta 30B v1e` preview, direct single-file download with no local conversion, untouched Meta embeddings/vision/DFlash-2, and TheDrummer's `medium`-effort chat template (`betta` aliases redirect here) |
 | `muse-glimmer-basalt` | Basalt 0.10.0+ (`museglimmer`) | Standard | Meta Official ModelOpt NVFP4 (17.4 GB) + DFlash-2 (1.87 GB), 1-click converted to `.basalt` | **16–32 GB Blackwell (RTX 5090 / 5080 / 5070 Ti)** — 100% VRAM 1M ctx on 32 GB (~292 conv / 999 struct tok/s, 10.3K pp16k), Meta hybrid NVFP4 KV (3.7 KiB/pos, ~3.9 GiB @ 1M, KLD 0.0538), near-lossless INT8 KV (6.9 KiB/pos, KLD 0.0493) or FP8 KV (6.5 KiB/pos), host-staged dynamic Vision + Video (`--vision dynamic`, 0 GiB VRAM idle); 16 GB offload via Basalt PR #3363 |
 | `muse-glimmer-basalt-uncensored` | Basalt 0.10.0+ (`museglimmer`) | Uncensored | Bzzimmy Surgical Uncensored NVFP4 + shared DFlash-2 (zero-copy shard 5 + tokenizer reuse) | **16–32 GB Blackwell · Uncensored** — minimal refusal-direction edit preserving Meta 1.5 coding, reasoning & vision |
 | `muse-glimmer-basalt-openuncensored` | Basalt 0.10.0+ (`museglimmer`) | Uncensored | melkorvp OpenUncensored NVFP4 + shared DFlash-2 | **16–32 GB Blackwell · Security / Red-Team & Uncensored** — removes false-positive security/red-team refusals while keeping full 1.5 Terminal-Bench & coding strength |
@@ -72,6 +72,10 @@ Meta Superintelligence Labs' 30B dense hybrid-attention architecture (52 layers:
 | `muse-glimmer-fast-iq3` | llama.cpp (CUDA / Vulkan / ROCm) | Standard | Akahsizrr `KLDQ-v4-MCKP-IQ3_XXS` (11.19 GB) + ggml-org DFlash-2 Q4_0 | **16–32 GB Fast GGUF** — Hessian MCKP 3-bit for high tok/s and large context headroom on 16 GB+ GPUs |
 | `muse-glimmer-fast-iq2` | llama.cpp (CUDA / Vulkan / ROCm) | Standard | Unsloth `UD-IQ2_XXS` (10.74 GB) + ggml-org DFlash-2 Q4_0 (auto-drops to `ngram-mod` if tight) | **12–16 GB Compact / Ultra-Fast GGUF** — fits 12 GB GPUs (RTX 3080 Ti / 4070 Ti / 5070) |
 | `muse-glimmer-coder-q4` | llama.cpp (CUDA / Vulkan / ROCm) | Fine-Tune | Meta Official `INT4-Q4_K` + `verycoololiver` Fable-5.1 Coder Distill GGUF LoRA (210 MB) | **24–32 GB Coding Fine-Tune** — zero-copy base GGUF reuse with `--lora` (+4.2% HumanEval+) |
+| `amuse-glummer-30b-v1-q6k` | llama.cpp (CUDA / Vulkan / ROCm) | Fine-Tune | `bartowski` imatrix `Q6_K` (23.41 GB, `TheDrummer/Amuse-Glummer-30B-v1`) + ggml-org DFlash-2 Q4_0 + INT4 Vision/Video `mmproj` | **32 GB Creative Writing Precision** — near-lossless 6-bit imatrix prose & storywriting fine-tune on non-Blackwell GPUs |
+| `amuse-glummer-30b-v1-q4km` | llama.cpp (CUDA / Vulkan / ROCm) | Fine-Tune | `bartowski` imatrix `Q4_K_M` (17.31 GB, `TheDrummer/Amuse-Glummer-30B-v1`) + Meta DFlash-2 + INT4 Vision/Video `mmproj` | **24–32 GB Creative Writing Fine-Tune** — balanced 4-bit imatrix GGUF with zero-copy Meta DFlash-2 & vision reuse |
+| `amuse-glummer-30b-v1-iq3` | llama.cpp (CUDA / Vulkan / ROCm) | Fine-Tune | `bartowski` imatrix `IQ3_XXS` (11.55 GB, `TheDrummer/Amuse-Glummer-30B-v1`) + ggml-org DFlash-2 Q4_0 + INT4 Vision/Video `mmproj` | **16 GB Creative Writing Fine-Tune** — fits 16 GB VRAM cleanly with long context and DFlash-2 Q4_0 |
+| `amuse-glummer-30b-v1-iq2` | llama.cpp (CUDA / Vulkan / ROCm) | Fine-Tune | `bartowski` imatrix `IQ2_S` (10.04 GB, `TheDrummer/Amuse-Glummer-30B-v1`) + ggml-org DFlash-2 Q4_0 (auto-drops if tight) | **12 GB Creative Writing Fine-Tune** — compact 2-bit imatrix build for 12 GB GPUs (RTX 3080 Ti / 4070 / 5070) |
 | `muse-glimmer-uncensored-q6k` | llama.cpp (CUDA / Vulkan / ROCm) | Uncensored | AtomicChat Uncensored `Q6_K` (22.87 GB) + ggml-org DFlash-2 Q4_0 + Vision/Video `mmproj` | **32 GB Uncensored Precision** — 96.8% top-1 agreement with BF16 |
 | `muse-glimmer-uncensored-q4` | llama.cpp (CUDA / Vulkan / ROCm) | Uncensored | AtomicChat Uncensored `Q4_K_M` (16.94 GB) + Meta DFlash-2 + Vision/Video `mmproj` | **24–32 GB #1 Uncensored GGUF** |
 | `muse-glimmer-uncensored-iq3` | llama.cpp (CUDA / Vulkan / ROCm) | Uncensored | AtomicChat Uncensored `RCO-10650M-IQ3_S_RCO` (10.65 GB) + ggml-org DFlash-2 Q4_0 | **16 GB Uncensored GGUF** — 90.0% top-1, level with the former `IQ3_XXS` in a smaller file |

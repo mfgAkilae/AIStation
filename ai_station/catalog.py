@@ -152,6 +152,8 @@ MUSE_HERETIC_REPO = "synthetic0x/Muse-Glimmer-1.5-30B-Heretic-GGUF"
 MUSE_HERETIC_REV = "80365b3aefedb605a56026973f8fdb8c0263517e"
 MUSE_FABLE_LORA_REPO = "verycoololiver/Muse-Glimmer-1.5-30B-Fable-5.1-Coder-Distill-LoRA-GGUF"
 MUSE_FABLE_LORA_REV = "fbd537c5d818ee1c4ebd9750cee488c497e315c6"
+MUSE_AMUSE_GGUF_REPO = "bartowski/TheDrummer_Amuse-Glummer-30B-v1-GGUF"
+MUSE_AMUSE_GGUF_REV = "c20906cdf15b622f80157344c99a38199dd31364"
 MUSE_CYBERDEFEND_REPO = "zapabobouj/Muse-Glimmer-30B-Abliterated-CyberDefend-GGUF"
 MUSE_CYBERDEFEND_REV = "7fc3dfea8fb3879b90e630dd6ef8d82f6d7cd1c7"
 
@@ -596,6 +598,34 @@ MUSE_ARTIFACTS: dict[str, dict] = {
         "remote": "Muse-Glimmer-1.5-30B-Heretic-IQ4_NL.gguf", "local": "Muse-Glimmer-1.5-30B-Heretic-IQ4_NL.gguf",
         "bytes": 16_044_078_016,
         "sha256": "c632aee9701ca2747c03d5adf8399a41cd58defa0de5429fa54085a132f7e1d4",
+        "role": "target", "geom": "muse-glimmer-1.5", "family": "muse",
+    },
+    "muse_target_amuse_q6k": {
+        "repo": MUSE_AMUSE_GGUF_REPO, "rev": MUSE_AMUSE_GGUF_REV,
+        "remote": "TheDrummer_Amuse-Glummer-30B-v1-Q6_K.gguf", "local": "TheDrummer_Amuse-Glummer-30B-v1-Q6_K.gguf",
+        "bytes": 23_414_443_104,
+        "sha256": "965b1248f77878acb3635f573fd63d1f5e3f7f2a913d5d7cd0905dc6b86d37cd",
+        "role": "target", "geom": "muse-glimmer-1.5", "family": "muse",
+    },
+    "muse_target_amuse_q4km": {
+        "repo": MUSE_AMUSE_GGUF_REPO, "rev": MUSE_AMUSE_GGUF_REV,
+        "remote": "TheDrummer_Amuse-Glummer-30B-v1-Q4_K_M.gguf", "local": "TheDrummer_Amuse-Glummer-30B-v1-Q4_K_M.gguf",
+        "bytes": 17_306_348_384,
+        "sha256": "8e2a20643cd9e0c183fa8084b0f97650daeea2a335069fbbe80ea507bfb46f37",
+        "role": "target", "geom": "muse-glimmer-1.5", "family": "muse",
+    },
+    "muse_target_amuse_iq3": {
+        "repo": MUSE_AMUSE_GGUF_REPO, "rev": MUSE_AMUSE_GGUF_REV,
+        "remote": "TheDrummer_Amuse-Glummer-30B-v1-IQ3_XXS.gguf", "local": "TheDrummer_Amuse-Glummer-30B-v1-IQ3_XXS.gguf",
+        "bytes": 11_546_665_312,
+        "sha256": "b474226a64a7fab752e81f53b544dee279645e384e59ed52e435f96ed309e79b",
+        "role": "target", "geom": "muse-glimmer-1.5", "family": "muse",
+    },
+    "muse_target_amuse_iq2": {
+        "repo": MUSE_AMUSE_GGUF_REPO, "rev": MUSE_AMUSE_GGUF_REV,
+        "remote": "TheDrummer_Amuse-Glummer-30B-v1-IQ2_S.gguf", "local": "TheDrummer_Amuse-Glummer-30B-v1-IQ2_S.gguf",
+        "bytes": 10_040_039_776,
+        "sha256": "c0135fb9fe60df454ded2c338ed1c9395dbab6c8bf83b33c74a9b2cac031acb3",
         "role": "target", "geom": "muse-glimmer-1.5", "family": "muse",
     },
     "muse_target_cyberdefend_q4": {
@@ -2143,20 +2173,32 @@ def _muse_models() -> dict[str, dict]:
         ),
     }
 
-    basalt_models[basalt_engine.KEY_BETTA] = {
+    basalt_models[basalt_engine.KEY_MUSE_AMUSE_GLUMMER] = {
         **basalt_models[basalt_engine.KEY_MUSE_OFFICIAL],
-        "category": "standard",
-        "short": "Betta 30B v1e",
-        "title": "BeaverAI Betta 30B v1e · Basalt NVFP4",
-        "badge": "Q8_0 → NVFP4 · DFlash-2",
-        "label": "[Blackwell] Betta 30B v1e · Basalt NVFP4",
-        "api_model_id": "betta-30b-v1e-basalt",
-        "variant": "BeaverAI Betta v1e + Muse Glimmer DFlash-2",
-        "quality_label": "Local NVFP4 requantization of BeaverAI Q8_0",
-        "tagline": "Betta text weights with the official Muse tokenizer, vision tower and DFlash-2 drafter.",
-        "why_choose": "Run Betta on Blackwell using Basalt and the Muse Glimmer context presets.",
-        "best_for": "Betta users with a CUDA Blackwell GPU.",
-        "tradeoff": "Lossy conversion. Allow about 90 GB disk space for a fresh setup or 50 GB with the official pack.",
+        "category": "finetune",
+        "tone": "accent",
+        "short": "Amuse Glummer 30B v1",
+        "title": "TheDrummer Amuse Glummer 30B v1 · Basalt NVFP4",
+        "quant_badge": "AMUSE NVFP4",
+        "badge": "Creative Fine-Tune · Direct Pack",
+        "label": "[16-32 GB Blackwell] TheDrummer Amuse Glummer 30B v1 Basalt NVFP4 (DFlash-2, Vision, 1M)",
+        "api_model_id": "amuse-glummer-30b-v1-basalt",
+        "bytes": basalt_engine.MUSE_AMUSE_GLUMMER_SIZE,
+        "variant": "TheDrummer Amuse Glummer 30B v1 (waldie ModelOpt NVFP4 + Meta DFlash-2)",
+        "quality_label": "Calibrated ModelOpt NVFP4 from BF16 + Meta DFlash-2 & Vision · Basalt 0.10.0",
+        "tagline": (
+            "TheDrummer's creative-writing fine-tune of Muse Glimmer 1.5 30B (formerly Betta 30B v1e) as a "
+            "ready-made 19.3 GB Basalt NVFP4 pack with Meta DFlash-2, Vision/Video, and medium-effort chat template."
+        ),
+        "why_choose": (
+            "Direct single-file ModelOpt NVFP4 pack calibrated from TheDrummer's BF16 weights with untouched Meta "
+            "embeddings, lm_head, vision tower and DFlash-2 — no local 90 GB conversion required."
+        ),
+        "best_for": "Creative writing, storywriting, prose, and character adherence on 16–32 GB RTX 50-series Blackwell GPUs.",
+        "tradeoff": (
+            "Requires Basalt 0.10.0+ and a Blackwell GPU. Prefer medium reasoning effort; xhigh and multi-turn tool "
+            "calling are less stable than stock Muse Glimmer 1.5."
+        ),
     }
 
     gguf_raw: dict[str, dict] = {
@@ -2245,6 +2287,78 @@ def _muse_models() -> dict[str, dict]:
             "why_choose": "Cuts held-out coding trace loss by 34% (0.605 -> 0.401) and boosts HumanEval+ while reusing Meta's official Q4_K base, DFlash-2 drafter, and vision projector zero-copy.",
             "best_for": "Coding & debugging sessions on 24–32 GB GPUs wanting sharper code generation and concise agent traces.",
             "tradeoff": "Runs on llama.cpp (`--lora`); Basalt packs do not load GGUF LoRAs dynamically.",
+        },
+        "amuse-glummer-30b-v1-q6k": {
+            "category": "finetune", "tone": "accent", "short": "Amuse Glummer Q6_K",
+            "title": "TheDrummer Amuse Glummer 30B v1 · Q6_K", "quant_badge": "AMUSE Q6_K",
+            "badge": "32 GB Creative · imatrix",
+            "label": "[32 GB] TheDrummer Amuse Glummer 30B v1 Q6_K + DFlash-2 Q4",
+            "tier": "32gb", "min_vram_gib": 26, "geom": "muse-glimmer-1.5",
+            "api_model_id": "amuse-glummer-30b-v1",
+            "target": "muse_target_amuse_q6k", "drafter": "muse_dflash_q4_0", "mmproj": "muse_mmproj_int4",
+            "drafter_label": "ggml-org DFlash-2 Q4_0 (1.57 GB · 16 draft tokens)",
+            "spec_type": "ngram-mod,draft-dflash2", "draft_n_max": 16,
+            "context": 262_144, "kv_k": "q8_0", "kv_v": "q8_0", "batch_size": 2048, "ubatch_size": 512,
+            "variant": "TheDrummer Amuse Glummer 30B v1 bartowski imatrix Q6_K + DFlash-2",
+            "quality_label": "6-Bit imatrix Creative Fine-Tune (23.4 GB · bartowski)",
+            "tagline": "TheDrummer's creative-writing Muse Glimmer 1.5 fine-tune in 6-bit imatrix GGUF with zero-copy Meta DFlash-2 & vision.",
+            "why_choose": "Near-lossless 6-bit fidelity for prose, storywriting, and character adherence on 32 GB non-Blackwell or multi-GPU setups.",
+            "best_for": "32 GB GPUs prioritizing numerical fidelity for creative writing on llama.cpp.",
+            "tradeoff": "23.4 GB weights; on RTX 50-series Blackwell the Basalt NVFP4 pack is faster with 1M context.",
+        },
+        "amuse-glummer-30b-v1-q4km": {
+            "category": "finetune", "tone": "accent", "short": "Amuse Glummer Q4_K_M",
+            "title": "TheDrummer Amuse Glummer 30B v1 · Q4_K_M", "quant_badge": "AMUSE Q4_K_M",
+            "badge": "24-32 GB Creative · imatrix",
+            "label": "[24-32 GB] TheDrummer Amuse Glummer 30B v1 Q4_K_M + DFlash-2",
+            "tier": "24gb", "min_vram_gib": 22, "geom": "muse-glimmer-1.5",
+            "api_model_id": "amuse-glummer-30b-v1",
+            "target": "muse_target_amuse_q4km", "drafter": "muse_dflash_q4k", "mmproj": "muse_mmproj_int4",
+            "drafter_label": "Meta DFlash-2 INT4-Q4_K (16 draft tokens · F16 draft KV)",
+            "spec_type": "ngram-mod,draft-dflash2", "draft_n_max": 16,
+            "context": 262_144, "kv_k": "q8_0", "kv_v": "q8_0", "batch_size": 2048, "ubatch_size": 512,
+            "variant": "TheDrummer Amuse Glummer 30B v1 bartowski imatrix Q4_K_M + DFlash-2",
+            "quality_label": "4-Bit imatrix Creative Fine-Tune (17.3 GB · bartowski)",
+            "tagline": "Balanced 4-bit imatrix GGUF of TheDrummer's Amuse Glummer 30B v1 with Meta DFlash-2 and vision on llama.cpp.",
+            "why_choose": "Fits 24–32 GB NVIDIA CUDA and AMD Vulkan/ROCm GPUs with long context while reusing Meta's DFlash-2 & vision projector zero-copy.",
+            "best_for": "Creative writing, roleplay, and prose on 24–32 GB non-Blackwell GPUs.",
+            "tradeoff": "On RTX 50-series Blackwell, the direct Basalt NVFP4 pack is faster.",
+        },
+        "amuse-glummer-30b-v1-iq3": {
+            "category": "finetune", "tone": "good", "short": "Amuse Glummer IQ3_XXS",
+            "title": "TheDrummer Amuse Glummer 30B v1 · IQ3_XXS", "quant_badge": "AMUSE IQ3",
+            "badge": "16 GB Creative · imatrix",
+            "label": "[16 GB] TheDrummer Amuse Glummer 30B v1 IQ3_XXS + DFlash-2 Q4",
+            "tier": "16gb", "min_vram_gib": 14, "geom": "muse-glimmer-1.5",
+            "api_model_id": "amuse-glummer-30b-v1",
+            "target": "muse_target_amuse_iq3", "drafter": "muse_dflash_q4_0", "mmproj": "muse_mmproj_int4",
+            "drafter_label": "ggml-org DFlash-2 Q4_0 (1.57 GB · 16 draft tokens)",
+            "spec_type": "ngram-mod,draft-dflash2", "draft_n_max": 16,
+            "context": 131_072, "kv_k": "q8_0", "kv_v": "q4_0", "batch_size": 2048, "ubatch_size": 512,
+            "variant": "TheDrummer Amuse Glummer 30B v1 bartowski imatrix IQ3_XXS + DFlash-2 Q4_0",
+            "quality_label": "3-Bit imatrix Creative Fine-Tune (11.5 GB · bartowski)",
+            "tagline": "Compact 11.5 GB imatrix 3-bit GGUF of Amuse Glummer 30B v1 sized for 16 GB GPUs with DFlash-2 Q4_0.",
+            "why_choose": "Fits 100% in 16 GB VRAM (RTX 5070 Ti / 4080 / RX 9070 XT / RX 6800 XT) with generous story context.",
+            "best_for": "16 GB GPUs running Amuse Glummer 30B v1 via llama.cpp.",
+            "tradeoff": "3-bit compression; prefer Q4_K_M on 24 GB+ GPUs or Basalt NVFP4 on Blackwell.",
+        },
+        "amuse-glummer-30b-v1-iq2": {
+            "category": "finetune", "tone": "good", "short": "Amuse Glummer IQ2_S",
+            "title": "TheDrummer Amuse Glummer 30B v1 · IQ2_S", "quant_badge": "AMUSE IQ2_S",
+            "badge": "12 GB Creative · imatrix",
+            "label": "[12-16 GB] TheDrummer Amuse Glummer 30B v1 IQ2_S + DFlash-2 Q4",
+            "tier": "12gb", "min_vram_gib": 11, "geom": "muse-glimmer-1.5",
+            "api_model_id": "amuse-glummer-30b-v1",
+            "target": "muse_target_amuse_iq2", "drafter": "muse_dflash_q4_0", "mmproj": "muse_mmproj_int4",
+            "drafter_label": "ggml-org DFlash-2 Q4_0 (1.57 GB · auto-skipped if tight)",
+            "spec_type": "ngram-mod,draft-dflash2", "draft_n_max": 16,
+            "context": 131_072, "kv_k": "q4_0", "kv_v": "q4_0", "batch_size": 2048, "ubatch_size": 512,
+            "variant": "TheDrummer Amuse Glummer 30B v1 bartowski imatrix IQ2_S + DFlash-2 Q4_0",
+            "quality_label": "2-Bit imatrix Creative Fine-Tune (10.0 GB · bartowski)",
+            "tagline": "10.0 GB imatrix IQ2_S GGUF of Amuse Glummer 30B v1 built to fit 12 GB GPUs (RTX 3080 Ti / 4070 / 5070).",
+            "why_choose": "Brings TheDrummer's 30B Muse Glimmer fine-tune to 12 GB cards with automatic drafter/KV scaling.",
+            "best_for": "12 GB GPUs or secondary cards running Amuse Glummer 30B v1.",
+            "tradeoff": "Aggressive 2-bit compression; prefer IQ3_XXS on 16 GB GPUs.",
         },
         "muse-glimmer-uncensored-q4": {
             "category": "uncensored", "tone": "sub", "short": "Muse 1.5 Uncensored Q4",
@@ -2373,7 +2487,7 @@ def _muse_models() -> dict[str, dict]:
     for entry in gguf_raw.values():
         entry["family"] = "muse"
         entry["engine"] = "llama_muse"
-        entry["api_model_id"] = "muse-glimmer-1.5"
+        entry.setdefault("api_model_id", "muse-glimmer-1.5")
         entry["max_slots"] = 4
         entry["bytes"] = MUSE_ARTIFACTS[entry["target"]]["bytes"]
     return {**basalt_models, **gguf_raw}
@@ -2813,8 +2927,17 @@ MODEL_ALIASES: dict[str, str] = {
     "muse-fable": "muse-glimmer-coder-q4",
     "muse-uncensored": "muse-glimmer-basalt-uncensored",
     "muse-openuncensored": "muse-glimmer-basalt-openuncensored",
-    "betta": "betta-30b-v1e-basalt",
-    "betta-30b-v1e": "betta-30b-v1e-basalt",
+    "betta": "amuse-glummer-30b-v1-basalt",
+    "betta-30b-v1e": "amuse-glummer-30b-v1-basalt",
+    "betta-30b-v1e-basalt": "amuse-glummer-30b-v1-basalt",
+    "amuse-glummer": "amuse-glummer-30b-v1-basalt",
+    "amuse-glummer-30b-v1": "amuse-glummer-30b-v1-basalt",
+    "amuse-glummer-basalt": "amuse-glummer-30b-v1-basalt",
+    "amuse-glummer-q6k": "amuse-glummer-30b-v1-q6k",
+    "amuse-glummer-q4km": "amuse-glummer-30b-v1-q4km",
+    "amuse-glummer-q4": "amuse-glummer-30b-v1-q4km",
+    "amuse-glummer-iq3": "amuse-glummer-30b-v1-iq3",
+    "amuse-glummer-iq2": "amuse-glummer-30b-v1-iq2",
     "muse-abliterated": "muse-glimmer-basalt-abliterated",
     "muse-uncensored-q4": "muse-glimmer-uncensored-q4",
     "muse-uncensored-iq3": "muse-glimmer-uncensored-iq3",

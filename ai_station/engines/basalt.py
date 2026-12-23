@@ -38,7 +38,7 @@ KEY_GLM_FLASH_NVFP4 = "glm-5.3-flash-nvfp4"
 KEY_GLM_STEAM_NVFP4 = "glm-steam-320b-nvfp4"
 KEY_GLM_STEAM_EXL3 = "glm-steam-320b-exl3"
 KEY_GLM_STEAM_EXL3_HYBRID = "glm-steam-320b-exl3-hybrid"
-KEY_BETTA = "betta-30b-v1e-basalt"
+KEY_MUSE_AMUSE_GLUMMER = "amuse-glummer-30b-v1-basalt"
 KEY_MUSE_OFFICIAL = "muse-glimmer-basalt"
 KEY_MUSE_UNCENSORED = "muse-glimmer-basalt-uncensored"
 KEY_MUSE_OPENUNCENSORED = "muse-glimmer-basalt-openuncensored"
@@ -68,7 +68,7 @@ GLM5_KEYS = (KEY_GLM_FLASH_NVFP4, KEY_GLM_STEAM_NVFP4, KEY_GLM_STEAM_EXL3, KEY_G
 GLM5_EXL3_KEYS = (KEY_GLM_STEAM_EXL3, KEY_GLM_STEAM_EXL3_HYBRID)
 GLM5_EXL3_HYBRID_KEYS = (KEY_GLM_STEAM_EXL3_HYBRID,)
 MUSE_KEYS = (
-    KEY_BETTA,
+    KEY_MUSE_AMUSE_GLUMMER,
     KEY_MUSE_OFFICIAL,
     KEY_MUSE_UNCENSORED,
     KEY_MUSE_OPENUNCENSORED,
@@ -286,6 +286,11 @@ MUSE_OFFICIAL_PACK = "Muse-Glimmer-1.5-30B-NVFP4.basalt"
 MUSE_UNCENSORED_PACK = "Muse-Glimmer-1.5-30B-NVFP4-Uncensored.basalt"
 MUSE_OPENUNCENSORED_PACK = "Muse-Glimmer-1.5-30B-OpenUncensored-NVFP4.basalt"
 MUSE_ABLITERATED_PACK = "Muse-Glimmer-1.5-30B-NVFP4-Abliterated.basalt"
+MUSE_AMUSE_GLUMMER_PACK = "Amuse-Glummer-30B-v1-NVFP4.basalt"
+MUSE_AMUSE_GLUMMER_REPO = "waldie/Amuse-Glummer-30B-v1-NVFP4-Basalt"
+MUSE_AMUSE_GLUMMER_REV = "9863be8c8c0ec2479a13b2c50e15925928e20731"
+MUSE_AMUSE_GLUMMER_SIZE = 19_307_681_259
+MUSE_AMUSE_GLUMMER_SHA256 = "24cf16dfae40ff193d71a28d8d006e1279def3103f1c0268c0ae4c892743a186"
 
 MUSE_OFFICIAL_REPO = "meta-models/Muse-Glimmer-1.5-30B-NVFP4"
 MUSE_OFFICIAL_REV = "10be8b0abc62ea899ac715f7d9ad29517b203604"
@@ -1020,19 +1025,26 @@ PACKS: dict[str, dict] = {
     },
 }
 
-BETTA_GGUF = "Betta-30B-v1e-Q8_0.gguf"
-PACKS[KEY_BETTA] = {
-    **PACKS[KEY_MUSE_OFFICIAL],
-    "file": "Betta-30B-v1e-NVFP4.basalt",
-    "repo": "BeaverAI/Betta-30B-v1e-GGUF",
-    "rev": "d126151a7cc3c4219837219aed117a72386be376",
-    "build_mode": "muse_gguf",
-    "gguf_source": BETTA_GGUF,
-    "checkpoint_subdir": "checkpoint-betta-v1e",
-    "checkpoint_files": {
-        BETTA_GGUF: (BETTA_GGUF, 29_612_982_336, "f71956bc63be7bbb97ba5d3d3b1084e7b795be6482540f416cfe05381d35279b"),
-    },
-    "local_build_hint": "Requantizes BeaverAI Q8_0 using the official Muse Glimmer pack for calibration and DFlash-2.",
+PACKS[KEY_MUSE_AMUSE_GLUMMER] = {
+    "file": MUSE_AMUSE_GLUMMER_PACK,
+    "size": MUSE_AMUSE_GLUMMER_SIZE,
+    "sha256": MUSE_AMUSE_GLUMMER_SHA256,
+    "repo": MUSE_AMUSE_GLUMMER_REPO,
+    "rev": MUSE_AMUSE_GLUMMER_REV,
+    "dir": MUSE_DIR,
+    "legacy_sizes": (),
+    "legacy_dirs": ("Amuse-Glummer-30B-v1-NVFP4-Basalt", "Amuse-Glummer-30B-v1", "Muse-Glimmer-1.5"),
+    "ram_min_gib": 8.0,
+    "legacy_ram_min_gib": 8.0,
+    "placement_ram_gib": {"ram": 4.0, "ssd": 4.0},
+    "vram_reserve_mib": 1024,
+    "default_kv": "int8",
+    "default_context": 1_048_576,
+    "default_drafter": "dflash2",
+    "min_total_mib": 15_000,
+    "min_free_mib": 11_000,
+    "est_vram_gib": 18.0,
+    "ram_thresh_gib": 16.0,
 }
 MUSE_ATOMIC_GGUF = "Muse-Glimmer-1.5-30B-Uncensored-Q8_0.gguf"
 PACKS[KEY_MUSE_ATOMIC] = {
@@ -1138,6 +1150,11 @@ def muse_gguf_source(model_id: str | None) -> str:
 
 def is_museglimmer(model_id: str | None) -> bool:
     return str(model_id or "").strip().lower() in MUSE_KEYS
+
+
+def is_muse_checkpoint_build(model_id: str | None) -> bool:
+    mid = str(model_id or "").strip().lower()
+    return mid in MUSE_KEYS and bool(PACKS.get(mid, {}).get("build_mode"))
 
 
 def is_mistral5(model_id: str | None) -> bool:
@@ -1732,6 +1749,16 @@ def find_model_file(
                 return pack
         return None
     if is_museglimmer(model_id):
+        if not is_muse_checkpoint_build(model_id):
+            preferred_sizes = (spec["size"], *spec["legacy_sizes"])
+            for expected_size in preferred_sizes:
+                for folder in dirs:
+                    pack = folder / pack_name
+                    try:
+                        if pack.is_file() and pack.stat().st_size == expected_size:
+                            return pack
+                    except OSError:
+                        continue
         muse_req = frozenset({"meta", "gguf", "tokenizer/vocab.json"})
         for folder in dirs:
             pack = folder / pack_name

@@ -131,7 +131,7 @@ class MuseGlimmerTests(unittest.TestCase):
 
     def test_gguf_conversions_resolve_the_official_pack_and_pin_their_source(self):
         from ai_station.engines.betta import SOURCES
-        for alias, size, replaced in (("betta", 29_612_982_336, None), ("muse-atomic", 29_612_982_752, 105)):
+        for alias, size, replaced in (("muse-atomic", 29_612_982_752, 105),):
             with self.subTest(model=alias), isolated_env() as root:
                 mid = catalog.resolve_model_id(alias)
                 source = basalt_engine.muse_gguf_source(mid)
@@ -149,6 +149,75 @@ class MuseGlimmerTests(unittest.TestCase):
                                  "ffn_down.weight", "ffn_down.input_scale", "post_ffw_norm.weight")]
                 self.assertEqual(only and sum(bool(only.fullmatch(n)) for n in names), replaced)
         self.assertEqual(basalt_engine.muse_gguf_source("muse-glimmer-basalt"), "")
+        self.assertEqual(basalt_engine.muse_gguf_source("amuse-glummer-30b-v1-basalt"), "")
+
+    def test_amuse_glummer_direct_basalt_pack_resolves_and_downloads_directly(self):
+        with isolated_env() as root:
+            mid = basalt_engine.KEY_MUSE_AMUSE_GLUMMER
+            self.assertTrue(basalt_engine.is_museglimmer(mid))
+            self.assertFalse(basalt_engine.is_muse_checkpoint_build(mid))
+            self.assertTrue(basalt_engine.is_muse_checkpoint_build(basalt_engine.KEY_MUSE_OFFICIAL))
+            self.assertTrue(basalt_engine.is_muse_checkpoint_build(basalt_engine.KEY_MUSE_ATOMIC))
+
+            cfg = cfg_mod.Config(storage_dir=str(root), scan_dirs=[])
+            spec = basalt_engine.pack_spec(mid)
+            with mock.patch.object(basalt_engine, "find_model_file", return_value=None):
+                assets = provision.resolve_model_assets(cfg, "betta", card=RTX_5090)
+            rows = {r["key"]: r for r in assets["files"]}
+            self.assertIn("basalt_pack", rows)
+            self.assertNotIn("basalt_muse_pack", rows)
+            self.assertNotIn("base_basalt_muse_pack", rows)
+            self.assertEqual(rows["basalt_pack"]["bytes"], basalt_engine.MUSE_AMUSE_GLUMMER_SIZE)
+            self.assertFalse(assets["installed"])
+
+            # Direct download uses waldie's pinned pack URL and SHA-256 without invoking the local converter
+            with mock.patch.object(basalt_engine, "find_model_file", return_value=None), \
+                    mock.patch.object(provision, "download_file_resumable") as download, \
+                    mock.patch.object(basalt_engine, "supports_museglimmer", return_value=True), \
+                    mock.patch.object(basalt_engine, "find_runtime", return_value=root), \
+                    mock.patch("ai_station.engines.qwen4.cublas_missing", return_value=False), \
+                    mock.patch.object(basalt_engine, "convert_museglimmer_via_basalt_python") as convert:
+                provision.provision_model(cfg, mid, "cuda", None, card=RTX_5090, host_ram_gib=64.0)
+            convert.assert_not_called()
+            self.assertEqual(download.call_count, 1)
+            url = download.call_args.args[0]
+            self.assertIn(f"{spec['repo']}/resolve/{spec['rev']}/{spec['file']}", url)
+            self.assertEqual(download.call_args.kwargs["expected_bytes"], basalt_engine.MUSE_AMUSE_GLUMMER_SIZE)
+            self.assertEqual(download.call_args.kwargs["expected_sha256"], basalt_engine.MUSE_AMUSE_GLUMMER_SHA256)
+
+            # find_model_file matches exact byte size and rejects truncated packs
+            pack = root / "models" / spec["dir"] / spec["file"]
+            pack.parent.mkdir(parents=True, exist_ok=True)
+            pack.write_bytes(b"short")
+            self.assertIsNone(basalt_engine.find_model_file(root / "models", mid))
+            real_stat = Path.stat
+
+            def fake_stat(self_path: Path, *args, **kwargs):
+                st = real_stat(self_path, *args, **kwargs)
+                if self_path == pack:
+                    return os.stat_result((
+                        st.st_mode, st.st_ino, st.st_dev, st.st_nlink, st.st_uid, st.st_gid,
+                        basalt_engine.MUSE_AMUSE_GLUMMER_SIZE, st.st_atime, st.st_mtime, st.st_ctime,
+                    ))
+                return st
+
+            with mock.patch.object(Path, "stat", fake_stat):
+                self.assertEqual(basalt_engine.find_model_file(root / "models", mid), pack)
+
+            # bartowski GGUFs resolve assets cleanly and fit their target GPU tiers
+            for gguf_mid, card in (
+                ("amuse-glummer-30b-v1-q6k", RTX_5090),
+                ("amuse-glummer-30b-v1-q4km", RTX_4090),
+                ("amuse-glummer-30b-v1-iq3", RX_9070_XT),
+                ("amuse-glummer-30b-v1-iq2", RTX_3080_TI),
+            ):
+                with self.subTest(gguf=gguf_mid):
+                    g_assets = provision.resolve_model_assets(cfg, gguf_mid, card=card)
+                    roles = {r["role"] for r in g_assets["files"]}
+                    self.assertIn("target", roles)
+                    self.assertIn("drafter", roles)
+                    plan = vram.plan_fit(cfg_mod.Config(model=gguf_mid, vision=False), gguf_mid, card)
+                    self.assertTrue(plan["ok"], (gguf_mid, plan.get("error")))
 
     def test_atomic_conversion_uses_the_official_pack_and_its_own_gguf(self):
         with isolated_env() as root:
@@ -179,29 +248,44 @@ class MuseGlimmerTests(unittest.TestCase):
         self.assertIn("muse", catalog.FAMILIES)
         self.assertIn("muse", catalog.FAMILY_ORDER)
         muse_models = {k: v for k, v in catalog.MODELS.items() if v["family"] == "muse"}
-        self.assertEqual(len(muse_models), 18)
+        self.assertEqual(len(muse_models), 22)
         basalt_muse = [k for k, v in muse_models.items() if v["engine"] == "basalt"]
         llama_muse = [k for k, v in muse_models.items() if v["engine"] == "llama_muse"]
         self.assertEqual(len(basalt_muse), 6)
-        self.assertEqual(len(llama_muse), 12)
+        self.assertEqual(len(llama_muse), 16)
 
         # Verify every GGUF/drafter/mmproj/LoRA artifact has valid 64-char hex SHA-256 and positive byte count
         for akey, art in catalog.MUSE_ARTIFACTS.items():
             self.assertGreater(int(art["bytes"]), 0, akey)
             self.assertRegex(art["sha256"], _SHA256_RE, akey)
 
-        # Verify every Basalt Muse checkpoint shard & drafter safetensors has a valid 64-char SHA-256
+        # Verify every Basalt Muse pack pins either a direct SHA-256 pack or verified checkpoint/drafter shards
         for mkey in basalt_engine.MUSE_KEYS:
             spec = basalt_engine.PACKS[mkey]
-            for fname, (_rem, fsize, fsha) in spec["checkpoint_files"].items():
-                self.assertGreater(int(fsize), 0, (mkey, fname))
-                if fname.endswith(".safetensors") or fname == "tokenizer.json":
-                    self.assertRegex(fsha, _SHA256_RE, (mkey, fname))
-            self.assertRegex(spec["drafter_files"]["model.safetensors"][2], _SHA256_RE)
+            if basalt_engine.is_muse_checkpoint_build(mkey):
+                for fname, (_rem, fsize, fsha) in spec["checkpoint_files"].items():
+                    self.assertGreater(int(fsize), 0, (mkey, fname))
+                    if fname.endswith(".safetensors") or fname == "tokenizer.json":
+                        self.assertRegex(fsha, _SHA256_RE, (mkey, fname))
+                self.assertRegex(spec["drafter_files"]["model.safetensors"][2], _SHA256_RE)
+            else:
+                self.assertGreater(int(spec["size"]), 0, mkey)
+                self.assertRegex(spec["sha256"], _SHA256_RE, mkey)
+                self.assertTrue(spec.get("repo") and spec.get("rev"), mkey)
 
         # Aliases
         for alias, target in (
-            ("betta", "betta-30b-v1e-basalt"),
+            ("betta", "amuse-glummer-30b-v1-basalt"),
+            ("betta-30b-v1e", "amuse-glummer-30b-v1-basalt"),
+            ("betta-30b-v1e-basalt", "amuse-glummer-30b-v1-basalt"),
+            ("amuse-glummer", "amuse-glummer-30b-v1-basalt"),
+            ("amuse-glummer-30b-v1", "amuse-glummer-30b-v1-basalt"),
+            ("amuse-glummer-basalt", "amuse-glummer-30b-v1-basalt"),
+            ("amuse-glummer-q6k", "amuse-glummer-30b-v1-q6k"),
+            ("amuse-glummer-q4km", "amuse-glummer-30b-v1-q4km"),
+            ("amuse-glummer-q4", "amuse-glummer-30b-v1-q4km"),
+            ("amuse-glummer-iq3", "amuse-glummer-30b-v1-iq3"),
+            ("amuse-glummer-iq2", "amuse-glummer-30b-v1-iq2"),
             ("muse", "muse-glimmer-basalt"),
             ("muse-1.5", "muse-glimmer-basalt"),
             ("muse-fast", "muse-glimmer-fast-iq3"),
@@ -366,12 +450,13 @@ class MuseGlimmerTests(unittest.TestCase):
                 )
                 self.assertIsNone(basalt_engine.find_muse_checkpoint_file(models_dir, basalt_engine.KEY_MUSE_UNCENSORED, "model-00002-of-00005.safetensors"))
 
-                # Shared DFlash-2 drafter reused across all 4 Basalt variants
+                # Shared DFlash-2 drafter reused across all checkpoint-built Basalt variants
                 for mkey in basalt_engine.MUSE_KEYS:
-                    self.assertEqual(
-                        basalt_engine.find_muse_drafter_file(models_dir, mkey, "model.safetensors"),
-                        off_draft / "model.safetensors",
-                    )
+                    if basalt_engine.PACKS[mkey].get("drafter_files"):
+                        self.assertEqual(
+                            basalt_engine.find_muse_drafter_file(models_dir, mkey, "model.safetensors"),
+                            off_draft / "model.safetensors",
+                        )
 
             # Asset resolution requires Basalt 0.10.0+ (basalt-0.9.0 -> engine_ready=False)
             _make_fake_basalt_runtime(tmp / "work" / "engine" / "basalt-0.9.0-loop2", with_muse=False)

@@ -415,7 +415,7 @@ def _basalt_assets(req: _Request) -> dict:
 
     if pack_path is None and basalt_engine.is_mistral5_checkpoint_build(mid):
         _add_mistral5_build(a, req, pack)
-    elif pack_path is None and is_muse:
+    elif pack_path is None and basalt_engine.is_muse_checkpoint_build(mid):
         _add_muse_build(a, req, pack)
     elif pack_path is None and basalt_engine.is_local_nvfp4_splice(mid):
         base_path = _add_splice_build(a, req, pack)
@@ -1343,7 +1343,7 @@ def _fetch_basalt(s: _Setup) -> None:
     if basalt_engine.find_model_file(s.models, s.mid, need_loop=need_loop) is None:
         if basalt_engine.is_mistral5_checkpoint_build(s.mid):
             build = _build_mistral5_pack
-        elif basalt_engine.is_museglimmer(s.mid):
+        elif basalt_engine.is_muse_checkpoint_build(s.mid):
             build = _build_muse_pack
         elif basalt_engine.is_local_nvfp4_splice(s.mid):
             build = _build_spliced_pack
