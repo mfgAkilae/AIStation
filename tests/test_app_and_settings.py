@@ -400,6 +400,10 @@ class AppIntegrationTests(unittest.TestCase):
                         html = resp.read().decode("utf-8")
                         self.assertIn('rel="icon"', html)
                         self.assertIn("/manifest.webmanifest", html)
+                    # The page needs its files before anyone can enter a key.
+                    for name in ("dashboard.css", "dashboard.js"):
+                        with urllib.request.urlopen(f"{base}/{name}", timeout=5) as resp:
+                            self.assertEqual(resp.status, 200)
 
                 # Wrong Bearer header is rejected even on loopback
                 code, _ = _req(f"{base}/api/lifecycle/status", headers={"Authorization": "Bearer wrong-key"})
@@ -513,7 +517,9 @@ class AppIntegrationTests(unittest.TestCase):
                 # Dashboard HTML includes Setup Error banner rendering, Basalt KV and drafter selectors
                 code, html = _req(f"{base}/")
                 self.assertEqual(code, 200)
-                self.assertIn("Setup Error:", html)
+                code, script = _req(f"{base}/dashboard.js")
+                self.assertEqual(code, 200)
+                self.assertIn("Setup Error:", script)
                 self.assertIn("s_basalt_kv", html)
                 self.assertIn("s_basalt_drafter", html)
 

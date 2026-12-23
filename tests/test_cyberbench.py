@@ -13,7 +13,8 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from ai_station import adaptive, benchmark as b, cyberbench as cb
-from ai_station.config import Config, resource_path
+from ai_station.config import Config
+from tests.dashboard import dashboard_source
 from tests.isolation import isolate
 from tools.import_localbench import collect_cyber
 
@@ -333,7 +334,7 @@ class CyberBenchTests(unittest.TestCase):
             loaded = adaptive.localbench_cyber(cfg)
             self.assertEqual(loaded["cyber-a"]["overall"], 91.25)
 
-        html = resource_path("dashboard.html").read_text(encoding="utf-8")
+        html = dashboard_source()
         # Quick stays default; Cybersecurity is strictly opt-in, directly above its options, and status sits above the grid
         self.assertIn('name="bmMode" value="quick" checked', html)
         self.assertIn('name="bmMode" value="cyber"', html)

@@ -75,8 +75,8 @@ jobs:
           Remove-Item -LiteralPath $freshDir -Recurse -Force -ErrorAction SilentlyContinue
           $p1 = Start-Process -FilePath $setup.FullName -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /DIR=`"$freshDir`" /NOICONS /AISPORTABLE=1" -Wait -PassThru
           if ($p1.ExitCode -ne 0) { throw "Fresh Inno Setup smoke test failed with exit code $($p1.ExitCode)" }
-          if (-not (Test-Path (Join-Path $freshDir 'AI-Station.exe')) -or -not (Test-Path (Join-Path $freshDir '_internal\ai_station\dashboard.html'))) {
-            throw 'Fresh Inno Setup smoke test missing AI-Station.exe or _internal payload'
+          foreach ($file in 'AI-Station.exe', '_internal\ai_station\dashboard.html', '_internal\ai_station\dashboard.css', '_internal\ai_station\dashboard.js') {
+            if (-not (Test-Path (Join-Path $freshDir $file))) { throw "Fresh Inno Setup smoke test missing $file" }
           }
           python -c "from pathlib import Path; from ai_station import updater; assert not updater.is_inno_setup_installer(Path(r'$freshDir\AI-Station.exe'))"
           Write-Host "Smoke test 1 PASSED: fresh silent install into $freshDir"

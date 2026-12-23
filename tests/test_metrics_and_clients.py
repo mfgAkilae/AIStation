@@ -9,6 +9,7 @@ from pathlib import Path
 from ai_station import clients, metrics
 from ai_station.config import Config
 from ai_station.gguf_meta import LocalLibrary
+from tests.dashboard import dashboard_source
 from tests.isolation import isolated_env
 
 try:
@@ -756,7 +757,7 @@ basalt_decode_gaps_over_bar_total 0
         self.assertEqual(q_snap["seqs"][0]["prefill_progress"], 0.6)
 
         # 4. Dashboard HTML contains dedicated live prefill progress UI elements
-        html = (Path(__file__).resolve().parent.parent / "ai_station" / "dashboard.html").read_text(encoding="utf-8")
+        html = dashboard_source()
         for marker in ("id=\"prefillStrip\"", "id=\"kpiPrefillTrack\"", "id=\"kpiPrefillBar\"", "prefill_progress", "prefill_eta_s"):
             self.assertIn(marker, html)
 

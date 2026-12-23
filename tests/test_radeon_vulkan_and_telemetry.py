@@ -12,6 +12,7 @@ from unittest import mock
 from ai_station import app, hardware, metrics, vram_guard, wddm
 from ai_station.config import Config
 from ai_station.engines import qwen4
+from tests.dashboard import dashboard_source
 
 IQ3 = "qwen4-ista-iq3xxs"
 IQ2 = "qwen4-ista-iq2s"
@@ -680,7 +681,7 @@ class PollerResilienceTests(unittest.TestCase):
 
     def test_dashboard_telemetry_gap_and_freshness_tolerate_idle_4s_cadence(self) -> None:
         import re
-        html = (Path(__file__).resolve().parents[1] / "ai_station" / "dashboard.html").read_text(encoding="utf-8")
+        html = dashboard_source()
         m_gap = re.search(r"const TELEMETRY_GAP_SECONDS\s*=\s*(\d+)\s*;", html)
         self.assertIsNotNone(m_gap, "TELEMETRY_GAP_SECONDS constant missing from dashboard.html")
         gap_s = int(m_gap.group(1))
@@ -1135,7 +1136,7 @@ class DashboardLayoutAndSpecTests(unittest.TestCase):
                     httpd.server_close()
 
     def test_dashboard_prevents_wide_per_pos_chart_from_crushing_slots_panel(self) -> None:
-        html = (Path(__file__).resolve().parent.parent / "ai_station" / "dashboard.html").read_text(encoding="utf-8")
+        html = dashboard_source()
         self.assertIn(".grid-2-eq { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);", html)
         self.assertIn(".grid-2 { display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);", html)
         self.assertIn("min-width: 0;", html)
@@ -1163,7 +1164,7 @@ class DashboardLayoutAndSpecTests(unittest.TestCase):
             prev_cpu = plan["cpu_layers"]
 
     def test_dashboard_includes_vram_guard_restart_escape_hatch(self) -> None:
-        html = (Path(__file__).resolve().parent.parent / "ai_station" / "dashboard.html").read_text(encoding="utf-8")
+        html = dashboard_source()
         self.assertIn('id="vramGuardBanner"', html)
         self.assertIn('id="btnVramGuardRestart"', html)
         self.assertIn('api("/api/restart"', html)
@@ -1200,7 +1201,7 @@ class DashboardLayoutAndSpecTests(unittest.TestCase):
             self.assertEqual(opts["min_p"], 0.0)
 
     def test_dashboard_prefers_strata_backend_over_engine_cuda_alias(self) -> None:
-        html = (Path(__file__).resolve().parent.parent / "ai_station" / "dashboard.html").read_text(encoding="utf-8")
+        html = dashboard_source()
         self.assertIn("srv.plan && srv.plan.strata_backend", html)
 
     def test_adl_pmlog_power_board_and_sensor_limits(self) -> None:
@@ -1264,7 +1265,7 @@ class DashboardLayoutAndSpecTests(unittest.TestCase):
         self.assertNotIn("power_limit_gfx", out[1])
 
     def test_dashboard_plots_power_curve_and_peak_subtitle_without_power_limit(self) -> None:
-        html = (Path(__file__).resolve().parent.parent / "ai_station" / "dashboard.html").read_text(encoding="utf-8")
+        html = dashboard_source()
         # Power card falls back to Peak W instead of bare "—" when power draw is live but power_limit is absent
         self.assertIn("Peak ${Math.round(pwrPeak)} W · Limit n/a", html)
         # Chart auto-scales Watt readings into a plotted curve instead of returning null & printing "Power limit unavailable"

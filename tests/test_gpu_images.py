@@ -2,7 +2,6 @@
 
 import json
 from pathlib import Path
-import re
 import shutil
 import subprocess
 import threading
@@ -47,12 +46,7 @@ class GPUImageTests(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("node"), "Node.js required to exercise dashboard JavaScript")
     def test_dashboard_scripts_parse(self):
-        html = (ROOT / "dashboard.html").read_text(encoding="utf-8")
-        scripts = re.findall(r"<script>(.*?)</script>", html, re.DOTALL)
-        self.assertTrue(scripts)
-        for script in scripts:
-            subprocess.run(["node", "--check", "-"], input=script, text=True, encoding="utf-8",
-                           capture_output=True, check=True, timeout=60)
+        subprocess.run(["node", "--check", str(ROOT / "dashboard.js")], capture_output=True, check=True, timeout=60)
 
     @unittest.skipUnless(shutil.which("node"), "Node.js required to exercise dashboard JavaScript")
     def test_dashboard_matches_driver_names_to_images(self):
@@ -82,8 +76,8 @@ class GPUImageTests(unittest.TestCase):
             "../unknown": "",
             None: "",
         }
-        html = (ROOT / "dashboard.html").read_text(encoding="utf-8")
-        selector = html[html.index("function gpuImage("):html.index("function renderGpuArt(")]
+        source = (ROOT / "dashboard.js").read_text(encoding="utf-8")
+        selector = source[source.index("function gpuImage("):source.index("function renderGpuArt(")]
         cards = [{"name": name} if name else None for name in cases]
         cards.extend({"name": name} for name in _AMD_PCI_IDS.values())
         cards.append({"name": "AMD Radeon(TM) Graphics", "discrete": False, "role": "integrated"})

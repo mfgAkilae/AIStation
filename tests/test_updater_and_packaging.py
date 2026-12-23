@@ -597,6 +597,8 @@ class UpdaterAndPackagingTests(unittest.TestCase):
                 # Dashboard includes progress bar, cancel button, and reload-without-bye guard
                 with urllib.request.urlopen(f"{base}/", timeout=5) as r:
                     html = r.read().decode("utf-8")
+                with urllib.request.urlopen(f"{base}/dashboard.js", timeout=5) as r:
+                    script = r.read().decode("utf-8")
                 self.assertIn("updateProgressTrack", html)
                 self.assertIn("btnCancelUpdate", html)
                 self.assertIn("updateCheckNote", html)
@@ -604,7 +606,7 @@ class UpdaterAndPackagingTests(unittest.TestCase):
                 self.assertIn("btnSettingsCancelUpdate", html)
                 self.assertIn("settingsUpdateProgressTrack", html)
                 self.assertIn("settingsUpdateLink", html)
-                self.assertIn("suppressBye", html)
+                self.assertIn("suppressBye", script)
 
                 # /api/update/cancel sets cancelled flag cleanly
                 station.updates.status = "downloading"

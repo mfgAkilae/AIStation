@@ -11,6 +11,7 @@ from urllib.request import urlopen
 
 from ai_station import app, pool_control, routing, weight_cache
 from ai_station.config import Config
+from tests.dashboard import dashboard_source
 from tests.isolation import isolated_env
 from tests.test_app_and_settings import _req
 
@@ -419,7 +420,6 @@ class DesktopPoolTests(unittest.TestCase):
 
     def test_transparent_background_pool_unifies_presets_parking_telemetry_and_rebind(self):
         import types
-        from pathlib import Path
         from ai_station.model_pool import Resident, Route
 
         class FakeWorker:
@@ -529,7 +529,7 @@ class DesktopPoolTests(unittest.TestCase):
                 self.assertEqual(pool.cache.used, 0)
 
         # Dashboard HTML enforces clean Overview presets & pure Telemetry without pool takeover cruft.
-        html = (Path(__file__).resolve().parent.parent / "ai_station" / "dashboard.html").read_text(encoding="utf-8")
+        html = dashboard_source()
         for removed in ('id="poolHome"', 'id="poolDialog"', 'id="slotDialog"', 'id="poolInventory"', 'id="poolMemoryPanel"', 'id="btnPool"', '.pool-on'):
             self.assertNotIn(removed, html)
         for required in ('id="memoryStrip"', 'id="telemModelTabs"', 'id="s_pool_ram_gib"', 'id="s_pool_reserve_mib"', 'data-preset="gpu_auto"'):

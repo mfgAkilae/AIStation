@@ -86,7 +86,13 @@ _ICON_ROUTES = {
 }
 # Suffixes without public DNS records, plus ts.net, where only Tailscale assigns addresses.
 _LOCAL_SUFFIXES = (".localhost", ".local", ".lan", ".internal", ".home.arpa", ".ts.net")
-_PUBLIC_GET_PATHS = frozenset({"/", "/index.html", "/api/ping", *_ICON_ROUTES})
+_DASHBOARD_FILES = {
+    "/": ("dashboard.html", "text/html; charset=utf-8"),
+    "/index.html": ("dashboard.html", "text/html; charset=utf-8"),
+    "/dashboard.css": ("dashboard.css", "text/css; charset=utf-8"),
+    "/dashboard.js": ("dashboard.js", "text/javascript; charset=utf-8"),
+}
+_PUBLIC_GET_PATHS = frozenset({"/api/ping", *_DASHBOARD_FILES, *_ICON_ROUTES})
 _REMOTE_UNAUTH_GET_PATHS = frozenset({"/api/ping", "/api/state", "/api/pool", "/api/catalog", "/api/presets", "/api/lifecycle/status"})
 _REMOTE_UNAUTH_POST_PATHS = frozenset({
     "/api/plan",
@@ -2509,13 +2515,13 @@ class Station:
 # =============================================================================
 
 def make_http_server(station: Station, on_quit=None) -> ThreadingHTTPServer:
-    dashboard_file = resource_path("dashboard.html")
-    # Only expose bundled illustrations. Never resolve a request path on disk.
+    # Only expose bundled files. Never resolve a request path on disk.
     gpu_images = {
-        f"/gpu-images/{image.name}": image
-        for image in (dashboard_file.parent / "gpu_images").glob("*.webp")
+        f"/gpu-images/{image.name}": (image, "image/webp")
+        for image in resource_path("gpu_images").glob("*.webp")
         if image.is_file() and not image.is_symlink()
     }
+    static_files = gpu_images | {path: (resource_path(name), kind) for path, (name, kind) in _DASHBOARD_FILES.items()}
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args) -> None:
@@ -2635,16 +2641,18 @@ def make_http_server(station: Station, on_quit=None) -> ThreadingHTTPServer:
                 self.end_headers()
                 self.wfile.write(body)
                 return
-            if path in ("/", "/index.html") or path in gpu_images:
-                image = gpu_images.get(path)
+            if path in static_files:
+                file, content_type = static_files[path]
+                is_image = path in gpu_images
                 try:
-                    body = (image or dashboard_file).read_bytes()
+                    body = file.read_bytes()
                 except OSError:
-                    self._send_json(404 if image else 500, {"error": "Resource unavailable"})
+                    self._send_json(404 if is_image else 500, {"error": "Resource unavailable"})
                     return
                 self.send_response(HTTPStatus.OK)
-                self.send_header("Content-Type", "image/webp" if image else "text/html; charset=utf-8")
-                self.send_header("Cache-Control", "public, max-age=86400" if image else "no-store")
+                self.send_header("Content-Type", content_type)
+                # The dashboard changes with every update, so a browser must never mix files of two versions.
+                self.send_header("Cache-Control", "public, max-age=86400" if is_image else "no-store")
                 self.send_header("X-Content-Type-Options", "nosniff")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()

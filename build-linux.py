@@ -19,7 +19,7 @@ from pathlib import Path
 import make_icon
 
 ROOT = Path(__file__).resolve().parent
-TEXT = {".py", ".sh", ".env", ".html", ".json", ".jinja", ".ps1"}
+TEXT = {".py", ".sh", ".env", ".html", ".css", ".js", ".json", ".jinja", ".ps1"}
 SKIP_NAMES = {"__pycache__"}
 
 PYTHON_URL = (
