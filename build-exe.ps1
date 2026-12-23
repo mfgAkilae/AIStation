@@ -85,10 +85,19 @@ if (-not (Test-Path -LiteralPath $venvPython)) {
     if ($LASTEXITCODE -ne 0) { throw 'Could not create the build venv.' }
 }
 
+# Exact versions and checksums, so the same commit always builds with the same tools.
+$requirements = Join-Path $PSScriptRoot 'packaging\build-requirements.txt'
+$requirementsHash = (Get-FileHash -LiteralPath $requirements -Algorithm SHA256).Hash
+function Install-BuildTools {
+    & $venvPython -m pip install --quiet --disable-pip-version-check --require-hashes -r $requirements
+    if ($LASTEXITCODE -ne 0) { throw 'Could not install the pinned build tools.' }
+}
+
 $bootloaderStamp = Join-Path $venvDir '.bootloader-compiled'
 $wantBootloader = $CompileBootloader -or $Release
 if ($wantBootloader) {
-    $needCompile = $CompileBootloader -or (-not (Test-Path -LiteralPath $bootloaderStamp))
+    $needCompile = $CompileBootloader -or (-not (Test-Path -LiteralPath $bootloaderStamp)) -or
+        -not (Get-Content -LiteralPath $bootloaderStamp -Raw).Contains($requirementsHash)
     if ($needCompile) {
         $hasMsvc = Import-MsvcEnv
         if (-not $hasMsvc) {
@@ -96,25 +105,25 @@ if ($wantBootloader) {
                 throw 'MSVC C++ toolchain (Visual Studio / Build Tools with C++ workload) is required for -CompileBootloader.'
             }
             Write-Warning 'MSVC C++ toolchain not found locally; falling back to prebuilt PyInstaller wheel.'
-            & $venvPython -m pip install --quiet --disable-pip-version-check 'pyinstaller>=6.10,<7'
-            if ($LASTEXITCODE -ne 0) { throw 'Could not install PyInstaller.' }
+            Install-BuildTools
         } else {
             Write-Host 'Compiling PyInstaller bootloader from source with MSVC...'
             $env:PYINSTALLER_COMPILE_BOOTLOADER = '1'
-            & $venvPython -m pip install --disable-pip-version-check --no-binary=pyinstaller --no-cache-dir --force-reinstall 'pyinstaller>=6.10,<7'
+            Install-BuildTools
+            # Without build isolation the source build uses the pinned tools instead of fetching the latest ones.
+            & $venvPython -m pip install --disable-pip-version-check --require-hashes --no-deps --no-build-isolation --no-binary=pyinstaller --no-cache-dir --force-reinstall -r $requirements
             if ($LASTEXITCODE -ne 0) { throw 'Failed to compile PyInstaller bootloader from source.' }
             $bootInfo = (& $venvPython -c "import datetime, hashlib, pathlib, pefile, PyInstaller; p = pathlib.Path(PyInstaller.__file__).parent / 'bootloader' / 'Windows-64bit-intel' / 'runw.exe'; pe = pefile.PE(str(p)); ts = datetime.datetime.fromtimestamp(pe.FILE_HEADER.TimeDateStamp, datetime.timezone.utc).strftime('%Y-%m-%d %H:%M:%SZ'); h = hashlib.sha256(p.read_bytes()).hexdigest(); print(f'{p}|{ts}|{pe.OPTIONAL_HEADER.MajorLinkerVersion}.{pe.OPTIONAL_HEADER.MinorLinkerVersion}|{h}')").Trim()
             if (-not $bootInfo) { throw 'Compiled PyInstaller bootloader (runw.exe) not found after source build.' }
             $parts = $bootInfo -split '\|'
             Write-Host "Compiled bootloader: $($parts[0]) (PE UTC $($parts[1]), MSVC linker $($parts[2]), SHA256 $($parts[3].Substring(0, 16))...)"
-            Set-Content -LiteralPath $bootloaderStamp -Value "$($parts[3])  $($parts[1])  linker=$($parts[2])" -Encoding ascii
+            Set-Content -LiteralPath $bootloaderStamp -Value "$($parts[3])  $($parts[1])  linker=$($parts[2])  tools=$requirementsHash" -Encoding ascii
         }
     } else {
         Write-Host "Reusing locally compiled PyInstaller bootloader ($bootloaderStamp)"
     }
 } else {
-    & $venvPython -m pip install --quiet --disable-pip-version-check 'pyinstaller>=6.10,<7'
-    if ($LASTEXITCODE -ne 0) { throw 'Could not install PyInstaller.' }
+    Install-BuildTools
 }
 
 if (-not $SkipTests) {
