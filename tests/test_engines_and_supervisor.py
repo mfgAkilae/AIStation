@@ -827,6 +827,29 @@ class EngineCommandTests(unittest.TestCase):
             sup_mod._track_exit(lambda: False)
         self.assertFalse(sup_mod.exiting())
 
+    def test_untracked_engine_exit_is_logged(self) -> None:
+        if os.name != "nt":
+            self.skipTest("Windows-only Job Object behavior")
+        job = sup_mod._WinJobObject()
+        self.addCleanup(job.close)
+        with mock.patch.dict(sup_mod._warned, clear=True), mock.patch.object(job, "_k32") as k32:
+            k32.QueryInformationJobObject.return_value = 0
+            with self.assertLogs("ai-station", "WARNING") as logs:
+                job._track_members()
+                job._track_members()
+        self.assertEqual(len(logs.output), 1, "repeated failures must not flood the log")
+        self.assertIn("Cannot watch the stopped engine exit", logs.output[0])
+
+    def test_failing_telemetry_parser_is_logged_once_and_keeps_the_engine_log(self) -> None:
+        sup = Supervisor(Config(), on_log_line=mock.Mock(side_effect=ValueError("bad field")))
+        with mock.patch.dict(sup_mod._warned, clear=True), self.assertLogs("ai-station", "WARNING") as logs:
+            for i in range(50):
+                sup._append_log(f"slot print_timing {i}")
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn("slot print_timing 0", logs.output[0])
+        self.assertIn("bad field", logs.output[0])
+        self.assertIn("slot print_timing 49", sup.log)
+
     def test_stop_tracks_engines_started_by_a_launcher(self) -> None:
         if os.name != "nt":
             self.skipTest("Windows-only Job Object behavior")

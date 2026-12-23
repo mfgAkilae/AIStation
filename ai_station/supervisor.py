@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import ctypes
 import json
+import logging
 import os
 import re
 import signal
@@ -29,6 +30,7 @@ from .engines import qwen4 as qwen4_engine
 from .engines import strata as strata_engine
 from .gguf_meta import LocalLibrary
 
+LOG = logging.getLogger("ai-station")
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 IS_WINDOWS = os.name == "nt"
 _ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
@@ -472,6 +474,18 @@ _ENGINE_CMD_MARKERS = (
 )
 
 
+WARN_INTERVAL = 60.0
+_warned: dict[str, float] = {}
+
+
+def _warn(key: str, message: str, *args, exc_info: bool = False) -> None:
+    """Log a warning at most once a minute per key. Engines can print hundreds of lines per second."""
+    now = time.monotonic()
+    if now - _warned.get(key, -WARN_INTERVAL) >= WARN_INTERVAL:
+        _warned[key] = now
+        LOG.warning(message, *args, exc_info=exc_info)
+
+
 EXIT_LIMIT = 180.0 if IS_WINDOWS else 30.0
 _exits: list = []
 _exits_lock = threading.Lock()
@@ -600,15 +614,25 @@ class _WinJobObject:
 
         try:
             k32, pids = self._k32, _Pids()
-            k32.QueryInformationJobObject(self._handle, 3, ctypes.byref(pids), ctypes.sizeof(pids), None)
+            untracked = []
+            if not k32.QueryInformationJobObject(self._handle, 3, ctypes.byref(pids), ctypes.sizeof(pids), None):
+                untracked.append(f"process list: error {ctypes.get_last_error()}")
             for pid in pids.ids[:min(pids.count, 64)]:
                 process = k32.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE
-                if process:
+                if not process:
+                    error = ctypes.get_last_error()
+                    if error != 87:  # ERROR_INVALID_PARAMETER: the process has already ended.
+                        untracked.append(f"process {pid}: error {error}")
+                else:
                     # WAIT_TIMEOUT is the only answer that means the process still exists.
                     _track_exit(lambda p=process: k32.WaitForSingleObject(p, 0) != 258,
                                 lambda p=process: k32.CloseHandle(p))
+            if untracked:
+                _warn("track", "Cannot watch the stopped engine exit (%s). The next model may be planned before its "
+                      "memory is free.", ", ".join(untracked))
         except Exception:
-            pass
+            _warn("track", "Cannot watch the stopped engine exit. The next model may be planned before its memory "
+                  "is free.", exc_info=True)
 
     def terminate(self, exit_code: int = 1) -> bool:
         handle = self._handle
@@ -960,8 +984,9 @@ class Supervisor:
         if self._on_log_line:
             try:
                 self._on_log_line(clean)
-            except Exception:
-                pass
+            except Exception as exc:
+                _warn(f"log-line:{type(exc).__name__}", "Telemetry could not read an engine log line: %.200s", clean,
+                      exc_info=True)
 
     def _diagnose(self, returncode: int | None, tail_lines: list[str]) -> tuple[str, str]:
         recent = tail_lines[-60:]
