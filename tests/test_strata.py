@@ -108,8 +108,7 @@ def _create_fake_strata_install(
     if sibling_root is not None:
         ctrl = sibling_root / "terminal" / strata_engine.control_version(pkg)
         comp = sibling_root / "components"
-        tag = f"{pkg['version']}-{pkg['platform_tag']}-{pkg['backend']}-{pkg['variant']}"
-        eng = comp / "shapes" / strata_engine.SHAPE / "engine" / tag
+        eng = comp / "shapes" / strata_engine.SHAPE / "engine" / strata_engine._package_tag(pkg)
         mdir = sibling_root / "models" / "qwen4-35b-a3b"
     else:
         ctrl = work_dir / "engine" / f"strata-control-{strata_engine.control_version(pkg)}"
@@ -126,7 +125,20 @@ def _create_fake_strata_install(
     py.write_bytes(b"stub-py")
 
     eng.mkdir(parents=True, exist_ok=True)
-    (eng / strata_engine.engine_exe_name()).write_bytes(b"stub-exe")
+    # NVIDIA stands for an install from before the main engine. AMD needs the main engine and its converted files.
+    is_hip = pkg["backend"] == "hip"
+    exe_name = strata_engine.main_engine_exe_name() if is_hip else strata_engine.engine_exe_name()
+    (eng / exe_name).write_bytes(b"stub-exe")
+    if is_hip:
+        (eng / strata_engine.vision_exe_names()[0]).write_bytes(b"stub-exe")
+        paths = strata_engine.main_tier_paths(mdir, strata_engine.BUILDS[build_id]["build"])
+        for path in (paths["gguf"], paths["profile"], paths["mmproj"], paths["pack"] / "native_experts.txt",
+                     paths["pack"] / ".strata-q4s-pack-fixed", paths["mtp_rt"] / "dense.bin",
+                     paths["mtp_rt"] / "dense.txt", paths["mtp_rt"] / "experts.txt",
+                     *(paths["pack"] / "tokenizer" / name
+                       for name in ("vocab.json", "merges.txt", "token_type.json", "chat_template.jinja"))):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"x")
     (eng / "engine-component.json").write_text(json.dumps({"version": pkg["version"]}), encoding="utf-8")
 
     mdir.mkdir(parents=True, exist_ok=True)
@@ -157,7 +169,9 @@ class StrataEngineTests(unittest.TestCase):
                 self.assertGreater(size, 1_000_000)
                 self.assertRegex(sha, sha_re)
         for key, pkg in strata_engine.ENGINE_PACKAGES.items():
-            self.assertEqual(strata_engine.control_version(pkg), pkg["version"], key)
+            self.assertIn(strata_engine.control_version(pkg), strata_engine.CONTROL_ASSETS, key)
+            self.assertIn(f"-{pkg['version']}-{pkg['platform_tag']}-{pkg['backend']}", pkg["asset"], key)
+            self.assertTrue(pkg["url"].endswith("/" + pkg["asset"]), key)
         for key, pkg in strata_engine.ENGINE_PACKAGES.items():
             self.assertTrue(pkg["url"].startswith("https://github.com/Niko1221/Strata/"), key)
             self.assertGreater(pkg["size"], 50_000_000)
@@ -228,16 +242,13 @@ class StrataEngineTests(unittest.TestCase):
         self.assertEqual(p_compact_3gb["spec_type"], "mtp")
         self.assertEqual(p_compact_3gb["strata_route"], "main")
         self.assertGreaterEqual(p_compact_3gb["strata_expert_gpu_pct"], 70)
-        p_compact_q4 = strata_engine.plan_strata(
-            Config(model="qwen4-strata-compact", extra_env="STRATA_QWEN4_ON_MAIN=0"),
-            "qwen4-strata-compact",
-            RX_6800_XT_DESKTOP_3GB,
-            host_ram_gib=32.0,
-            avail_ram_gib=24.0,
-            plat="windows",
-        )
-        self.assertEqual(p_compact_q4["strata_route"], "q4_lite")
-        self.assertTrue(any("STRATA_HIP_PROMPT_F16=1" in n for n in p_compact_q4["notes"]))
+        for slots in (2, 4):
+            p_slots = strata_engine.plan_strata(
+                Config(model="qwen4-strata-compact", slots=slots), "qwen4-strata-compact", RX_6800_XT_DESKTOP_3GB,
+                host_ram_gib=32.0, avail_ram_gib=24.0, plat="windows",
+            )
+            self.assertTrue(p_slots["ok"], slots)
+            self.assertEqual((p_slots["strata_route"], p_slots["slots"]), ("main", slots))
         desc_3gb = vram.describe_plan(p_compact_3gb)
         self.assertIn("256K ctx", desc_3gb)
         self.assertIn("spec: mtp", desc_3gb)
@@ -408,6 +419,7 @@ class StrataEngineTests(unittest.TestCase):
         self.assertEqual(p_loop["slots"], 1)
         self.assertEqual(p_loop["spec_type"], "none")
         self.assertEqual(p_loop["strata_loop"], "t2")
+        self.assertEqual(p_loop["strata_route"], "main")
 
         # Tiny free VRAM (< 5 GiB) rejected honestly
         tiny = dict(RX_6800_XT_DESKTOP_3GB, mem_free=4096.0)
@@ -452,30 +464,26 @@ class StrataEngineTests(unittest.TestCase):
             self.assertIn("--idle-unload", cmd)
             self.assertIn("900", cmd)
 
-            # Exact strata-q4-lite flags
+            # Main engine flags. Strata Control turns "parallel" into --batch.
             args = rc["args"]
-            self.assertIn("--model", args)
-            self.assertIn("--ple-gguf", args)
-            self.assertIn("--max-ctx", args)
-            self.assertIn("--kv", args)
-            self.assertEqual(args[args.index("--vram-reserve") + 1], "1024")
-            self.assertNotIn("--vram-reserve-mib", args)
-            self.assertIn("--ram-reserve-mib", args)
-            self.assertEqual(args[args.index("--parallel") + 1], "2")
-            self.assertIn("--vision", args)
+            self.assertEqual(Path(rc["exe"]).name, strata_engine.main_engine_exe_name())
+            for flag in ("--pack", "--native", "--ple-gguf", "--max-context", "--kv", "--vision"):
+                self.assertIn(flag, args)
+            self.assertEqual(args[args.index("--vram-reserve-mib") + 1], "1024")
+            for old_flag in ("--model", "--max-ctx", "--vram-reserve", "--parallel", "--ram-reserve-mib"):
+                self.assertNotIn(old_flag, args)
+            self.assertEqual(rc["parallel"], 2)
+            self.assertFalse(rc["vision"]["gpu"])
 
             # AMD HIP omits --device and HIP_VISIBLE_DEVICES so strata-device auto-skips Ryzen iGPU
             self.assertNotIn("--device", args)
             self.assertNotIn("HIP_VISIBLE_DEVICES", env)
-            self.assertEqual(env.get("STRATA_HIP_PROMPT_F16"), "1")
-            self.assertEqual(rc["env"].get("STRATA_HIP_PROMPT_F16"), "1")
             self.assertTrue(env.get("STRATA_COMPONENTS_DIR"))
             self.assertFalse(rc["open_browser"])
             self.assertEqual(rc["qwen4_mtp_mode"], "on")
-            self.assertTrue(rc["qwen4_mtp"].endswith(strata_engine.MTP_FILE))
+            self.assertTrue(rc["qwen4_mtp"].replace("\\", "/").endswith("/main/compact/mtp/rt"))
             self.assertEqual(rc["aliases"], ["qwen4-35b-a3b-compact-subagent"])
-            self.assertTrue(rc["tokenizer"].replace("\\", "/").endswith("/strata-pack/tokenizer"))
-            self.assertTrue(env.get("AI_STATION_STRATA_HF_TOKENIZER", "").replace("\\", "/").endswith("/tokenizer"))
+            self.assertTrue(rc["tokenizer"].replace("\\", "/").endswith("/main/compact/pack/tokenizer"))
 
             # The pool gets a private run configuration and plans against measured free VRAM.
             from ai_station import model_pool
@@ -489,7 +497,7 @@ class StrataEngineTests(unittest.TestCase):
             self.assertNotIn("--idle-unload", prepared["cmd"])
             self.assertIn(Path(prepared["assets"]["ple_path"]), model_pool.weight_paths(prepared["assets"]))
 
-            # Loop T=2 disables MTP and drops --parallel
+            # Loop T=2 disables MTP and runs one request at a time
             cfg_loop = Config(
                 model="qwen4-strata-compact",
                 storage_dir=str(work),
@@ -506,7 +514,8 @@ class StrataEngineTests(unittest.TestCase):
             self.assertTrue(rc_loop["loop_direct_t1"])
             self.assertIs(rc_loop["mtp"], False)
             self.assertNotIn("qwen4_mtp", rc_loop)
-            self.assertNotIn("--parallel", rc_loop["args"])
+            self.assertNotIn("parallel", rc_loop)
+            self.assertEqual(Path(rc_loop["exe"]).name, strata_engine.main_engine_exe_name())
 
             # NVIDIA CUDA sets --device 0 and CUDA_VISIBLE_DEVICES
             rtx4090 = {"index": 1, "name": "NVIDIA GeForce RTX 4090", "vendor": "nvidia", "mem_total": 24576.0, "mem_free": 23000.0}
@@ -1423,7 +1432,7 @@ strata:last_hit_rate{model_name="qwen4-35b-a3b-compact"} 0.945
         card_idle = _card(15564.0)  # ~15.2 GiB free
         host_32 = {"ram_total_gib": 32.0, "ram_avail_gib": 22.0, "cpu_cores": 16}
 
-        # 2. Strata reserve floors, multi-slot auto context cap, and RDNA 4 WMMA prompt env flags
+        # 2. Strata reserve floors, and multi-slot auto context cap
         for plat, loop, exp_res in (
             ("windows", "off", 1280),
             ("windows", "t2", 1280),
@@ -1437,13 +1446,7 @@ strata:last_hit_rate{model_name="qwen4-35b-a3b-compact"} 0.945
             self.assertTrue(plan["ok"], (plat, loop))
             self.assertEqual(plan["strata_variant"], "rx9070")
             self.assertEqual(plan["strata_vram_reserve_mib"], exp_res, (plat, loop))
-            if loop == "t2":
-                self.assertEqual(plan["strata_route"], "q4_lite", (plat, loop))
-                self.assertTrue(any("STRATA_Q4_PF_I8=1" in n for n in plan["notes"]))
-            else:
-                self.assertEqual(plan["strata_route"], "main", (plat, loop))
-                self.assertFalse(any("STRATA_Q4_PF_I8=1" in n for n in plan["notes"]))
-            self.assertFalse(any("STRATA_HIP_PROMPT_F16" in n for n in plan["notes"]))
+            self.assertEqual(plan["strata_route"], "main", (plat, loop))
 
         # Explicit user reserve overrides the RX 9070 auto floor; multi-slot auto context caps to 128K (2) / 64K (4)
         p_explicit = strata_engine.plan_strata(
@@ -1465,27 +1468,17 @@ strata:last_hit_rate{model_name="qwen4-35b-a3b-compact"} 0.945
             pkg = strata_engine.select_engine_package(card_idle, plat)
             assert pkg is not None
             _create_fake_strata_install(work, models, pkg, fake_files=ff, include_mtp=True, include_loop=True)
-            clean_env = {k: v for k, v in os.environ.items() if k not in ("STRATA_Q4_PF_I8", "STRATA_Q4_PF_GDN_TC", "STRATA_HIP_PROMPT_F16")}
-            with mock.patch.dict(os.environ, clean_env, clear=True):
-                cfg = Config(model="qwen4-strata-compact", storage_dir=str(work), models_dir=str(models))
-                launch = sup_mod.build_launch_spec(cfg, "qwen4-strata-compact", "vulkan", card_idle, host_ram_gib=32.0)
-                self.assertTrue(launch["ok"], launch.get("error"))
-                self.assertEqual(launch["env"].get("STRATA_Q4_PF_I8"), "1")
-                self.assertEqual(launch["env"].get("STRATA_Q4_PF_GDN_TC"), "1")
-                self.assertEqual(launch["run_config"]["env"].get("STRATA_Q4_PF_I8"), "1")
-                self.assertEqual(launch["run_config"]["env"].get("STRATA_Q4_PF_GDN_TC"), "1")
-                self.assertNotIn("STRATA_HIP_PROMPT_F16", launch["env"])
-                self.assertNotIn("STRATA_HIP_PROMPT_F16", launch["run_config"]["env"])
-
-                # User kill switch in extra_env must not be clobbered by run_config["env"]
-                cfg_off = Config(
-                    model="qwen4-strata-compact", storage_dir=str(work), models_dir=str(models),
-                    extra_env="STRATA_Q4_PF_I8=0",
-                )
-                launch_off = sup_mod.build_launch_spec(cfg_off, "qwen4-strata-compact", "vulkan", card_idle, host_ram_gib=32.0)
-                self.assertEqual(launch_off["env"].get("STRATA_Q4_PF_I8"), "0")
-                self.assertNotIn("STRATA_Q4_PF_I8", launch_off["run_config"]["env"])
-                self.assertEqual(launch_off["run_config"]["env"].get("STRATA_Q4_PF_GDN_TC"), "1")
+            cfg = Config(
+                model="qwen4-strata-compact", storage_dir=str(work), models_dir=str(models),
+                extra_env="STRATA_PREFILL_CPU_SHARE=0",
+            )
+            launch = sup_mod.build_launch_spec(cfg, "qwen4-strata-compact", "vulkan", card_idle, host_ram_gib=32.0)
+            self.assertTrue(launch["ok"], launch.get("error"))
+            # A value from extra_env must not be clobbered by run_config["env"]
+            self.assertEqual(launch["env"].get("STRATA_PREFILL_CPU_SHARE"), "0")
+            self.assertNotIn("STRATA_PREFILL_CPU_SHARE", launch["run_config"]["env"])
+            # Settings of the removed strata-q4-lite engine are gone
+            self.assertFalse([k for k in launch["run_config"]["env"] if k.startswith(("STRATA_Q4_PF", "STRATA_HIP_"))])
 
         # 3. Qwen4 & Inkling 2 default profiles across Windows desktop VRAM levels and Linux
         for plat, free_mib, exp_fast_res, exp_deep_res, exp_fast_ctx in (
@@ -1639,28 +1632,12 @@ strata:last_hit_rate{model_name="qwen4-35b-a3b-compact"} 0.945
             eng_main_only.mkdir()
             (eng_main_only / strata_engine.main_engine_exe_name()).write_bytes(b"main")
 
-            self.assertEqual(strata_engine.select_route("qwen4-strata-compact", "hip", "rx9070")[0], "main")
-            self.assertEqual(strata_engine.select_route("qwen4-strata-compact", "hip", "rx9070", loop_on=True)[0], "q4_lite")
-            self.assertEqual(strata_engine.select_route("qwen4-strata-compact", "hip", "rx9070", slots=2)[0], "q4_lite")
-            self.assertEqual(
-                strata_engine.select_route("qwen4-strata-compact", "hip", "rx9070", extra_env="STRATA_QWEN4_ON_MAIN=0")[0],
-                "q4_lite",
-            )
-            self.assertEqual(strata_engine.select_route("qwen4-strata-compact", "hip", "rx9070", disk_ok=False)[0], "q4_lite")
-            self.assertEqual(
-                strata_engine.select_route("qwen4-strata-compact", "hip", "rx9070", engine_dir=eng_q4_only)[0],
-                "q4_lite",
-            )
-            self.assertEqual(
-                strata_engine.select_route("qwen4-strata-compact", "cuda", "cuda13", slots=2, engine_dir=eng_main_only)[0],
-                "main",
-            )
-            self.assertEqual(
-                strata_engine.select_route("qwen4-strata-compact", "cuda", "cuda13", engine_dir=eng_q4_only)[0],
-                "q4_lite",
-            )
-            self.assertEqual(strata_engine.select_route("qwen4-strata-iq2s", "hip", "rx9070")[0], "main")
-            self.assertIn("require the main", strata_engine.select_route("qwen4-strata-iq2s", "hip", "rx9070", engine_dir=eng_q4_only)[1] or "")
+            for engine in (None, eng_main_only, eng_q4_only):
+                self.assertEqual(strata_engine.select_route("qwen4-strata-compact", "hip", engine)[0], "main")
+            self.assertEqual(strata_engine.select_route("qwen4-strata-compact", "cuda", eng_main_only)[0], "main")
+            self.assertEqual(strata_engine.select_route("qwen4-strata-compact", "cuda", eng_q4_only)[0], "q4_lite")
+            self.assertEqual(strata_engine.select_route("qwen4-strata-iq2s", "hip"), ("main", None))
+            self.assertIn("require the main", strata_engine.select_route("qwen4-strata-iq2s", "hip", eng_q4_only)[1])
 
         # 3. GGUF builds on HIP cap slots=1 and disable Loop T=2; CUDA allows 2 slots; DFlash-2 only on 1-slot main
         p_gg_hip = strata_engine.plan_strata(
@@ -1885,8 +1862,7 @@ strata:last_hit_rate{model_name="qwen4-35b-a3b-compact"} 0.945
                 model="qwen4-strata-compact", strata_drafting="dflash2",
                 storage_dir=str(work), models_dir=str(models), vision=False, scan_dirs=[],
             )
-            with mock.patch.object(strata_engine, "main_disk_ok", return_value=(True, 1, 100)):
-                assets_df = provision.resolve_model_assets(cfg_df, "qwen4-strata-compact", {}, card=card_9070, host_ram_gib=64.0)
+            assets_df = provision.resolve_model_assets(cfg_df, "qwen4-strata-compact", {}, card=card_9070, host_ram_gib=64.0)
             self.assertIn("strata_main_prep", {f["key"] for f in assets_df["missing"]})
             self.assertIn("strata_dflash2", {f["key"] for f in assets_df["missing"]})
 
@@ -1953,7 +1929,7 @@ strata:last_hit_rate{model_name="qwen4-35b-a3b-compact"} 0.945
             raw, ple, tok = td_p / "Compact.strata", td_p / "PLE-Q8.gguf", td_p / "tokenizer"
             tok.mkdir()
             plan = strata_engine.plan_strata(
-                Config(model="qwen4-strata-compact", extra_env="STRATA_QWEN4_ON_MAIN=0"),
+                Config(model="qwen4-strata-compact"),
                 "qwen4-strata-compact",
                 RX_6800_XT_DESKTOP_2GB,
                 host_ram_gib=32.0,

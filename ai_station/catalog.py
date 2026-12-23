@@ -16,7 +16,7 @@ FAMILIES: dict[str, dict] = {
         "id": "qwen4",
         "label": "Qwen4 35B A3B",
         "short": "Qwen4",
-        "engine_label": "Basalt 0.10.0 / Strata 0.2.37 (CUDA) / 0.2.33 (HIP) / llama.cpp b13588",
+        "engine_label": "Basalt 0.10.0 / Strata 0.2.37 / llama.cpp b13588",
         "tagline": "1M context hybrid MoE (35B / 3B active) on Basalt, Strata (AMD/NVIDIA), or llama.cpp (ISTA GSQ-RCO & Q4–Q8).",
         "tone": "accent",
     },

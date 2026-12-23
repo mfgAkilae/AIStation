@@ -2,6 +2,7 @@
 
 import hashlib
 import io
+import json
 import os
 import threading
 import unittest
@@ -69,7 +70,7 @@ class DiscoveryTests(unittest.TestCase):
                 feeds.strata_release(pkg)
         self.assertFalse(updates._newer("strata-cuda-cuda13", "0.2.1-0.1.9", "0.2.0-0.2.0"))
 
-    def test_strata_feed_picks_highest_semver_for_cuda_and_keeps_hip_pinned(self):
+    def test_strata_feed_picks_highest_semver_for_cuda_and_hip(self):
         cuda_pkg = strata.ENGINE_PACKAGES[(feeds.PLATFORM, "cuda", "cuda13")]
         hip_pkg = strata.ENGINE_PACKAGES[(feeds.PLATFORM, "hip", "rx9070")]
         plat = cuda_pkg["platform_tag"]
@@ -77,7 +78,7 @@ class DiscoveryTests(unittest.TestCase):
                    "size": 12, "sha256": "1" * 64}
 
         def entry(backend, variant, version, tag=None, features=None):
-            name = f"strata-q4-lite-{version}-{plat}-{backend}-{variant}.tar.gz"
+            name = "-".join(filter(None, ("strata-q4-lite", version, plat, backend, variant))) + ".tar.gz"
             url = name if tag is None else f"https://github.com/Niko1221/Strata/releases/download/{tag}/{name}"
             row = {"platform": plat, "shape": "q4_lite", "backend": backend, "variant": variant,
                    "version": version, "url": url, "size": 12, "sha256": "2" * 64}
@@ -85,6 +86,8 @@ class DiscoveryTests(unittest.TestCase):
                 row["features"] = features
             return row
 
+        # On Windows, upstream ships one AMD package for all cards and names no variant.
+        hip_variant = "" if feeds.WIN else "rx9070"
         data = {
             "control": {"version": "0.1.83", "packages": [control]},
             "shape_engines": {"packages": [
@@ -92,7 +95,7 @@ class DiscoveryTests(unittest.TestCase):
                 entry("cuda", "cuda13", "0.1.77", tag="v0.2.29"),
                 entry("cuda", "cuda13", "0.1.79", tag="v0.2.30"),
                 entry("hip", "rx9070", "0.1.76", tag="v0.2.28"),
-                entry("hip", "rx9070", "0.1.85", tag="v0.2.35", features=["strata_on_main", "strata_q4s_tier"]),
+                entry("hip", hip_variant, "0.1.89", tag="v0.2.37", features=["strata_on_main"]),
             ]},
         }
         with patch.object(feeds, "_latest", return_value=release("v0.2.33", "strata-feed.json")), \
@@ -101,8 +104,9 @@ class DiscoveryTests(unittest.TestCase):
             self.assertEqual(cuda_found.version, "0.1.83-0.1.83")
             self.assertIn("/v0.2.33/strata-q4-lite-0.1.83-", cuda_found.assets[1].url)
             hip_found = feeds.strata_release(hip_pkg)
-            self.assertEqual(hip_found.version, "0.1.83-0.1.83")
-            self.assertIn("/v0.2.33/strata-q4-lite-0.1.83-", hip_found.assets[1].url)
+            self.assertEqual(hip_found.version, "0.1.83-0.1.89")
+            suffix = "hip.tar.gz" if feeds.WIN else "hip-rx9070.tar.gz"
+            self.assertTrue(hip_found.assets[1].url.endswith(f"/v0.2.37/strata-q4-lite-0.1.89-{plat}-{suffix}"))
 
     def test_llama_rocm_release_selects_rocm_10_asset(self):
         plat = "win" if feeds.WIN else "ubuntu"
@@ -247,7 +251,7 @@ class UpdateTests(unittest.TestCase):
             m.periodic()
             start.assert_not_called()
 
-    def test_amd_update_without_q4_lite_falls_back_to_the_pinned_engine(self):
+    def test_outdated_amd_update_falls_back_to_the_pinned_engine(self):
         pkg = strata.ENGINE_PACKAGES[(feeds.PLATFORM, "hip", "rdna2" if feeds.WIN else "rx6000")]
         key = strata.update_key(pkg)
         name = "0.1.85-0.1.85-" + "a" * 12
@@ -263,23 +267,23 @@ class UpdateTests(unittest.TestCase):
         for root in (update / "control", control):
             files(root, "serve/server.py", "strata_control/qwen4_family.py")
             files(strata.control_python(root).parent, strata.control_python(root).name)
-        files(update / "shape", strata.main_engine_exe_name(), "engine-component.json")
+        def engine(folder, version, exe):
+            files(folder, exe)
+            (folder / "engine-component.json").write_text(json.dumps({"version": version}), encoding="utf-8")
+
+        engine(update / "shape", "0.1.85", strata.main_engine_exe_name())
         store.save(self.root, key, {"active": name, "previous": None})
         with patch.object(strata, "_sibling_strata_roots", return_value=[]):
             # Nothing usable is installed, so the next start downloads the pinned engine
             self.assertIsNone(strata.resolve_runtime(self.root, pkg)[1])
-            files(pinned, strata.main_engine_exe_name(), strata.engine_exe_name(), "engine-component.json")
-            found = strata.resolve_runtime(self.root, pkg)
-            self.assertEqual(found[:2], (control, pinned))
-            for options in ({"slots": 1}, {"slots": 2}, {"loop_on": True}):
-                with self.subTest(options):
-                    route, _ = strata.select_route("qwen4-strata-compact", "hip", pkg["variant"],
-                                                   engine_dir=found[1], **options)
-                    exe = strata.main_engine_exe_name() if route == "main" else strata.engine_exe_name()
-                    self.assertTrue((found[1] / exe).is_file(), route)
-            # A complete update stays selected
-            files(update / "shape", strata.engine_exe_name())
-            self.assertEqual(strata.resolve_runtime(self.root, pkg)[1], update / "shape")
+            engine(pinned, pkg["version"], strata.engine_exe_name())
+            self.assertIsNone(strata.resolve_runtime(self.root, pkg)[1], "strata-q4-lite alone is not enough")
+            engine(pinned, pkg["version"], strata.main_engine_exe_name())
+            self.assertEqual(strata.resolve_runtime(self.root, pkg)[:2], (control, pinned))
+            for version, expected in (("0.1.100", update / "shape"), ("broken", pinned), (None, pinned)):
+                with self.subTest(version):
+                    engine(update / "shape", version, strata.main_engine_exe_name())
+                    self.assertEqual(strata.resolve_runtime(self.root, pkg)[1], expected)
 
     def test_strata_selection_never_mixes_partial_components(self):
         pkg = strata.ENGINE_PACKAGES[(feeds.PLATFORM, "cuda", "cuda13")]

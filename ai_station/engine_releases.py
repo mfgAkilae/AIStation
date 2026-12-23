@@ -9,7 +9,6 @@ import re
 from dataclasses import dataclass
 
 from . import updater
-from .engines import strata
 
 WIN = os.name == "nt"
 PLATFORM = "windows" if WIN else "linux"
@@ -145,25 +144,19 @@ def llama_release(backend: str, releases: list[dict]) -> Release:
 
 
 def strata_release(pkg: dict, account=None) -> Release:
-    if pkg.get("backend") == "hip":
-        # Later releases lack `strata-q4-lite`, which several slots and Loop need on AMD. Stay on the tested pair.
-        version = strata.HIP_CONTROL_VERSION
-        name, size, sha = strata.CONTROL_ASSETS[version]["windows" if WIN else "linux"]
-        return Release(f"{version}-{pkg['version']}", (
-            Asset(f"{strata.CONTROL_RELEASES[version]}/{name}", sha, size),
-            Asset(pkg["url"], pkg["sha256"], pkg["size"]),
-        ))
     release = _latest(STRATA, account)
     feed = _asset(STRATA, release, "strata-feed.json")
     data = _json(feed.url, feed.sha256)
     platform = pkg["platform_tag"]
     ctrl = data["control"]
     control = next((p for p in ctrl["packages"] if p["platform"] == platform), None)
-    # Both AMD HIP and NVIDIA CUDA 0.1.81+ run `.strata` tiers on the main `strata` engine
-    # (HIP archives also keep `strata-q4-lite` for Loop T=2 and multi-slot). Pick highest semver.
+    # The feed can keep older versions. AMD on Windows has one package without a variant for all cards.
+    def variant() -> str:
+        return "" if pkg["backend"] == "hip" and platform.startswith("windows") else pkg["variant"]
+
     candidates = [p for p in data["shape_engines"]["packages"]
                   if p["platform"] == platform and p["shape"] == "q4_lite"
-                  and p["backend"] == pkg["backend"] and p["variant"] == pkg["variant"]
+                  and p["backend"] == pkg["backend"] and p["variant"] == variant()
                   and re.fullmatch(SEMVER, str(p.get("version") or ""))]
     shape = max(candidates, key=lambda p: numbers(p["version"]), default=None)
     if not control or not shape:
@@ -174,7 +167,7 @@ def strata_release(pkg: dict, account=None) -> Release:
     assets = []
     for item, name in (
         (control, f"strata-control-{version}-{platform}.{SUFFIX}"),
-        (shape, f"strata-q4-lite-{engine}-{platform}-{pkg['backend']}-{pkg['variant']}.tar.gz"),
+        (shape, "-".join(filter(None, ("strata-q4-lite", engine, platform, pkg["backend"], variant()))) + ".tar.gz"),
     ):
         url = item["url"]
         if url == name:

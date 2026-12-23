@@ -3,7 +3,7 @@
 Design principles:
 - NEVER derive live tok/s from completion-only Prometheus counter deltas (which dump thousands of tokens
   in a single 1s tick and create fake 10,000+ tok/s spikes).
-- Basalt 0.6.2 & Strata 0.2.33: ingest rich JSON `/metrics` + Prometheus `/metrics?format=prometheus` + `/slots`
+- Basalt 0.6.2 & Strata: ingest rich JSON `/metrics` + Prometheus `/metrics?format=prometheus` + `/slots`
   (live phase, exact tok/s, active/warm KV pool, per-position MTP acceptance, TTFT/E2E P50/P95
   histograms, per-request table, VRAM breakdown, PCIe/clocks, host CPU/RAM/disk).
 - llama.cpp: ingests `/metrics` (real `spec_decode_*`, `prompt_tokens_cached_total`, `*_seconds_total`)
@@ -1366,7 +1366,7 @@ class Tracker:
             )
 
     # =========================================================================
-    # STRATA 0.2.33 (AMD HIP / CUDA QWEN4) INGESTION
+    # STRATA (AMD HIP / CUDA QWEN4) INGESTION
     # =========================================================================
 
     def ingest_strata(
@@ -1703,7 +1703,7 @@ class Tracker:
             )
             self._engine_info = {
                 "engine": "Strata",
-                "version": str(eng_meta.get("version") or "0.2.33"),
+                "version": str(eng_meta.get("version") or "0.1.89"),
                 "backend": str(eng_meta.get("backend") or ""),
                 "kv_dtype": kv_label,
                 # `spec` names the drafting mode on some engines ("mtp"); only a number is a draft depth.

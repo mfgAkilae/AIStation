@@ -521,21 +521,6 @@ def _add_strata_gguf_prep(a: _Assets, req: _Request, build: dict, mtp_on: bool) 
     return paths, tokenizer if (tokenizer / "vocab.json").is_file() else None
 
 
-def _strata_route(req: _Request, build: dict, pack_path: Path | None, engine_dir: Path | None, backend: str,
-                  variant: str, slots: int, loop_on: bool, mtp_on: bool) -> str:
-    prepared = strata_engine.find_main_tier_paths(
-        req.models, pack_path, build["build"], need_mtp=False, need_vision=False,
-    )
-    disk_ok = prepared is not None or strata_engine.main_disk_ok(
-        pack_path.parent if pack_path is not None else req.models / strata_engine.MODEL_DIR,
-        build["build"], mtp=mtp_on, vision=bool(req.config.vision),
-    )[0]
-    return strata_engine.select_route(
-        req.mid, backend, variant, slots=slots, loop_on=loop_on, engine_dir=engine_dir,
-        extra_env=getattr(req.config, "extra_env", ""), disk_ok=disk_ok,
-    )[0]
-
-
 def _add_strata_tokenizer(a: _Assets, req: _Request, build: dict, pack_path: Path | None, route: str,
                           mtp_on: bool) -> tuple[dict | None, Path | None]:
     """Add the tokenizer and, on the main route, the local conversion. Returns its paths and the tokenizer folder."""
@@ -572,7 +557,6 @@ def _strata_assets(req: _Request) -> dict:
     ctrl_src = a.track(control)
     eng_src = a.track(eng_dir)
     backend = str((req.plan or {}).get("strata_backend") or (pkg["backend"] if pkg else "hip"))
-    variant = str((req.plan or {}).get("strata_variant") or (pkg["variant"] if pkg else ""))
     loop_on, slots, drafting = _strata_drafting(req, is_gguf and backend == "hip")
     dflash2_on, mtp_on = drafting == "dflash2", drafting == "mtp"
 
@@ -586,7 +570,7 @@ def _strata_assets(req: _Request) -> dict:
         route = "main"
         prep_paths, tok_dir = _add_strata_gguf_prep(a, req, build, mtp_on)
     else:
-        route = _strata_route(req, build, pack_path, eng_dir, backend, variant, slots, loop_on, mtp_on)
+        route = strata_engine.select_route(mid, backend, eng_dir)[0]
         if route != "main" and dflash2_on:
             dflash2_on = False
             mtp_on = bool(config.spec_enabled) and not loop_on

@@ -101,7 +101,6 @@ def compute_autotune(
     elif engine == "strata":
         target = strata_engine.detect_engine_target(card, p)
         s_backend = target[0] if target else ("hip" if vendor == "amd" else "cuda")
-        s_variant = target[1] if target else ""
 
         patch["backend"] = "auto"
         patch["spec_enabled"] = True
@@ -114,13 +113,6 @@ def compute_autotune(
             patch["slots"] = 1
             patch["main_first"] = False
             reasons.append("AMD HIP: 1 slot + Vision off keeps maximum VRAM free for routed MoE experts and fast solo decode.")
-            if s_variant in ("rdna2", "rx6000"):
-                reasons.append("AMD RDNA 2 detected: enables STRATA_HIP_PROMPT_F16=1 for ~6× faster FP16 prompt prefill.")
-            elif s_variant == "rx9070":
-                reasons.append(
-                    "AMD RDNA 4 (gfx120x) detected: enables STRATA_Q4_PF_I8=1 and STRATA_Q4_PF_GDN_TC=1 WMMA prompt kernels "
-                    "(keeps STRATA_HIP_PROMPT_F16 off, which is slower on RDNA 4)."
-                )
         else:
             patch["vision"] = False
             patch["slots"] = 1
@@ -874,7 +866,7 @@ def build_qwen4_profiles(
             "badge": "100% VRAM",
             "model_id": "qwen4-strata-compact",
             "detail": (
-                f"Tuned for {gpu_lbl}: Strata 0.2.33 main engine (HIP RDNA 4) + MTP with "
+                f"Tuned for {gpu_lbl}: Strata main engine (HIP RDNA 4) + MTP with "
                 f"{rx9070_mtp_reserve} MiB {'WDDM' if is_win else 'MTP'} reserve "
                 "(128K idle, 64K desktop; auto mmap PLE when RAM fits)."
             ),

@@ -1,4 +1,4 @@
-"""Station-managed Strata runtime (`strata-control` + `strata-q4-lite` HIP/CUDA) and Qwen4-35B-A3B packs.
+"""Station-managed Strata runtime (Strata Control + main `strata` engine for HIP/CUDA) and Qwen4-35B-A3B packs.
 
 Runs Qwen4-35B-A3B natively on AMD Radeon GPUs (RDNA 2 RX 6800 XT / 6900 XT / 6700 XT, RDNA 3 RX 7900 / 7800,
 Strix Halo 8060S, RDNA 4 RX 9070 / R9700) via Strata's self-contained HIP runtime as well as NVIDIA CUDA GPUs
@@ -29,7 +29,7 @@ from .runtime_download import (
     replace_dir_with_retry,
 )
 
-ENGINE_LABEL = "Strata 0.2.33"
+ENGINE_LABEL = "Strata 0.1.89"
 SHAPE = "q4_lite"
 ARCH = "qwen4exp_q4_lite"
 NATIVE_CONTEXT = 1_048_576
@@ -42,8 +42,6 @@ STRATA_PLE_IO_MODES: tuple[str, ...] = ("auto", "mmap", "ram", "direct")
 STRATA_LOOP_MODES: tuple[str, ...] = ("off", "t2")
 STRATA_DRAFTING_MODES: tuple[str, ...] = ("auto", "mtp", "dflash2", "off")
 
-# AMD HIP variants whose card classes pass Strata 0.2.33's main-engine default gate (gfx12 / gfx11 / gfx103).
-HIP_MAIN_VARIANTS: frozenset[str] = frozenset({"rx9070", "rdna3", "rx7900", "halo", "rdna2", "rx6000"})
 MAIN_SUBDIR = "main"
 GGUF_PREP_SUBDIR = "gguf"
 MAIN_DENSE_BYTES: dict[str, int] = {
@@ -54,11 +52,9 @@ MAIN_DENSE_BYTES: dict[str, int] = {
 MAIN_PACK_OVERHEAD_BYTES = 100_000_000
 MAIN_MTP_RT_BYTES = 120_000_000
 MAIN_VISION_MMPROJ_BYTES = 902_822_144
-MAIN_DISK_HEADROOM_BYTES = 5_000_000_000
 MAIN_VISION_GGUF = "mmproj-Qwen4-35B-A3B-Vision.gguf"
 MAIN_PROFILE_FILE = "profile.bin"
 MAIN_ENV: tuple[tuple[str, str], ...] = (("STRATA_PREFILL_CPU_SHARE", "auto"),)
-STRATA_QWEN4_ON_MAIN_ENV = "STRATA_QWEN4_ON_MAIN"
 STRATA_LOOP_RECOVERY_ENV = "AI_STATION_STRATA_LOOP_RECOVERY"
 
 DFLASH2_DOWNLOAD_BYTES = 790_000_000
@@ -68,13 +64,12 @@ DFLASH2_PACK_NAMES: tuple[str, ...] = (
 )
 
 # ---- Pinned Strata Control packages (Niko1221/Strata, MIT license) ----
-# Strata 0.2.34 dropped `strata-q4-lite` on AMD and later merged the Windows HIP packages into one. The AMD
-# route here still depends on both, so HIP keeps the last release tested with it. NVIDIA follows upstream.
+# AMD uses a newer Control than NVIDIA. It contains a fix for the RX 7900 GRE.
 CONTROL_VERSION = "0.1.89"
-HIP_CONTROL_VERSION = "0.1.83"
+HIP_CONTROL_VERSION = "0.1.92"
 CONTROL_RELEASES = {
     "0.1.89": "https://github.com/Niko1221/Strata/releases/download/v0.2.37",
-    "0.1.83": "https://github.com/Niko1221/Strata/releases/download/v0.2.33",
+    "0.1.92": "https://github.com/Niko1221/Strata/releases/download/v0.2.40",
 }
 CONTROL_ASSETS: dict[str, dict[str, tuple[str, int, str]]] = {
     "0.1.89": {
@@ -89,61 +84,59 @@ CONTROL_ASSETS: dict[str, dict[str, tuple[str, int, str]]] = {
             "f76fff2b277b762dfcae1237a57a59d3e19999c2263652c3d63dec3be849d5c4",
         ),
     },
-    "0.1.83": {
+    "0.1.92": {
         "windows": (
-            "strata-control-0.1.83-windows-x86_64.zip",
-            63_808_642,
-            "1fc43802429150967a2bcbe511162e4c9ae7ba058a46c331e453eddb69ba6382",
+            "strata-control-0.1.92-windows-x86_64.zip",
+            64_121_522,
+            "2e32eba634c24df6b058022f2693489569bd74461e1c0f1db8ea35aa9cb2abf7",
         ),
         "linux": (
-            "strata-control-0.1.83-linux-x86_64.tar.gz",
-            96_812_207,
-            "128fef84f3cf8ea335133f93b7aaf44882514ae5e1cd0e4db8dc14459ba8c2dd",
+            "strata-control-0.1.92-linux-x86_64.tar.gz",
+            97_113_663,
+            "bf4d707dd44727da0789d29b1146a1c6cbb96d2cb8ae969b940d916c6e0277c5",
         ),
     },
 }
 
-# ---- Pinned strata-q4-lite shape engine packages (strata-feed.json of v0.2.37 for CUDA, v0.2.33 for HIP) ----
+# ---- Pinned Qwen4 engine packages (strata-feed.json of v0.2.37; upstream keeps the old name strata-q4-lite) ----
 # Key: (platform, backend, variant) -> package metadata with exact URL, byte size & SHA-256.
-# AMD HIP bundles both `strata` (main engine) and `strata-q4-lite` (Loop T=2 / multi-slot fallback)
-# through 0.1.83. NVIDIA CUDA 0.1.83 and later bundle `strata` (main-engine route for both `.strata` tiers
-# after one-time local dense-GGUF conversion and native GGUF builds).
+# Every package holds only the main engine. On Windows, one AMD package covers all card classes.
 ENGINE_PACKAGES: dict[tuple[str, str, str], dict] = {
     ("windows", "hip", "rdna2"): {
-        "version": "0.1.83",
+        "version": "0.1.89",
         "platform_tag": "windows-x86_64",
         "backend": "hip",
         "variant": "rdna2",
         "archs": ("gfx1030", "gfx1031", "gfx1032"),
-        "label": "Strata q4_lite 0.1.83 (HIP RDNA2)",
-        "asset": "strata-q4-lite-0.1.83-windows-x86_64-hip-rdna2.tar.gz",
-        "url": "https://github.com/Niko1221/Strata/releases/download/v0.2.33/strata-q4-lite-0.1.83-windows-x86_64-hip-rdna2.tar.gz",
-        "size": 202_209_885,
-        "sha256": "da1692077c50b7b15550bd30501e95316091f29de830c3cfbc773eaa8231fbb3",
+        "label": "Strata 0.1.89 (HIP RDNA2)",
+        "asset": "strata-q4-lite-0.1.89-windows-x86_64-hip.tar.gz",
+        "url": "https://github.com/Niko1221/Strata/releases/download/v0.2.37/strata-q4-lite-0.1.89-windows-x86_64-hip.tar.gz",
+        "size": 855_035_499,
+        "sha256": "ed787a50c714c7f2b7a191548d62dcd8ad63e4f8665c5a7df0aaeed24374efde",
     },
     ("windows", "hip", "rdna3"): {
-        "version": "0.1.83",
+        "version": "0.1.89",
         "platform_tag": "windows-x86_64",
         "backend": "hip",
         "variant": "rdna3",
         "archs": ("gfx1100", "gfx1101", "gfx1102", "gfx1151"),
-        "label": "Strata q4_lite 0.1.83 (HIP RDNA3)",
-        "asset": "strata-q4-lite-0.1.83-windows-x86_64-hip-rdna3.tar.gz",
-        "url": "https://github.com/Niko1221/Strata/releases/download/v0.2.33/strata-q4-lite-0.1.83-windows-x86_64-hip-rdna3.tar.gz",
-        "size": 277_446_072,
-        "sha256": "234447c11aa8bace266602812cce9e5a74333c3dad81c35b6394ba81e930a71c",
+        "label": "Strata 0.1.89 (HIP RDNA3)",
+        "asset": "strata-q4-lite-0.1.89-windows-x86_64-hip.tar.gz",
+        "url": "https://github.com/Niko1221/Strata/releases/download/v0.2.37/strata-q4-lite-0.1.89-windows-x86_64-hip.tar.gz",
+        "size": 855_035_499,
+        "sha256": "ed787a50c714c7f2b7a191548d62dcd8ad63e4f8665c5a7df0aaeed24374efde",
     },
     ("windows", "hip", "rx9070"): {
-        "version": "0.1.83",
+        "version": "0.1.89",
         "platform_tag": "windows-x86_64",
         "backend": "hip",
         "variant": "rx9070",
         "archs": ("gfx1200", "gfx1201"),
-        "label": "Strata q4_lite 0.1.83 (HIP RDNA4)",
-        "asset": "strata-q4-lite-0.1.83-windows-x86_64-hip-rx9070.tar.gz",
-        "url": "https://github.com/Niko1221/Strata/releases/download/v0.2.33/strata-q4-lite-0.1.83-windows-x86_64-hip-rx9070.tar.gz",
-        "size": 570_424_652,
-        "sha256": "25ae68848d7094797143963ef72a229cb675daf1acb54344fb260cf3ece37743",
+        "label": "Strata 0.1.89 (HIP RDNA4)",
+        "asset": "strata-q4-lite-0.1.89-windows-x86_64-hip.tar.gz",
+        "url": "https://github.com/Niko1221/Strata/releases/download/v0.2.37/strata-q4-lite-0.1.89-windows-x86_64-hip.tar.gz",
+        "size": 855_035_499,
+        "sha256": "ed787a50c714c7f2b7a191548d62dcd8ad63e4f8665c5a7df0aaeed24374efde",
     },
     ("windows", "cuda", "cuda13"): {
         "version": "0.1.89",
@@ -170,52 +163,52 @@ ENGINE_PACKAGES: dict[tuple[str, str, str], dict] = {
         "sha256": "e07c38a34eb8f332608ed5ef24ba06558d92ac091b3b9e9de17bf192807a246a",
     },
     ("linux", "hip", "rx6000"): {
-        "version": "0.1.83",
+        "version": "0.1.89",
         "platform_tag": "linux-x86_64",
         "backend": "hip",
         "variant": "rx6000",
         "archs": ("gfx1030", "gfx1031", "gfx1032"),
-        "label": "Strata q4_lite 0.1.83 (HIP RDNA2)",
-        "asset": "strata-q4-lite-0.1.83-linux-x86_64-hip-rx6000.tar.gz",
-        "url": "https://github.com/Niko1221/Strata/releases/download/v0.2.33/strata-q4-lite-0.1.83-linux-x86_64-hip-rx6000.tar.gz",
-        "size": 227_637_313,
-        "sha256": "4107575af83679e7dce47bdbb289f8821a4ff37d5423f4813728e95d78986b9d",
+        "label": "Strata 0.1.89 (HIP RDNA2)",
+        "asset": "strata-q4-lite-0.1.89-linux-x86_64-hip-rx6000.tar.gz",
+        "url": "https://github.com/Niko1221/Strata/releases/download/v0.2.37/strata-q4-lite-0.1.89-linux-x86_64-hip-rx6000.tar.gz",
+        "size": 219_546_888,
+        "sha256": "b521ffa5b7e26ef69ac21e3e0ba54b17f5149052df69a9edd1666d4277aff346",
     },
     ("linux", "hip", "rx7900"): {
-        "version": "0.1.83",
+        "version": "0.1.89",
         "platform_tag": "linux-x86_64",
         "backend": "hip",
         "variant": "rx7900",
         "archs": ("gfx1100", "gfx1101", "gfx1102"),
-        "label": "Strata q4_lite 0.1.83 (HIP RDNA3)",
-        "asset": "strata-q4-lite-0.1.83-linux-x86_64-hip-rx7900.tar.gz",
-        "url": "https://github.com/Niko1221/Strata/releases/download/v0.2.33/strata-q4-lite-0.1.83-linux-x86_64-hip-rx7900.tar.gz",
-        "size": 245_501_146,
-        "sha256": "c0c493981d724d48d5f3ff12bbb7f0030cb76ce91354fdffadf3536e63008d01",
+        "label": "Strata 0.1.89 (HIP RDNA3)",
+        "asset": "strata-q4-lite-0.1.89-linux-x86_64-hip-rx7900.tar.gz",
+        "url": "https://github.com/Niko1221/Strata/releases/download/v0.2.37/strata-q4-lite-0.1.89-linux-x86_64-hip-rx7900.tar.gz",
+        "size": 232_060_431,
+        "sha256": "c04ebfdcc3a56d6a474315d551c3b3d22908276eb209671bada47bb92d173a76",
     },
     ("linux", "hip", "halo"): {
-        "version": "0.1.83",
+        "version": "0.1.89",
         "platform_tag": "linux-x86_64",
         "backend": "hip",
         "variant": "halo",
         "archs": ("gfx1151",),
-        "label": "Strata q4_lite 0.1.83 (HIP Strix Halo)",
-        "asset": "strata-q4-lite-0.1.83-linux-x86_64-hip-halo.tar.gz",
-        "url": "https://github.com/Niko1221/Strata/releases/download/v0.2.33/strata-q4-lite-0.1.83-linux-x86_64-hip-halo.tar.gz",
-        "size": 211_122_380,
-        "sha256": "8367ab0f85f520cb2cdf7a5fe25c6350623b392a77425903fd470ca055b8507b",
+        "label": "Strata 0.1.89 (HIP Strix Halo)",
+        "asset": "strata-q4-lite-0.1.89-linux-x86_64-hip-halo.tar.gz",
+        "url": "https://github.com/Niko1221/Strata/releases/download/v0.2.37/strata-q4-lite-0.1.89-linux-x86_64-hip-halo.tar.gz",
+        "size": 164_019_541,
+        "sha256": "2ffbd7b85772bb1635d04bbae53160bb4bab43a8c32989e0af3fbd7641be59a9",
     },
     ("linux", "hip", "rx9070"): {
-        "version": "0.1.83",
+        "version": "0.1.89",
         "platform_tag": "linux-x86_64",
         "backend": "hip",
         "variant": "rx9070",
         "archs": ("gfx1200", "gfx1201"),
-        "label": "Strata q4_lite 0.1.83 (HIP RDNA4)",
-        "asset": "strata-q4-lite-0.1.83-linux-x86_64-hip-rx9070.tar.gz",
-        "url": "https://github.com/Niko1221/Strata/releases/download/v0.2.33/strata-q4-lite-0.1.83-linux-x86_64-hip-rx9070.tar.gz",
-        "size": 409_102_277,
-        "sha256": "73a21b0370a492dc0c0014efb7b0f2f45fd0a512030629056b5c1eee3bee113d",
+        "label": "Strata 0.1.89 (HIP RDNA4)",
+        "asset": "strata-q4-lite-0.1.89-linux-x86_64-hip-rx9070.tar.gz",
+        "url": "https://github.com/Niko1221/Strata/releases/download/v0.2.37/strata-q4-lite-0.1.89-linux-x86_64-hip-rx9070.tar.gz",
+        "size": 399_600_986,
+        "sha256": "a1c50e4e72f75b03ba22af8e7c033843de4453818595d280f8fae832a81ed39a",
     },
     ("linux", "cuda", "cuda13"): {
         "version": "0.1.89",
@@ -349,19 +342,10 @@ OS_RAM_RESERVE_GIB = 6.0
 PLE_Q8_MIN_RAM_GIB = 28.0  # Prefer Q8_0 PLE (~6% less drift, 0 GiB VRAM, SSD-mmap) on >= 28 GiB RAM (32 GB+ PCs)
 
 # Upstream Strata measured 1280 MiB as the stable Windows WDDM reserve floor on RX 9070 XT 16 GB (#8387;
-# below it WDDM pages to RAM, while 1536 MiB was too tight with CPU prompt share). Independently,
-# strata-q4-lite raises --vram-reserve below 1000 MiB up to 1000 MiB whenever MTP is loaded.
+# below it WDDM pages to RAM, while 1536 MiB was too tight with CPU prompt share).
 RX9070_WIN_VRAM_RESERVE_MIB = 1280
 RX9070_LINUX_MTP_VRAM_RESERVE_MIB = 1024
 RX9070_LINUX_VRAM_RESERVE_MIB = 512
-
-# RDNA 4 (gfx120x) q4_lite WMMA prompt defaults: ON by default in 0.1.83 (upstream b5d5ea9) and still
-# passed unless overridden via extra_env/env when reusing an older sibling 0.1.76 install.
-# STRATA_HIP_PROMPT_F16 stays off (slower on gfx1201).
-RDNA4_Q4_DEFAULT_ENV: tuple[tuple[str, str], ...] = (
-    ("STRATA_Q4_PF_I8", "1"),
-    ("STRATA_Q4_PF_GDN_TC", "1"),
-)
 
 BUILDS: dict[str, dict] = {
     "qwen4-strata-compact": {
@@ -752,9 +736,20 @@ def _engine_complete(folder: Path) -> bool:
     return (has_main_engine(folder) or has_q4lite_engine(folder)) and (folder / "engine-component.json").is_file()
 
 
+def _engine_version(folder: Path) -> tuple[int, ...]:
+    try:
+        version = json.loads((folder / "engine-component.json").read_text(encoding="utf-8"))["version"]
+        return tuple(int(part) for part in version.split("."))
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return ()
+
+
 def _engine_usable(folder: Path, pkg: dict) -> bool:
-    """AMD needs `strata-q4-lite` for several slots and for Loop. Strata 0.1.84 and later no longer contain it."""
-    return _engine_complete(folder) and (pkg["backend"] != "hip" or has_q4lite_engine(folder))
+    """AMD needs the pinned release or a newer one. Older ones run several slots or Loop on a separate program only."""
+    if pkg["backend"] != "hip":
+        return _engine_complete(folder)
+    pinned = tuple(int(part) for part in pkg["version"].split("."))
+    return _engine_complete(folder) and has_main_engine(folder) and _engine_version(folder) >= pinned
 
 
 def _locate_engine_root(folder: Path, pkg: dict | None = None) -> Path | None:
@@ -809,8 +804,12 @@ def find_control(own_prefix: Path, pkg: dict | None = None) -> Path | None:
 
 
 def engine_install_dir(own_prefix: Path, pkg: dict) -> Path:
-    tag = f"{pkg['version']}-{pkg['platform_tag']}-{pkg['backend']}-{pkg['variant']}"
-    return components_root(own_prefix) / "shapes" / SHAPE / "engine" / tag
+    return components_root(own_prefix) / "shapes" / SHAPE / "engine" / _package_tag(pkg)
+
+
+def _package_tag(pkg: dict) -> str:
+    """Version, platform and card class as upstream names the package. AMD on Windows has no card class."""
+    return pkg["asset"].removeprefix("strata-q4-lite-").removesuffix(".tar.gz")
 
 
 def find_engine(own_prefix: Path, pkg: dict | None) -> tuple[Path | None, Path | None]:
@@ -824,7 +823,7 @@ def find_engine(own_prefix: Path, pkg: dict | None) -> tuple[Path | None, Path |
         return found, own_comp
 
     # Check sibling Strata components directory (zero-copy reuse)
-    tag_suffix = f"-{pkg['platform_tag']}-{pkg['backend']}-{pkg['variant']}"
+    tag_suffix = "-" + _package_tag(pkg).partition("-")[2]
     for sib in _sibling_strata_roots():
         comp = sib / "components"
         shape_eng = comp / "shapes" / SHAPE / "engine"
@@ -845,13 +844,13 @@ def update_key(pkg: dict) -> str:
 def resolve_runtime(prefix: Path, pkg: dict | None):
     """Select Control and q4_lite together, including during an atomic update.
 
-    An AMD update without `strata-q4-lite` is ignored, so the pinned pair is used or installed instead.
+    An AMD update older than the pinned engine is ignored, so the pinned pair is used or installed instead.
     """
     if pkg:
         root = runtime_store.selected(prefix, update_key(pkg))
         if root and _control_complete(root / "control") and _engine_usable(root / "shape", pkg):
             control, version = runtime_store.version(root).split("-")
-            label = f"Strata q4_lite {version} ({pkg['variant']}) / Control {control}"
+            label = f"Strata {version} ({pkg['variant']}) / Control {control}"
             return root / "control", root / "shape", root, dict(pkg, version=version, label=label)
     engine, comp = find_engine(prefix, pkg)
     return find_control(prefix, pkg), engine, comp, pkg
@@ -1080,24 +1079,6 @@ def main_disk_need_bytes(build_name: str, *, mtp: bool = True, vision: bool = Fa
     """Local disk bytes needed to convert a `.strata` tier for the main `strata` engine (excluding 5 GB headroom)."""
     dense = MAIN_DENSE_BYTES.get(build_name, MAIN_DENSE_BYTES["Compact"])
     return int(dense + MAIN_PACK_OVERHEAD_BYTES + (MAIN_MTP_RT_BYTES if mtp else 0) + (MAIN_VISION_MMPROJ_BYTES if vision else 0))
-
-
-def _free_disk_bytes(probe: Path) -> int | None:
-    cur = probe
-    while not cur.exists() and cur != cur.parent:
-        cur = cur.parent
-    try:
-        return int(shutil.disk_usage(cur).free)
-    except OSError:
-        return None
-
-
-def main_disk_ok(base_dir: Path, build_name: str, *, mtp: bool = True, vision: bool = False, free_bytes: int | None = None) -> tuple[bool, int, int | None]:
-    need = main_disk_need_bytes(build_name, mtp=mtp, vision=vision) + MAIN_DISK_HEADROOM_BYTES
-    free = free_bytes if free_bytes is not None else _free_disk_bytes(base_dir)
-    if free is None:
-        return True, need, None
-    return free >= need, need, free
 
 
 def gguf_disk_need_bytes(build: dict, *, mtp: bool = True) -> int:
@@ -1510,52 +1491,17 @@ def effective_loop_recovery(extra_env: str | None = None) -> str | bool:
     return "wrap"
 
 
-def select_route(
-    model_id: str,
-    backend: str,
-    variant: str,
-    *,
-    slots: int = 1,
-    loop_on: bool = False,
-    engine_dir: Path | None = None,
-    extra_env: str | None = None,
-    disk_ok: bool = True,
-) -> tuple[str, str | None]:
-    """Choose `'main'` (`strata` binary) or `'q4_lite'` (`strata-q4-lite`), returning `(route, reason)`."""
-    if is_gguf_build(model_id):
-        if engine_dir is not None and not has_main_engine(engine_dir):
+def select_route(model_id: str, backend: str, engine_dir: Path | None = None) -> tuple[str, str | None]:
+    """Choose `'main'` (`strata` binary) or `'q4_lite'` (`strata-q4-lite`), returning `(route, reason)`.
+
+    Only an old NVIDIA engine that has not been updated yet still lacks the main engine.
+    """
+    if engine_dir is not None and not has_main_engine(engine_dir):
+        if is_gguf_build(model_id):
             return "main", "Strata GGUF builds require the main `strata` engine binary (0.1.83+)."
-        return "main", None
-    be = str(backend or "hip").strip().lower()
-    if be == "cuda":
-        if engine_dir is not None and not has_main_engine(engine_dir) and has_q4lite_engine(engine_dir):
-            return "q4_lite", "Installed CUDA engine only bundles `strata-q4-lite`; update to 0.1.83 for main engine."
-        return "main", None
-    # AMD HIP `.strata` tiers
-    env_map = _extra_env_map(extra_env)
-    forced_raw = env_map.get(STRATA_QWEN4_ON_MAIN_ENV)
-    if forced_raw is None:
-        forced_raw = os.environ.get(STRATA_QWEN4_ON_MAIN_ENV)
-    if forced_raw is not None and str(forced_raw).strip() != "":
-        want_main = str(forced_raw).strip().lower() not in ("0", "false", "off", "no")
-        if not want_main:
-            return "q4_lite", f"{STRATA_QWEN4_ON_MAIN_ENV}=0 forces `strata-q4-lite`."
-        if loop_on:
-            return "q4_lite", "Loop T=2 on AMD HIP is supported on `strata-q4-lite` only in Strata 0.2.33."
-        if slots > 1:
-            return "q4_lite", "Multi-slot on AMD HIP stays on `strata-q4-lite` in Strata 0.2.33."
-        return "main", None
-    if loop_on:
-        return "q4_lite", "Loop T=2 on AMD HIP uses `strata-q4-lite` (LOOP_READY[gguf, hip]=False in 0.2.33)."
-    if slots > 1:
-        return "q4_lite", "Multi-slot on AMD HIP stays on `strata-q4-lite` in Strata 0.2.33."
-    if engine_dir is not None and not has_main_engine(engine_dir) and has_q4lite_engine(engine_dir):
-        return "q4_lite", "Installed HIP engine only bundles `strata-q4-lite`."
-    if not disk_ok:
-        return "q4_lite", "Insufficient free disk space for one-time main-engine conversion; keeping `strata-q4-lite`."
-    if variant in HIP_MAIN_VARIANTS:
-        return "main", None
-    return "q4_lite", None
+        if backend == "cuda" and has_q4lite_engine(engine_dir):
+            return "q4_lite", "Installed CUDA engine only bundles `strata-q4-lite`; update Strata for the main engine."
+    return "main", None
 
 
 def effective_ple_io(
@@ -1572,8 +1518,7 @@ def effective_ple_io(
     """Choose `--ple-io` mode.
 
     On RDNA 4 (`rx9070`) with ample host RAM (e.g. 64 GB), `mmap` keeps the 20.3 GiB PLE table in
-    the OS page cache instead of falling back to 4 KiB direct SSD reads if `VirtualLock`/`mlock` fails
-    in `strata-q4-lite` (`q4_main.cpp:752`) or defaulting to `--ple-io direct` on `main`.
+    the OS page cache instead of reading it directly from the SSD, the default of the main engine.
     """
     asked = str(getattr(config, "strata_ple_io", "auto") or "auto").strip().lower()
     if asked in ("mmap", "ram", "direct"):
@@ -1586,7 +1531,7 @@ def effective_ple_io(
     if backend == "hip" and variant == "rx9070" and room_ok:
         return (
             "mmap",
-            "PLE I/O set to mmap (OS page cache in RAM) on RDNA 4 — avoids VirtualLock/mlock fallback to direct SSD reads.",
+            "PLE I/O set to mmap (OS page cache in RAM) on RDNA 4 instead of direct SSD reads.",
         )
     if route == "main":
         return "direct", None
@@ -1602,7 +1547,7 @@ def effective_vram_reserve_mib(
     card: dict | None = None,
     mtp_on: bool = True,
 ) -> int:
-    """Compute `--vram-reserve <MiB>` for `strata-q4-lite` (headroom left free on top of current desktop usage)."""
+    """Compute the video memory in MiB that Strata leaves free on top of current desktop usage."""
     explicit = int(getattr(config, "strata_vram_reserve_mib", -1))
     if explicit >= 0:
         return explicit
@@ -1693,7 +1638,6 @@ def plan_strata(
     own_models_dir: Path | None = None,
     plat: str | None = None,
     engine_dir: Path | None = None,
-    disk_ok: bool = True,
 ) -> dict:
     """Compute exact Strata launch plan, KV step-down, residency mode, and desktop-VRAM headroom."""
     p = plat or current_platform()
@@ -1736,24 +1680,15 @@ def plan_strata(
     loop_on = loop_mode == "t2"
     if loop_on and is_gguf and backend == "hip":
         loop_on = False
-        notes.append("Strata Loop (T=2) is disabled for GGUF builds on AMD HIP in Strata 0.2.33; use Strata Compact for Loop.")
+        notes.append("Strata Loop (T=2) is disabled for GGUF builds on AMD HIP; use Strata Compact for Loop.")
     slots = 1 if loop_on else max(1, min(4, int(config.slots)))
     if loop_on and int(config.slots) > 1:
         notes.append("Slots capped to 1 while Strata Loop (T=2) is active")
     if is_gguf and backend == "hip" and slots > 1:
         slots = 1
-        notes.append("Slots capped to 1 for Strata GGUF builds on AMD HIP in Strata 0.2.33; use Strata Compact for multi-slot.")
+        notes.append("Slots capped to 1 for Strata GGUF builds on AMD HIP; use Strata Compact for multi-slot.")
 
-    route, route_note = select_route(
-        model_id,
-        backend,
-        variant,
-        slots=slots,
-        loop_on=loop_on,
-        engine_dir=engine_dir,
-        extra_env=getattr(config, "extra_env", ""),
-        disk_ok=disk_ok,
-    )
+    route, route_note = select_route(model_id, backend, engine_dir)
     if route_note:
         notes.append(route_note)
 
@@ -1969,14 +1904,7 @@ def plan_strata(
         )
 
     if route == "main":
-        if backend == "hip":
-            notes.append("Strata 0.2.33 main engine (`strata`) · KV allocated upfront (--kv-grow omitted for ROCm VMM stability)")
-        else:
-            notes.append("Strata 0.2.33 main engine (`strata`) · elastic --kv-grow")
-    elif backend == "hip" and variant in ("rdna2", "rx6000"):
-        notes.append("AMD RDNA 2 (gfx103x) HIP path · STRATA_HIP_PROMPT_F16=1 for fast FP16 prompt prefill")
-    elif backend == "hip" and variant == "rx9070":
-        notes.append("AMD RDNA 4 (gfx120x) HIP path · WMMA INT8/GDN prompt kernels (STRATA_Q4_PF_I8=1, STRATA_Q4_PF_GDN_TC=1)")
+        notes.append("Strata main engine" + (" · elastic --kv-grow" if backend == "cuda" else ""))
     notes.append(f"{pkg['label']} · {placement_label} · PLE-{ple_kind.upper()} ({ple_io}, 0 GiB VRAM)")
     notes.append(f"Desktop VRAM reserve: {vram_reserve_mib} MiB (usable ~{usable_vram_gib:.1f} GiB of {free_gib:.1f} GiB free)")
     if kv_downgraded:
@@ -1993,7 +1921,8 @@ def plan_strata(
         notes.append("Multi-slot on AMD HIP shares expert cache; 1 slot gives fastest solo decode")
 
     needed_vram_gib = round(min(usable_vram_gib + vram_reserve_gib, full_need_gib + vram_reserve_gib), 1)
-    kv_lbl = f"{kv_mode.upper()}" if (route == "main" and backend == "hip") else f"{kv_mode.upper()} elastic"
+    # On AMD, Strata Control decides by platform and card whether the K/V grows on demand.
+    kv_lbl = f"{kv_mode.upper()} elastic" if backend == "cuda" else kv_mode.upper()
     return {
         "ok": True,
         "model_id": model_id,
@@ -2158,7 +2087,6 @@ def build_run_config(
     build = BUILDS[model_id]
     is_gguf = is_gguf_build(model_id)
     backend = str(plan.get("strata_backend") or "hip")
-    variant = str(plan.get("strata_variant") or "")
     ctx = int(plan.get("context") or DEFAULT_CONTEXT)
     kv = str(plan.get("kv_k") or "int8")
     slots = max(1, min(4, int(plan.get("slots") or 1)))
@@ -2170,7 +2098,7 @@ def build_run_config(
     if loop_on:
         draft_mode = "off"
 
-    route = str(plan.get("strata_route") or "q4_lite")
+    route = str(plan.get("strata_route") or "main")
     if route == "main" and not is_gguf and (not has_main_engine(engine_dir) or not prep_paths):
         if has_q4lite_engine(engine_dir):
             route = "q4_lite"
@@ -2204,6 +2132,7 @@ def build_run_config(
         if backend == "cuda":
             # The GPU is chosen through CUDA_VISIBLE_DEVICES. Newer engines reject --device.
             engine_args.append("--kv-grow")
+        # On AMD, Strata Control adds --kv-grow, the Loop flags and the safe HIP settings for the card itself.
         if "--prefill" not in extra_flags:
             engine_args += ["--prefill", "4096"]
         if "--vram-reserve-mib" not in extra_flags and "--vram-reserve" not in extra_flags:
@@ -2257,14 +2186,6 @@ def build_run_config(
             engine_args += ["--vision", str(vision_path.resolve())]
         if extra_tokens:
             engine_args += extra_tokens
-
-        if backend == "hip" and variant in ("rdna2", "rx6000"):
-            if "STRATA_HIP_PROMPT_F16" not in user_env_keys and "STRATA_HIP_PROMPT_F16" not in os.environ:
-                child_env["STRATA_HIP_PROMPT_F16"] = "1"
-        elif backend == "hip" and variant == "rx9070":
-            for env_key, env_val in RDNA4_Q4_DEFAULT_ENV:
-                if env_key not in user_env_keys and env_key not in os.environ:
-                    child_env[env_key] = env_val
 
         assert tokenizer_dir is not None
         tok_out = compiled_tokenizer_dir(tokenizer_dir).resolve()
