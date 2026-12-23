@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import contextlib
-import copy
 import hmac
 import http.client
 import ipaddress
@@ -72,6 +71,7 @@ from .engines import basalt as basalt_engine
 
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 LIFECYCLE_PROTOCOL_VERSION = 1
+_WORKER_POLL_BUDGET_S = 0.5  # Healthy engines answer in milliseconds. Slower ones finish in the background.
 LOG = logging.getLogger("ai-station")
 
 _ICON_ROUTES = {
@@ -138,6 +138,30 @@ class _LocalHttpPool:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._conns: dict[tuple[str, int], http.client.HTTPConnection] = {}
+        # One lock per engine: a hung engine must not hold up requests to the others. Locks are never dropped,
+        # because a waiting thread may still hold a reference.
+        self._busy: dict[tuple[str, int], threading.Lock] = {}
+
+    def _store(self, key: tuple[str, int], conn: http.client.HTTPConnection) -> None:
+        with self._lock:
+            # Pool workers get a fresh local port on every cold or parked start.
+            if len(self._conns) >= 16:
+                for old in list(self._conns):
+                    busy = self._busy.get(old)
+                    if busy is None or busy.acquire(blocking=False):
+                        self._conns.pop(old).close()
+                        if busy is not None:
+                            busy.release()
+                        break
+            self._conns[key] = conn
+
+    def _discard(self, key: tuple[str, int], conn: http.client.HTTPConnection) -> None:
+        try:
+            conn.close()
+        except OSError:
+            pass
+        with self._lock:
+            self._conns.pop(key, None)
 
     def get_text(self, url: str, headers: dict[str, str], timeout: float) -> str | None:
         parsed = urllib.parse.urlsplit(url)
@@ -152,15 +176,15 @@ class _LocalHttpPool:
         req_headers = {"Connection": "keep-alive", **headers}
 
         with self._lock:
+            busy = self._busy.setdefault(key, threading.Lock())
+        with busy:
             for attempt in range(2):
-                conn = self._conns.get(key)
+                with self._lock:
+                    conn = self._conns.get(key)
                 reused = conn is not None
                 if conn is None:
-                    # Pool workers get a fresh local port on every cold or parked start.
-                    if len(self._conns) >= 16:
-                        self._conns.pop(next(iter(self._conns))).close()
                     conn = http.client.HTTPConnection(host, port, timeout=timeout)
-                    self._conns[key] = conn
+                    self._store(key, conn)
                 else:
                     conn.timeout = timeout
                     if conn.sock is not None:
@@ -171,17 +195,12 @@ class _LocalHttpPool:
                     body = resp.read()
                     status = resp.status
                     if resp.will_close:
-                        conn.close()
-                        self._conns.pop(key, None)
+                        self._discard(key, conn)
                     if status == 200:
                         return body.decode("utf-8", errors="replace")
                     return None
                 except (http.client.HTTPException, OSError) as exc:
-                    try:
-                        conn.close()
-                    except OSError:
-                        pass
-                    self._conns.pop(key, None)
+                    self._discard(key, conn)
                     if attempt == 1 or not reused or isinstance(exc, TimeoutError):
                         return None
         return None
@@ -1300,19 +1319,37 @@ class Station:
                 if pool.automatic:
                     pool.router.update_devices(cards, telemetry=True)
                 self.optimizer.check_idle(pool)
-                for index, slot in pool.poll_targets():
-                    slot_gpu = cards.get(index)
-                    slot_seq = slot.tracker.history_seq
+
+                def sample(index: int, slot: model_pool.Resident, wsnap: dict, slot_gpu: dict | None) -> None:
                     try:
-                        wsnap = slot.worker.snapshot()
-                        self._poll_engine(wsnap, slot_gpu, host,
-                                          config=slot.worker.config, tracker=slot.tracker)
-                        self._vram_guard_tick(wsnap, gpu=slot_gpu)
+                        self._poll_engine(wsnap, slot_gpu, host, config=slot.worker.config, tracker=slot.tracker)
                     except Exception:
                         LOG.exception("Cannot sample pool worker on GPU %s", index)
-                    finally:
-                        if (slot_gpu or host) and slot.tracker.history_seq == slot_seq:
-                            slot.tracker.record_hardware_tick(gpu=slot_gpu, host=host)
+
+                # Workers are sampled side by side. One that hangs keeps its thread and is skipped until it answers.
+                sampled = []
+                for index, slot in pool.poll_targets():
+                    slot_gpu, slot_seq, wsnap = cards.get(index), slot.tracker.history_seq, None
+                    try:
+                        wsnap = slot.worker.snapshot()
+                        if slot.poll is None or not slot.poll.is_alive():
+                            slot.poll = threading.Thread(
+                                target=sample, args=(index, slot, wsnap, slot_gpu), name="pool-telemetry", daemon=True)
+                            slot.poll.start()
+                    except Exception:
+                        LOG.exception("Cannot sample pool worker on GPU %s", index)
+                    sampled.append((index, slot, slot_gpu, slot_seq, wsnap))
+                deadline = time.monotonic() + _WORKER_POLL_BUDGET_S
+                for index, slot, slot_gpu, slot_seq, wsnap in sampled:
+                    if slot.poll is not None:
+                        slot.poll.join(max(0.0, deadline - time.monotonic()))
+                    try:
+                        if wsnap is not None:
+                            self._vram_guard_tick(wsnap, gpu=slot_gpu)
+                    except Exception:
+                        LOG.exception("Cannot check pool worker memory on GPU %s", index)
+                    if (slot_gpu or host) and slot.tracker.history_seq == slot_seq:
+                        slot.tracker.record_hardware_tick(gpu=slot_gpu, host=host)
         finally:
             # GPU/host charts must keep moving while the engine loads, answers slowly or returns bad data,
             # and when only the host sample is available (GPU query still warming up or failing).
@@ -3370,7 +3407,6 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def _print_check(station: Station) -> int:
-    card = station.current_card()
     host = station.gpu_monitor.host
     rec = station.recommendation()
     items = station.get_catalog(force=True)

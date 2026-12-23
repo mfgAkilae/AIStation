@@ -1206,11 +1206,11 @@ class PoolTests(unittest.TestCase):
             helper.snapshot.return_value = {"log": ["helper"], "engine": "llama_local"}
             app.Station._poll_metrics_once(station)
             self.assertEqual(station._poll_engine.call_count, 2)
+            calls = {id(call.kwargs["tracker"]): call for call in station._poll_engine.call_args_list}
             for i, name in enumerate(("main", "helper")):
-                call = station._poll_engine.call_args_list[i]
                 slot = self.pool.live[name]
+                call = calls[id(slot.tracker)]
                 self.assertEqual(call.args[1], CARDS[i])
-                self.assertIs(call.kwargs["tracker"], slot.tracker)
                 self.assertIs(call.kwargs["config"], slot.worker.config)
             self.pool.live["main"].tracker.ingest_log_line("eval time = 1000 ms / 120 tokens (120 tokens per second)")
             self.assertFalse(self.pool.telemetry("helper")["metrics"]["requests"])
@@ -1460,6 +1460,55 @@ class PoolTests(unittest.TestCase):
                     conn.close()
             finally:
                 api.shutdown()
+
+    def test_rejected_uploads_receive_the_reply_instead_of_a_reset(self):
+        pool = self.pool
+        pool.config.api_key = "secretkey"
+        with mp.ThreadingHTTPServer(("127.0.0.1", 0), mp.handler_for(pool)) as api:
+            threading.Thread(target=api.serve_forever, daemon=True).start()
+
+            def post(headers, path="/v1/chat/completions"):
+                conn = http.client.HTTPConnection("127.0.0.1", api.server_port, timeout=10)
+                try:
+                    conn.request("POST", path, b"x" * 2_000_000, headers)
+                    return conn.getresponse().status
+                finally:
+                    conn.close()
+
+            good = {"Authorization": "Bearer secretkey"}
+            for _ in range(15):
+                self.assertEqual(post({"Authorization": "Bearer wrong"}), 401)
+                self.assertEqual(post({**good, "Origin": "http://localhost:3000"}), 403)
+                self.assertEqual(post(good, "/v1/unknown"), 404)
+            api.shutdown()
+
+    def test_a_hung_worker_does_not_delay_the_others(self):
+        station = Mock()
+        station.desktop_pool.pool = self.pool
+        station.supervisor.snapshot.return_value = {"state": "stopped"}
+        station.gpu_monitor.all_gpus = CARDS
+        release, polled = threading.Event(), []
+        with self.pool.lease("main"), self.pool.lease("helper"):
+            hung, healthy = self.pool.live["main"], self.pool.live["helper"]
+
+            def poll(_snap, _gpu, _host, *, config, tracker):
+                polled.append(tracker)
+                if tracker is hung.tracker:
+                    release.wait(30)
+
+            station._poll_engine.side_effect = poll
+            try:
+                started = time.monotonic()
+                for _ in range(2):
+                    app.Station._poll_metrics_once(station)
+                self.assertLess(time.monotonic() - started, 5)
+                self.assertEqual(sum(t is healthy.tracker for t in polled), 2)
+                self.assertEqual(sum(t is hung.tracker for t in polled), 1)
+                self.assertEqual(station._vram_guard_tick.call_count, 6)  # Two workers and the main engine, twice.
+                self.assertTrue(hung.tracker.snapshot()["history"])
+            finally:
+                release.set()
+                hung.poll.join(10)
 
     def test_openai_and_sillytavern_model_discovery_and_compat_endpoints(self):
         local_id = "local:artemis-31b-q5-k-s"

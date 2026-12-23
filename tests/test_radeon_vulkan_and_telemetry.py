@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+import threading
 import types
 import unittest
 from pathlib import Path
@@ -651,6 +652,31 @@ class PollerResilienceTests(unittest.TestCase):
             res = pool.get_text("http://127.0.0.1:8003/metrics", headers={}, timeout=1.5)
         self.assertEqual(res, '{"ok":true}')
         ctor.assert_called_once()
+
+    def test_local_http_pool_serves_other_engines_while_one_hangs(self) -> None:
+        pool = app._LocalHttpPool()
+        entered, release = threading.Event(), threading.Event()
+
+        def connect(host, port, timeout):
+            conn = mock.Mock(sock=None)
+            conn.getresponse.return_value = mock.Mock(status=200, will_close=False, read=lambda: str(port).encode())
+            if port == 1:
+                conn.request.side_effect = lambda *a, **k: (entered.set(), release.wait(30))
+            return conn
+
+        with mock.patch("ai_station.app.http.client.HTTPConnection", side_effect=connect):
+            hung = threading.Thread(target=pool.get_text, args=("http://127.0.0.1:1/m", {}, 1.5), daemon=True)
+            hung.start()
+            try:
+                self.assertTrue(entered.wait(10))
+                # Enough engines to evict idle connections. The busy one has to survive.
+                for port in range(2, 40):
+                    self.assertEqual(pool.get_text(f"http://127.0.0.1:{port}/m", {}, 1.5), str(port))
+                self.assertIn(("127.0.0.1", 1), pool._conns)
+                self.assertLessEqual(len(pool._conns), 16)
+            finally:
+                release.set()
+                hung.join(10)
 
     def test_dashboard_telemetry_gap_and_freshness_tolerate_idle_4s_cadence(self) -> None:
         import re

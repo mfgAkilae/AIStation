@@ -420,6 +420,7 @@ class Resident:
     vision: bool = False
     device_ids: tuple[str, ...] = ()
     goal: tuple[str, int] | None = None
+    poll: threading.Thread | None = None  # Telemetry sample in flight.
 
 
 class Pool:
@@ -1249,7 +1250,7 @@ class Pool:
                 if not idle:
                     if others:
                         self.changed.notify_all()
-                        raise PoolConflictError("active_generations", "GPU in use by active requests")
+                        raise PoolConflictError("active_generations", "GPU in use by active requests") from exc
                     raise
                 victim = min(idle, key=lambda n: self.live[n].last_used)
                 self._event(victim, f"Retrying {name} after a GPU allocation failure")
@@ -1689,6 +1690,7 @@ class Pool:
 
 
 _MAX_BODY_BYTES = 64 * 1024 ** 2
+_DISCARD_SECONDS = 5.0
 _OPENAI_POST_PATHS = {
     "/v1/chat/completions": "/v1/chat/completions",
     "/chat/completions": "/v1/chat/completions",
@@ -1762,6 +1764,27 @@ def handler_for(pool: Pool):
             return True
 
         def _read_body(self, *, allow_empty: bool = False) -> bytes:
+            data = self._receive_body(allow_empty=allow_empty)
+            self.body_pending = False
+            return data
+
+        def _discard_body(self) -> None:
+            """Take what the client still sends. Closing earlier resets the connection on Windows and hides the reply."""
+            deadline = time.monotonic() + _DISCARD_SECONDS
+            left = _MAX_BODY_BYTES
+            self.close_connection = True
+            try:
+                self.connection.shutdown(socket.SHUT_WR)
+                while left > 0 and (remaining := deadline - time.monotonic()) > 0:
+                    self.connection.settimeout(remaining)
+                    chunk = self.rfile.read1(65536)
+                    if not chunk:
+                        return
+                    left -= len(chunk)
+            except OSError:
+                pass
+
+        def _receive_body(self, *, allow_empty: bool = False) -> bytes:
             te = self.headers.get("Transfer-Encoding")
             if te:
                 encodings = [part.strip().lower() for part in te.split(",") if part.strip()]
@@ -1868,6 +1891,15 @@ def handler_for(pool: Pool):
             self._handle_get(head_only=True)
 
         def do_POST(self):
+            self.body_pending = bool(self.headers.get("Transfer-Encoding")
+                                     or self.headers.get("Content-Length", "0").strip() != "0")
+            try:
+                self._handle_post()
+            finally:
+                if self.body_pending:
+                    self._discard_body()
+
+        def _handle_post(self):
             if not self.authorized():
                 return
             if self.headers.get("Origin"):
