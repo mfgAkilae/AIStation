@@ -77,6 +77,7 @@ _CLI_ERROR_RE = re.compile(
 )
 # llama.cpp log lines: time, level, component, message.
 _LLAMA_ERROR_RE = re.compile(r"^[\d.]+ E .*?error loading model: (.+)|^[\d.]+ E (?:\S+ +)?(\S.*)")
+_PYTHON_ERROR_RE = re.compile(r"^(?:[A-Za-z_][\w.]*)?(?:Error|Exception): \S")
 
 
 def write_api_key_file(config: Config) -> None:
@@ -1028,6 +1029,9 @@ class Supervisor:
             errors = [m for m in map(_LLAMA_ERROR_RE.match, recent) if m]
             cause = next((m.group(1) for m in errors if m.group(1)), errors[0].group(2) if errors else "")
             cli_detail = cause.strip()
+        if not cli_detail:
+            # A Python engine names its cause in the last line of the traceback.
+            cli_detail = next((ln.strip() for ln in reversed(recent) if _PYTHON_ERROR_RE.match(ln)), "")
         if returncode is not None:
             if cli_detail:
                 return f"Server exited with code {returncode}: {cli_detail[:220]}", hint

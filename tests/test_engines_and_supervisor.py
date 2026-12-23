@@ -813,6 +813,8 @@ class EngineCommandTests(unittest.TestCase):
                          "Server exited with code 1: llama_model_loader: failed to load GGUF split from b.gguf")
         self.assertIn("failed to open GGUF file", sup._diagnose(1, log[:2])[0])
         self.assertTrue(sup._diagnose(1, log[:1])[0].endswith("code 1"))
+        trace = ["Traceback (most recent call last):", '  File "server.py", line 2, in <module>', "RuntimeError: broken release"]
+        self.assertEqual(sup._diagnose(1, trace)[0], "Server exited with code 1: RuntimeError: broken release")
 
     def test_exit_tracking_ends_with_the_process_or_the_time_limit(self) -> None:
         self.addCleanup(sup_mod._exits.clear)
