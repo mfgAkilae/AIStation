@@ -1930,6 +1930,7 @@ def plan_fit(
             dropped_drafter = True
             spec_type = "ngram-mod"
             drafter_meta = None
+            drafter_bytes, drafter_type = 0, ""
             notes.append(f"Drafter skipped: {tradeoff}; using zero-VRAM ngram-mod")
 
     if not config.fit_context and (fit is None or fit["context"] < target_ctx):
@@ -1938,7 +1939,7 @@ def plan_fit(
             mmproj_bytes=mmproj_bytes, vision=config.vision, slots=slots, ubatch_size=ub,
             card_total_mib=card_total,
         )
-        extra_bpt = gemma_dflash_kv_bytes_per_token(geom) if "dflash" in drafter_type else 0
+        extra_bpt = gemma_drafter_bytes_per_token(geom, kv_k, kv_v, drafter_type, ub)
         kv_gib = gemma_estimate_kv_gib(geom, target_ctx, kv_k, kv_v, slots=slots, ubatch_size=ub) + target_ctx * extra_bpt / (1024 ** 3)
         headroom = OS_HEADROOM_WIN_GIB if os.name == "nt" else OS_HEADROOM_LINUX_GIB
         fit = {

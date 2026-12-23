@@ -26,6 +26,32 @@ class CatalogAndVramTests(unittest.TestCase):
                 if spec.get("lora"):
                     self.assertIn(spec["lora"], catalog.ALL_ARTIFACTS, mid)
 
+    def test_every_model_plans_on_every_card_with_auto_fit_off(self) -> None:
+        cards = [
+            {"index": 0, "name": name, "vendor": vendor, "backend": backend, "mem_total": gib * 1024.0, "mem_free": gib * 1000.0}
+            for name, vendor, backend, gib in (
+                ("NVIDIA GeForce RTX 5090", "nvidia", "cuda", 32), ("NVIDIA GeForce RTX 4090", "nvidia", "cuda", 24),
+                ("NVIDIA GeForce RTX 3080 Ti", "nvidia", "cuda", 12), ("AMD Radeon RX 6800 XT", "amd", "vulkan", 16),
+            )
+        ]
+        for mid in catalog.MODELS:
+            for fit_context in (True, False):
+                config = Config(scan_dirs=[], model=mid, context_size=262_144, fit_context=fit_context)
+                for card in cards:
+                    with self.subTest(model=mid, card=card["name"], fit_context=fit_context):
+                        plan = vram.plan_fit(config, mid, card, host_ram_gib=64.0, avail_ram_gib=48.0)
+                        self.assertEqual(plan["model_id"], mid)
+
+    def test_forced_context_counts_the_drafter_like_the_fitted_one(self) -> None:
+        card = {"index": 0, "name": "NVIDIA GeForce RTX 3080 Ti", "vendor": "nvidia", "mem_total": 12288.0, "mem_free": 11800.0}
+        for mid in ("muse-glimmer-official-q4", "gemma4-31b-q4xl-32g"):
+            forced = vram.plan_fit(Config(scan_dirs=[], model=mid, context_size=131_072, fit_context=False), mid, card)
+            bare = vram.plan_fit(
+                Config(scan_dirs=[], model=mid, context_size=131_072, fit_context=False, spec_enabled=False), mid, card)
+            self.assertEqual((forced["context"], bare["context"]), (131_072, 131_072))
+            if forced["drafter"]:
+                self.assertGreater(forced["kv_gib"], bare["kv_gib"])
+
     def test_aliases_resolve_to_valid_models(self) -> None:
         for alias, target in catalog.MODEL_ALIASES.items():
             self.assertIn(target, catalog.MODELS, alias)
