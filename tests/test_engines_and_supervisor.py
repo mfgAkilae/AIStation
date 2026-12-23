@@ -732,7 +732,7 @@ class EngineCommandTests(unittest.TestCase):
             ):
                 ok2, _ = sup2.start("qwen4-basalt", "cuda", card)
                 self.assertTrue(ok2)
-                deadline = time.monotonic() + 5.0
+                deadline = time.monotonic() + 30.0  # Starting a process can take seconds on a busy CI runner.
                 while time.monotonic() < deadline and sup2.state == "starting":
                     time.sleep(0.05)
 

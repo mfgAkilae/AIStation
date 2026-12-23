@@ -52,7 +52,9 @@ VersionInfoVersion={#MyAppFileVersion}
 VersionInfoCompany=mfgAkilae
 VersionInfoDescription=AI Station Setup
 VersionInfoProductName=AI Station
-VersionInfoProductVersion={#MyAppVersion}
+; Windows only accepts numbers here, so the text field carries the name of a beta.
+VersionInfoProductVersion={#MyAppFileVersion}
+VersionInfoProductTextVersion={#MyAppVersion}
 VersionInfoCopyright=Copyright (c) mfgAkilae
 VersionInfoOriginalFileName={#MyOutputBaseFilename}.exe
 
