@@ -55,8 +55,7 @@ def isolated_env():
         os.environ["HOME"] = str(tmp / "home")
         with mock.patch("ai_station.engines.qwen4._system_cublas", return_value=True), \
              mock.patch("ai_station.config.discover_sibling_assets", return_value={"qwen_prefixes": [], "model_dirs": [], "llama_bins": []}), \
-             mock.patch("ai_station.engines.basalt.discover_sibling_assets", return_value={"qwen_prefixes": [], "model_dirs": [], "llama_bins": []}), \
-             mock.patch("ai_station.provision.discover_sibling_assets", return_value={"qwen_prefixes": [], "model_dirs": [], "llama_bins": []}):
+             mock.patch("ai_station.engines.basalt.discover_sibling_assets", return_value={"qwen_prefixes": [], "model_dirs": [], "llama_bins": []}):
             try:
                 yield tmp
             finally:
@@ -119,9 +118,7 @@ class MuseGlimmerTests(unittest.TestCase):
             import numpy as np
         except ImportError:
             self.skipTest("Requires Basalt sidecar NumPy")
-        from ai_station.engines.betta import quantize, SOURCE_SHA256
-        spec = basalt_engine.pack_spec("betta-30b-v1e-basalt")
-        self.assertEqual(spec["checkpoint_files"][basalt_engine.BETTA_GGUF][2], SOURCE_SHA256)
+        from ai_station.engines.betta import quantize
         blocks = np.zeros(2, dtype=[("d", "<f2"), ("q", "i1", 32)])
         blocks["d"][0] = -1
         blocks["q"][0, :4] = [-6, 6, 1, -2]
@@ -132,25 +129,61 @@ class MuseGlimmerTests(unittest.TestCase):
         self.assertEqual(packed[8], 15)
         self.assertEqual(packed[16:], bytes(16))
 
-    def test_betta_resolves_official_pack_dependency(self):
+    def test_gguf_conversions_resolve_the_official_pack_and_pin_their_source(self):
+        from ai_station.engines.betta import SOURCES
+        for alias, size, replaced in (("betta", 29_612_982_336, None), ("muse-atomic", 29_612_982_752, 105)):
+            with self.subTest(model=alias), isolated_env() as root:
+                mid = catalog.resolve_model_id(alias)
+                source = basalt_engine.muse_gguf_source(mid)
+                cfg = cfg_mod.Config(storage_dir=str(root))
+                with mock.patch.object(basalt_engine, "find_model_file", return_value=None):
+                    assets = provision.resolve_model_assets(cfg, mid, card=RTX_5090)
+                rows = {r["key"]: r for r in assets["files"]}
+                self.assertIn("base_basalt_muse_pack", rows)
+                self.assertEqual(rows["muse_ckpt_" + source]["bytes"], size)
+                self.assertFalse(assets["installed"])
+                only = SOURCES[basalt_engine.pack_spec(mid)["checkpoint_files"][source][2]][2]
+                names = ["token_embd.weight", "output.weight", "output_norm.weight", "v.blk.0.ffn_down.weight"] + [
+                    f"blk.{i}.{part}" for i in range(52)
+                    for part in ("attn_qgkv.weight", "attn_output.weight", "attn_output.scale", "ffn_up.weight",
+                                 "ffn_down.weight", "ffn_down.input_scale", "post_ffw_norm.weight")]
+                self.assertEqual(only and sum(bool(only.fullmatch(n)) for n in names), replaced)
+        self.assertEqual(basalt_engine.muse_gguf_source("muse-glimmer-basalt"), "")
+
+    def test_atomic_conversion_uses_the_official_pack_and_its_own_gguf(self):
         with isolated_env() as root:
-            cfg = cfg_mod.Config(storage_dir=str(root))
-            with mock.patch.object(basalt_engine, "find_model_file", return_value=None):
-                assets = provision.resolve_model_assets(cfg, "betta", card=RTX_5090)
-            rows = {r["key"]: r for r in assets["files"]}
-            self.assertIn("base_basalt_muse_pack", rows)
-            self.assertEqual(rows["muse_ckpt_" + basalt_engine.BETTA_GGUF]["bytes"], 29_612_982_336)
-            self.assertFalse(assets["installed"])
+            mid = "muse-glimmer-basalt-atomic"
+            cfg = cfg_mod.Config(storage_dir=str(root), scan_dirs=[])
+            spec = basalt_engine.pack_spec(mid)
+            base = root / "models" / spec["dir"] / "base.basalt"
+            with mock.patch.object(
+                        basalt_engine, "find_model_file",
+                        side_effect=lambda _dir, key, **_kw: base if key == "muse-glimmer-basalt" else None), \
+                    mock.patch.object(basalt_engine, "find_muse_checkpoint_file", return_value=None), \
+                    mock.patch.object(provision, "download_file_resumable") as download, \
+                    mock.patch.object(basalt_engine, "find_converter_root", return_value=root), \
+                    mock.patch.object(basalt_engine, "supports_museglimmer", return_value=True), \
+                    mock.patch.object(basalt_engine, "find_runtime", return_value=root), \
+                    mock.patch.object(basalt_engine, "convert_museglimmer_via_basalt_python") as convert:
+                try:
+                    provision.provision_model(cfg, mid, "cuda", None, card=RTX_5090, host_ram_gib=64.0)
+                except RuntimeError:
+                    pass  # The mocked conversion leaves no pack behind.
+            self.assertEqual(convert.call_args.kwargs["gguf_base"], base)
+            self.assertEqual(convert.call_args.kwargs["gguf_source"], spec["gguf_source"])
+            url = download.call_args.args[0]
+            self.assertIn(f"{spec['repo']}/resolve/{spec['rev']}/{spec['gguf_source']}", url)
+            self.assertEqual(download.call_count, 1)
 
     def test_catalog_models_aliases_sha256_and_geometry(self) -> None:
         self.assertIn("muse", catalog.FAMILIES)
         self.assertIn("muse", catalog.FAMILY_ORDER)
         muse_models = {k: v for k, v in catalog.MODELS.items() if v["family"] == "muse"}
-        self.assertEqual(len(muse_models), 14)
+        self.assertEqual(len(muse_models), 18)
         basalt_muse = [k for k, v in muse_models.items() if v["engine"] == "basalt"]
         llama_muse = [k for k, v in muse_models.items() if v["engine"] == "llama_muse"]
-        self.assertEqual(len(basalt_muse), 5)
-        self.assertEqual(len(llama_muse), 9)
+        self.assertEqual(len(basalt_muse), 6)
+        self.assertEqual(len(llama_muse), 12)
 
         # Verify every GGUF/drafter/mmproj/LoRA artifact has valid 64-char hex SHA-256 and positive byte count
         for akey, art in catalog.MUSE_ARTIFACTS.items():
@@ -175,6 +208,7 @@ class MuseGlimmerTests(unittest.TestCase):
             ("muse-uncensored", "muse-glimmer-basalt-uncensored"),
             ("muse-openuncensored", "muse-glimmer-basalt-openuncensored"),
             ("muse-abliterated", "muse-glimmer-basalt-abliterated"),
+            ("muse-atomic", "muse-glimmer-basalt-atomic"),
             ("muse-coder", "muse-glimmer-coder-q4"),
             ("muse-heretic", "muse-glimmer-heretic-iq4"),
             ("muse-cyber", "muse-glimmer-cyberdefend-q4"),

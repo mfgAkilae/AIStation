@@ -7,7 +7,6 @@ import json
 import os
 import re
 import shlex
-import shutil
 import stat
 import subprocess
 import sys
@@ -44,6 +43,7 @@ KEY_MUSE_OFFICIAL = "muse-glimmer-basalt"
 KEY_MUSE_UNCENSORED = "muse-glimmer-basalt-uncensored"
 KEY_MUSE_OPENUNCENSORED = "muse-glimmer-basalt-openuncensored"
 KEY_MUSE_ABLITERATED = "muse-glimmer-basalt-abliterated"
+KEY_MUSE_ATOMIC = "muse-glimmer-basalt-atomic"
 KEY_MISTRAL5_OFFICIAL = "mistral5-nano-basalt"
 KEY_MISTRAL5_UNCENSORED = "mistral5-nano-basalt-uncensored"
 KEY_MISTRAL5_HERETIC = "mistral5-nano-basalt-heretic"
@@ -73,6 +73,7 @@ MUSE_KEYS = (
     KEY_MUSE_UNCENSORED,
     KEY_MUSE_OPENUNCENSORED,
     KEY_MUSE_ABLITERATED,
+    KEY_MUSE_ATOMIC,
 )
 MISTRAL5_KEYS = (
     KEY_MISTRAL5_OFFICIAL,
@@ -1025,12 +1026,28 @@ PACKS[KEY_BETTA] = {
     "file": "Betta-30B-v1e-NVFP4.basalt",
     "repo": "BeaverAI/Betta-30B-v1e-GGUF",
     "rev": "d126151a7cc3c4219837219aed117a72386be376",
-    "build_mode": "betta_q8",
+    "build_mode": "muse_gguf",
+    "gguf_source": BETTA_GGUF,
     "checkpoint_subdir": "checkpoint-betta-v1e",
     "checkpoint_files": {
         BETTA_GGUF: (BETTA_GGUF, 29_612_982_336, "f71956bc63be7bbb97ba5d3d3b1084e7b795be6482540f416cfe05381d35279b"),
     },
     "local_build_hint": "Requantizes BeaverAI Q8_0 using the official Muse Glimmer pack for calibration and DFlash-2.",
+}
+MUSE_ATOMIC_GGUF = "Muse-Glimmer-1.5-30B-Uncensored-Q8_0.gguf"
+PACKS[KEY_MUSE_ATOMIC] = {
+    **PACKS[KEY_MUSE_OFFICIAL],
+    "file": "Muse-Glimmer-1.5-30B-Uncensored-Atomic-NVFP4.basalt",
+    "repo": "AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF",
+    "rev": "e7a89419e5ef0e888720dd2eca9c7e76fdbfb9a2",
+    "build_mode": "muse_gguf",
+    "gguf_source": MUSE_ATOMIC_GGUF,
+    "checkpoint_subdir": "checkpoint-atomic-uncensored",
+    "checkpoint_files": {
+        MUSE_ATOMIC_GGUF: (
+            MUSE_ATOMIC_GGUF, 29_612_982_752, "804a11de4dda3d941ff43a3e3fb279288d0d5cf27a92a1e0624ec807b3dd20d7"),
+    },
+    "local_build_hint": "Replaces the 105 edited matrices of the official Muse Glimmer pack with AtomicChat's Q8_0 weights.",
 }
 
 MEMORY_MODES = ("auto", "ram", "ssd")
@@ -1112,6 +1129,11 @@ def is_glm5_exl3(model_id: str | None) -> bool:
 
 def is_glm5_exl3_hybrid(model_id: str | None) -> bool:
     return str(model_id or "").strip().lower() in GLM5_EXL3_HYBRID_KEYS
+
+
+def muse_gguf_source(model_id: str | None) -> str:
+    """GGUF that is requantized on top of the official Muse pack, or an empty string."""
+    return str((PACKS.get(str(model_id or "").strip().lower()) or {}).get("gguf_source") or "")
 
 
 def is_museglimmer(model_id: str | None) -> bool:
@@ -2058,13 +2080,14 @@ def convert_museglimmer_via_basalt_python(
     out_pack: Path,
     *,
     name: str,
-    betta_base: Path | None = None,
+    gguf_base: Path | None = None,
+    gguf_source: str = "",
     converter_root: Path | None = None,
     progress_cb: Callable[[int, int], None] | None = None,
     cancel_event: threading.Event | None = None,
     log_cb: Callable[[str], None] | None = None,
 ) -> Path:
-    """Build a Muse pack from a checkpoint or Betta GGUF using the Basalt sidecar."""
+    """Build a Muse pack from a checkpoint, or from a Q8_0 GGUF and the official pack, using the Basalt sidecar."""
     tool_root = _resolve_converter_root(runtime_root, converter_root)
     conv = tool_root / "tools" / "convert" / "convert.py"
     if not conv.is_file():
@@ -2083,11 +2106,11 @@ def convert_museglimmer_via_basalt_python(
     if drafter_dir is not None and drafter_dir.is_dir():
         script_args.extend(["--drafter", str(drafter_dir.resolve())])
 
-    if betta_base is not None:
+    if gguf_base is not None:
         from ..config import resource_path
         conv = resource_path("engines/betta.py")
-        script_args = [str(tool_root.resolve()), str((checkpoint_dir / BETTA_GGUF).resolve()),
-                       str(betta_base.resolve()), str(tmp_out.resolve()), name]
+        script_args = [str(tool_root.resolve()), str((checkpoint_dir / gguf_source).resolve()),
+                       str(gguf_base.resolve()), str(tmp_out.resolve()), name]
 
     cmd, env = _converter_subprocess_spec(py_exe, vendor_dir, tool_root, conv, script_args)
 

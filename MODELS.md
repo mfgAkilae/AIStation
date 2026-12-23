@@ -1,6 +1,6 @@
 # AI Station — Model Catalog
 
-AI Station includes **100 curated models** across **7 model families** plus automatic discovery of arbitrary **Local GGUFs**.
+AI Station includes **104 curated models** across **7 model families** plus automatic discovery of arbitrary **Local GGUFs**.
 
 ## 1. Qwen4 35B A3B (25 models · 1M Context)
 
@@ -55,7 +55,7 @@ Mistral AI & NVIDIA Nemotron Coalition's 95.2B total / 6.7B active hybrid MoE ar
 | `mistral5-nano-cyber-derisked-iq3` | llama.cpp b13525+ (CUDA / Vulkan / ROCm) | Cybersecurity | Zapdev / Blackfrost Cyber Derisked `UD-IQ3_XXS` (40.0 GB, 68/68 DWM trunk pinned Q8_0) + L40 MTP + Vision | **24–32 GB Non-Blackwell · Cybersecurity** — **Cyber-10 0 refusals**, SecEval-150 94.67%, Pareto-verified DWM protection |
 | `mistral5-nano-cyber-derisked-iq2` | llama.cpp b13525+ (CUDA / Vulkan / ROCm) | Cybersecurity | Zapdev / Blackfrost Cyber Derisked `UD-IQ2_XXS` (28.3 GB, 68/68 DWM trunk pinned Q8_0) + L40 MTP + Vision | **12–32 GB GPUs · Fast Cybersecurity GGUF** — **Cyber-10 0 refusals** verified, fits **100% in 32 GB VRAM** |
 
-## 3. Muse Glimmer 1.5 (14 curated models · Basalt 0.10.0 NVFP4 & llama.cpp · 1M Context · Vision + Video)
+## 3. Muse Glimmer 1.5 (18 curated models · Basalt 0.10.0 NVFP4 & llama.cpp · 1M Context · Vision + Video)
 
 Meta Superintelligence Labs' 30B dense hybrid-attention architecture (52 layers: 39 SWA w=2048 + 13 global layers, 2 KV heads, 1M context, native vision + video, Meta DFlash-2 speculative drafter). Includes 4 hardware-adapted 1-click presets (**Speed**, **Official · 1M**, **Uncensored**, **Security / Red-Team**).
 
@@ -66,13 +66,17 @@ Meta Superintelligence Labs' 30B dense hybrid-attention architecture (52 layers:
 | `muse-glimmer-basalt-uncensored` | Basalt 0.10.0+ (`museglimmer`) | Uncensored | Bzzimmy Surgical Uncensored NVFP4 + shared DFlash-2 (zero-copy shard 5 + tokenizer reuse) | **16–32 GB Blackwell · Uncensored** — minimal refusal-direction edit preserving Meta 1.5 coding, reasoning & vision |
 | `muse-glimmer-basalt-openuncensored` | Basalt 0.10.0+ (`museglimmer`) | Uncensored | melkorvp OpenUncensored NVFP4 + shared DFlash-2 | **16–32 GB Blackwell · Security / Red-Team & Uncensored** — removes false-positive security/red-team refusals while keeping full 1.5 Terminal-Bench & coding strength |
 | `muse-glimmer-basalt-abliterated` | Basalt 0.10.0+ (`museglimmer`) | Uncensored | satellitedown Oblique-Abliterated NVFP4 + shared DFlash-2 (zero-copy shards 2–5 + tokenizer reuse; only 4.45 GB unique shard 1) | **16–32 GB Blackwell · Fast Uncensored Switch** — oblique projection abliteration with minimal extra download when Official NVFP4 is already present |
+| `muse-glimmer-basalt-atomic` | Basalt 0.10.0+ (`museglimmer`) | Uncensored | [AtomicChat Uncensored](https://huggingface.co/AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF) on the official NVFP4 pack + DFlash-2 | **16–32 GB Blackwell · AtomicChat edit** — replaces only the 105 edited matrices, requantized from the pinned Q8_0 (29.6 GB). All other tensors stay bit-identical to Meta's pack. Allow 90 GB for a fresh setup or 50 GB with the base pack |
 | `muse-glimmer-official-q4` | llama.cpp (CUDA / Vulkan / ROCm) | Official | Meta Official `INT4-Q4_K` (15.69 GB) + Meta DFlash-2 `INT4-Q4_K` + INT4 Vision/Video `mmproj` | **24–32 GB Non-Blackwell NVIDIA & AMD GPUs** — official Meta QAD 4-bit GGUF with full multimodal & DFlash-2 |
 | `muse-glimmer-q6xl` | llama.cpp (CUDA / Vulkan / ROCm) | Standard | Unsloth `UD-Q6_K_XL` (26.25 GB) + Unsloth DFlash-2 Q8_0 + Q8_0 Vision/Video `mmproj` | **32 GB Max-Precision GGUF** — near-BF16 6-bit Dynamic XL GGUF for 32 GB cards |
 | `muse-glimmer-fast-iq3` | llama.cpp (CUDA / Vulkan / ROCm) | Standard | Akahsizrr `KLDQ-v4-MCKP-IQ3_XXS` (11.19 GB) + ggml-org DFlash-2 Q4_0 | **16–32 GB Fast GGUF** — Hessian MCKP 3-bit for high tok/s and large context headroom on 16 GB+ GPUs |
 | `muse-glimmer-fast-iq2` | llama.cpp (CUDA / Vulkan / ROCm) | Standard | Unsloth `UD-IQ2_XXS` (10.74 GB) + ggml-org DFlash-2 Q4_0 (auto-drops to `ngram-mod` if tight) | **12–16 GB Compact / Ultra-Fast GGUF** — fits 12 GB GPUs (RTX 3080 Ti / 4070 Ti / 5070) |
 | `muse-glimmer-coder-q4` | llama.cpp (CUDA / Vulkan / ROCm) | Fine-Tune | Meta Official `INT4-Q4_K` + `verycoololiver` Fable-5.1 Coder Distill GGUF LoRA (210 MB) | **24–32 GB Coding Fine-Tune** — zero-copy base GGUF reuse with `--lora` (+4.2% HumanEval+) |
+| `muse-glimmer-uncensored-q6k` | llama.cpp (CUDA / Vulkan / ROCm) | Uncensored | AtomicChat Uncensored `Q6_K` (22.87 GB) + ggml-org DFlash-2 Q4_0 + Vision/Video `mmproj` | **32 GB Uncensored Precision** — 96.8% top-1 agreement with BF16 |
 | `muse-glimmer-uncensored-q4` | llama.cpp (CUDA / Vulkan / ROCm) | Uncensored | AtomicChat Uncensored `Q4_K_M` (16.94 GB) + Meta DFlash-2 + Vision/Video `mmproj` | **24–32 GB #1 Uncensored GGUF** |
-| `muse-glimmer-uncensored-iq3` | llama.cpp (CUDA / Vulkan / ROCm) | Uncensored | AtomicChat Uncensored `IQ3_XXS` (11.14 GB) + ggml-org DFlash-2 Q4_0 | **16 GB Uncensored GGUF** |
+| `muse-glimmer-uncensored-iq3` | llama.cpp (CUDA / Vulkan / ROCm) | Uncensored | AtomicChat Uncensored `RCO-10650M-IQ3_S_RCO` (10.65 GB) + ggml-org DFlash-2 Q4_0 | **16 GB Uncensored GGUF** — 90.0% top-1, level with the former `IQ3_XXS` in a smaller file |
+| `muse-glimmer-uncensored-iq2` | llama.cpp (CUDA / Vulkan / ROCm) | Uncensored | AtomicChat Uncensored `RCO-9800M-IQ2_XXS_RL` (9.80 GB) + ggml-org DFlash-2 Q4_0 | **12 GB Uncensored GGUF** — 88.5% top-1, up to 128K context on 12 GB |
+| `muse-glimmer-uncensored-gsq-iq2` | llama.cpp (CUDA / Vulkan / ROCm) | Uncensored | AtomicChat Uncensored `GSQ-RCO-7950M-IQ2_XXS_S` (7.95 GB) + ggml-org DFlash-2 Q4_0 | **10–12 GB Uncensored GGUF** — 80.7% top-1, for cards the 9.8 GB file does not fit |
 | `muse-glimmer-heretic-iq4` | llama.cpp (CUDA / Vulkan / ROCm) | Uncensored | `synthetic0x` Heretic imatrix `IQ4_NL` (16.04 GB) + Meta DFlash-2 + Vision/Video `mmproj` | **24–32 GB Heretic Uncensored GGUF** |
 | `muse-glimmer-cyberdefend-q4` | llama.cpp (CUDA / Vulkan / ROCm) | Cybersecurity | `zapabobouj` CyberDefend Abliterated `Q4_K_M` (16.94 GB, **Muse Glimmer 1.0** · 34L pruned) | **24–32 GB Dedicated CyberDefend GGUF** — dedicated abliterated security/red-team fine-tune based on Muse Glimmer 1.0 (no dedicated Muse Glimmer 1.5 Cyber SFT exists on Hugging Face yet as of Dec 2026) |
 

@@ -2061,9 +2061,9 @@ def build_muse_profiles(
             {
                 "id": "muse_uncensored",
                 "name": "Uncensored",
-                "badge": "IQ3_XXS",
+                "badge": "RCO IQ3",
                 "model_id": "muse-glimmer-uncensored-iq3",
-                "detail": "AtomicChat Uncensored IQ3_XXS (11.1 GB) + DFlash-2 Q4_0 — fits 16 GB VRAM cleanly with Q4_0 KV.",
+                "detail": "AtomicChat Uncensored RCO IQ3 (10.6 GB) + DFlash-2 Q4_0 — fits 16 GB VRAM cleanly with Q4_0 KV.",
                 "patch": _gguf_patch("balanced", kv="q4_0/q4_0", vision=False),
             },
             {
@@ -2072,7 +2072,7 @@ def build_muse_profiles(
                 "badge": "Uncensored 1.5",
                 "model_id": "muse-glimmer-uncensored-iq3",
                 "detail": (
-                    "AtomicChat Uncensored 1.5 IQ3_XXS (11.1 GB) tuned for 16 GB security/red-team workflows without refusals "
+                    "AtomicChat Uncensored 1.5 RCO IQ3 (10.6 GB) tuned for 16 GB security/red-team workflows without refusals "
                     "(CyberDefend 1.0 Q4_K_M is 16.9 GB and requires 24 GB+ VRAM)."
                 ),
                 "patch": _gguf_patch("max_speed", kv="q4_0/q4_0", vision=False),
@@ -2100,9 +2100,9 @@ def build_muse_profiles(
             {
                 "id": "muse_uncensored",
                 "name": "Uncensored",
-                "badge": "IQ3_XXS",
-                "model_id": "muse-glimmer-uncensored-iq3",
-                "detail": "AtomicChat Uncensored IQ3_XXS (11.1 GB) — fits 12 GB with zero-VRAM n-gram or 2-GPU split.",
+                "badge": "RCO IQ2",
+                "model_id": "muse-glimmer-uncensored-iq2",
+                "detail": "AtomicChat Uncensored RCO IQ2 (9.8 GB) — up to 128K context on 12 GB with zero-VRAM n-gram.",
                 "patch": _gguf_patch("balanced", kv="q4_0/q4_0", vision=False, second_gpu=has_sec),
             },
             {

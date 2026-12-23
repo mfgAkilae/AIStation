@@ -147,7 +147,7 @@ MUSE_GGML_REV = "4d7120d7c9272fb8b6a99856c30d1a551dcbc2aa"
 MUSE_KLDQ_REPO = "Akahsizrr/Muse-Glimmer-1.5-30B-KLDQ-v4-GGUF"
 MUSE_KLDQ_REV = "ceddba8cf73e74c76dae1dfb22422260ef6536ac"
 MUSE_ATOMIC_UNC_REPO = "AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF"
-MUSE_ATOMIC_UNC_REV = "bf8fdd74c85fb5203b6e015733f1a7621be8ac7d"
+MUSE_ATOMIC_UNC_REV = "e7a89419e5ef0e888720dd2eca9c7e76fdbfb9a2"
 MUSE_HERETIC_REPO = "synthetic0x/Muse-Glimmer-1.5-30B-Heretic-GGUF"
 MUSE_HERETIC_REV = "80365b3aefedb605a56026973f8fdb8c0263517e"
 MUSE_FABLE_LORA_REPO = "verycoololiver/Muse-Glimmer-1.5-30B-Fable-5.1-Coder-Distill-LoRA-GGUF"
@@ -556,18 +556,39 @@ MUSE_ARTIFACTS: dict[str, dict] = {
         "sha256": "e47bd96abd79f277b86a73869b8cdcd29236b8a3a292940aff608cf5ea921339",
         "role": "target", "geom": "muse-glimmer-1.5", "family": "muse",
     },
+    "muse_target_unc_q6k": {
+        "repo": MUSE_ATOMIC_UNC_REPO, "rev": MUSE_ATOMIC_UNC_REV,
+        "remote": "Muse-Glimmer-1.5-30B-Uncensored-Q6_K.gguf", "local": "Muse-Glimmer-1.5-30B-Uncensored-Q6_K.gguf",
+        "bytes": 22_867_239_904,
+        "sha256": "090ef24490baf0a13ce916e9e9f0144fe0bd451981b9f0e3cb3a27e76b498ef4",
+        "role": "target", "geom": "muse-glimmer-1.5", "family": "muse",
+    },
     "muse_target_unc_q4km": {
         "repo": MUSE_ATOMIC_UNC_REPO, "rev": MUSE_ATOMIC_UNC_REV,
         "remote": "Muse-Glimmer-1.5-30B-Uncensored-Q4_K_M.gguf", "local": "Muse-Glimmer-1.5-30B-Uncensored-Q4_K_M.gguf",
-        "bytes": 16_935_315_808,
-        "sha256": "bb4b690104688c195ea1ff9bc8eb8ba6db5fe8a5c8cd27a86df30193ed6365c9",
+        "bytes": 16_935_316_192,
+        "sha256": "8550cacbb313e343263de526873a3b2300da712b92e7600be4e3b1301c7381a3",
         "role": "target", "geom": "muse-glimmer-1.5", "family": "muse",
     },
     "muse_target_unc_iq3": {
         "repo": MUSE_ATOMIC_UNC_REPO, "rev": MUSE_ATOMIC_UNC_REV,
-        "remote": "Muse-Glimmer-1.5-30B-Uncensored-IQ3_XXS.gguf", "local": "Muse-Glimmer-1.5-30B-Uncensored-IQ3_XXS.gguf",
-        "bytes": 11_142_406_176,
-        "sha256": "b4ffe46457d1746c25765d3e11732c4930bfbd653edaed261f45892078d55b12",
+        "remote": "Muse-Glimmer-1.5-30B-Uncensored-RCO-10650M-IQ3_S_RCO.gguf", "local": "Muse-Glimmer-1.5-30B-Uncensored-RCO-10650M-IQ3_S_RCO.gguf",
+        "bytes": 10_649_952_448,
+        "sha256": "4f6695bf45e374ca2115ba8c8c2989314474f6d72f16bd2af273a53f2ddf69f8",
+        "role": "target", "geom": "muse-glimmer-1.5", "family": "muse",
+    },
+    "muse_target_unc_rco_iq2": {
+        "repo": MUSE_ATOMIC_UNC_REPO, "rev": MUSE_ATOMIC_UNC_REV,
+        "remote": "Muse-Glimmer-1.5-30B-Uncensored-RCO-9800M-IQ2_XXS_RL.gguf", "local": "Muse-Glimmer-1.5-30B-Uncensored-RCO-9800M-IQ2_XXS_RL.gguf",
+        "bytes": 9_799_984_576,
+        "sha256": "3a54d089720938448777a44ae8a9dd546b64bc7d2b90558e26facf34ca613b86",
+        "role": "target", "geom": "muse-glimmer-1.5", "family": "muse",
+    },
+    "muse_target_unc_gsq_iq2": {
+        "repo": MUSE_ATOMIC_UNC_REPO, "rev": MUSE_ATOMIC_UNC_REV,
+        "remote": "Muse-Glimmer-1.5-30B-Uncensored-GSQ-RCO-7950M-IQ2_XXS_S.gguf", "local": "Muse-Glimmer-1.5-30B-Uncensored-GSQ-RCO-7950M-IQ2_XXS_S.gguf",
+        "bytes": 7_949_829_568,
+        "sha256": "0caea143a0a77ed5ddce4221e2de6d09802fe788ec6647052108eae297cc15e6",
         "role": "target", "geom": "muse-glimmer-1.5", "family": "muse",
     },
     "muse_target_heretic_iq4": {
@@ -2097,6 +2118,31 @@ def _muse_models() -> dict[str, dict]:
         },
     }
 
+    basalt_models[basalt_engine.KEY_MUSE_ATOMIC] = {
+        **basalt_models[basalt_engine.KEY_MUSE_UNCENSORED],
+        "short": "Muse 1.5 AtomicChat NVFP4",
+        "title": "Muse Glimmer 1.5 30B · AtomicChat Uncensored (Basalt NVFP4)",
+        "quant_badge": "ATOMIC NVFP4",
+        "badge": "Basalt NVFP4 · 105 matrices",
+        "label": "[16-32 GB Blackwell] Muse Glimmer 1.5 AtomicChat Uncensored Basalt NVFP4 (DFlash-2, 1M)",
+        "api_model_id": "muse-glimmer-1.5-30b-atomic-uncensored-basalt",
+        "variant": "Meta NVFP4 + AtomicChat refusal ablation + Meta DFlash-2",
+        "quality_label": "Meta's NVFP4 with 105 matrices requantized from AtomicChat Q8_0",
+        "tagline": (
+            "AtomicChat's refusal ablation on Meta's official NVFP4 pack. Only the 105 edited matrices are replaced, "
+            "so every other weight, the vision tower and DFlash-2 stay bit-identical to the official release."
+        ),
+        "why_choose": (
+            "The most downloaded uncensored Muse Glimmer 1.5 edit at native Blackwell NVFP4 speed. The upstream Q4_K_M "
+            "refused 0 of 81 English test prompts and kept its MMLU score."
+        ),
+        "best_for": "RTX 50-series Blackwell GPUs that should run the AtomicChat edit on Basalt instead of llama.cpp.",
+        "tradeoff": (
+            "Converted locally from a 29.6 GB Q8_0 download plus the official pack. Allow about 90 GB disk space for a "
+            "fresh setup or 50 GB with the official pack."
+        ),
+    }
+
     basalt_models[basalt_engine.KEY_BETTA] = {
         **basalt_models[basalt_engine.KEY_MUSE_OFFICIAL],
         "category": "standard",
@@ -2217,22 +2263,73 @@ def _muse_models() -> dict[str, dict]:
             "best_for": "Non-Blackwell 24–32 GB GPUs wanting unrestricted Muse Glimmer 1.5 with DFlash-2 speed.",
             "tradeoff": "On Blackwell GPUs prefer Muse 1.5 Bzzimmy/OpenUncensored on Basalt 0.10.0 NVFP4.",
         },
+        "muse-glimmer-uncensored-q6k": {
+            "category": "uncensored", "tone": "sub", "short": "Muse 1.5 Uncensored Q6",
+            "title": "Muse Glimmer 1.5 30B · AtomicChat Uncensored Q6_K", "quant_badge": "UNCENSORED Q6",
+            "badge": "32 GB Uncensored Precision",
+            "label": "[32 GB] Muse Glimmer 1.5 AtomicChat Uncensored Q6_K + DFlash-2 Q4",
+            "tier": "32gb", "min_vram_gib": 26, "geom": "muse-glimmer-1.5",
+            "target": "muse_target_unc_q6k", "drafter": "muse_dflash_q4_0", "mmproj": "muse_mmproj_int4",
+            "drafter_label": "ggml-org DFlash-2 Q4_0 (1.57 GB · 16 draft tokens)",
+            "spec_type": "ngram-mod,draft-dflash2", "draft_n_max": 16,
+            "context": 262_144, "kv_k": "q8_0", "kv_v": "q8_0", "batch_size": 2048, "ubatch_size": 512,
+            "variant": "AtomicChat Uncensored Q6_K + DFlash-2 Q4_0",
+            "quality_label": "6-Bit Uncensored (22.9 GB · 96.8% Top-1 vs BF16)",
+            "tagline": "The most precise AtomicChat uncensored Muse Glimmer 1.5 that leaves room for context on a 32 GB GPU.",
+            "why_choose": "Matches the next token of the original BF16 model 96.8% of the time, against 94.8% for Q4_K_M.",
+            "best_for": "32 GB GPUs, or two GPUs, that favor precision over speed.",
+            "tradeoff": "Slower than Q4_K_M. On Blackwell GPUs the Basalt NVFP4 variant is faster.",
+        },
         "muse-glimmer-uncensored-iq3": {
             "category": "uncensored", "tone": "sub", "short": "Muse 1.5 Uncensored IQ3",
-            "title": "Muse Glimmer 1.5 30B · AtomicChat Uncensored IQ3_XXS", "quant_badge": "UNCENSORED IQ3",
+            "title": "Muse Glimmer 1.5 30B · AtomicChat Uncensored RCO IQ3", "quant_badge": "UNCENSORED IQ3",
             "badge": "16 GB Uncensored",
-            "label": "[16 GB] Muse Glimmer 1.5 AtomicChat Uncensored IQ3_XXS + DFlash-2 Q4",
+            "label": "[16 GB] Muse Glimmer 1.5 AtomicChat Uncensored RCO IQ3 + DFlash-2 Q4",
             "tier": "16gb", "min_vram_gib": 14, "geom": "muse-glimmer-1.5",
             "target": "muse_target_unc_iq3", "drafter": "muse_dflash_q4_0", "mmproj": "muse_mmproj_int4",
             "drafter_label": "ggml-org DFlash-2 Q4_0 (1.57 GB · 16 draft tokens)",
             "spec_type": "ngram-mod,draft-dflash2", "draft_n_max": 16,
             "context": 131_072, "kv_k": "q8_0", "kv_v": "q4_0", "batch_size": 2048, "ubatch_size": 512,
-            "variant": "AtomicChat Uncensored IQ3_XXS + DFlash-2 Q4_0",
-            "quality_label": "Compact 3-Bit Uncensored (11.1 GB)",
-            "tagline": "Compact 11.1 GB uncensored Muse Glimmer 1.5 IQ3_XXS + DFlash-2 Q4_0 sized for 16 GB GPUs.",
-            "why_choose": "Fits 100% on 16 GB GPUs (RTX 5070 Ti / 4080 / RX 9070 XT / RX 6800 XT) with DFlash-2 and 128K+ context.",
-            "best_for": "16 GB GPUs wanting fast unrestricted Muse Glimmer 1.5.",
-            "tradeoff": "3-bit compression vs Q4_K_M.",
+            "variant": "AtomicChat Uncensored RCO IQ3_S + DFlash-2 Q4_0",
+            "quality_label": "Mixed-Precision 3-Bit Uncensored (10.6 GB · 90.0% Top-1 vs BF16)",
+            "tagline": "AtomicChat's RCO mix for 16 GB GPUs. As close to BF16 as the earlier IQ3_XXS in a smaller file.",
+            "why_choose": "Fits 16 GB GPUs (RTX 5070 Ti / 4080 / RX 9070 XT / RX 6800 XT) with DFlash-2 and long context.",
+            "best_for": "16 GB GPUs that should run Muse Glimmer 1.5 without refusals.",
+            "tradeoff": "3-bit compression. Prefer Q4_K_M with 24 GB or more.",
+        },
+        "muse-glimmer-uncensored-iq2": {
+            "category": "uncensored", "tone": "sub", "short": "Muse 1.5 Uncensored IQ2",
+            "title": "Muse Glimmer 1.5 30B · AtomicChat Uncensored RCO IQ2", "quant_badge": "UNCENSORED IQ2",
+            "badge": "12 GB Uncensored",
+            "label": "[12-16 GB] Muse Glimmer 1.5 AtomicChat Uncensored RCO IQ2 + DFlash-2 Q4",
+            "tier": "12gb", "min_vram_gib": 11, "geom": "muse-glimmer-1.5",
+            "target": "muse_target_unc_rco_iq2", "drafter": "muse_dflash_q4_0", "mmproj": "muse_mmproj_int4",
+            "drafter_label": "ggml-org DFlash-2 Q4_0 (1.57 GB · auto-skipped if tight)",
+            "spec_type": "ngram-mod,draft-dflash2", "draft_n_max": 16,
+            "context": 131_072, "kv_k": "q4_0", "kv_v": "q4_0", "batch_size": 2048, "ubatch_size": 512,
+            "variant": "AtomicChat Uncensored RCO IQ2_XXS_RL + DFlash-2 Q4_0",
+            "quality_label": "Mixed-Precision 2-Bit Uncensored (9.8 GB · 88.5% Top-1 vs BF16)",
+            "tagline": "AtomicChat's RCO mix for 12 GB GPUs. Closer to BF16 than its larger Q2_K.",
+            "why_choose": "Leaves about 1 GB more for context than the 3-bit file on RTX 3080 Ti, 4070 and 5070 cards.",
+            "best_for": "12 GB GPUs that should run Muse Glimmer 1.5 without refusals.",
+            "tradeoff": "2-bit compression. Prefer IQ3 on 16 GB GPUs.",
+        },
+        "muse-glimmer-uncensored-gsq-iq2": {
+            "category": "uncensored", "tone": "sub", "short": "Muse 1.5 Uncensored GSQ",
+            "title": "Muse Glimmer 1.5 30B · AtomicChat Uncensored GSQ-RCO IQ2", "quant_badge": "UNCENSORED GSQ",
+            "badge": "10-12 GB Uncensored",
+            "label": "[10-12 GB] Muse Glimmer 1.5 AtomicChat Uncensored GSQ-RCO IQ2 + DFlash-2 Q4",
+            "tier": "12gb", "min_vram_gib": 9, "geom": "muse-glimmer-1.5",
+            "target": "muse_target_unc_gsq_iq2", "drafter": "muse_dflash_q4_0", "mmproj": "muse_mmproj_int4",
+            "drafter_label": "ggml-org DFlash-2 Q4_0 (1.57 GB · auto-skipped if tight)",
+            "spec_type": "ngram-mod,draft-dflash2", "draft_n_max": 16,
+            "context": 131_072, "kv_k": "q4_0", "kv_v": "q4_0", "batch_size": 2048, "ubatch_size": 512,
+            "variant": "AtomicChat Uncensored GSQ-RCO IQ2_XXS_S + DFlash-2 Q4_0",
+            "quality_label": "Smallest Uncensored 2-Bit (7.9 GB · 80.7% Top-1 vs BF16)",
+            "tagline": "The smallest AtomicChat uncensored Muse Glimmer 1.5 that still beats its plain IQ2_XXS by 5 points.",
+            "why_choose": "Runs a 30B model on 10 GB GPUs, or with DFlash-2 and long context on 12 GB.",
+            "best_for": "10 GB GPUs and second cards with little free memory.",
+            "tradeoff": "Visibly less precise than the 9.8 GB file. Use it only when that one does not fit.",
         },
         "muse-glimmer-heretic-iq4": {
             "category": "uncensored", "tone": "sub", "short": "Muse 1.5 Heretic IQ4",
@@ -2721,6 +2818,10 @@ MODEL_ALIASES: dict[str, str] = {
     "muse-abliterated": "muse-glimmer-basalt-abliterated",
     "muse-uncensored-q4": "muse-glimmer-uncensored-q4",
     "muse-uncensored-iq3": "muse-glimmer-uncensored-iq3",
+    "muse-uncensored-q6": "muse-glimmer-uncensored-q6k",
+    "muse-uncensored-iq2": "muse-glimmer-uncensored-iq2",
+    "muse-uncensored-gsq": "muse-glimmer-uncensored-gsq-iq2",
+    "muse-atomic": "muse-glimmer-basalt-atomic",
     "muse-heretic": "muse-glimmer-heretic-iq4",
     "muse-cyber": "muse-glimmer-cyberdefend-q4",
     "cyberdefend": "muse-glimmer-cyberdefend-q4",
