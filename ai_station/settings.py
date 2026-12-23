@@ -65,7 +65,7 @@ STORAGE_KEYS: frozenset[str] = frozenset({
 })
 
 APP_KEYS: frozenset[str] = frozenset({
-    "autostart", "close_action", "open_window", "check_updates",
+    "autostart", "close_action", "open_window", "check_updates", "update_channel",
     "register_clients", "agents", "station_port",
     "pool_ram_gib", "pool_reserve_mib",
 })

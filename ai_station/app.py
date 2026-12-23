@@ -3098,6 +3098,8 @@ def make_http_server(station: Station, on_quit=None) -> ThreadingHTTPServer:
                     station.updates.enabled = bool(station.config.check_updates and not station.config.mock)
                     if station.updates.enabled:
                         station.updates.check_async()
+                if "update_channel" in res["changed"]:
+                    station.updates.channel_changed()
                 station.invalidate_catalog()
                 restarted = False
                 restart_msg = ""

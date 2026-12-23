@@ -1247,13 +1247,18 @@
                 <input class="switch" id="s_autostart" type="checkbox" role="switch" />
               </label>
               <label class="switch-row">
-                <span class="switch-copy"><strong>Check GitHub for updates</strong><span>Checks releases automatically and verifies installers with SHA-256.</span></span>
+                <span class="switch-copy"><strong>Check GitHub for updates</strong><span>Checks releases automatically. Installs only files that this project's release workflow built.</span></span>
                 <input class="switch" id="s_check_updates" type="checkbox" role="switch" />
               </label>
               <div class="form-grid">
                 <div class="field">
                   <label for="s_close_action">When Window Closes</label>
                   <select id="s_close_action"><option value="stop">Stop inference server</option><option value="keep">Keep server running</option></select>
+                </div>
+                <div class="field">
+                  <label for="s_update_channel">Update Channel</label>
+                  <select id="s_update_channel" aria-describedby="updateChannelHelp"><option value="stable">Stable</option><option value="beta">Beta</option></select>
+                  <span class="help" id="updateChannelHelp"></span>
                 </div>
                 <div class="field">
                   <label for="s_station_port">Dashboard Port (default 8013)</label>

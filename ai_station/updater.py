@@ -1,7 +1,7 @@
 """GitHub Releases SHA-256 verified 1-click updater for AI Station (Windows & Linux).
 
 Checks mfgAkilae/AIStation releases using only the Python standard library, verifies every download
-against its matching `.sha256` release asset, and hands off execution to the updated `.exe` or
+against its matching `.sha256` release asset and the signed build provenance, and hands off execution to the updated `.exe` or
 `.AppImage` after this process (and on Windows, its PyInstaller bootloader parent) exits.
 """
 
@@ -25,7 +25,7 @@ import urllib.request
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable
 
-from . import __version__, installer
+from . import __version__, installer, provenance
 from .config import Config, data_dir
 
 if TYPE_CHECKING:
@@ -34,7 +34,7 @@ if TYPE_CHECKING:
 LOG = logging.getLogger("ai-station")
 
 REPO = "mfgAkilae/AIStation"
-RELEASES_API = f"https://api.github.com/repos/{REPO}/releases?per_page=20"
+RELEASES_API = f"https://api.github.com/repos/{REPO}/releases?per_page=100"
 USER_AGENT = f"AIStation/{__version__}"
 _CHUNK_BYTES = 256 * 1024
 _VERSION_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)(?:-([A-Za-z0-9]+)\.(\d+))?$")
@@ -154,6 +154,16 @@ def expected_asset_name(version: str, platform_name: str | None = None) -> str:
     return f"AI-Station-{clean}-x86_64.AppImage"
 
 
+def provenance_asset_name(version: str) -> str:
+    return f"AI-Station-{version.lstrip('v')}.sigstore.json"
+
+
+def default_channel(version: str = __version__) -> str:
+    """Whoever installed a beta keeps getting betas until they choose otherwise."""
+    parsed = parse_version(version)
+    return "beta" if parsed is not None and parsed[3] == 0 else "stable"
+
+
 def _first_summary_line(body: str) -> str:
     for raw in (body or "").splitlines():
         line = raw.strip()
@@ -169,10 +179,11 @@ def pick_release(
     releases: list[dict],
     current_version: str = __version__,
     platform_name: str | None = None,
+    channel: str = "",
 ) -> dict | None:
+    """The newest complete release for this platform. The beta channel also offers stable releases."""
     plat = platform_name or ("windows" if os.name == "nt" else "linux")
-    cur_parsed = parse_version(current_version)
-    allow_prerelease = cur_parsed is not None and cur_parsed[3] == 0
+    allow_prerelease = (channel or default_channel(current_version)) == "beta"
     best: tuple[tuple[int, int, int, int, int], dict] | None = None
     for rel in releases:
         if not isinstance(rel, dict) or rel.get("draft"):
@@ -191,13 +202,16 @@ def pick_release(
         assets = {str(a.get("name") or ""): a for a in (rel.get("assets") or []) if isinstance(a, dict)}
         binary = assets.get(wanted)
         sha = assets.get(wanted_sha)
-        if not binary or not sha:
+        proof = assets.get(provenance_asset_name(version))
+        if not binary or not sha or not proof:
             continue
         asset_url = str(binary.get("browser_download_url") or "")
         sha_url = str(sha.get("browser_download_url") or "")
+        proof_url = str(proof.get("browser_download_url") or "")
         try:
             _validate_url(asset_url)
             _validate_url(sha_url)
+            _validate_url(proof_url)
         except ValueError:
             continue
         info = {
@@ -210,6 +224,7 @@ def pick_release(
             "asset_url": asset_url,
             "asset_size": int(binary.get("size") or 0),
             "sha256_url": sha_url,
+            "provenance_url": proof_url,
             "summary": _first_summary_line(str(rel.get("body") or "")),
         }
         if best is None or parsed > best[0]:
@@ -765,6 +780,23 @@ class UpdateChecker:
         self._last_success_mono: float = 0.0
         self._failed_checks: int = 0
 
+    @property
+    def channel(self) -> str:
+        return (self.config.update_channel if self.config else "") or default_channel(self.current_version)
+
+    def channel_changed(self) -> None:
+        """Forget the offer of the previous channel and look again."""
+        with self._lock:
+            if self.status in ("downloading", "verifying", "restarting"):
+                return
+            self._etag = ""
+            self.release = None
+            self.dismissed_version = ""
+            self.error = ""
+            if self.status != "checking":
+                self.status = "idle"
+        self.check_async()
+
     def is_busy(self) -> bool:
         with self._lock:
             return self.status in ("downloading", "verifying", "restarting")
@@ -818,6 +850,7 @@ class UpdateChecker:
 
     def check_sync(self, manual: bool = False) -> dict:
         now_mono = time.monotonic()
+        channel = self.channel
         with self._lock:
             etag = "" if manual else self._etag
         try:
@@ -838,7 +871,7 @@ class UpdateChecker:
                         payload = json.loads(resp.read().decode("utf-8", "replace"))
                     if not isinstance(payload, list):
                         raise ValueError("Unexpected GitHub releases response")
-                    rel = pick_release(payload, current_version=self.current_version)
+                    rel = pick_release(payload, current_version=self.current_version, channel=channel)
                 except urllib.error.HTTPError as exc:
                     if exc.code == 304:
                         not_modified = True
@@ -859,6 +892,9 @@ class UpdateChecker:
                 else:
                     self.release = None
                     self.status = "up_to_date"
+                switched = channel != self.channel
+            if switched:
+                self.channel_changed()
         except Exception as exc:
             LOG.warning("Update check failed (manual=%s): %s", manual, exc)
             with self._lock:
@@ -958,6 +994,10 @@ class UpdateChecker:
             if not expected_sha:
                 raise RuntimeError(f"Release checksum file {rel['asset_name']}.sha256 did not contain a valid SHA-256.")
 
+            proof = self._fetch_text_with_retry(rel["provenance_url"], timeout=30)
+            provenance.verify(proof, rel["tag"], rel["asset_name"], expected_sha)
+            LOG.info("Release files of %s were built by its release workflow", rel["tag"])
+
             dest = updates_dir() / rel["asset_name"]
             if dest.is_file() and _sha256_file(dest) == expected_sha:
                 size = dest.stat().st_size
@@ -993,6 +1033,12 @@ class UpdateChecker:
                 self.status = "available"
                 self.progress = None
                 self.error = ""
+        except provenance.ProvenanceError as exc:
+            LOG.error("Update refused: %s", exc)
+            with self._lock:
+                self.status = "error"
+                self.progress = None
+                self.error = f"Update refused because its origin could not be confirmed: {exc}. Nothing was installed."
         except Exception as exc:
             LOG.error("Auto-update failed: %s", exc)
             if part is not None:
@@ -1019,4 +1065,5 @@ class UpdateChecker:
                 "checked_at": self.checked_at,
                 "error": self.error,
                 "enabled": self.enabled,
+                "channel": self.channel,
             }

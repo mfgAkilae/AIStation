@@ -469,6 +469,7 @@ class Config:
     close_action: str = "stop"
     open_window: bool = True
     check_updates: bool = True
+    update_channel: str = ""  # "stable" or "beta". Empty follows the installed version.
     register_clients: bool = True
     agents: list[str] = field(default_factory=list)
 
@@ -762,6 +763,8 @@ class Config:
             raise ValueError(f"backend must be one of {VALID_BACKENDS}")
         if self.close_action not in ("stop", "keep"):
             raise ValueError("close_action must be 'stop' or 'keep'")
+        if self.update_channel not in ("", "stable", "beta"):
+            raise ValueError("update_channel must be 'stable' or 'beta'")
         if self.kv_cache not in KV_CACHE_CHOICES:
             raise ValueError(f"kv_cache must be one of {KV_CACHE_CHOICES}")
         if self.qwen4_profile not in QWEN4_PROFILES:
@@ -882,6 +885,7 @@ _FILE_KEYS: dict[str, type | tuple[type, ...]] = {
     "close_action": str,
     "open_window": bool,
     "check_updates": bool,
+    "update_channel": str,
     "register_clients": bool,
     "agents": list,
     "autotune_mode": str,

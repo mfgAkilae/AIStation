@@ -85,6 +85,11 @@ class UpdaterAndPackagingTests(unittest.TestCase):
                         "size": 95,
                         "browser_download_url": "https://github.com/mfgAkilae/AIStation/releases/download/v1.2.0-rc.1/AI-Station-Setup-1.2.0-rc.1.exe.sha256",
                     },
+                    {
+                        "name": "AI-Station-1.2.0-rc.1.sigstore.json",
+                        "size": 9_000,
+                        "browser_download_url": "https://github.com/mfgAkilae/AIStation/releases/download/v1.2.0-rc.1/AI-Station-1.2.0-rc.1.sigstore.json",
+                    },
                 ],
             },
             {
@@ -104,6 +109,11 @@ class UpdaterAndPackagingTests(unittest.TestCase):
                         "size": 95,
                         "browser_download_url": "https://github.com/mfgAkilae/AIStation/releases/download/v1.1.0/AI-Station-Setup-1.1.0.exe.sha256",
                     },
+                    {
+                        "name": "AI-Station-1.1.0.sigstore.json",
+                        "size": 9_000,
+                        "browser_download_url": "https://github.com/mfgAkilae/AIStation/releases/download/v1.1.0/AI-Station-1.1.0.sigstore.json",
+                    },
                 ],
             },
         ]
@@ -115,12 +125,27 @@ class UpdaterAndPackagingTests(unittest.TestCase):
         picked_rc = updater.pick_release(releases, current_version="1.0.0-rc.1", platform_name="windows")
         self.assertIsNotNone(picked_rc)
         self.assertEqual(picked_rc["version"], "1.2.0-rc.1")
+        # An explicit channel wins over the installed version. Beta still picks the newest release of all.
+        def offered(channel: str, current: str, items: list[dict] = releases) -> str | None:
+            found = updater.pick_release(items, current_version=current, platform_name="windows", channel=channel)
+            return found and found["version"]
+
+        self.assertEqual(offered("beta", "1.0.0"), "1.2.0-rc.1")
+        self.assertEqual(offered("stable", "1.0.0-rc.1"), "1.1.0")
+        self.assertIsNone(offered("stable", "1.2.0-rc.1"), "stable must never downgrade an installed beta")
+        final = json.loads(json.dumps(releases[0]).replace("1.2.0-rc.1", "1.2.0"))
+        final["prerelease"] = False
+        self.assertEqual(offered("beta", "1.2.0-rc.1", [*releases, final]), "1.2.0")
+        self.assertEqual(offered("stable", "1.2.0-rc.1", [*releases, final]), "1.2.0")
+        # A release without its proof of origin is not offered
+        unsigned = [dict(releases[1], assets=releases[1]["assets"][:2])]
+        self.assertIsNone(offered("stable", "1.0.0", unsigned))
         # Linux asset missing -> None
         self.assertIsNone(updater.pick_release(releases, current_version="1.0.0", platform_name="linux"))
         # Untrusted host rejected
         bad = [dict(releases[1], assets=[
             dict(releases[1]["assets"][0], browser_download_url="https://evil.example/a.exe"),
-            releases[1]["assets"][1],
+            *releases[1]["assets"][1:],
         ])]
         self.assertIsNone(updater.pick_release(bad, current_version="1.0.0", platform_name="windows"))
 
@@ -481,6 +506,11 @@ class UpdaterAndPackagingTests(unittest.TestCase):
                             "size": 95,
                             "browser_download_url": "https://github.com/mfgAkilae/AIStation/releases/download/v1.0.9/" + updater.expected_asset_name("1.0.9") + ".sha256",
                         },
+                        {
+                            "name": "AI-Station-1.0.9.sigstore.json",
+                            "size": 9_000,
+                            "browser_download_url": "https://github.com/mfgAkilae/AIStation/releases/download/v1.0.9/AI-Station-1.0.9.sigstore.json",
+                        },
                     ],
                 }
             ]).encode("utf-8")
@@ -511,6 +541,8 @@ class UpdaterAndPackagingTests(unittest.TestCase):
             def _open_install(url, headers=None, timeout=30):
                 if url.endswith(".sha256"):
                     return _FakeResponse(f"{payload_sha}  {updater.expected_asset_name('1.0.9')}\n".encode("ascii"))
+                if url.endswith(".sigstore.json"):
+                    return _FakeResponse(b"proof")
                 dl_calls["bin"] += 1
                 if dl_calls["bin"] == 1:
                     raise urllib.error.URLError("transient reset")
@@ -520,19 +552,47 @@ class UpdaterAndPackagingTests(unittest.TestCase):
                 ready_paths.append(p)
                 ready_ev.set()
 
+            # Without a valid proof of origin nothing is downloaded or started
+            with mock.patch.object(updater, "_http_open", side_effect=_open_install):
+                checker._run_install(dict(checker.release), _on_ready)
+            self.assertEqual(checker.snapshot()["status"], "error")
+            self.assertIn("origin could not be confirmed", checker.snapshot()["error"])
+            self.assertEqual((dl_calls["bin"], ready_paths), (0, []))
+            self.assertEqual(list(updater.updates_dir().iterdir()), [])
+
             with (
                 mock.patch.object(updater, "_http_open", side_effect=_open_install),
                 mock.patch.object(updater.time, "sleep", return_value=None),
+                mock.patch.object(updater.provenance, "verify") as verified,
             ):
                 res = checker.start_install(_on_ready)
                 self.assertTrue(res["ok"])
                 self.assertTrue(ready_ev.wait(timeout=5.0))
 
             self.assertEqual(dl_calls["bin"], 2)
+            verified.assert_called_once_with("proof", "v1.0.9", updater.expected_asset_name("1.0.9"), payload_sha)
             self.assertEqual(len(ready_paths), 1)
             self.assertTrue(ready_paths[0].is_file())
             self.assertEqual(ready_paths[0].read_bytes(), payload_bytes)
             self.assertEqual(checker.snapshot()["status"], "restarting")
+
+    def test_changing_the_channel_forgets_the_old_offer_and_checks_again(self) -> None:
+        cfg = Config()
+        checker = updater.UpdateChecker(enabled=True, config=cfg, current_version="1.0.0")
+        self.assertEqual(checker.channel, "stable")
+        self.assertEqual(updater.UpdateChecker(config=cfg, current_version="1.0.0-rc.1").channel, "beta")
+        cfg.update_channel = "beta"
+        checker.release, checker.status, checker._etag = {"version": "1.1.0"}, "available", '"stable-list"'
+        with mock.patch.object(checker, "check_async") as check:
+            checker.channel_changed()
+            check.assert_called_once_with()
+            self.assertEqual((checker.release, checker._etag), (None, ""))
+            self.assertEqual(checker.snapshot()["channel"], "beta")
+            # A running installation is never interrupted
+            checker.release, checker.status = {"version": "1.1.0"}, "downloading"
+            checker.channel_changed()
+            self.assertIsNotNone(checker.release)
+            check.assert_called_once_with()
 
     def test_installer_replace_retry_and_linux_atomic_rollback(self) -> None:
         with isolated_env() as root:
@@ -729,8 +789,22 @@ class UpdaterAndPackagingTests(unittest.TestCase):
                 r"(?:Download AI Station v|AI-Station-Setup-|AI-Station-)(\d+\.\d+\.\d+)",
                 (root / "README.md").read_text(encoding="utf-8")),
         }
+        if "-" in __version__:
+            # The README keeps pointing at the last stable release while a beta is out.
+            self.assertFalse([v for v in found.pop("README.md") if "-" in v])
         for name, versions in found.items():
             self.assertEqual(set(versions), {__version__}, name)
+
+    def test_release_builds_only_use_pinned_tools(self) -> None:
+        root = Path(__file__).resolve().parents[1]
+        for workflow in (root / ".github" / "workflows").glob("*.yml"):
+            for action in re.findall(r"uses: (\S+)", workflow.read_text(encoding="utf-8")):
+                if not action.startswith("./"):
+                    self.assertRegex(action, r"@[0-9a-f]{40}$", workflow.name)
+        script = (root / "build-exe.ps1").read_text(encoding="utf-8")
+        for line in script.splitlines():
+            if "-m pip install" in line:
+                self.assertIn("--require-hashes", line)
 
 
 if __name__ == "__main__":

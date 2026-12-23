@@ -1336,7 +1336,7 @@
           ? `${doneMb} / ${(totalBytes / 1048576).toFixed(1)} MB (${pct}%) — downloading verified installer…`
           : `${doneMb} MB downloaded…`;
       } else if (st === "verifying") {
-        detail = "Verifying SHA-256 release checksum…";
+        detail = "Verifying checksum and origin…";
       } else if (st === "restarting") {
         detail = `Applying v${rel ? rel.version : ""} and restarting AI Station…`;
       }
@@ -3427,6 +3427,9 @@
         const el = $("s_" + id);
         if (el) el.checked = Boolean(v[id]);
       }
+      // Empty in the settings file means the channel follows the installed version.
+      $("s_update_channel").value = v.update_channel || state.data.update?.channel || "stable";
+      syncChannelHelp();
       $("s_q27_precision").value = readA4x2(v.extra_env);
       const pick = $("s_api_host_pick");
       if (pick) {
@@ -3530,6 +3533,14 @@
     $("s_context_size").addEventListener("input", () => { syncQuickPills(); schedulePlanPreview(); });
     $("s_slots").addEventListener("input", () => { syncQuickPills(); schedulePlanPreview(); });
 
+    function syncChannelHelp() {
+      const beta = $("s_update_channel").value === "beta";
+      const onBeta = /-/.test(state.data?.update?.current || "");
+      $("updateChannelHelp").textContent = beta
+        ? "Offers test versions as well as stable releases. They get new features first and can contain bugs."
+        : onBeta ? "You keep the installed beta until a newer stable release is available." : "Offers finished releases only.";
+    }
+    $("s_update_channel").addEventListener("change", syncChannelHelp);
     $("s_lan").addEventListener("change", () => {
       const host = $("s_api_host").value.trim();
       if ($("s_lan").checked && (!host || host === "127.0.0.1")) $("s_api_host").value = "0.0.0.0";
@@ -3705,6 +3716,7 @@
         agents,
         autostart: $("s_autostart").checked,
         check_updates: $("s_check_updates").checked,
+        update_channel: $("s_update_channel").value,
         close_action: $("s_close_action").value,
         llama_server_bin: $("s_llama_server_bin").value.trim(),
         extra_args: $("s_extra_args").value.trim(),

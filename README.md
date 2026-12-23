@@ -77,7 +77,7 @@ Enable **Recheck updated engines** for this session to check previously benchmar
 | **Multi-Slot Concurrency, Vision & Subagents** | Up to **8 concurrent slots** (4 on llama.cpp) sharing a unified KV pool, multimodal vision input (including 0-VRAM host-streamed vision on `q27`), optional `main-first` subagent alias on the same loaded weights (zero extra VRAM), and optional idle VRAM unload. |
 | **Opt-In Coding Agent Integration** | Strictly opt-in (`agents: []` by default) registration for **T3 Code**, **OpenCode**, **Pi**, **DeepSeek Harness**, and **VS Code Copilot** — automatically matching each family's exact reasoning levels and template quirks (including Gemma 4's canonical 2026-07-09 tool-calling template). |
 | **LAN Control Plane & VRAM Lifecycle API** | Optional `--lan` sharing with Bearer authentication plus blocking `unload`, `load`, and `status` lifecycle endpoints so external orchestrators (such as ComfyUI / image generators) can cleanly coordinate shared GPU VRAM. |
-| **Zero-Dependency Native Builds & Verified Updates** | Pure Python 3.10+ stdlib packaged as a native Windows installer (compiled PyInstaller bootloader + Inno Setup, `--onedir`, no admin rights) or Linux `.AppImage`, with non-destructive SHA-256 verified downloads and 1-click silent GitHub release self-updates. |
+| **Zero-Dependency Native Builds & Verified Updates** | Pure Python 3.10+ stdlib packaged as a native Windows installer (compiled PyInstaller bootloader + Inno Setup, `--onedir`, no admin rights) or Linux `.AppImage`, with non-destructive SHA-256 verified downloads, 1-click silent GitHub release self-updates with a proof-of-origin check, and Stable and Beta channels. |
 
 ---
 
@@ -146,6 +146,10 @@ No model weights or sibling installations are replaced.
 Download **`AI-Station-Setup-2.5.1.exe`** (plus its `.sha256` checksum) from the [latest GitHub Release](https://github.com/mfgAkilae/AIStation/releases/latest) and run it. No Python install or admin rights required — the Inno Setup installer installs cleanly into `%LOCALAPPDATA%\Programs\AI Station` with Start Menu and Desktop shortcuts and supports verified 1-click silent self-updates.
 
 Releases built from v2.5.0 on carry a signed build provenance. Check a download with `gh attestation verify <file> -R mfgAkilae/AIStation`.
+
+Choose the update channel under **Settings → App & Advanced → Update Channel**. **Stable** offers finished releases only. **Beta** also offers test versions. Switching back to Stable keeps the installed beta until a newer stable release is available.
+
+Before the app installs an update, it checks the SHA-256 checksum and the signed proof that this repository's release workflow built the file for exactly that version. Otherwise it refuses the update and installs nothing.
 
 ## Install on Linux (Ubuntu & NixOS)
 

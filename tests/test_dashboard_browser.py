@@ -90,6 +90,22 @@ class DashboardBrowserTests(unittest.TestCase):
         self.page.wait("!document.getElementById('settingsModal').open")
         self.assertEqual(self.station.config.idle_unload_minutes, 37)
 
+    def test_update_channel_can_be_switched(self) -> None:
+        self.addCleanup(setattr, self.station.config, "update_channel", "")
+        for channel in ("beta", "stable"):
+            with self.subTest(channel):
+                # Saving closes the dialog before the page has fetched the new state, so reopen it until it is there.
+                self.page.wait("(() => { document.getElementById('settingsModal').close();"
+                               " document.getElementById('btnSettings').click();"
+                               f" return document.getElementById('s_update_channel').value !== '{channel}'; }})()")
+                self.page.run("(() => { const s = document.getElementById('s_update_channel');"
+                              f" s.value = '{channel}'; s.dispatchEvent(new Event('change')); }})()")
+                self.assertTrue(self.page.run("document.getElementById('updateChannelHelp').textContent"))
+                self.click("btnSaveOnly")
+                self.page.wait("!document.getElementById('settingsModal').open")
+                self.assertEqual(self.station.config.update_channel, channel)
+                self.assertEqual(self.station.updates.snapshot()["channel"], channel)
+
     def test_start_and_stop_follow_the_station_state(self) -> None:
         self.click("btnStart")
         self.page.wait("!document.getElementById('btnStop').classList.contains('hidden')", 60)
