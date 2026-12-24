@@ -28,6 +28,7 @@ from .runtime_download import (
     replace_dir_with_retry,
 )
 
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 ENGINE_LABEL = "Strata 0.1.89"
 SHAPE = "q4_lite"
 ARCH = "qwen4exp_q4_lite"
@@ -729,6 +730,35 @@ def find_vision_exe(engine_dir: Path | None) -> Path | None:
         if cand.is_file():
             return cand
     return None
+
+
+def hip_devices(engine_dir: Path, env: dict[str, str]) -> list[dict]:
+    """The AMD devices as the engine numbers them. Those it has no code for are left out."""
+    exe = engine_dir / ("strata-device.exe" if os.name == "nt" else "strata-device")
+    try:
+        text = subprocess.run([str(exe), "--list-devices"], capture_output=True, text=True, errors="replace", timeout=20,
+                              creationflags=NO_WINDOW, env=env).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    found = []
+    for block in re.split(r"^device (?=\d+:)", text, flags=re.M)[1:]:
+        head, _, rest = block.partition("\n")
+        index, _, name = head.partition(":")
+        arch = re.search(r"^\s*arch\s+(gfx[0-9a-f]+)", rest, re.M)
+        if not re.search(r"^\s*cannot run:", rest, re.M):
+            found.append({"index": int(index), "name": name.strip(), "arch": arch[1] if arch else ""})
+    return found
+
+
+def find_hip_device(engine_dir: Path, name: str, archs: tuple[str, ...], env: dict[str, str]) -> int:
+    """The engine's number for the card called `name`. Dashboard numbers say nothing about it."""
+    devices = hip_devices(engine_dir, env)
+    matches = ([d for d in devices if d["name"].casefold() == name.strip().casefold()]
+               or [d for d in devices if d["arch"] in archs])
+    if len(matches) != 1:
+        seen = ", ".join(f"{d['name']} ({d['arch']})" for d in devices) or "none"
+        raise RuntimeError(f"Cannot tell which card is {name} for Strata. Cards it can use: {seen}")
+    return matches[0]["index"]
 
 
 def _engine_complete(folder: Path) -> bool:

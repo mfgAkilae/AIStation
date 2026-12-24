@@ -11,7 +11,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from ai_station import app, hardware, model_pool as mp, pool_control, vram, weight_cache
-from ai_station.engines import llamacpp, qwen4
+from ai_station.engines import llamacpp, qwen4, strata
 from ai_station.config import Config
 from ai_station.weight_cache import WeightCache
 from tests.isolation import isolate
@@ -83,7 +83,7 @@ class MultiVendorTests(unittest.TestCase):
             mp.prepare(Config(), mp.Route(GEMMA, (0, 2)), None, [CARDS[0], RADEON], 512)
 
     @patch.object(mp.supervisor, "build_launch_spec")
-    def test_strata_hip_needs_a_single_radeon_and_avoids_llama_flags(self, build):
+    def test_strata_hip_device_choice_and_no_llama_flags(self, build):
         route = mp.Route("qwen4-strata-compact", (2,))
         build.return_value = dict(ok=True, assets={}, engine="strata", env={}, cmd=["strata-runner"],
                                   plan={"needed_gib": 12, "strata_backend": "hip"})
@@ -91,8 +91,27 @@ class MultiVendorTests(unittest.TestCase):
         # HIP numbers a Ryzen's integrated Radeon as device 0, and Strata never overrides a named device.
         self.assertNotIn("HIP_VISIBLE_DEVICES", launch["env"])
         self.assertEqual(launch["cmd"], ["strata-runner"])
-        with self.assertRaisesRegex(RuntimeError, "does not support"):
-            mp.prepare(Config(), route, None, [dict(RADEON, strata_hip_cards=2)], 512)
+        # With several usable cards the engine's own list names the device, in its own numbering.
+        listing = ("device 0: AMD Radeon(TM) Graphics\n  arch gfx1036, 8.0 GiB, wave32\n  cannot run: not compiled for it\n"
+                   "device 1: AMD Radeon RX 9070 XT\n  arch gfx1201, 16.0 GiB, wave32\n"
+                   "device 2: AMD Radeon RX 6800 XT\n  arch gfx1030, 16.0 GiB, wave32\n")
+        several = dict(RADEON, strata_hip_cards=2)
+        build.return_value["assets"] = {"engine_path": "engine"}
+        build.return_value["plan"]["strata_pkg"] = {"archs": ("gfx1030",)}
+        with patch.object(strata.subprocess, "run", return_value=Mock(stdout=listing)) as run:
+            for text in (listing, listing.replace("AMD Radeon RX 6800 XT", "AMD Radeon Graphics")):  # Else by architecture.
+                run.return_value.stdout = text
+                build.return_value["env"] = {}
+                launch = mp.prepare(Config(), route, None, [several], 512)
+                self.assertEqual(launch["env"], {"HIP_VISIBLE_DEVICES": "2"})
+            build.return_value["env"] = {"HIP_VISIBLE_DEVICES": "1"}  # The user's own choice.
+            self.assertEqual(mp.prepare(Config(), route, None, [several], 512)["env"], {"HIP_VISIBLE_DEVICES": "1"})
+            build.return_value["env"] = {}
+            twin = listing.replace("RX 9070 XT", "RX 6800 XT")
+            for text, error in ((twin, r"RX 6800 XT \(gfx1201\), AMD Radeon RX 6800 XT \(gfx1030\)"), ("", "use: none")):
+                run.return_value.stdout = text
+                with self.assertRaisesRegex(RuntimeError, error):
+                    mp.prepare(Config(), route, None, [several], 512)
 
     @patch.object(mp.supervisor, "build_launch_spec")
     def test_rounded_plans_still_fit_the_card_they_fill(self, build):

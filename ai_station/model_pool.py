@@ -190,9 +190,7 @@ def backends(model: str, engine: str, card: dict, preferred: str) -> tuple[str, 
     vendor = card.get("vendor")
     if engine == "strata":
         pkg = strata.select_engine_package(card)
-        if not pkg or (pkg["backend"] == "hip" and card.get("strata_hip_cards", 1) != 1):
-            return ()
-        return (pkg["backend"],)
+        return (pkg["backend"],) if pkg else ()
     if engine == "q27":
         return ("cuda",) if vendor == "nvidia" else ()
     if vendor == "nvidia":
@@ -206,8 +204,6 @@ def backends(model: str, engine: str, card: dict, preferred: str) -> tuple[str, 
 
 def pool_cards() -> dict[int, dict]:
     rows = hardware.pool_gpus()
-    # Strata picks its AMD card itself. With one card it can run, that is always the card we planned for. A Ryzen's
-    # integrated Radeon does not count, because Strata skips it.
     hip = sum(r.get("vendor") == "amd" and strata.select_engine_package(r) is not None for r in rows)
     return {r["index"]: dict(r, strata_hip_cards=hip, pool_device=True) for r in rows}
 
@@ -285,10 +281,8 @@ def explain_missing(config: Config, library, cards: dict[int, dict], name: str) 
         if check and check["ready"]:
             return code, f"{title[mid]} is installed but not part of the running model pool. Load it in AI Station."
     if not any(checks.values()):
-        if (any(catalog.get_model(mid, library)["engine"] == "strata" for mid in known)
-                and any(card.get("strata_hip_cards", 1) > 1 for card in cards.values())):
-            return code, f"{first} cannot run with more than one Radeon card that Strata supports in this PC."
-        return code, f"{first} has no engine for the GPUs in this PC."
+        found = ", ".join(str(card.get("name") or "unknown GPU") for card in cards.values())
+        return code, f"{first} has no engine for the GPUs in this PC ({found})."
     return code, f"{first} is not installed. Download it in AI Station."
 
 
@@ -392,8 +386,12 @@ def _prepare_backend(cfg: Config, route: Route, library, cards: list[dict], rese
     elif cfg.backend == "hip":
         if launch["engine"] != "strata" or plan.get("strata_backend") != "hip":
             raise RuntimeError("Expected a Strata HIP worker")
-        # Do not set HIP_VISIBLE_DEVICES. On Windows, device 0 is often the Ryzen's integrated Radeon, and Strata only
-        # looks for the right card itself when nobody has named one.
+        # With one usable Radeon, Strata finds it itself and skips a Ryzen's integrated graphics, which is often device 0.
+        # It only does so when nobody has named a device. With several, name the one we planned for.
+        env = launch["env"]
+        if cards[0].get("strata_hip_cards", 1) > 1 and not (env.get("HIP_VISIBLE_DEVICES") or env.get("ROCR_VISIBLE_DEVICES")):
+            env["HIP_VISIBLE_DEVICES"] = str(strata.find_hip_device(
+                Path(launch["assets"]["engine_path"]), cards[0]["name"], plan["strata_pkg"]["archs"], env))
     else:
         device = cmd[cmd.index("--device") + 1] if "--device" in cmd else ""
         prefixes = ("vulkan",) if cfg.backend == "vulkan" else ("rocm", "hip")

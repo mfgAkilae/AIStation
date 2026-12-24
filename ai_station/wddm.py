@@ -18,6 +18,7 @@ import ctypes
 import os
 import threading
 import time
+from contextlib import contextmanager
 
 IS_WINDOWS = os.name == "nt"
 
@@ -31,6 +32,7 @@ PDH_FMT_DOUBLE = 0x00000200
 PDH_FMT_NOCAP100 = 0x00008000
 PDH_MORE_DATA = 0x800007D2
 
+KMTQAITYPE_ADAPTERADDRESS = 6
 KMTQAITYPE_NODEPERFDATA = 61
 KMTQAITYPE_ADAPTERPERFDATA = 62
 KMTQAITYPE_ADAPTERPERFDATA_CAPS = 63
@@ -98,6 +100,10 @@ class _KmtOpenFromLuid(ctypes.Structure):
 
 class _KmtQueryAdapterInfo(ctypes.Structure):
     _fields_ = [("hAdapter", ctypes.c_uint), ("Type", ctypes.c_uint), ("pData", ctypes.c_void_p), ("Size", ctypes.c_uint)]
+
+
+class _KmtAdapterAddress(ctypes.Structure):
+    _fields_ = [("BusNumber", ctypes.c_uint), ("DeviceNumber", ctypes.c_uint), ("FunctionNumber", ctypes.c_uint)]
 
 
 class _KmtAdapterPerfData(ctypes.Structure):
@@ -429,6 +435,28 @@ def enumerate_adapters() -> list[dict]:
     return rows
 
 
+def merge_repeated_adapters(adapters: list[dict], address) -> list[dict]:
+    """One entry per card. Windows can list a single card several times, each time under another LUID.
+
+    `address(luid)` returns the PCI address, which tells a repeated entry from a second card of the same model. Without
+    an address the entry stays.
+    """
+    out: list[dict] = []
+    seen: dict[tuple, dict] = {}
+    models = [(a.get("vendor_id"), a.get("device_id"), a.get("name")) for a in adapters]
+    for adapter, model in zip(adapters, models):
+        where = address(adapter["luid"]) if models.count(model) > 1 else None
+        first = seen.get((model, where)) if where else None
+        if first is None:
+            out.append(adapter)
+            if where:
+                seen[(model, where)] = adapter
+            continue
+        first.setdefault("luids", [first["luid"]]).append(adapter["luid"])
+        first["display_active"] = first.get("display_active") or adapter.get("display_active")
+    return out
+
+
 def registry_adapter_info() -> dict[str, dict]:
     """Exact VRAM size and driver version per adapter name from the display class registry key."""
     import winreg
@@ -569,21 +597,36 @@ class _Kmt:
         query = _KmtQueryAdapterInfo(handle, kind, ctypes.cast(ctypes.byref(data), ctypes.c_void_p), ctypes.sizeof(data))
         return _struct_dict(data) if self._query(ctypes.byref(query)) == 0 else None
 
-    def read(self, luid: tuple[int, int]) -> dict:
+    @contextmanager
+    def _adapter(self, luid: tuple[int, int]):
+        """The open adapter, or None."""
         opened = _KmtOpenFromLuid()
         opened.AdapterLuid.HighPart, opened.AdapterLuid.LowPart = luid
         if self._open(ctypes.byref(opened)) != 0:
-            return {}
+            yield None
+            return
         try:
-            perf = self._info(opened.hAdapter, KMTQAITYPE_ADAPTERPERFDATA, _KmtAdapterPerfData())
-            if perf is None:
-                return {}
-            caps = self._info(opened.hAdapter, KMTQAITYPE_ADAPTERPERFDATA_CAPS, _KmtAdapterPerfCaps())
-            node = self._info(opened.hAdapter, KMTQAITYPE_NODEPERFDATA, _KmtNodePerfData())
-            return decode_kmt(perf, caps, node)
+            yield opened.hAdapter
         finally:
             handle = ctypes.c_uint(opened.hAdapter)
             self._close(ctypes.byref(handle))
+
+    def read(self, luid: tuple[int, int]) -> dict:
+        with self._adapter(luid) as handle:
+            perf = self._info(handle, KMTQAITYPE_ADAPTERPERFDATA, _KmtAdapterPerfData()) if handle else None
+            if perf is None:
+                return {}
+            caps = self._info(handle, KMTQAITYPE_ADAPTERPERFDATA_CAPS, _KmtAdapterPerfCaps())
+            node = self._info(handle, KMTQAITYPE_NODEPERFDATA, _KmtNodePerfData())
+            return decode_kmt(perf, caps, node)
+
+    def address(self, luid: tuple[int, int]) -> tuple[int, int, int] | None:
+        """PCI bus, device and function. None for an adapter without a PCI address."""
+        with self._adapter(luid) as handle:
+            info = self._info(handle, KMTQAITYPE_ADAPTERADDRESS, _KmtAdapterAddress()) if handle else None
+        if info is None or info["BusNumber"] == 0xFFFFFFFF:
+            return None
+        return info["BusNumber"], info["DeviceNumber"], info["FunctionNumber"]
 
 
 class _Adl:
@@ -741,6 +784,10 @@ class _Adl:
         return {}
 
 
+def _largest(values: dict[str, float], keys: list[str]) -> float | None:
+    return max((values[key] for key in keys if key in values), default=None)
+
+
 class WddmSampler:
     """Samples every hardware adapter; retry failed sensor sources after a cooldown."""
 
@@ -763,7 +810,7 @@ class WddmSampler:
 
     def _refresh_adapters(self, now: float) -> None:
         if not self._adapters or now - self._adapters_at >= ADAPTER_REFRESH_SECONDS:
-            self._adapters = enumerate_adapters()
+            self._adapters = merge_repeated_adapters(enumerate_adapters(), self._address)
             self._adapters_at = now
         if self._registry_at <= 0.0 or now - self._registry_at >= REGISTRY_REFRESH_SECONDS:
             try:
@@ -771,6 +818,14 @@ class WddmSampler:
             except Exception:
                 self._registry = {}
             self._registry_at = now
+
+    def _address(self, luid: tuple[int, int]) -> tuple[int, int, int] | None:
+        try:
+            if self._kmt is None:
+                self._kmt = _Kmt()
+            return self._kmt.address(luid)
+        except Exception:
+            return None
 
     def _kmt_read(self, luid: tuple[int, int]) -> dict:
         if time.monotonic() < self._kmt_retry_at:
@@ -822,19 +877,19 @@ class WddmSampler:
             rows: list[dict] = []
             amd_devices = [a["device_id"] for a in self._adapters if a["vendor_id"] == VENDOR_AMD]
             for index, adapter in enumerate(self._adapters):
-                key = luid_key(*adapter["luid"])
+                keys = [luid_key(*luid) for luid in adapter.get("luids") or [adapter["luid"]]]
                 reg = self._registry.get(adapter["name"], {})
                 mem_total = float(reg.get("mem_total") or adapter["mem_total"] or 0.0)
-                mem_used = counters["dedicated"].get(key)
+                mem_used = _largest(counters["dedicated"], keys)
                 row: dict = {
                     "index": index,
                     "name": adapter["name"],
                     "vendor": VENDOR_NAMES.get(adapter["vendor_id"], "unknown"),
-                    "util": counters["util"].get(key, 0.0) if counters["util_ready"] else None,
+                    "util": (_largest(counters["util"], keys) or 0.0) if counters["util_ready"] else None,
                     "mem_used": mem_used,
                     "mem_total": mem_total if mem_total > 0 else None,
                     "mem_free": max(0.0, mem_total - mem_used) if (mem_total > 0 and mem_used is not None) else None,
-                    "mem_shared": counters["shared"].get(key),
+                    "mem_shared": _largest(counters["shared"], keys),
                     "mem_budget": adapter.get("mem_budget"),
                     "display_active": adapter.get("display_active"),
                     "power": None, "power_limit": None, "temp": None, "fan": None,

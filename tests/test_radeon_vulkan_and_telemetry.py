@@ -1057,6 +1057,36 @@ class DashboardLayoutAndSpecTests(unittest.TestCase):
         self.assertEqual(out[1]["mem_used"], 0.0)
         self.assertEqual(out[1]["mem_free"], 512.0)
 
+    def test_card_listed_several_times_by_windows_counts_once(self) -> None:
+        def adapter(luid, **extra):
+            return {"name": "AMD Radeon RX 6800 XT", "vendor_id": wddm.VENDOR_AMD, "device_id": 0x73BF, "mem_total": 16368,
+                    "mem_budget": 15200.0, "display_active": False, "luid": (0, luid), **extra}
+
+        igpu = adapter(9, name="AMD Radeon(TM) Graphics", device_id=0x13C0, mem_total=512)
+        listed = [adapter(1), adapter(2, display_active=True), adapter(3), igpu]
+        pci = {1: (11, 0, 0), 2: (11, 0, 0), 3: (12, 0, 0), 9: (122, 0, 0)}
+        counters = {"util_ready": {"ok": 1.0}, "util": {wddm.luid_key(0, 2): 70.0}, "shared": {},
+                    "dedicated": {wddm.luid_key(0, 1): 0.0, wddm.luid_key(0, 2): 5000.0, wddm.luid_key(0, 3): 100.0}}
+
+        def sample(addresses):
+            sampler = wddm.WddmSampler()
+            sampler._pdh = mock.Mock(sample=mock.Mock(return_value=counters))
+            sampler._kmt = mock.Mock(address=mock.Mock(side_effect=lambda luid: addresses.get(luid[1])),
+                                     read=mock.Mock(return_value={}))
+            with mock.patch.object(wddm, "IS_WINDOWS", True), \
+                    mock.patch.object(wddm, "enumerate_adapters", return_value=[dict(a) for a in listed]), \
+                    mock.patch.object(wddm, "registry_adapter_info", return_value={}), \
+                    mock.patch.object(sampler, "_adl_read", return_value={}):
+                return sampler.sample(), sampler._kmt.address
+
+        rows, address = sample(pci)
+        # The second card of the same model stays, and the memory use comes from whichever entry reports it.
+        self.assertEqual([(r["name"], r["mem_used"], r["util"], r["display_active"]) for r in rows], [
+            ("AMD Radeon RX 6800 XT", 5000.0, 70.0, True), ("AMD Radeon RX 6800 XT", 100.0, 0.0, False),
+            ("AMD Radeon(TM) Graphics", None, 0.0, False)])
+        self.assertNotIn(mock.call((0, 9)), address.call_args_list)
+        self.assertEqual(len(sample({})[0]), 4)  # Without an address nothing is dropped.
+
     def test_iq2s_balanced_avoids_cpu_layer_cliff_at_14_gib_free(self) -> None:
         plan = _plan(IQ2, _radeon(14.0))
         self.assertTrue(plan["ok"])

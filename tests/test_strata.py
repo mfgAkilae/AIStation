@@ -596,7 +596,7 @@ class StrataEngineTests(unittest.TestCase):
             self.assertEqual((routes(), needs()), (["qwen4-strata-compact"], ""))
             self.assertEqual(setup.check("qwen4-strata-compact", "hip", library, card=card)["upgrade"], "")
 
-    def test_radeon_beside_a_ryzen_igpu_starts_strata(self) -> None:
+    def test_radeon_beside_another_amd_adapter_starts_strata(self) -> None:
         igpu = {"name": "AMD Radeon(TM) Graphics", "vendor": "amd", "mem_total": 512.0, "mem_used": 100.0, "mem_free": 412.0}
         mid = "qwen4-strata-compact"
         with isolated_env() as root, _FakeExactFiles() as fake:
@@ -612,9 +612,12 @@ class StrataEngineTests(unittest.TestCase):
             runtime_store.save(cfg.resolved_work_dir(), strata_engine.update_key(pkg), {"active": update.name})
 
             other = dict(RX_6800_XT_DESKTOP_2GB, name="AMD Radeon RX 7900 XTX", mem_total=24560.0, mem_free=22000.0)
-            for label, names, starts in (("igpu first", [igpu, RX_6800_XT_DESKTOP_2GB], True),
-                                         ("igpu second", [RX_6800_XT_DESKTOP_2GB, igpu], True),
-                                         ("two usable cards", [RX_6800_XT_DESKTOP_2GB, other], False)):
+            listing = ("device 0: AMD Radeon RX 7900 XTX\n  arch gfx1100, 24.0 GiB, wave32\n"
+                       "device 1: AMD Radeon RX 6800 XT\n  arch gfx1030, 16.0 GiB, wave32\n")
+            for label, names, device in (("igpu first", [igpu, RX_6800_XT_DESKTOP_2GB], None),
+                                         ("igpu second", [RX_6800_XT_DESKTOP_2GB, igpu], None),
+                                         ("listed twice by Windows", [RX_6800_XT_DESKTOP_2GB, RX_6800_XT_DESKTOP_2GB], "1"),
+                                         ("two usable cards", [RX_6800_XT_DESKTOP_2GB, other], "1")):
                 with self.subTest(label):
                     rows = [dict(row, index=i) for i, row in enumerate(names)]
                     card = next(row for row in rows if row["name"] == RX_6800_XT_DESKTOP_2GB["name"])
@@ -623,6 +626,7 @@ class StrataEngineTests(unittest.TestCase):
                     station.gpu_monitor.all_gpus, station.gpu_monitor.latest = rows, card
                     with (mock.patch.object(hardware, "pool_gpus", return_value=rows),
                           mock.patch.object(hardware, "host_memory_gib", return_value=(64, 48)),
+                          mock.patch.object(strata_engine.subprocess, "run", return_value=mock.Mock(stdout=listing)),
                           mock.patch.object(station, "current_card", return_value=card)):
                         pool = model_pool.Pool(cfg, {"automatic": True}, root, allow_empty=True)
                         self.addCleanup(pool.close)
@@ -631,10 +635,7 @@ class StrataEngineTests(unittest.TestCase):
                             ok, message = station.start_model(mid)
                         station.desktop_pool.pool = None
                         self.assertEqual(station.setup.state, "done")
-                        self.assertEqual((ok, start.called), (starts, starts), message)
-                        if not starts:
-                            self.assertIn("more than one Radeon card", message)
-                            continue
+                        self.assertTrue(ok and start.called, message)
                         # Whatever amount is free, the plan has to pass, and Strata has to choose the device itself.
                         for free in range(11000, 14400, 311):
                             route = model_pool.Route(mid, (card["index"],))
@@ -642,7 +643,7 @@ class StrataEngineTests(unittest.TestCase):
                             live[card["index"]]["mem_free"] = float(free)
                             launch = model_pool.prepare(model_pool.worker_config(cfg, route, root), route, None,
                                                         model_pool.placement(route, 512, live), 512)
-                            self.assertNotIn("HIP_VISIBLE_DEVICES", launch["env"])
+                            self.assertEqual(launch["env"].get("HIP_VISIBLE_DEVICES"), device)
                             self.assertIn("0.1.93", launch["assets"]["engine_label"])
 
     def test_probe_api_and_adopt_external_for_strata(self) -> None:

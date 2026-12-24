@@ -1,5 +1,5 @@
 ---
-title: "Let Strata choose the Radeon itself, because a Ryzen's integrated graphics is AMD device 0 on Windows"
+title: "Never count AMD adapters to decide whether Strata can run, and ask Strata which device is which"
 author: MfgAkilae
 date: 2026-12-23
 branch: main
@@ -13,17 +13,18 @@ touches:
 ---
 
 ## Decided
-The model pool gives Strata a route when the PC has exactly one Radeon that Strata supports. Other AMD adapters do not count. The pool no longer names a HIP device, so Strata looks for the right card itself, as it already did outside the pool.
-
-A plan that fills the card may exceed the free memory by the rounding of its own number. Before that, about half of all free memory readings rejected a Strata start on AMD and NVIDIA for a few MiB.
+Every Radeon that Strata supports gets a route, no matter what other AMD adapters Windows reports. With one usable card, Strata finds it itself. With several, we ask the engine's own device list and need a unique match, as we do for llama.cpp.
+Repeated entries of one card are merged by PCI address, so two real cards of the same model stay apart.
+A plan that fills the card may exceed the free memory by the rounding of its own number. Before, that rejected about half of all Strata starts on AMD and NVIDIA.
 
 ## Tried and ruled out
-- Only relaxing the count of AMD adapters. The route would appear, but the pool still named device 0. That is the integrated graphics, and Strata never overrides a named device, so the start would have failed one step later.
-- Blaming the engine update for the missing model. The report showed the newest engine installed, and setup said ready while the pool had no route. When these two disagree, compare what each check looks at besides the files.
+- The integrated graphics of a Ryzen as the cause of the first report. It fails in the same way, but the reporter's processor has none. Ask for the hardware before naming a cause.
+- Relaxing the count alone. The pool still named device 0, which is often the integrated graphics, and Strata never overrides a named device.
+- Different settings between setup and pool. Thousands of random combinations showed no difference.
 
 ## Watch out
-Dashboard numbers and HIP numbers are unrelated. Two supported Radeon cards stay excluded, because nothing tells us which one Strata takes.
-Test AMD paths with an integrated Radeon next to the real card. Most desktop Ryzens since the 7000 series have one, and tests with a single Radeon stayed green the whole time.
-Strata's device tool runs on any PC and prints what HIP sees, so a Ryzen without a Radeon card is enough to check the numbering.
+Windows can list a single card several times under different IDs. Several people report this, also with one card. We have not seen it on our own PCs.
+Dashboard numbers and HIP numbers are unrelated. Two cards of the same model still fail, with a message that lists them.
+Test AMD paths with a second AMD adapter. Tests with a single Radeon stayed green the whole time.
 
-In the code: pool_cards, backends and _prepare_backend in ai_station/model_pool.py. Upstream: hip_auto_devices and pick_hip_devices in Strata Control, strata-device --list-devices in the engine package.
+In the code: pool_cards and _prepare_backend in ai_station/model_pool.py, find_hip_device in ai_station/engines/strata.py, merge_repeated_adapters in ai_station/wddm.py. Upstream: pick_hip_devices in Strata Control, strata-device --list-devices.
