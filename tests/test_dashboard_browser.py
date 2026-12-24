@@ -171,6 +171,12 @@ class DashboardBrowserTests(unittest.TestCase):
         setup.state = "done"
         self.page.wait("!(" + shown + ")")
 
+    def test_model_that_is_not_kept_in_ram_is_no_engine_error(self) -> None:
+        snapshot = self.station.supervisor.snapshot
+        note = "Not kept in RAM, so the next load reads from disk."
+        with mock.patch.object(self.station.supervisor, "snapshot", lambda: {**snapshot(), "park_note": note}):
+            self.page.wait(f"document.getElementById('errorBanner').textContent === 'Model Unloaded: {note}'")
+
     def test_engine_errors_are_shown_as_text(self) -> None:
         self.addCleanup(setattr, self.station.supervisor, "error", self.station.supervisor.error)
         self.station.supervisor.error = "<img src=x id=injected onerror=\"document.title='owned'\">"

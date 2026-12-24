@@ -439,14 +439,20 @@ def _prepare_backend(cfg: Config, route: Route, library, cards: list[dict], rese
     return launch
 
 
-def weight_paths(assets: dict) -> tuple[Path, ...]:
+def weight_paths(assets: dict, plan: dict | None = None) -> tuple[Path, ...]:
+    """The files worth keeping in RAM, because the engine reads them again on the next load."""
     paths = [assets.get(k) for k in (
-        "target_path", "drafter_path", "mmproj_path", "lora_path", "ple_path",
+        "target_path", "drafter_path", "mmproj_path", "lora_path",
         "mtp_path", "loop_path", "dflash2_path", "vision_path",
     )]
+    if (plan or {}).get("strata_ple_io") != "direct":  # Strata then reads the table past the OS cache.
+        paths.append(assets.get("ple_path"))
     paths.extend((assets.get("file_paths") or {}).values())
+    # These are the places for converted files. The projector is only converted when Vision is on.
     prep = assets.get("prep_paths") or {}
-    paths.extend(prep.get(k) for k in ("gguf", "mmproj"))
+    paths.append(prep.get("gguf"))
+    if assets.get("vision_path"):
+        paths.append(prep.get("mmproj"))
     out: list[Path] = []
     for raw in paths:
         if not raw:
@@ -505,6 +511,7 @@ class Pool:
         self.cache = WeightCache(budget)
         self.live: dict[str, Resident] = {}
         self.warnings: dict[str, str] = {}
+        self.park_notes: dict[str, str] = {}  # Why an unloaded model is not in RAM. Not an error.
         self._gpu_free_before: dict[str, float] = {}
         self.changed = threading.Condition()
         self.closing = threading.Event()
@@ -874,7 +881,8 @@ class Pool:
                     "slots": slot.plan.get("slots") if slot else None,
                     "planned_gib": slot.plan.get("needed_gib") if slot else None,
                     "locked_bytes": cached[0] if cached else 0,
-                    "warning": self.warnings.get(name) or (slot.worker.error if slot and slot.worker.state == "error" else None),
+                    "warning": (self.warnings.get(name) or self.park_notes.get(name)
+                                or (slot.worker.error if slot and slot.worker.state == "error" else None)),
                 }
             return {
                 "models": result, "automatic": self.automatic, "dynamic": self.dynamic,
@@ -943,9 +951,9 @@ class Pool:
             self._event(name, f"Only {free:.0f} of {need:.0f} GiB RAM free. Reading experts from SSD is much slower.")
 
     def _record_park_failure(self, name: str, exc: BaseException) -> None:
-        self.warnings[name] = f"RAM offload unavailable, cold reload required: {exc}"
-        LOG.warning("%s: %s", name, self.warnings[name])
-        self._event(name, self.warnings[name])
+        self.park_notes[name] = f"Not kept in RAM, so the next load reads from disk. {exc}"
+        LOG.warning("%s: %s", name, self.park_notes[name])
+        self._event(name, self.park_notes[name])
 
     def _park(self, name: str, slot: Resident) -> None:
         if self.dynamic or self.routes[name].ram:
@@ -1106,6 +1114,7 @@ class Pool:
                         mutated = True
                     self.cache.drop(name)
                     self.warnings.pop(name, None)
+                    self.park_notes.pop(name, None)
             finally:
                 if mutated:
                     self.changed.notify_all()
@@ -1175,6 +1184,7 @@ class Pool:
                             released.append(name)
                         self.cache.drop(name)
                         self.warnings.pop(name, None)
+                        self.park_notes.pop(name, None)
             finally:
                 if unloaded or released or cancelled_park:
                     self.changed.notify_all()
@@ -1373,7 +1383,7 @@ class Pool:
                 if card.get("mem_free") is not None:
                     self._gpu_free_before[gkey] = (float(card["mem_free"]) + self.reserve
                                                    + card.get("desktop_reserve_mib", 0))
-        slot = Resident(worker, weight_paths(launch["assets"]), tracker=tracker, plan=launch.get("plan", {}),
+        slot = Resident(worker, weight_paths(launch["assets"], launch.get("plan")), tracker=tracker, plan=launch.get("plan", {}),
                         gpus=gpu_indices, device_ids=tuple(routing.gpu_id(c) for c in cards),
                         vision=routing.can_see(
                             launch.get("engine"), launch["assets"], cfg, launch.get("cmd", [])))
@@ -1400,7 +1410,7 @@ class Pool:
         if isinstance(worker.launch, dict) and worker.launch is not launch:
             # Another engine version took over, so admission has to use its slots, files and abilities.
             launch = worker.launch
-            slot.paths, slot.plan = weight_paths(launch["assets"]), launch["plan"]
+            slot.paths, slot.plan = weight_paths(launch["assets"], launch["plan"]), launch["plan"]
             slot.vision = routing.can_see(launch["engine"], launch["assets"], cfg, launch["cmd"])
             self._event(name, worker.notice)
         if self._sizing.get(name, (1, 0))[1] and cfg.slots > 1:
@@ -1412,6 +1422,7 @@ class Pool:
             self.cache.drop(name)
         self.previous.pop(name, None)
         self.warnings.pop(name, None)
+        self.park_notes.pop(name, None)
         return slot
 
     def _run_reserved_start(

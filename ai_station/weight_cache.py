@@ -123,9 +123,15 @@ class WeightCache:
 
     def measure(self, paths: tuple[Path, ...]) -> tuple[int, tuple[tuple[Path, int, int], ...]]:
         size, sig = _file_signature(paths)
-        if not size or size > self.budget:
-            raise OSError("Weights exceed the pool RAM budget or are unavailable")
+        if not size:
+            raise OSError("The model files are empty.")
+        if size > self.budget:
+            raise self._over_budget(size)
         return size, sig
+
+    def _over_budget(self, size: int) -> OSError:
+        return OSError(f"It needs {size / GIB:.1f} GiB and the RAM Parking Limit is {self.budget / GIB:.0f} GiB. "
+                       "You can change the limit in Settings > Model & Engine.")
 
     def make_room(
         self,
@@ -143,12 +149,13 @@ class WeightCache:
                 break
             self.drop(victim)
         if self.used + size > self.budget:
-            raise OSError("Weights exceed the pool RAM budget or are unavailable")
+            raise self._over_budget(self.used + size)
         incoming = 0 if already_locked else size
         if dynamic:
             self.trim(incoming, prefer_evict=prefer_evict, protected=protected)
-        if hardware.host_memory_gib()[1] * GIB < incoming + 8 * GIB:
-            raise OSError("Insufficient available RAM to retain weights and 8 GiB headroom")
+        free = hardware.host_memory_gib()[1]
+        if free * GIB < incoming + 8 * GIB:
+            raise OSError(f"It needs {incoming / GIB:.1f} GiB plus 8 GiB of headroom, and {free:.1f} GiB of RAM is free.")
         if os.name == "nt" and not already_locked:
             _working_set(self.used + size + extra_locked)
 

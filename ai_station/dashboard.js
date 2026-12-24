@@ -1218,6 +1218,9 @@
       if (d.server.error) {
         err.classList.remove("hidden");
         err.innerHTML = `<strong>Engine Error:</strong> ${esc(d.server.error)}` + (d.server.hint ? `<div style="margin-top:4px;color:var(--warn)">${esc(d.server.hint)}</div>` : "");
+      } else if (d.server.park_note) {
+        err.classList.remove("hidden");
+        err.innerHTML = `<strong>Model Unloaded:</strong> ${esc(d.server.park_note)}`;
       } else if (d.server.notice) {
         err.classList.remove("hidden");
         err.innerHTML = `<strong>Engine Update Not Used:</strong> ${esc(d.server.notice)}<div style="margin-top:4px;color:var(--warn)">Settings &gt; App &amp; Advanced &gt; Engine Updates shows which models stay on an older version.</div>`;

@@ -2440,6 +2440,7 @@ class Station:
             warn = pool.warnings.get(self.active_model_id)
             if warn and not sup_snap.get("error"):
                 sup_snap["error"] = warn
+            sup_snap["park_note"] = pool.park_notes.get(self.active_model_id)
             return residency, sup_snap, metrics_snap, self.current_card(), (self.active_model_id or last_target)
 
     def state_payload(self, *, inspect_model: str | None = None) -> dict:

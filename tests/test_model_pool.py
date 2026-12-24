@@ -13,6 +13,7 @@ from unittest.mock import Mock, patch
 from ai_station import app, hardware, model_pool as mp, pool_control, vram, weight_cache
 from ai_station.engines import llamacpp, qwen4, strata
 from ai_station.config import Config
+from ai_station.supervisor import Supervisor
 from ai_station.weight_cache import WeightCache
 from tests.isolation import isolate
 
@@ -1394,6 +1395,14 @@ class PoolTests(unittest.TestCase):
         status = self.pool.status()["models"]["main"]
         self.assertEqual(status["state"], "cold")
         self.assertIn("lock limit", status["warning"])
+        with patch.object(mp.supervisor, "Supervisor", Supervisor):
+            station = app.Station(self.pool.config)
+        self.addCleanup(station.shutdown)
+        station.active_model_id = "main"
+        with patch.object(station.desktop_pool, "pool", self.pool):
+            server = station._pool_state_overlay(None)[1]
+        self.assertIn("lock limit", server["park_note"])  # A hint. The engine itself did not fail.
+        self.assertFalse(server["error"])
         with self.pool.lease("main"):
             self.assertIsNone(self.pool.status()["models"]["main"]["warning"])
 

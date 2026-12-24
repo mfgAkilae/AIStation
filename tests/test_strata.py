@@ -22,6 +22,7 @@ from ai_station import app, autotune, catalog, clients, hardware, metrics, model
 from ai_station.config import Config, is_rx9070_16gb
 from ai_station.engines import llamacpp as llamacpp_engine, qwen4 as qwen4_engine, runtime_store, strata as strata_engine, strata_runner
 from ai_station.setup import SetupManager
+from ai_station.weight_cache import WeightCache
 from tests.isolation import isolated_env
 
 RX_6800_XT_DESKTOP_3GB = {
@@ -134,7 +135,7 @@ def _create_fake_strata_install(
     if is_hip:
         (eng / strata_engine.vision_exe_names()[0]).write_bytes(b"stub-exe")
         paths = strata_engine.main_tier_paths(mdir, strata_engine.BUILDS[build_id]["build"])
-        for path in (paths["gguf"], paths["profile"], paths["mmproj"], paths["pack"] / "native_experts.txt",
+        for path in (paths["gguf"], paths["profile"], paths["pack"] / "native_experts.txt",
                      paths["pack"] / ".strata-q4s-pack-fixed", paths["mtp_rt"] / "dense.bin",
                      paths["mtp_rt"] / "dense.txt", paths["mtp_rt"] / "experts.txt",
                      *(paths["pack"] / "tokenizer" / name
@@ -157,6 +158,9 @@ def _create_fake_strata_install(
         fake_files.touch(mdir / strata_engine.LOOP_FILE, strata_engine.FILES[strata_engine.LOOP_FILE][1])
     if include_vision:
         fake_files.touch(mdir / strata_engine.VISION_FILE, strata_engine.FILES[strata_engine.VISION_FILE][1])
+        if is_hip:  # Only converted when Vision is on.
+            paths["mmproj"].parent.mkdir(parents=True, exist_ok=True)
+            paths["mmproj"].write_bytes(b"x")
 
     return {"control": ctrl, "engine": eng, "comp": comp, "models": mdir}
 
@@ -645,6 +649,26 @@ class StrataEngineTests(unittest.TestCase):
                                                         model_pool.placement(route, 512, live), 512)
                             self.assertEqual(launch["env"].get("HIP_VISIBLE_DEVICES"), device)
                             self.assertIn("0.1.93", launch["assets"]["engine_label"])
+
+    def test_parking_keeps_only_files_the_next_load_reads(self) -> None:
+        for vision in (False, True):
+            with self.subTest(vision=vision), isolated_env() as root, _FakeExactFiles() as fake:
+                cfg = Config(storage_dir=str(root / "work"), scan_dirs=[], model="qwen4-strata-compact", vision=vision)
+                pkg = strata_engine.select_engine_package(RX_6800_XT_DESKTOP_2GB)
+                _create_fake_strata_install(cfg.resolved_work_dir(), cfg.resolved_models_dir(), pkg, fake_files=fake,
+                                            include_vision=vision)
+                launch = sup_mod.build_launch_spec(cfg, cfg.model, "hip", RX_6800_XT_DESKTOP_2GB, host_ram_gib=32.0)
+                self.assertTrue(launch["ok"], launch.get("error"))
+                self.assertEqual(launch["plan"]["strata_ple_io"], "direct")
+                table = Path(launch["assets"]["ple_path"])
+                paths = model_pool.weight_paths(launch["assets"], launch["plan"])
+                self.assertNotIn(table, paths)
+                self.assertIn(table, model_pool.weight_paths(launch["assets"], {"strata_ple_io": "mmap"}))
+                self.assertEqual(any(p.name == strata_engine.MAIN_VISION_GGUF for p in paths), vision)
+                size, _ = WeightCache(16).measure(paths)
+                self.assertGreaterEqual(size, strata_engine.BUILDS[cfg.model]["bytes"])
+                with self.assertRaisesRegex(OSError, r"It needs 1\d\.\d GiB and the RAM Parking Limit is 8 GiB"):
+                    WeightCache(8).measure(paths)
 
     def test_probe_api_and_adopt_external_for_strata(self) -> None:
         state = {"loaded": False}
