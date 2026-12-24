@@ -910,13 +910,14 @@ class Pool:
 
     def _await_exit(self, name: str, cancel=None) -> bool:
         """Plan only after a stopped engine has returned its RAM and VRAM. Telemetry lags behind."""
-        started = time.monotonic()
+        started, had_to_wait = time.monotonic(), False
         while supervisor.exiting() and not self.closing.is_set() and not (cancel and cancel.is_set()):
+            had_to_wait = True
             self.changed.wait(0.05)
         waited = time.monotonic() - started
         if waited > 1:
             self._event(name, f"Waited {waited:.0f} s for the previous engine to release its memory")
-        return waited > .01
+        return had_to_wait
 
     def _notify_changed(self) -> None:
         with self.changed:

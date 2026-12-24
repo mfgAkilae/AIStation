@@ -805,6 +805,19 @@ class PoolTests(unittest.TestCase):
             self.assertEqual(target(helper), 0)
         self.assertEqual(mp.routing.assignment(helper, {}, {0: cards[0]})["target"], 0)
 
+    def test_a_slow_check_is_no_wait_for_an_old_engine(self):
+        # The Windows clock moves in steps of 16 ms, so a single check can look like a wait. A wait repeats failed plans.
+        answers = [False, True, False]
+
+        def slow():
+            time.sleep(.03)
+            return answers.pop(0)
+
+        with patch.object(mp.supervisor, "exiting", side_effect=slow), self.pool.changed:
+            self.assertFalse(self.pool._await_exit("main"))
+            self.assertTrue(self.pool._await_exit("main"))
+        self.assertFalse(answers)
+
     def test_manual_pin_waits_for_stream_and_moves_only_idle_worker(self):
         pool = self.automatic_pool()
         pin = mp.routing.gpu_id(CARDS[1])
