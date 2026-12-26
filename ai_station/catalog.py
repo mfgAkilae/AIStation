@@ -3071,11 +3071,36 @@ def resolve_model_id(raw_id: str) -> str:
     return MODEL_ALIASES.get(cleaned.lower(), MODEL_ALIASES.get(cleaned, cleaned))
 
 
+def _converted_muse(item: dict) -> dict:
+    basalt = item["engine"] == "basalt"
+    engine = "Basalt" if basalt else "Strata"
+    name = f"{item['name']} ({item['quant']})"
+    spec = MODELS[basalt_engine.KEY_MUSE_OFFICIAL if basalt else "muse-glimmer-strata-iq3xxs"]
+    return {
+        **spec, "id": item["id"], "api_model_id": item["id"], "local_meta": item,
+        "is_local": True, "source_family": "local", "category": "local", "tier": "local",
+        "title": f"{name} · {engine}", "short": f"{engine} · {item['name'][:30]}",
+        "label": f"[Local] {name} · {engine}", "variant": name, "badge": f"Local {engine}",
+        "quant_badge": "NVFP4" if basalt else item["quant"], "quality_label": f"From {item['quant']} GGUF",
+        "path": item["path"], "bytes": item.get("bytes", spec["bytes"]) if basalt else item["source"]["bytes"],
+        "tagline": "Local NVFP4 pack with DFlash-2 and vision." if basalt else "Strata Glimmer reads your GGUF in place.",
+        "why_choose": "Uses your GGUF text weights and the official Muse tokenizer, scales, vision and drafter."
+                      if basalt else "Uses the original weights without an extra copy or requantization.",
+        "best_for": "NVIDIA Blackwell GPUs." if basalt else "Supported CUDA or HIP GPUs.",
+        "tradeoff": "Requantization can reduce quality." if basalt else "The source GGUF must remain available.",
+        **({} if basalt else {"target": item["source"]["id"], "min_vram_gib": 6}),
+    }
+
+
 def get_model(model_id: str, library: LocalLibrary | None = None) -> dict | None:
     """Return metadata dict for any curated model ID or discovered local GGUF ('local:...')."""
     mid = resolve_model_id(model_id)
     if mid in MODELS:
         return dict(MODELS[mid], id=mid)
+    if library is not None and mid.startswith(("basalt-muse-", "strata-muse-")):
+        item = library.find_model(mid)
+        if item and item.get("engine") in ("basalt", "strata"):
+            return _converted_muse(item)
     if mid.startswith("local:") and library is not None:
         lm = library.find_model(mid)
         if lm:

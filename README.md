@@ -229,6 +229,12 @@ python run-station.py --gpu "3080 Ti" --check
 python run-station.py --mock
 ```
 
+## Convert an installed GGUF
+
+In **Models**, select an installed GGUF and open **GGUF converter**. Review the engine choices, downloads and extra disk space. Choose **Convert to Basalt** or **Prepare for Strata**. Setup runs in the background and can be cancelled. When it finishes, select **Load Model** to switch. Your original GGUF remains available.
+
+The converter supports compatible single-file **Muse Glimmer 1.5 30B** fine-tunes and selected **Qwen4 ISTA** profiles. Muse on Basalt requires Blackwell for inference. Requantizing to NVFP4 can reduce quality, particularly from a low-bit source. Strata Glimmer uses the original file in place. See [supported layouts and storage requirements](MODELS.md#gguf-converter).
+
 ## Muse Glimmer on Strata
 
 On a 12 GB NVIDIA GPU, choose **Muse Glimmer 1.5 → Uncensored** for AtomicChat IQ3_S_RCO with one slot

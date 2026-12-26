@@ -19,7 +19,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import installer
+from . import converted, installer
 from .gguf_meta import LocalLibrary, scan_local_library
 
 LOG = logging.getLogger("ai-station")
@@ -620,7 +620,9 @@ class Config:
         return dirs
 
     def scan_library(self) -> LocalLibrary:
-        return scan_local_library(self.all_scan_dirs(), extra_files=self.custom_models)
+        library = scan_local_library(self.all_scan_dirs(), extra_files=self.custom_models)
+        converted.scan(self.resolved_models_dir(), library)
+        return library
 
     def for_model(self, model_id: str | None = None) -> Config:
         """Return an isolated Config resolved for `model_id` (never leaks another model's tuning)."""

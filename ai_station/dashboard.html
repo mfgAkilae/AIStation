@@ -749,6 +749,18 @@
     </div>
   </dialog>
 
+  <dialog class="as-dialog convert-dialog" id="convertDialog" aria-labelledby="convertTitle">
+    <div class="dlg-head">
+      <h2 id="convertTitle">GGUF converter</h2>
+      <button type="button" class="btn sm" id="convertClose">Close</button>
+    </div>
+    <div class="convert-body">
+      <strong id="convertSource"></strong>
+      <div id="convertOptions" aria-live="polite"></div>
+      <p>Your original GGUF and running model stay unchanged. Disk estimates include downloads.</p>
+    </div>
+  </dialog>
+
   <!-- OLD ENGINE VERSIONS (nothing is deleted without this confirmation) -->
   <dialog class="as-dialog cleanup-dialog" id="cleanupDialog" aria-labelledby="cleanupTitle">
     <h3 id="cleanupTitle">Delete old engine versions?</h3>

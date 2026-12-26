@@ -1079,7 +1079,16 @@
         renderMigrationBanner(d);
         if (state.view === "home") renderHome(d);
         else if (state.view === "telemetry" && !state.frozen) updateMonitor();
-        if (enginesChanged || !state.catalog.length || (prevSetup === "running" && d.setup.state !== "running")) {
+        if (d.setup?.conversion && d.setup.state !== "running" &&
+            (prevSetup === "running" || state.converting === d.setup.model_id)) {
+          state.converting = "";
+          if (d.setup.state === "done") {
+            toast("Ready in your library", "good");
+            await showConversion(d.setup.model_id);
+          } else {
+            toast(d.setup.error || "Conversion stopped", "bad");
+          }
+        } else if (enginesChanged || !state.catalog.length || (prevSetup === "running" && d.setup.state !== "running")) {
           refreshCatalog(true);
         } else {
           renderFamilyStrip();
@@ -1248,7 +1257,7 @@
       }
       if (s.state === "running") {
         box.classList.add("show");
-        $("setupTitle").textContent = `Provisioning ${s.model_id}…`;
+        $("setupTitle").textContent = `${s.conversion ? "Preparing" : "Provisioning"} ${s.model_id}…`;
         $("setupStep").textContent = s.step || "downloading";
         $("setupPct").textContent = `${(s.progress || 0).toFixed(1)}%`;
         $("setupDetail").textContent = s.detail || "";
@@ -1861,6 +1870,59 @@
       else $("detailPane").textContent = total ? "Clear filters or try a different search." : "Loading models…";
     }
 
+    async function showConversion(id) {
+      await refreshCatalog(true);
+      if (!state.catalog.some(m => m.id === id)) return;
+      $("clearFilters").click();
+      state.selectedModel = id;
+      renderStudio();
+      $("modelList").querySelector(".selected")?.scrollIntoView({block: "nearest"});
+    }
+
+    $("convertClose").onclick = () => $("convertDialog").close();
+    async function openConverter(m) {
+      const dialog = $("convertDialog"), options = $("convertOptions");
+      $("convertSource").textContent = m.files.find(f => f.role === "target" && f.present)?.name || m.title;
+      options.textContent = "Checking the GGUF and available disk space…";
+      dialog.showModal();
+      const request = (params = {}) => api("/api/convert", {
+        method: "POST", headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({model: m.id, ...params}),
+      });
+      try {
+        const {choices} = await request();
+        if (!dialog.open || state.selectedModel !== m.id) return;
+        options.innerHTML = choices.map(c => {
+          const engine = c.engine === "basalt" ? "Basalt" : "Strata";
+          const label = c.present ? "View " + engine + " model" :
+            (c.engine === "basalt" ? "Convert to Basalt" : "Prepare for Strata");
+          return `<article>
+            <strong>${engine}</strong>
+            <p>${esc(c.detail)}</p>
+            ${c.present ? "" : `<p class="convert-cost">${c.download_gb} GB download · ~${c.disk_gb} GB extra disk · ${c.free_gb} GB free</p>`}
+            ${c.enough_space ? "" : '<p class="convert-error">Not enough disk space. Leave 1 GB free after conversion.</p>'}
+            <button type="button" class="btn ${engine === "Basalt" ? "primary" : ""}" ${c.enough_space ? "" : "disabled"}>${label}</button>
+          </article>`;
+        }).join("");
+        options.querySelectorAll("button").forEach((btn, index) => {
+          const {target, present, disk_gb, download_gb} = choices[index];
+          btn.onclick = async () => {
+            if (present) {
+              dialog.close();
+              return showConversion(target);
+            }
+            options.querySelectorAll("button").forEach(b => b.disabled = true);
+            try {
+              await request({target, disk_gb, download_gb});
+              state.converting = target;
+              dialog.close();
+              pollState();
+            } catch (e) { options.textContent = e.message; }
+          };
+        });
+      } catch (e) { options.textContent = e.message; }
+    }
+
     function renderDetailPane() {
       const pane = $("detailPane");
       const m = state.catalog.find((x) => x.id === state.selectedModel) || state.catalog[0];
@@ -1916,6 +1978,8 @@
         ? `From ${m.reused_from.join(", ")}`
         : `${m.total_gb} GB total`;
       const resEnabled = Boolean(state.data?.residency?.enabled);
+      const hasGGUF = (m.engine.startsWith("llama_") || m.engine === "strata") &&
+        m.files?.some(f => f.role === "target" && f.present && /\.gguf$/i.test(f.name));
 
       pane.innerHTML = `
         <div class="detail-head">
@@ -1938,6 +2002,7 @@
           ${activeRunning && resEnabled ? `<button type="button" class="btn" id="btnParkSelected" ${loadedEntry?.active ? "disabled" : ""}>Park in RAM</button>` : ""}
           ${parkedEntry && resEnabled ? `<button type="button" class="btn" id="btnReleaseSelected" ${parkedEntry.state === "parking" ? "disabled" : ""}>Free RAM</button>` : ""}
           <button type="button" class="btn" id="btnTuneSelected">${(state.data && state.data.settings && state.data.settings.model_settings && state.data.settings.model_settings[m.id]) ? "Tune Settings… (Tuned)" : "Tune Settings…"}</button>
+          ${hasGGUF ? '<button type="button" class="btn" id="btnConvert">GGUF converter…</button>' : ""}
         </div>
 
         ${!m.fits_gpu ? `<div class="err-banner">${esc(m.fit_error || "Exceeds selected GPU VRAM or architecture requirements.")}</div>` : ""}
@@ -2014,6 +2079,7 @@
         releaseBtn.onclick = () => memoryAction("release", parkedEntry?.id || m.id);
       }
       const tuneBtn = $("btnTuneSelected");
+      if ($("btnConvert")) $("btnConvert").onclick = () => openConverter(m);
       if (tuneBtn) {
         tuneBtn.onclick = () => openSettings("tuning", m.id);
       }

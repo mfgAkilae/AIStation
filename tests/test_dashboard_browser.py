@@ -13,6 +13,7 @@ from ai_station.config import Config
 from ai_station.engines import runtime_store
 from tests.browser import Page, find_browser
 from tests.isolation import isolated_env
+from tests.test_converters import _write_gguf
 
 VISIBLE_VIEWS = "[...document.querySelectorAll('.nav-tab')].map(t => t.id.replace('tab', 'view'))" \
                 ".filter(id => document.getElementById(id).offsetParent !== null)"
@@ -25,8 +26,10 @@ class DashboardBrowserTests(unittest.TestCase):
         env = isolated_env()
         root = env.__enter__()
         cls.addClassCleanup(env.__exit__, None, None, None)
+        source = root / "Browser test Q6_K.gguf"
+        _write_gguf(source, {"general.architecture": "muse-glimmer", "general.name": "Browser test"}, [])
         cls.station = app.Station(Config(mock=True, station_port=0, open_window=False, scan_dirs=[],
-                                         config_path=str(root / "ai-station.json")))
+                                         config_path=str(root / "ai-station.json"), custom_models=[str(source)]))
         cls.addClassCleanup(cls.station.shutdown)
         cls.station.start_background(auto_start_model=False)
         server = app.make_http_server(cls.station)
@@ -75,6 +78,24 @@ class DashboardBrowserTests(unittest.TestCase):
         self.assertEqual(self.page.run(titles), [])
         self.page.run(search.format(""))
         self.assertEqual(len(self.page.run(titles)), everything)
+
+    def test_converter_previews_before_starting_the_selected_engine(self) -> None:
+        self.click("tabStudio")
+        self.page.run("""document.querySelector('.m-row[data-mid^="local:browser-test"]').click()""")
+        with mock.patch("ai_station.conversion.betta.validate_source"), \
+                mock.patch("ai_station.conversion._free_gb", return_value=500), \
+                mock.patch.object(self.station.setup, "start", return_value=(True, "Started")) as start:
+            self.click("btnConvert")
+            self.page.wait("document.querySelectorAll('#convertOptions button').length === 2")
+            start.assert_not_called()
+            dialog = self.page.run("document.getElementById('convertDialog').textContent")
+            for label in ("Browser test Q6_K.gguf", "GB download", "extra disk", "Convert to Basalt", "Prepare for Strata"):
+                self.assertIn(label, dialog)
+            self.page.run("document.querySelector('#convertOptions button').click()")
+            self.page.wait("!document.getElementById('convertDialog').open")
+            start.assert_called_once()
+            self.assertTrue(start.call_args.args[0].startswith("basalt-muse-"))
+            self.assertGreater(start.call_args.kwargs["conversion_gb"], 19)
 
     def test_quick_switcher_opens_with_the_keyboard_and_filters(self) -> None:
         self.page.run("document.dispatchEvent(new KeyboardEvent('keydown', {key: 'k', ctrlKey: true, bubbles: true}))")

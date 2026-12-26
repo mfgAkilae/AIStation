@@ -867,6 +867,21 @@ class BettaQuantizeTests(unittest.TestCase):
         # NVFP4's own rounding of uniformly distributed weights is about 10 percent.
         self.assertLess(error, 0.12)
 
+    def test_local_q4_projection_decodes_rotary_rows_before_nvfp4(self) -> None:
+        width, rows = 64, 384
+        raw, values = _q4_0_source(np.random.default_rng(42), width * rows)
+        with tempfile.TemporaryDirectory() as tmp, basalt_tools.isolated_imports():
+            sys.path.insert(0, str(basalt_tools.install(Path(tmp)) / "tools"))
+            path = Path(tmp) / "projection.bin"
+            path.write_bytes(raw)
+            source = SimpleNamespace(path=path, data_start=0)
+            tensor = basalt_ista.GgufTensor("blk.0.attn_q.weight", [width, rows], 2, "Q4_0", 0)
+            chunks = betta.matrix_chunks(source, [tensor], [width, rows], 0.37, SimpleNamespace(map=map))
+            data = b"".join(chunks)
+        end = rows * width // 2
+        expected = values.reshape(-1, 64, 2, width).transpose(0, 2, 1, 3)
+        self.assert_nvfp4(data[:end], _plane_codes(data[end:], rows, width), expected, 0.37)
+
     def test_embedding_and_head_are_padded_to_a_whole_tile(self) -> None:
         width, rows, padded = 64, 202048, 202112
         blocks = np.zeros((rows, width // 32), dtype=[("d", "<f2"), ("q", "i1", 32)])
@@ -934,6 +949,7 @@ class BettaBuildTests(unittest.TestCase):
             self.base[name] = noise(128)
 
         self.src = self.root / "muse-Q8_0.gguf"
+        self.source = source
         _write_gguf(self.src, {"general.architecture": "museglimmer"}, source)
         gguf, table = bytearray(), {}
         for key, (type_name, shape) in types.items():
@@ -1031,6 +1047,29 @@ class BettaBuildTests(unittest.TestCase):
         self._assert_record(meta, "betta")
         self.assertNotIn("license", meta)
         self.assertNotIn("general.license", meta["gguf_kv"])
+
+    def test_local_build_checks_vocabulary_and_keeps_fine_tune_template(self) -> None:
+        vocab = {"tokenizer.ggml.tokens": ["zero", "one"], "tokenizer.ggml.merges": ["a b"],
+                 "tokenizer.ggml.bos_token_id": 0, "tokenizer.ggml.eos_token_id": 1, "tokenizer.ggml.padding_token_id": 2}
+        self.meta["gguf_kv"].update(vocab)
+        _write_fake_basalt_pack(self.pack, {"meta": json.dumps(self.meta).encode(), "gguf": self.gguf,
+                                            "tokenizer/chat_template.jinja": b"base"})
+        with basalt_tools.isolated_imports(), redirect_stdout(StringIO()), mock.patch.object(betta, "validate_source"):
+            tools = basalt_tools.install(self.root / "basalt") / "tools"
+            sys.path[:0] = [str(Path(basalt_ista.__file__).parent), str(tools)]
+            import model_file
+
+            _write_gguf(self.src, {**vocab, "tokenizer.ggml.tokens": ["one", "zero"]}, self.source)
+            with self.assertRaisesRegex(ValueError, "Tokenizer mismatch"):
+                betta.build(self.src, self.pack, self.out, "custom", local=True)
+            self.assertFalse(self.out.exists())
+            _write_gguf(self.src, {**vocab, "tokenizer.chat_template": "fine-tune"}, self.source)
+            with mock.patch.object(model_file.ModelFile, "verify", create=True, return_value=True) as verify:
+                betta.build(self.src, self.pack, self.out, "custom", local=True)
+            result = ModelFile(str(self.out))
+            self.assertEqual(verify.call_count, len(result.names()))
+            self.assertEqual(result.read("tokenizer/chat_template.jinja"), b"fine-tune")
+            self.assertEqual(json.loads(result.read("meta"))["gguf_kv"]["tokenizer.chat_template"], "fine-tune")
 
     def test_unknown_source_or_wrong_base_is_refused(self) -> None:
         with self.assertRaisesRegex(ValueError, "checksum mismatch"):

@@ -30,6 +30,7 @@ from . import (
     autotune as autotune_mod,
     catalog,
     clients,
+    conversion,
     gguf_meta,
     github_account,
     hardware,
@@ -3168,6 +3169,36 @@ def make_http_server(station: Station, on_quit=None) -> ThreadingHTTPServer:
                 results = station.sync_enabled_agents()
                 self._send_json(200, {"ok": True, "agents": results})
                 return
+            if path == "/api/convert":
+                if unauth_remote:
+                    self._send_json(403, {"ok": False, "error": "Remote conversion requires an API key"})
+                    return
+                if self.headers.get_content_type() != "application/json":
+                    self._send_json(415, {"ok": False, "error": "Expected JSON"})
+                    return
+                card = station.current_card()
+                try:
+                    options = conversion.choices(station.config, str(body.get("model") or ""), station.library, card)
+                except (ValueError, OSError) as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                    return
+                if "target" not in body:
+                    self._send_json(200, {"ok": True, "choices": [o.preview for o in options]})
+                    return
+                choice = next((o for o in options if o.target == body["target"]), None)
+                if not choice or choice.preview["present"] or not choice.preview["enough_space"] or any(
+                    choice.preview[k] != body.get(k) for k in ("download_gb", "disk_gb")
+                ):
+                    self._send_json(409, {"ok": False, "error": "Conversion plan changed. Reopen the converter."})
+                    return
+                ok, msg = station.setup.start(
+                    choice.target, station.effective_backend(card, model_id=choice.target),
+                    library=choice.library, card=card, conversion_gb=choice.preview["disk_gb"],
+                    host_ram_gib=float(station.gpu_monitor.host.get("ram_total_gib") or 0.0),
+                    on_done=lambda _: station.rescan_library(),
+                )
+                self._send_json(200 if ok else 409, {"ok": ok, "message": msg})
+                return
             if path == "/api/setup/start":
                 mid = str(body.get("model") or station.active_model_id)
                 card = station.current_card()
@@ -3464,7 +3495,7 @@ def _print_check(station: Station) -> int:
     reuse_txt = f" (reused from {', '.join(inst['reused_from'])})" if inst["reused_from"] else ""
     inst_status = "READY" if inst["ready"] else f"needs {inst['missing_gb']:.1f} GB download"
     print(f"  Installed:  {inst_status}{reuse_txt}")
-    print(f"\nCatalog: {len(items)} models ({len(catalog.MODELS)} curated + {len(station.library.models)} local GGUFs)")
+    print(f"\nCatalog: {len(items)} models ({len(catalog.MODELS)} curated + {len(station.library.models)} local)")
     print(f"Ready on disk right now: {len(installed)} models ({len(reused)} reused in-place from sibling stations / local library)")
     for i in installed[:12]:
         src = f" [{', '.join(i['reused_from'])}]" if i["reused_from"] else ""

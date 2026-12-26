@@ -19,6 +19,7 @@ from typing import Callable
 
 from . import runtime_store
 
+from .. import converted
 from ..config import discover_sibling_assets, linux_ld_library_path
 from . import basalt_ista
 from .runtime_download import download_verified, replace_dir_with_retry
@@ -1149,7 +1150,8 @@ def muse_gguf_source(model_id: str | None) -> str:
 
 
 def is_museglimmer(model_id: str | None) -> bool:
-    return str(model_id or "").strip().lower() in MUSE_KEYS
+    mid = str(model_id or "").strip().lower()
+    return mid in MUSE_KEYS or converted.is_basalt(mid)
 
 
 def is_muse_checkpoint_build(model_id: str | None) -> bool:
@@ -1199,6 +1201,8 @@ def ista_source_key(model_id: str | None) -> str:
 
 def pack_spec(model_id: str | None = None) -> dict:
     mid = str(model_id or "").strip().lower()
+    if converted.is_basalt(mid):
+        return dict(PACKS[KEY_MUSE_OFFICIAL], dir=f"converted/{mid}", file="model.basalt", build_mode="local_gguf")
     return PACKS.get(mid, PACKS[KEY])
 
 
@@ -1726,6 +1730,9 @@ def find_model_file(
     and falls back zero-copy to the legacy 45.4 GB pack if already present. When `need_loop=True`,
     prefers the 0.6.2-compatible legacy pack.
     """
+    if converted.is_basalt(model_id):
+        path = converted.pack_path(own_models_dir, model_id)
+        return path if converted.valid_pack(path) else None
     spec = pack_spec(model_id)
     pack_name = spec["file"]
     dirs = _pack_search_dirs(own_models_dir, model_id)
@@ -2109,12 +2116,13 @@ def convert_museglimmer_via_basalt_python(
     name: str,
     gguf_base: Path | None = None,
     gguf_source: str = "",
+    local_gguf: bool = False,
     converter_root: Path | None = None,
     progress_cb: Callable[[int, int], None] | None = None,
     cancel_event: threading.Event | None = None,
     log_cb: Callable[[str], None] | None = None,
 ) -> Path:
-    """Build a Muse pack from a checkpoint, or from a Q8_0 GGUF and the official pack, using the Basalt sidecar."""
+    """Build a Muse pack from a checkpoint, or from a GGUF and the official pack, using the Basalt sidecar."""
     tool_root = _resolve_converter_root(runtime_root, converter_root)
     conv = tool_root / "tools" / "convert" / "convert.py"
     if not conv.is_file():
@@ -2138,6 +2146,8 @@ def convert_museglimmer_via_basalt_python(
         conv = resource_path("engines/betta.py")
         script_args = [str(tool_root.resolve()), str((checkpoint_dir / gguf_source).resolve()),
                        str(gguf_base.resolve()), str(tmp_out.resolve()), name]
+        if local_gguf:
+            script_args.append("--local")
 
     cmd, env = _converter_subprocess_spec(py_exe, vendor_dir, tool_root, conv, script_args)
 
@@ -2158,6 +2168,19 @@ def convert_museglimmer_via_basalt_python(
         progress_cb(pct, 100)
     assert proc.stdout is not None
     cancelled_run = False
+    finished = threading.Event()
+    if local_gguf and cancel_event is not None:
+        # Hashing the input and verifying the output can each run for minutes without emitting a line.
+        def watch_cancel() -> None:
+            while not finished.wait(0.25):
+                if cancel_event.is_set():
+                    try:
+                        proc.terminate()
+                    except OSError:
+                        pass
+                    return
+
+        threading.Thread(target=watch_cancel, name="gguf-cancel", daemon=True).start()
     try:
         for line in proc.stdout:
             if cancel_event and cancel_event.is_set():
@@ -2173,6 +2196,8 @@ def convert_museglimmer_via_basalt_python(
                     log_cb(msg)
                 if msg.startswith("Repacking blk."):
                     pct = 10 + int(msg.split(".")[1]) * 85 // 52
+                elif msg.startswith("Verifying "):
+                    pct = 96
                 elif "writing sections" in msg.lower():
                     pct = max(pct, 25)
                 elif "gguf" in msg.lower():
@@ -2183,6 +2208,7 @@ def convert_museglimmer_via_basalt_python(
                     progress_cb(pct, 100)
         rc = proc.wait()
     finally:
+        finished.set()
         if proc.poll() is None:
             proc.terminate()
             try:
@@ -2196,6 +2222,9 @@ def convert_museglimmer_via_basalt_python(
             pass
         if cancelled_run:
             _cleanup_tmp_pack(tmp_out)
+    if cancel_event and cancel_event.is_set():
+        _cleanup_tmp_pack(tmp_out)
+        raise InterruptedError("Muse Glimmer Basalt conversion cancelled")
     if rc != 0:
         _cleanup_tmp_pack(tmp_out)
         detail = tail[-1] if tail else f"exit code {rc}"

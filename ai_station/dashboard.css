@@ -602,6 +602,14 @@ dialog.as-dialog::backdrop {
   background: rgba(4, 12, 16, .68); backdrop-filter: blur(4px);
 }
 
+dialog.convert-dialog { width: min(520px, calc(100vw - 28px)); overflow-y: auto; }
+.convert-body { padding: 18px; overflow-wrap: anywhere; }
+.convert-body p { font-size: 13px; line-height: 1.5; color: var(--muted); margin: 8px 0; }
+.convert-body article { padding: 14px 0; border-top: 1px solid var(--border2); }
+#convertOptions { margin: 14px 0; }
+.convert-body .convert-cost { color: var(--text); font-size: 12px; font-variant-numeric: tabular-nums; }
+.convert-body .convert-error { color: var(--warn); }
+
 /* Old engine versions */
 dialog.cleanup-dialog { width: min(520px, calc(100vw - 28px)); }
 dialog.cleanup-dialog[open] { display: flex; flex-direction: column; gap: 12px; padding: 18px; }

@@ -167,3 +167,19 @@ test. IQ3_S reached 9.3 tok/s with `--cpu-ffn 0 --prefill-chunk 128` at 32K, sti
 ## 8. Arbitrary Local GGUFs
 
 Drop any `.gguf` into your models folder, add a folder to `scan_dirs`, or run `python run-station.py --model-file C:\path\to\model.gguf`. AI Station parses the GGUF v3 header directly in Python to compute exact VRAM/KV budgets and automatically pair compatible MTP/DFlash drafters and vision `mmproj` files.
+
+### GGUF converter
+
+In **Models**, select the installed source and open **GGUF converter**. The preview checks the GGUF and estimates downloads and additional disk usage. Leave at least 1 GB of headroom. The selected model continues running during conversion. After setup, the new entry has its own model ID, tuning settings and **Load Model** action.
+
+| Source | Basalt | Strata |
+|---|---|---|
+| Single-file Muse Glimmer 1.5 30B GGUF v3, including compatible fine-tunes | Requantize text weights to NVFP4, about 19.3 GB per pack | Run the same GGUF in place on CUDA or HIP |
+| Curated Qwen4 ISTA IQ2_S and IQ3_XXS | Repack the native weights and shared Q8_0 PLE | Prepare a native trunk and expert pack |
+| Curated Qwen4 ISTA Cyber sergiogmn | Repack with the matching Cyber profile | Unavailable |
+
+Muse requires the original 52-layer layout, standard Q/K normalization and a complete set of text tensors. Mixed quantizations such as Q6_K with Q8_0 projections are supported. Standalone LoRA adapters, incomplete splits and other model architectures cannot be converted through this dialog.
+
+For Basalt, AI Station checks the tokenizer against the official Muse pack, preserves the GGUF chat template when present and reuses the official scales, DFlash-2 and vision weights. If the base is missing, setup downloads its missing checkpoint files and builds the base once (another 19.3 GB in addition to the downloads). The converter uses Basalt's bundled Python tools. Requantization can lose accuracy and cannot restore detail lost to earlier quantization. Prefer a higher-precision source or a calibrated release of the same fine-tune when available. Running Muse NVFP4 requires a supported Blackwell GPU.
+
+AI Station verifies the new Basalt pack before publishing it under `models/converted/<model-id>/`. The pack works without its source. Strata Glimmer stores a small profile there and still needs the original GGUF. After moving or replacing the GGUF, rescan and prepare a new profile.

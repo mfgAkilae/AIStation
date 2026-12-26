@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, NamedTuple
 
-from . import catalog, gguf_meta, hardware, vram
+from . import catalog, converted, gguf_meta, hardware, vram
 from .config import Config, catalog_scan, data_dir, resource_path
 from .engines import basalt as basalt_engine
 from .engines import basalt_ista, runtime_store
@@ -413,7 +413,11 @@ def _basalt_assets(req: _Request) -> dict:
     is_mistral5 = basalt_engine.is_mistral5(mid)
     base_path: Path | None = None
 
-    if pack_path is None and basalt_engine.is_mistral5_checkpoint_build(mid):
+    if pack_path is None and converted.is_basalt(mid):
+        base = resolve_model_assets(req.config, basalt_engine.KEY_MUSE_OFFICIAL, req.library, card=req.card)
+        a.files.extend(base["files"])
+        a.add_local_step("basalt_local", "Convert local GGUF to NVFP4")
+    elif pack_path is None and basalt_engine.is_mistral5_checkpoint_build(mid):
         _add_mistral5_build(a, req, pack)
     elif pack_path is None and basalt_engine.is_muse_checkpoint_build(mid):
         _add_muse_build(a, req, pack)
@@ -788,6 +792,12 @@ def _add_catalog_ggufs(a: _Assets, req: _Request) -> dict[str, Path | None]:
     keys["lora"] = spec.get("lora")
     found: dict[str, Path | None] = {}
     for kind, key in keys.items():
+        if kind == "target" and spec.get("is_local"):
+            source = spec["local_meta"]["source"]
+            path = Path(source["path"])
+            found[kind] = path if path.is_file() and converted.profile_id("strata", path) == req.mid else None
+            a.add(key, path.name, kind, source["bytes"], found[kind])
+            continue
         if kind != "target" and (not key or key not in catalog.ALL_ARTIFACTS):
             continue
         art = catalog.ALL_ARTIFACTS[key]
@@ -1377,10 +1387,30 @@ def _download_basalt_pack(s: _Setup, pack: dict) -> None:
         pass
 
 
+def _convert_local_muse(s: _Setup, pack: dict) -> None:
+    item = s.spec["local_meta"]
+    if "source" not in item:
+        raise ValueError("Converted pack is missing. Rescan the library and convert the source GGUF again.")
+    source = Path(item["source"]["path"])
+    base = _official_muse_pack(s, pack)
+    rt, python, vendor = _basalt_python(s)
+    tools = _basalt_converter(s, rt)
+    s.check_cancelled()
+    with converted.publish(s.models, item) as dest:
+        basalt_engine.convert_museglimmer_via_basalt_python(
+            python, vendor, rt, source.parent, None, dest, name=item["name"],
+            gguf_base=base, gguf_source=source.name, local_gguf=True, converter_root=tools,
+            **_conversion_callbacks(s, "Converting", dest),
+        )
+        s.check_cancelled()
+
+
 def _fetch_basalt(s: _Setup) -> None:
     need_loop = basalt_engine.needs_loop_build(s.config, s.mid)
     if basalt_engine.find_model_file(s.models, s.mid, need_loop=need_loop) is None:
-        if basalt_engine.is_mistral5_checkpoint_build(s.mid):
+        if converted.is_basalt(s.mid):
+            build = _convert_local_muse
+        elif basalt_engine.is_mistral5_checkpoint_build(s.mid):
             build = _build_mistral5_pack
         elif basalt_engine.is_muse_checkpoint_build(s.mid):
             build = _build_muse_pack
@@ -1487,7 +1517,11 @@ def _prepare_strata_main(s: _Setup, control: Path, build: dict, ple_kind: str, e
 
 def _fetch_strata(s: _Setup) -> None:
     if s.spec["family"] == "muse":
-        return _fetch_ggufs(s)
+        _fetch_ggufs(s)
+        if s.spec.get("is_local") and s.spec["local_meta"].get("pending"):
+            with converted.publish(s.models, s.spec["local_meta"]):
+                s.check_cancelled()
+        return
     pkg = (s.plan or {}).get("strata_pkg") or strata_engine.select_engine_package(s.card)
     assets = resolve_model_assets(s.config, s.mid, s.library, plan=s.plan, card=s.card, host_ram_gib=s.host_ram_gib)
     build = strata_engine.BUILDS[s.mid]

@@ -33,6 +33,7 @@ class SetupManager:
         self.started_at: float = 0.0
         self.missing_gb: float = 0.0
         self.upgrade: str = ""  # What the model lacks although its weights are here.
+        self.conversion = False
         self.disk_free_gb: float = 0.0
         self.reused_from: list[str] = []
         self.log: deque[str] = deque(maxlen=250)
@@ -77,13 +78,14 @@ class SetupManager:
         )
         free_gb = self._disk_free_gb(self.config.resolved_models_dir())
         with self._lock:
-            self.model_id = mid
-            self.backend = backend
-            self.missing_gb = float(status.get("missing_gb") or 0.0)
-            self.upgrade = provision.setup_needed(status)
-            self.disk_free_gb = free_gb
-            self.reused_from = list(status.get("reused_from") or [])
             if self.state != "running":
+                self.conversion = False
+                self.model_id = mid
+                self.backend = backend
+                self.missing_gb = float(status.get("missing_gb") or 0.0)
+                self.upgrade = provision.setup_needed(status)
+                self.disk_free_gb = free_gb
+                self.reused_from = list(status.get("reused_from") or [])
                 self.state = "done" if status.get("ready") else "needed"
                 self.error = ""
         return self.snapshot()
@@ -100,6 +102,7 @@ class SetupManager:
         card: dict | None = None,
         host_ram_gib: float = 0.0,
         on_done=None,
+        conversion_gb: float | None = None,
     ) -> tuple[bool, str]:
         mid = catalog.resolve_model_id(model_id)
         with self._lock:
@@ -108,6 +111,7 @@ class SetupManager:
             self._cancel = threading.Event()
             cancel_ev = self._cancel
             self.state = "running"
+            self.conversion = conversion_gb is not None
             self.model_id = mid
             self.backend = backend
             self.step = "prepare"
@@ -126,16 +130,19 @@ class SetupManager:
         if models_dir:
             self.config.models_dir = models_dir
 
+        # A long conversion must keep its original storage paths even if settings change.
+        config = self.config.for_model(mid) if conversion_gb is not None else self.config
+
         def worker() -> None:
             try:
                 status = provision.check_installation(
-                    self.config, mid, backend, library=library, plan=plan, card=card, host_ram_gib=host_ram_gib,
+                    config, mid, backend, library=library, plan=plan, card=card, host_ram_gib=host_ram_gib,
                 )
-                needed_gb = float(status.get("missing_gb") or 0.0)
-                free_gb = self._disk_free_gb(self.config.resolved_models_dir())
+                needed_gb = max(float(status.get("missing_gb") or 0.0), conversion_gb or 0.0)
+                free_gb = self._disk_free_gb(config.resolved_models_dir())
                 if needed_gb > 0 and free_gb > 0 and free_gb < needed_gb + 1.0:
                     raise RuntimeError(
-                        f"Not enough disk space in {self.config.resolved_models_dir()}: "
+                        f"Not enough disk space in {config.resolved_models_dir()}: "
                         f"need ~{needed_gb:.1f} GB, only {free_gb:.1f} GB free."
                     )
 
@@ -153,7 +160,7 @@ class SetupManager:
                             self.progress = round(min(100.0, max(0.0, done * 100.0 / total)), 1)
 
                 result = provision.provision_model(
-                    self.config, mid, backend,
+                    config, mid, backend,
                     library=library,
                     plan=plan,
                     card=card,
@@ -162,18 +169,22 @@ class SetupManager:
                     cancel_event=cancel_ev,
                     log_cb=self._log,
                 )
-                if cancel_ev.is_set():
+                if cancel_ev.is_set() and not (conversion_gb is not None and result.get("ready")):
                     raise DownloadCancelled("Cancelled")
 
-                save_patch: dict = {"model": mid}
-                if self.config.storage_dir:
-                    save_patch["storage_dir"] = self.config.storage_dir
-                if self.config.models_dir:
-                    save_patch["models_dir"] = self.config.models_dir
-                try:
-                    save_settings(save_patch, path=self.config.save_path())
-                except OSError:
-                    pass
+                if conversion_gb is not None:
+                    if result.get("ready") and on_done:
+                        on_done(mid)
+                else:
+                    save_patch: dict = {"model": mid}
+                    if config.storage_dir:
+                        save_patch["storage_dir"] = config.storage_dir
+                    if config.models_dir:
+                        save_patch["models_dir"] = config.models_dir
+                    try:
+                        save_settings(save_patch, path=config.save_path())
+                    except OSError:
+                        pass
 
                 with self._lock:
                     self.state = "done" if result.get("ready") else "failed"
@@ -182,13 +193,14 @@ class SetupManager:
                     self.reused_from = list(result.get("reused_from") or [])
                     if not result.get("ready"):
                         self.error = "Some required files are still missing after provisioning."
-                if result.get("ready") and on_done:
+                if conversion_gb is None and result.get("ready") and on_done:
                     on_done(mid)
             except (DownloadCancelled, InterruptedError):
-                self._log("Download cancelled by user.")
+                message = "Conversion cancelled" if conversion_gb is not None else "Download cancelled"
+                self._log(message + " by user.")
                 with self._lock:
                     self.state = "needed"
-                    self.error = "Download cancelled"
+                    self.error = message
             except Exception as exc:
                 self._log(f"Error: {exc}")
                 with self._lock:
@@ -207,6 +219,7 @@ class SetupManager:
         with self._lock:
             return {
                 "state": self.state,
+                "conversion": self.conversion,
                 "model_id": self.model_id,
                 "backend": self.backend,
                 "step": self.step,

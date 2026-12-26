@@ -259,12 +259,19 @@ class GgufShard:
             ver, n_tensors, n_kv = struct.unpack("<IQQ", fh.read(20))
             if ver != 3:
                 raise ValueError(f"{self.path}: unsupported GGUF v{ver}")
+            if n_kv > 100_000 or n_tensors > 1_000_000:
+                raise ValueError("Invalid GGUF header counts")
+            # Local conversions also inspect user-selected GGUFs. Bound metadata reads independently of file size.
+            remaining_items = 4_000_000
 
             def _str() -> str:
                 n = struct.unpack("<Q", fh.read(8))[0]
+                if n > 16 << 20 or fh.tell() + n > 256 << 20:
+                    raise ValueError("GGUF metadata too large")
                 return fh.read(n).decode("utf-8", errors="replace")
 
             def _val(vt: int):
+                nonlocal remaining_items
                 if vt == 7:
                     return bool(struct.unpack("<B", fh.read(1))[0])
                 if vt in _GGUF_FIXED:
@@ -273,6 +280,9 @@ class GgufShard:
                     return _str()
                 if vt == 9:
                     et, cnt = struct.unpack("<IQ", fh.read(12))
+                    remaining_items -= cnt
+                    if remaining_items < 0 or et == 9:
+                        raise ValueError("Invalid GGUF array")
                     if et in _GGUF_FIXED and et != 7:
                         raw = fh.read(_GGUF_FIXED_SZ[et] * cnt)
                         return list(struct.unpack(f"<{cnt}{_GGUF_FIXED[et][1]}", raw))
@@ -286,11 +296,15 @@ class GgufShard:
             for _ in range(n_tensors):
                 name = _str()
                 nd = struct.unpack("<I", fh.read(4))[0]
+                if not 1 <= nd <= 4:
+                    raise ValueError("Invalid GGUF tensor dimensions")
                 dims = list(struct.unpack(f"<{nd}Q", fh.read(8 * nd)))
                 tid, off = struct.unpack("<IQ", fh.read(12))
                 tname = GGML_TYPES.get(tid, (f"TYPE_{tid}", 1, 1))[0]
                 self.tensors.append(GgufTensor(name, dims, tid, tname, off))
             align = int(self.metadata.get("general.alignment") or GGUF_ALIGN)
+            if align <= 0 or align & (align - 1):
+                raise ValueError("Invalid GGUF alignment")
             pos = fh.tell()
             self.data_start = ((pos + align - 1) // align) * align
 
