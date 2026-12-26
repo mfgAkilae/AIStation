@@ -18,7 +18,7 @@
 
       aiStationSrc = pkgs.stdenvNoCC.mkDerivation {
         pname = "ai-station-src";
-        version = "2.7.0-rc.9";
+        version = "2.7.0-rc.10";
         src = pkgs.lib.cleanSourceWith {
           src = ./.;
           filter = path: type:
