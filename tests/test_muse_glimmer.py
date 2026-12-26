@@ -230,6 +230,7 @@ class MuseGlimmerTests(unittest.TestCase):
                         side_effect=lambda _dir, key, **_kw: base if key == "muse-glimmer-basalt" else None), \
                     mock.patch.object(basalt_engine, "find_muse_checkpoint_file", return_value=None), \
                     mock.patch.object(provision, "download_file_resumable") as download, \
+                    mock.patch("ai_station.engines.qwen4.cublas_missing", return_value=False), \
                     mock.patch.object(basalt_engine, "find_converter_root", return_value=root), \
                     mock.patch.object(basalt_engine, "supports_museglimmer", return_value=True), \
                     mock.patch.object(basalt_engine, "find_runtime", return_value=root), \

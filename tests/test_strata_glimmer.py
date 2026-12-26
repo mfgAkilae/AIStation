@@ -127,17 +127,19 @@ class GlimmerTests(unittest.TestCase):
                 self.assertTrue(launch["ok"], launch.get("error"))
                 profile = json.loads(cfg._pool_run_config_path.read_text(encoding="utf-8"))
                 self.assertEqual(profile["arch"], "muse-glimmer")
-                self.assertEqual(profile["args"], ["--model", str(target), "--ctx", "131072", "--parallel", "1", "--kv", "q4_1"])
+                # Windows runners may provide an 8.3 TEMP path. The launch profile uses absolute, resolved paths.
+                self.assertEqual(profile["args"], ["--model", str(target.resolve()), "--ctx", "131072",
+                                                   "--parallel", "1", "--kv", "q4_1"])
                 self.assertEqual(profile["reasoning_effort"], "xhigh")
                 self.assertNotIn("qwen4_mtp", profile)
                 self.assertEqual(profile["gpu"], 1)
                 self.assertEqual(profile["env"]["CUDA_VISIBLE_DEVICES"], AMPERE["uuid"])
                 self.assertEqual(launch["env"]["CUDA_VISIBLE_DEVICES"], AMPERE["uuid"])
-                self.assertEqual(model_pool.weight_paths(launch["assets"]), (target,))
+                self.assertEqual([p.resolve() for p in model_pool.weight_paths(launch["assets"])], [target.resolve()])
                 items = {item["id"]: item for item in provision.build_catalog(cfg, AMPERE)}
                 self.assertTrue(items[ATOMIC]["ready"])
                 self.assertFalse(items["qwen4-strata-compact"]["engine_ready"])
-                self.assertTrue(Path(profile["tokenizer"]).is_relative_to(root / "engine"))
+                self.assertTrue(Path(profile["tokenizer"]).is_relative_to(root.resolve() / "engine"))
                 self.assertEqual(list(sibling.iterdir()), [target])
                 self.assertFalse(supervisor.build_launch_spec(cfg, ATOMIC, "cuda", AMPERE, require_split=True)["ok"])
                 target.write_bytes(b"x")
@@ -153,8 +155,8 @@ class GlimmerTests(unittest.TestCase):
             profile = launch["run_config"]
             self.assertIn("--draft", profile["args"])
             self.assertIn("--mmproj", profile["args"])
-            self.assertEqual(profile["glimmer_draft"], str(root / "glimmer_drafter"))
-            self.assertEqual(profile["glimmer_mmproj"], str(root / "glimmer_mmproj"))
+            self.assertEqual(profile["glimmer_draft"], str((root / "glimmer_drafter").resolve()))
+            self.assertEqual(profile["glimmer_mmproj"], str((root / "glimmer_mmproj").resolve()))
             self.assertEqual(len(model_pool.weight_paths(launch["assets"])), 3)
             self.assertIn("q4_1", settings.export_settings(cfg)["choices"]["glimmer_kv"])
             self.assertEqual(settings.coerce_patch({"glimmer_kv": "q8_0"}), {"glimmer_kv": "q8_0"})
