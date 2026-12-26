@@ -93,6 +93,20 @@ class DashboardBrowserTests(unittest.TestCase):
         self.page.wait("!document.getElementById('settingsModal').open")
         self.assertEqual(self.station.config.idle_unload_minutes, 37)
 
+    def test_glimmer_drafting_mirrors_the_per_model_strata_setting(self) -> None:
+        self.click("btnSettings")
+        self.assertTrue(self.page.run("document.getElementById('settingsModal').open"))
+        self.assertIn("q4_1", self.page.run("Array.from(document.getElementById('s_glimmer_kv').options, o => o.value)"))
+        for field, mode, mirror, expected in (
+            ("glimmer", "dflash2", "strata", "dflash2"),
+            ("strata", "mtp", "glimmer", "auto"),
+            ("glimmer", "off", "strata", "off"),
+        ):
+            self.page.run(f"(() => {{ const s = document.getElementById('s_{field}_drafting');"
+                          f" s.value = '{mode}'; s.dispatchEvent(new Event('change')); }})()")
+            self.assertEqual(self.page.run(f"document.getElementById('s_{mirror}_drafting').value"), expected)
+        self.page.run("document.getElementById('settingsModal').close()")
+
     def test_update_channel_can_be_switched(self) -> None:
         self.addCleanup(setattr, self.station.config, "update_channel", "")
         self.station.config.update_channel = "stable"  # The default depends on the version under test.

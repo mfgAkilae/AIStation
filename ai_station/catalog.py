@@ -32,7 +32,7 @@ FAMILIES: dict[str, dict] = {
         "id": "muse",
         "label": "Muse Glimmer 1.5",
         "short": "Muse 1.5",
-        "engine_label": "Basalt 0.10.0 (Blackwell NVFP4 + DFlash-2) / llama.cpp",
+        "engine_label": "Basalt 0.10.0 (Blackwell NVFP4 + DFlash-2) / Strata Glimmer / llama.cpp",
         "tagline": "Meta's 30B dense multimodal coder & agent (1M ctx, vision + video, DFlash-2): Official, Fast, Uncensored, Coder & Security.",
         "tone": "accent",
     },
@@ -796,6 +796,37 @@ MISTRAL5_ARTIFACTS: dict[str, dict] = {
         "role": "mmproj", "family": "mistral5",
     },
 }
+
+# Glimmer uses the original ISTA sidecars pinned by Strata Control. The Q4_K drafter changed
+# size on the repository's main branch, so keep its revision and digest together.
+_GLIMMER_FILES = {
+    "iq2xs": ("Muse-Glimmer-1.5-30B-GSQ-RCO-IQ2_XS.gguf", 10_989_277_440,
+              "06ad2611f6118d314d478f52d9b99bc74e58e6185b6f7fe923e3d97ce81f9484"),
+    "iq2s": ("Muse-Glimmer-1.5-30B-GSQ-RCO-IQ2_S.gguf", 11_805_729_024,
+             "fe871ecf9420538c62023caaa024f77c023e8df0509a75ae6e57b7282d2281d0"),
+    "iq3xxs": ("Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS.gguf", 12_627_774_976,
+               "744d7b43e7b256047920671588dc3e6ad6fb23b99f5cc68e512cfc856c620762"),
+    "iq3s": ("Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf", 13_442_362_880,
+             "646f88d3fc5837a5d1c2a5e698c26669c800ca3a693ad069301708849ea984a5"),
+    "drafter": ("dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf", 1_645_665_280,
+                "c3e5501f312c505bd77debe4094e45a192aa7b06ec0d7e3a7a3ce0492b15d076"),
+    "mmproj": ("mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf", 2_055_298_080,
+               "8934867026bc5c3a34ae42a2fc56b122c30c4e3e8c6724c3ec5ab598371dc107"),
+    "atomic_iq3xxs": ("Muse-Glimmer-1.5-30B-Uncensored-IQ3_XXS.gguf", 11_142_406_592,
+                      "ea4ebcef8c4090f1680733495f98aff51dd2eb3728f2d6b9b34c7a1b1d3e81d9"),
+    "atomic_iq3s": ("Muse-Glimmer-1.5-30B-Uncensored-IQ3_S.gguf", 12_524_102_336,
+                    "941fd0ab6ac8eb3ba01f5be1a962608163010f981213f29bc9c7e9c0c834f388"),
+    "atomic_iq4xs": ("Muse-Glimmer-1.5-30B-Uncensored-IQ4_XS.gguf", 15_218_454_464,
+                     "be1dfc821e7e89b16e372dff19dd22302385d3dde77ecf9c0e4290695734f9c7"),
+}
+for _key, (_file, _size, _digest) in _GLIMMER_FILES.items():
+    _atomic = _key.startswith("atomic_")
+    MUSE_ARTIFACTS["glimmer_" + _key] = {
+        "repo": MUSE_ATOMIC_UNC_REPO if _atomic else "ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF",
+        "rev": MUSE_ATOMIC_UNC_REV if _atomic else "50d3ef7c9a9df569ab7ada95cb9bd816bb9279e1",
+        "local": _file, "remote": _file, "bytes": _size, "sha256": _digest,
+        "role": _key if _key in ("drafter", "mmproj") else "target", "geom": "muse-glimmer-1.5", "family": "muse",
+    }
 
 ALL_ARTIFACTS: dict[str, dict] = {**GEMMA_ARTIFACTS, **INKLING_ARTIFACTS, **MUSE_ARTIFACTS, **MISTRAL5_ARTIFACTS}
 
@@ -2012,6 +2043,44 @@ def _glm5_models() -> dict[str, dict]:
     }
 
 
+def _strata_muse_models() -> dict[str, dict]:
+    models = {}
+    for suffix, target, quant, tier in (
+        ("iq2xs", "glimmer_iq2xs", "GSQ-RCO IQ2_XS", 12),
+        ("iq2s", "glimmer_iq2s", "GSQ-RCO IQ2_S", 12),
+        ("iq3xxs", "glimmer_iq3xxs", "GSQ-RCO IQ3_XXS", 12),
+        ("iq3s", "glimmer_iq3s", "GSQ-RCO IQ3_S", 16),
+        ("atomic-iq2xxs", "muse_target_unc_gsq_iq2", "GSQ-RCO IQ2_XXS_S", 10),
+        ("atomic-iq2", "muse_target_unc_rco_iq2", "RCO IQ2_XXS_RL", 12),
+        ("atomic-iq3", "muse_target_unc_iq3", "RCO IQ3_S_RCO", 12),
+        ("atomic-iq3xxs", "glimmer_atomic_iq3xxs", "IQ3_XXS", 12),
+        ("atomic-iq3s", "glimmer_atomic_iq3s", "IQ3_S", 16),
+        ("atomic-iq4xs", "glimmer_atomic_iq4xs", "IQ4_XS", 16),
+        ("atomic-q4km", "muse_target_unc_q4km", "Q4_K_M", 24),
+    ):
+        atomic = suffix.startswith("atomic-")
+        name = "AtomicChat Uncensored" if atomic else "ISTA-DASLab"
+        size = MUSE_ARTIFACTS[target]["bytes"]
+        models["muse-glimmer-strata-" + suffix] = {
+            "family": "muse", "engine": "strata", "api_model_id": "muse-glimmer-1.5",
+            "target": target, "geom": "muse-glimmer-1.5", "bytes": size,
+            "drafter": "glimmer_drafter", "mmproj": "glimmer_mmproj", "spec_type": "dflash2",
+            "drafter_label": "DFlash-2 Q4_K (1.65 GB, subject to VRAM)",
+            "context": 131_072, "max_slots": 4, "tier": f"{tier}gb", "min_vram_gib": tier - 1,
+            "category": "uncensored" if atomic else "standard", "tone": "sub" if atomic else "good",
+            "short": f"Strata {'AtomicChat' if atomic else 'Muse'} {quant}",
+            "title": f"Muse Glimmer 1.5 30B · {name} {quant} (Strata)",
+            "badge": f"{tier} GB · Strata", "quant_badge": quant,
+            "label": f"[{tier} GB] Muse Glimmer 1.5 {name} {quant} on Strata",
+            "variant": f"{name} {quant}", "quality_label": f"{name} {quant} · {size / 1e9:.2f} GB",
+            "tagline": "Native Strata Glimmer with optional DFlash-2 and Vision.",
+            "why_choose": "Loads the GGUF directly on CUDA or AMD HIP without converting the weights.",
+            "best_for": f"{tier} GB GPUs with a single chat slot.",
+            "tradeoff": "CPU offload can slow down long prompts when VRAM is tight.",
+        }
+    return models
+
+
 def _muse_models() -> dict[str, dict]:
     basalt_models: dict[str, dict] = {
         basalt_engine.KEY_MUSE_OFFICIAL: {
@@ -2490,7 +2559,7 @@ def _muse_models() -> dict[str, dict]:
         entry.setdefault("api_model_id", "muse-glimmer-1.5")
         entry["max_slots"] = 4
         entry["bytes"] = MUSE_ARTIFACTS[entry["target"]]["bytes"]
-    return {**basalt_models, **gguf_raw}
+    return {**basalt_models, **_strata_muse_models(), **gguf_raw}
 
 
 def _mistral5_models() -> dict[str, dict]:
@@ -2945,6 +3014,8 @@ MODEL_ALIASES: dict[str, str] = {
     "muse-uncensored-iq2": "muse-glimmer-uncensored-iq2",
     "muse-uncensored-gsq": "muse-glimmer-uncensored-gsq-iq2",
     "muse-atomic": "muse-glimmer-basalt-atomic",
+    "muse-strata": "muse-glimmer-strata-iq3xxs",
+    "muse-strata-atomic": "muse-glimmer-strata-atomic-iq3",
     "muse-heretic": "muse-glimmer-heretic-iq4",
     "muse-cyber": "muse-glimmer-cyberdefend-q4",
     "cyberdefend": "muse-glimmer-cyberdefend-q4",

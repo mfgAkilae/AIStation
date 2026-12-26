@@ -18,7 +18,7 @@ from .engines import basalt as basalt_engine
 from .engines import llamacpp as llamacpp_engine
 from .engines import q27 as q27_engine
 from .engines import qwen4 as qwen4_engine
-from .engines import strata as strata_engine
+from .engines import glimmer, strata as strata_engine
 from .gguf_meta import LocalLibrary, ModelGeometry
 
 # ---- Calibrated Gemma 4 VRAM constants (llama.cpp b12910) ----
@@ -1308,7 +1308,10 @@ def _plan_basalt(req: _FitRequest) -> dict:
 
 
 def _plan_strata(req: _FitRequest) -> dict:
-    """Qwen4 Strata (AMD HIP RDNA2/3/4/Halo & NVIDIA CUDA)."""
+    """Strata on AMD HIP or NVIDIA CUDA."""
+    if req.family == "muse":
+        return glimmer.plan(req.config, req.mid, req.spec, req.card, host_ram_gib=req.avail_ram_gib or req.host_ram_gib,
+                            reserve_mib=req.extra_vram_reserve_mib)
     config = req.config
     mid = req.mid
     card = req.card
@@ -2215,7 +2218,9 @@ def describe_plan(plan: dict) -> str:
     if "basalt_conversation_cache_gib" in plan:
         conv_gib = int(plan.get("basalt_conversation_cache_gib") or 0)
         parts.append(f"conv cache {conv_gib} GiB" if conv_gib else "conv cache off")
-    if plan.get("strata_placement"):
+    if plan.get("strata_route") == "glimmer" and plan.get("offload_gib"):
+        parts.append(f"~{plan['offload_gib']:.1f} GiB RAM offload")
+    elif plan.get("strata_placement"):
         pct = plan.get("strata_expert_gpu_pct")
         if plan["strata_placement"] == "resident":
             parts.append("100% VRAM")

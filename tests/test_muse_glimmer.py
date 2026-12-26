@@ -248,7 +248,8 @@ class MuseGlimmerTests(unittest.TestCase):
         self.assertIn("muse", catalog.FAMILIES)
         self.assertIn("muse", catalog.FAMILY_ORDER)
         muse_models = {k: v for k, v in catalog.MODELS.items() if v["family"] == "muse"}
-        self.assertEqual(len(muse_models), 22)
+        self.assertEqual(len(muse_models), 33)
+        self.assertEqual(sum(m["engine"] == "strata" for m in muse_models.values()), 11)
         basalt_muse = [k for k, v in muse_models.items() if v["engine"] == "basalt"]
         llama_muse = [k for k, v in muse_models.items() if v["engine"] == "llama_muse"]
         self.assertEqual(len(basalt_muse), 6)

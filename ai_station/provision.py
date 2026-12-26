@@ -18,7 +18,7 @@ from .engines import basalt_ista, runtime_store
 from .engines import llamacpp as llamacpp_engine
 from .engines import q27 as q27_engine
 from .engines import qwen4 as qwen4_engine
-from .engines import strata as strata_engine
+from .engines import glimmer, strata as strata_engine
 from .engines.runtime_download import (
     DownloadCancelled,
     TargetExists,
@@ -457,16 +457,20 @@ def _basalt_assets(req: _Request) -> dict:
     )
 
 
-# ---- Strata (AMD HIP / NVIDIA CUDA: main `strata` & `strata-q4-lite`) ----
+# ---- Strata (AMD HIP / NVIDIA CUDA, Qwen4 and Glimmer) ----
 
 def _strata_package(req: _Request) -> dict | None:
     pkg = (req.plan or {}).get("strata_pkg")
+    muse = req.spec["family"] == "muse"
     if pkg is None and req.card is not None:
-        return strata_engine.select_engine_package(req.card)
+        base = strata_engine.select_engine_package(req.card)
+        return glimmer.package(base) if base and muse else base
     if pkg is None:
         # Best-effort reuse check when the caller didn't pass card/plan
         platform = strata_engine.current_platform()
         for (pkg_platform, _backend, _variant), candidate in strata_engine.ENGINE_PACKAGES.items():
+            if muse:
+                candidate = glimmer.package(candidate)
             if pkg_platform == platform and strata_engine.resolve_runtime(req.work, candidate)[1] is not None:
                 return candidate
     return pkg
@@ -549,7 +553,29 @@ def _add_strata_tokenizer(a: _Assets, req: _Request, build: dict, pack_path: Pat
     return prep, tokenizer
 
 
+def _glimmer_assets(req: _Request) -> dict:
+    if not req.plan and req.card:
+        req.plan = glimmer.plan(req.config, req.mid, req.spec, req.card, host_ram_gib=req.host_ram_gib)
+    if not req.plan:
+        req.plan = {"drafter_dropped": req.config.strata_drafting != "dflash2"}
+    pkg = _strata_package(req)
+    control, engine, comp, pkg = strata_engine.resolve_runtime(req.work, pkg) if pkg else (None, None, None, None)
+    a = _Assets(req.work)
+    found = _add_catalog_ggufs(a, req)
+    return a.result(
+        "strata", strata_route="glimmer", strata_pkg=pkg,
+        engine_ready=bool(engine and control), control_ready=bool(control), shape_engine_ready=bool(engine),
+        control_path=str(control or ""), engine_path=str(engine or ""), comp_dir=str(comp or ""),
+        engine_label=pkg["label"] if pkg else "Strata Glimmer", engine_reused_from=a.track(engine) or a.track(control),
+        strata_data_root=str(strata_engine.strata_data_dir(req.work)),
+        target_path=str(found["target"] or ""), dflash2_path=str(found.get("drafter") or ""),
+        vision_path=str(found.get("mmproj") or ""),
+    )
+
+
 def _strata_assets(req: _Request) -> dict:
+    if req.spec["family"] == "muse":
+        return _glimmer_assets(req)
     mid, models, config = req.mid, req.models, req.config
     a = _Assets(req.work)
     build = strata_engine.BUILDS[mid]
@@ -843,7 +869,7 @@ def _check_installation(
                 missing_bytes += qwen4_engine.RUNTIME_BYTES
         elif engine == "strata":
             if not assets.get("control_ready"):
-                version = strata_engine.control_version(assets.get("strata_pkg"))
+                version = glimmer.CONTROL if assets.get("strata_route") == "glimmer" else strata_engine.control_version(assets.get("strata_pkg"))
                 missing_bytes += int(strata_engine.CONTROL_ASSETS[version][strata_engine.current_platform()][1])
             if not assets.get("shape_engine_ready"):
                 pkg = assets.get("strata_pkg")
@@ -1375,8 +1401,10 @@ def _fetch_basalt(s: _Setup) -> None:
 # ---- Strata ----
 
 def _install_strata(s: _Setup) -> None:
-    pkg = (s.plan or {}).get("strata_pkg") or strata_engine.select_engine_package(s.card)
+    pkg = _strata_package(s)
     if pkg is None:
+        if s.spec["family"] == "muse":
+            raise RuntimeError("Strata Glimmer requires a supported NVIDIA CUDA or AMD HIP GPU.")
         raise RuntimeError(strata_engine.unsupported_card_reason(s.card))
     control, shape, _, _ = strata_engine.resolve_runtime(s.work, pkg)
     if control is None:
@@ -1458,6 +1486,8 @@ def _prepare_strata_main(s: _Setup, control: Path, build: dict, ple_kind: str, e
 
 
 def _fetch_strata(s: _Setup) -> None:
+    if s.spec["family"] == "muse":
+        return _fetch_ggufs(s)
     pkg = (s.plan or {}).get("strata_pkg") or strata_engine.select_engine_package(s.card)
     assets = resolve_model_assets(s.config, s.mid, s.library, plan=s.plan, card=s.card, host_ram_gib=s.host_ram_gib)
     build = strata_engine.BUILDS[s.mid]
@@ -1567,7 +1597,7 @@ def _install_llama_cpp(s: _Setup) -> None:
 
 
 def _fetch_ggufs(s: _Setup) -> None:
-    missing = resolve_model_assets(s.config, s.mid, s.library, plan=s.plan)["missing"]
+    missing = resolve_model_assets(s.config, s.mid, s.library, plan=s.plan, card=s.card)["missing"]
     total = sum(item["bytes"] for item in missing)
     done = 0
     for item in missing:
@@ -1612,7 +1642,7 @@ def build_catalog(
     library: LocalLibrary | None = None,
     recommendation: dict | None = None,
 ) -> list[dict]:
-    """Build the unified annotated catalog (all 51 curated models + discovered local GGUFs)."""
+    """Build the unified annotated catalog of curated models and discovered local GGUFs."""
     rec = recommendation or hardware.recommend_for_hardware(
         card, host_ram_gib=host_ram_gib, avail_ram_gib=avail_ram_gib, library=library,
     )
@@ -1624,9 +1654,6 @@ def build_catalog(
     # Cache engine availability per engine type so we don't probe repeatedly
     own_work = config.resolved_work_dir()
     need_pinned = basalt_engine.needs_pinned_build(config.for_model("qwen4-basalt"))
-    strata_pkg = strata_engine.select_engine_package(card)
-    control, shape, _, _ = strata_engine.resolve_runtime(own_work, strata_pkg)
-    strata_ready = control is not None and shape is not None
     find_server = llamacpp_engine.installed_server
     find_nemochonk = llamacpp_engine.installed_nemochonk_server
     servers: dict[tuple, Path | None] = {}
@@ -1639,7 +1666,6 @@ def build_catalog(
 
     engine_ready_map = {
         "basalt": basalt_engine.ready(own_work, need_loop=need_pinned),
-        "strata": strata_ready,
         "llama_qwen4": qwen4_engine.find_executable(own_work) is not None,
         "q27": q27_engine.find_runtime(own_work) is not None,
     }
@@ -1661,7 +1687,7 @@ def build_catalog(
         fit_gpu = vram.model_fits_card(mid, card, host_ram_gib=host_ram_gib, use_free=False, library=library, config=config)
         fit_now = vram.model_fits_card(mid, card, host_ram_gib=host_ram_gib, use_free=True, library=library, config=config)
         assets = resolve_model_assets(config, mid, library, card=card, host_ram_gib=host_ram_gib)
-        if engine in ("llama_qwen4", "basalt"):
+        if engine in ("llama_qwen4", "basalt", "strata"):
             eng_ready = bool(assets.get("engine_ready"))
         else:
             nemochonk_server = server_for(family, find_nemochonk) if engine == "llama_mistral5" else None

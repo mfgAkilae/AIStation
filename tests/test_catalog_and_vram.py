@@ -11,7 +11,7 @@ from ai_station.config import Config
 
 class CatalogAndVramTests(unittest.TestCase):
     def test_catalog_completeness_and_uniqueness(self) -> None:
-        self.assertEqual(len(catalog.MODELS), 108)
+        self.assertEqual(len(catalog.MODELS), 119)
         fams = {m["family"] for m in catalog.MODELS.values()}
         self.assertEqual(fams, {"qwen4", "mistral5", "muse", "glm5", "qwen38", "gemma4", "inkling"})
         for mid, spec in catalog.MODELS.items():

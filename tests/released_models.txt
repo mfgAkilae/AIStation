@@ -75,6 +75,17 @@ muse-glimmer-fast-iq3
 muse-glimmer-heretic-iq4
 muse-glimmer-official-q4
 muse-glimmer-q6xl
+muse-glimmer-strata-atomic-iq2
+muse-glimmer-strata-atomic-iq2xxs
+muse-glimmer-strata-atomic-iq3
+muse-glimmer-strata-atomic-iq3s
+muse-glimmer-strata-atomic-iq3xxs
+muse-glimmer-strata-atomic-iq4xs
+muse-glimmer-strata-atomic-q4km
+muse-glimmer-strata-iq2s
+muse-glimmer-strata-iq2xs
+muse-glimmer-strata-iq3s
+muse-glimmer-strata-iq3xxs
 muse-glimmer-uncensored-gsq-iq2
 muse-glimmer-uncensored-iq2
 muse-glimmer-uncensored-iq3

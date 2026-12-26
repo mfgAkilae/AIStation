@@ -983,7 +983,7 @@
             </div>
 
             <div class="s-section" data-fam-group="muse">
-              <div class="s-section-head"><h3>Muse Glimmer 1.5 · Basalt 0.10.0 &amp; llama.cpp Tuning</h3></div>
+              <div class="s-section-head"><h3>Muse Glimmer 1.5 · Basalt, Strata &amp; llama.cpp</h3></div>
               <div class="s-card">
                 <div class="form-grid">
                   <div class="field">
@@ -998,6 +998,25 @@
                     <span class="help">Applies to Basalt 0.10.0 NVFP4 packs (30B dense + DFlash-2 --spec 16 + host-staged dynamic Vision &amp; Video).</span>
                   </div>
                   <div class="field">
+                    <label for="s_glimmer_kv">Strata Glimmer KV Cache</label>
+                    <select id="s_glimmer_kv">
+                      <option value="auto">Auto (recommended)</option>
+                      <option value="q4_1">Q4_1</option><option value="q4_0">Q4_0</option>
+                      <option value="q5_0">Q5_0</option><option value="q8_0">Q8_0</option>
+                      <option value="fp16">FP16</option>
+                    </select>
+                    <span class="help">Glimmer loads the GGUF directly and can move the cache to RAM as the context fills.</span>
+                  </div>
+                  <div class="field">
+                    <label for="s_glimmer_drafting">Strata Glimmer DFlash-2</label>
+                    <select id="s_glimmer_drafting">
+                      <option value="auto">Auto (recommended)</option>
+                      <option value="dflash2">Force DFlash-2</option>
+                      <option value="off">Off</option>
+                    </select>
+                    <span class="help">Auto leaves DFlash-2 off for AtomicChat on 12 GB cards. Forcing it can slow generation.</span>
+                  </div>
+                  <div class="field">
                     <label for="s_muse_reasoning_effort">Reasoning Effort</label>
                     <select id="s_muse_reasoning_effort">
                       <option value="none">none (low)</option>
@@ -1006,7 +1025,7 @@
                       <option value="high">high (default)</option>
                       <option value="xhigh">xhigh</option>
                     </select>
-                    <span class="help">Default reasoning depth for llama.cpp GGUFs (--reasoning-effort) and agent registration; clients can override per request.</span>
+                    <span class="help">Default reasoning depth for Strata, llama.cpp and agent registration. Clients can override it per request.</span>
                   </div>
                 </div>
               </div>

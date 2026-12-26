@@ -1,4 +1,4 @@
-"""Station-managed Strata runtime (Strata Control + main `strata` engine for HIP/CUDA) and Qwen4-35B-A3B packs.
+"""Station-managed Strata Control, HIP/CUDA engine packages and Qwen4-35B-A3B packs.
 
 Runs Qwen4-35B-A3B natively on AMD Radeon GPUs (RDNA 2 RX 6800 XT / 6900 XT / 6700 XT, RDNA 3 RX 7900 / 7800,
 Strix Halo 8060S, RDNA 4 RX 9070 / R9700) via Strata's self-contained HIP runtime as well as NVIDIA CUDA GPUs
@@ -70,8 +70,21 @@ HIP_CONTROL_VERSION = "0.1.92"
 CONTROL_RELEASES = {
     "0.1.89": "https://github.com/Niko1221/Strata/releases/download/v0.2.37",
     "0.1.92": "https://github.com/Niko1221/Strata/releases/download/v0.2.40",
+    "0.1.96": "https://github.com/Niko1221/Strata/releases/download/v0.2.44",
 }
 CONTROL_ASSETS: dict[str, dict[str, tuple[str, int, str]]] = {
+    "0.1.96": {
+        "windows": (
+            "strata-control-0.1.96-windows-x86_64.zip",
+            64_210_729,
+            "cd2e3e106de2966cc3253ea78a8e2ef0875873ea7d688e53c040b566c0d47a21",
+        ),
+        "linux": (
+            "strata-control-0.1.96-linux-x86_64.tar.gz",
+            97_197_199,
+            "44ed657d2937d18c30d934616429eb80455b0022ce7f9cb01dc7719a65bfdc88",
+        ),
+    },
     "0.1.89": {
         "windows": (
             "strata-control-0.1.89-windows-x86_64.zip",
@@ -681,7 +694,9 @@ def control_python(control_root: Path) -> Path:
     return control_root / "python" / "bin" / "python3"
 
 
-def _control_complete(root: Path) -> bool:
+def _control_complete(root: Path, pkg: dict | None = None) -> bool:
+    if pkg and pkg.get("shape") == "glimmer" and not (root / "strata_control" / "glimmer_family.py").is_file():
+        return False
     return (
         (root / "serve" / "server.py").is_file()
         and (root / "strata_control" / "qwen4_family.py").is_file()
@@ -689,13 +704,13 @@ def _control_complete(root: Path) -> bool:
     )
 
 
-def _locate_control_root(folder: Path) -> Path | None:
-    if _control_complete(folder):
+def _locate_control_root(folder: Path, pkg: dict | None = None) -> Path | None:
+    if _control_complete(folder, pkg):
         return folder
     if not folder.is_dir():
         return None
     for child in sorted(folder.iterdir()):
-        if child.is_dir() and _control_complete(child):
+        if child.is_dir() and _control_complete(child, pkg):
             return child
     return None
 
@@ -775,6 +790,8 @@ def _engine_version(folder: Path) -> tuple[int, ...]:
 
 def _engine_usable(folder: Path, pkg: dict) -> bool:
     """AMD needs the pinned release or a newer one. Older ones run several slots or Loop on a separate program only."""
+    if pkg.get("shape") == "glimmer":
+        return (folder / pkg["exe"]).is_file() and _engine_version(folder) == tuple(map(int, pkg["version"].split(".")))
     if pkg["backend"] != "hip":
         return _engine_complete(folder)
     pinned = tuple(int(part) for part in pkg["version"].split("."))
@@ -811,12 +828,14 @@ def _sibling_strata_roots() -> list[Path]:
 
 
 def control_version(pkg: dict | None) -> str:
+    if pkg and pkg.get("control_version"):
+        return pkg["control_version"]
     return HIP_CONTROL_VERSION if pkg and pkg["backend"] == "hip" else CONTROL_VERSION
 
 
 def find_control(own_prefix: Path, pkg: dict | None = None) -> Path | None:
     """Locate Strata Control (serve/server.py + bundled Python 3.12) in AI Station or a sibling Strata install."""
-    found = _locate_control_root(own_prefix / "engine" / f"strata-control-{control_version(pkg)}")
+    found = _locate_control_root(own_prefix / "engine" / f"strata-control-{control_version(pkg)}", pkg)
     if found is not None:
         return found
     for sib in _sibling_strata_roots():
@@ -824,21 +843,23 @@ def find_control(own_prefix: Path, pkg: dict | None = None) -> Path | None:
         if not term.is_dir():
             continue
         for cand in sorted(term.iterdir(), reverse=True):
-            if pkg and pkg["backend"] == "hip" and HIP_CONTROL_VERSION not in cand.name:
-                continue  # A newer Control cannot start the pinned AMD engine.
-            found = _locate_control_root(cand)
+            if pkg and (pkg.get("control_version") or pkg["backend"] == "hip") and not re.search(
+                rf"(?<![\d.]){re.escape(control_version(pkg))}(?![\d.])", cand.name
+            ):
+                continue
+            found = _locate_control_root(cand, pkg)
             if found is not None:
                 return found
     return None
 
 
 def engine_install_dir(own_prefix: Path, pkg: dict) -> Path:
-    return components_root(own_prefix) / "shapes" / SHAPE / "engine" / _package_tag(pkg)
+    return components_root(own_prefix) / "shapes" / pkg.get("shape", SHAPE) / "engine" / _package_tag(pkg)
 
 
 def _package_tag(pkg: dict) -> str:
     """Version, platform and card class as upstream names the package. AMD on Windows has no card class."""
-    return pkg["asset"].removeprefix("strata-q4-lite-").removesuffix(".tar.gz")
+    return pkg["asset"].removeprefix("strata-q4-lite-").removeprefix("strata-glimmer-").removesuffix(".tar.gz")
 
 
 def find_engine(own_prefix: Path, pkg: dict | None) -> tuple[Path | None, Path | None]:
@@ -855,7 +876,7 @@ def find_engine(own_prefix: Path, pkg: dict | None) -> tuple[Path | None, Path |
     tag_suffix = "-" + _package_tag(pkg).partition("-")[2]
     for sib in _sibling_strata_roots():
         comp = sib / "components"
-        shape_eng = comp / "shapes" / SHAPE / "engine"
+        shape_eng = comp / "shapes" / pkg.get("shape", SHAPE) / "engine"
         if not shape_eng.is_dir():
             continue
         for cand in sorted(shape_eng.iterdir(), reverse=True):
@@ -871,11 +892,11 @@ def update_key(pkg: dict) -> str:
 
 
 def resolve_runtime(prefix: Path, pkg: dict | None):
-    """Select Control and q4_lite together, including during an atomic update.
+    """Select Control and its engine together, including during an atomic update.
 
     An AMD update older than the pinned engine is ignored, so the pinned pair is used or installed instead.
     """
-    if pkg:
+    if pkg and not pkg.get("shape"):
         root = runtime_store.selected(prefix, update_key(pkg))
         if root and _control_complete(root / "control") and _engine_usable(root / "shape", pkg):
             control, version = runtime_store.version(root).split("-")
@@ -2023,14 +2044,14 @@ def install_control(
         stage = work / "extract"
         extract_archive(archive, stage)
         inner = _flatten_single_subdir(stage)
-        if not _control_complete(inner):
+        if not _control_complete(inner, pkg):
             raise RuntimeError("Strata Control archive is incomplete (missing serve/server.py or bundled Python).")
         if os.name != "nt":
             py = control_python(inner)
             py.chmod(py.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
         if cancelled and cancelled():
             raise DownloadCancelled("Cancelled")
-        replace_dir_with_retry(inner, target, is_complete=_control_complete)
+        replace_dir_with_retry(inner, target, is_complete=lambda path: _control_complete(path, pkg))
     return target
 
 
@@ -2056,20 +2077,17 @@ def install_engine(
             log(f"Extracting verified {pkg['label']}")
         stage = work / "extract"
         extract_archive(archive, stage)
-        inner = _locate_engine_root(stage) or _flatten_single_subdir(stage)
-        if not _engine_complete(inner):
-            raise RuntimeError(
-                f"Strata engine archive {pkg['asset']} is incomplete "
-                f"(missing {main_engine_exe_name()} / {engine_exe_name()})."
-            )
+        inner = _locate_engine_root(stage, pkg)
+        if inner is None:
+            raise RuntimeError(f"Strata engine archive {pkg['asset']} is incomplete or incompatible.")
         if os.name != "nt":
-            for cand_name in ("strata-q4-lite", "strata", "strata-vision", "strata-vision-hip", "strata-device"):
+            for cand_name in ("strata-glimmer", "strata-q4-lite", "strata", "strata-vision", "strata-vision-hip", "strata-device"):
                 p = inner / cand_name
                 if p.is_file():
                     p.chmod(p.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
         if cancelled and cancelled():
             raise DownloadCancelled("Cancelled")
-        replace_dir_with_retry(inner, target, is_complete=_engine_complete)
+        replace_dir_with_retry(inner, target, is_complete=lambda path: _engine_usable(path, pkg))
     return target, components_root(prefix)
 
 
@@ -2345,6 +2363,18 @@ def build_command(
         prep_paths=prep_paths,
         dflash2_path=dflash2_path,
     )
+    return server_command(
+        config, model_id, run_cfg, control_root, engine_dir, comp_dir, bootstrap, plan, gpu_index,
+        run_config_path, strata_data_root, tokenizer_dir=tokenizer_dir, dflash2_path=dflash2_path,
+    )
+
+
+def server_command(
+    config, model_id: str, run_cfg: dict, control_root: Path, engine_dir: Path, comp_dir: Path,
+    bootstrap: Path, plan: dict, gpu_index: int | None, run_config_path: Path | None, strata_data_root: Path | None,
+    *, tokenizer_dir: Path | None = None, dflash2_path: Path | None = None,
+) -> tuple[list[str], dict[str, str], dict]:
+    """Start the shape-specific run profile with Control's isolated Python and AI Station's API settings."""
     cfg_file = write_run_config(run_cfg, model_id, path=run_config_path)
     py = control_python(control_root.resolve())
     args = [

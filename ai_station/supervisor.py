@@ -28,7 +28,7 @@ from .engines import llamacpp as llamacpp_engine
 from .engines import q27 as q27_engine
 from .engines import qwen4 as qwen4_engine
 from .engines import runtime_store
-from .engines import strata as strata_engine
+from .engines import glimmer, strata as strata_engine
 from .gguf_meta import LocalLibrary
 
 LOG = logging.getLogger("ai-station")
@@ -303,6 +303,10 @@ def _build_launch_spec(
             kv_mode=str(plan.get("basalt_kv_effective") or "") or None,
             host_ram_gib=host_ram_gib,
         )
+    elif engine == "strata" and spec["family"] == "muse":
+        cmd, env, run_cfg = glimmer.build_command(
+            config, mid, api_id, sub_id, assets, plan, card, resource_path("engines/strata_runner.py"),
+        )
     elif engine == "strata":
         bootstrap = resource_path("engines/strata_runner.py")
         launch_plan = dict(plan)
@@ -472,6 +476,7 @@ _ENGINE_CMD_MARKERS = (
     "basalt_runner.py",
     "strata_runner.py",
     "strata-q4-lite",
+    "strata-glimmer",
     "strata.exe",
     "/strata",
     "\\strata",

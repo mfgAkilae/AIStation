@@ -103,7 +103,8 @@ def _ensure_compiled_tokenizer(config_path: Path, hf_hint: str) -> None:
         cfg = json.loads(config_path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return
-    if not isinstance(cfg, dict):
+    if not isinstance(cfg, dict) or cfg.get("arch") == "muse-glimmer":
+        # Control exports the native tokenizer from the Glimmer GGUF at first launch.
         return
     tok_raw = str(cfg.get("tokenizer") or "").strip()
     if not tok_raw:

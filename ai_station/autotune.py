@@ -98,6 +98,10 @@ def compute_autotune(
 
     if eff_mode == "custom":
         reasons.append("Manual mode: keeps all your custom settings untouched while preserving OOM safety guards.")
+    elif engine == "strata" and spec["family"] == "muse":
+        patch.update(backend="auto", slots=1, second_gpu=False, glimmer_kv="auto", spec_enabled=True,
+                     strata_drafting="auto", context_size={"max_speed": 32_768, "max_context": 1_048_576}.get(eff_mode, 131_072))
+        reasons.append("Strata Glimmer uses one GPU, adaptive KV placement and DFlash-2 when it fits.")
     elif engine == "strata":
         target = strata_engine.detect_engine_target(card, p)
         s_backend = target[0] if target else ("hip" if vendor == "amd" else "cuda")
@@ -662,8 +666,12 @@ def _profile_plan_line(engine: str, plan: dict) -> str:
             bits.append("DFlash-2")
         elif plan.get("spec_type") == "mtp":
             bits.append("MTP")
-        pct = int(plan.get("strata_expert_gpu_pct") or 100)
-        bits.append("100% VRAM" if pct >= 99 else f"{pct}% GPU")
+        if plan.get("strata_route") == "glimmer":
+            if plan.get("offload_gib"):
+                bits.append("RAM offload likely")
+        else:
+            pct = int(plan.get("strata_expert_gpu_pct") or 100)
+            bits.append("100% VRAM" if pct >= 99 else f"{pct}% GPU")
     elif engine == "basalt":
         loop_m = str(plan.get("basalt_loop") or "off")
         if loop_m != "off":
@@ -2072,6 +2080,21 @@ def build_muse_profiles(
         ]
     else:
         has_sec = sec is not None and float(sec.get("mem_free") or 0.0) >= vram.MIN_SECOND_GPU_FREE_MIB
+        target = strata_engine.detect_engine_target(card, plat)
+        use_glimmer = total_gib >= 11.5 and target is not None and target[0] == "cuda"
+        uncensored = {
+            "badge": "Strata IQ3",
+            "model_id": "muse-glimmer-strata-atomic-iq3",
+            "detail": "AtomicChat RCO IQ3 (10.65 GB) on Strata Glimmer with 128K context on a single 12 GB GPU.",
+            "patch": {"autotune_mode": "balanced", "backend": "auto", "context_size": 131_072,
+                      "slots": 1, "main_first": False, "vision": False, "second_gpu": False,
+                      "spec_enabled": True, "strata_drafting": "auto", "glimmer_kv": "auto"},
+        } if use_glimmer else {
+            "badge": "RCO IQ2",
+            "model_id": "muse-glimmer-uncensored-iq2",
+            "detail": "AtomicChat Uncensored RCO IQ2 (9.8 GB) with zero-VRAM n-gram.",
+            "patch": _gguf_patch("balanced", kv="q4_0/q4_0", vision=False, second_gpu=has_sec),
+        }
         defs = [
             {
                 "id": "muse_fast",
@@ -2092,10 +2115,7 @@ def build_muse_profiles(
             {
                 "id": "muse_uncensored",
                 "name": "Uncensored",
-                "badge": "RCO IQ2",
-                "model_id": "muse-glimmer-uncensored-iq2",
-                "detail": "AtomicChat Uncensored RCO IQ2 (9.8 GB) — up to 128K context on 12 GB with zero-VRAM n-gram.",
-                "patch": _gguf_patch("balanced", kv="q4_0/q4_0", vision=False, second_gpu=has_sec),
+                **uncensored,
             },
             {
                 "id": "muse_cyber",

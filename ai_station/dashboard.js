@@ -2417,6 +2417,11 @@
         internals.push(["Expert Cache (GPU)", expMain, `${((engInfo.expert_cache_mib || 0) / 1024).toFixed(1)} GiB VRAM`]);
         internals.push(["Host Experts (RAM)", `${((engInfo.ram_experts_mib || 0) / 1024).toFixed(1)} GiB`, engInfo.pool_workers ? `${engInfo.pool_workers} worker threads` : "Host RAM tier"]);
         internals.push(["Speculative / KV", `${specLbl} · ${engInfo.kv_dtype || kvFallback}`, `${slotCount} slot${slotCount === 1 ? "" : "s"} · ${tot.decode_gap_last_ms != null ? tot.decode_gap_last_ms + "ms gap" : "0 gaps"}`]);
+      } else if (engInfo.engine === "Strata" && srv.plan?.strata_route === "glimmer") {
+        const plan = srv.plan;
+        internals.push(["Glimmer", (plan.strata_backend || "").toUpperCase(), "Single GPU"]);
+        internals.push(["Vision", (plan.vision_mode || "off").toUpperCase(), plan.slots + " slot(s)"]);
+        internals.push(["DFlash-2 / KV", plan.spec_type === "dflash2" ? "On" : "Off", engInfo.kv_dtype || plan.kv_label]);
       } else if (engInfo.engine === "Strata") {
         const expMain = engInfo.expert_total
           ? `${fmtTok(engInfo.expert_slots || 0)}/${fmtTok(engInfo.expert_total)}`
@@ -3325,6 +3330,8 @@
     const FAMILY_LABELS = { qwen4: "Qwen4 · Basalt / Strata", mistral5: "Mistral 5 Nano", muse: "Muse Glimmer 1.5", glm5: "GLM-5", qwen38: "Qwen3.8 (q27)", gemma4: "Gemma 4", inkling: "Inkling 2" };
 
     function syncMuseMirrors() {
+      const drafting = $("s_strata_drafting").value;
+      $("s_glimmer_drafting").value = drafting === "mtp" ? "auto" : drafting;
       const bkv = $("s_basalt_kv");
       const mkv = $("s_muse_basalt_kv");
       if (bkv && mkv) {
@@ -3462,7 +3469,7 @@
 
       for (const id of [
         "backend", "autotune_mode", "context_size", "kv_cache", "slots", "subagent_context", "idle_unload_minutes", "pool_ram_gib", "pool_reserve_mib", "ram_cache_gib",
-        "strata_kv", "strata_ple", "strata_ple_io", "strata_loop", "strata_drafting", "strata_vram_reserve_mib",
+        "glimmer_kv", "strata_kv", "strata_ple", "strata_ple_io", "strata_loop", "strata_drafting", "strata_vram_reserve_mib",
         "basalt_memory", "basalt_loop", "basalt_kv", "basalt_drafter", "basalt_conversation_cache_gib", "basalt_route_tail_skip", "basalt_route_prior", "qwen4_profile", "q27_spec", "q27_kv",
         "tuning_profile", "reasoning_mode", "chat_template_mode", "reasoning_effort", "draft_tokens", "draft_sampling",
         "storage_dir", "models_dir", "api_host", "api_port", "station_port", "api_key", "close_action",
@@ -3649,6 +3656,11 @@
       schedulePlanPreview();
     });
     $("s_basalt_kv").addEventListener("change", syncMuseMirrors);
+    $("s_glimmer_drafting").addEventListener("change", () => {
+      $("s_strata_drafting").value = $("s_glimmer_drafting").value;
+      schedulePlanPreview();
+    });
+    $("s_strata_drafting").addEventListener("change", syncMuseMirrors);
     $("s_muse_reasoning_effort").addEventListener("change", () => {
       $("s_reasoning_effort").value = $("s_muse_reasoning_effort").value;
       schedulePlanPreview();
@@ -3742,6 +3754,7 @@
         pool_reserve_mib: Number($("s_pool_reserve_mib").value) || 512,
         ram_cache_gib: Number($("s_ram_cache_gib").value) || 0,
         strata_kv: $("s_strata_kv").value,
+        glimmer_kv: $("s_glimmer_kv").value,
         strata_ple: $("s_strata_ple").value,
         strata_ple_io: $("s_strata_ple_io").value,
         strata_loop: $("s_strata_loop").value,

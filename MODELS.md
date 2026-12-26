@@ -1,6 +1,6 @@
 # AI Station — Model Catalog
 
-AI Station includes **108 curated models** across **7 model families** plus automatic discovery of arbitrary **Local GGUFs**.
+AI Station includes **119 curated models** across **7 model families** plus automatic discovery of arbitrary **Local GGUFs**.
 
 ## 1. Qwen4 35B A3B (25 models · 1M Context)
 
@@ -55,7 +55,7 @@ Mistral AI & NVIDIA Nemotron Coalition's 95.2B total / 6.7B active hybrid MoE ar
 | `mistral5-nano-cyber-derisked-iq3` | llama.cpp b13525+ (CUDA / Vulkan / ROCm) | Cybersecurity | Zapdev / Blackfrost Cyber Derisked `UD-IQ3_XXS` (40.0 GB, 68/68 DWM trunk pinned Q8_0) + L40 MTP + Vision | **24–32 GB Non-Blackwell · Cybersecurity** — **Cyber-10 0 refusals**, SecEval-150 94.67%, Pareto-verified DWM protection |
 | `mistral5-nano-cyber-derisked-iq2` | llama.cpp b13525+ (CUDA / Vulkan / ROCm) | Cybersecurity | Zapdev / Blackfrost Cyber Derisked `UD-IQ2_XXS` (28.3 GB, 68/68 DWM trunk pinned Q8_0) + L40 MTP + Vision | **12–32 GB GPUs · Fast Cybersecurity GGUF** — **Cyber-10 0 refusals** verified, fits **100% in 32 GB VRAM** |
 
-## 3. Muse Glimmer 1.5 (22 curated models · Basalt 0.10.0 NVFP4 & llama.cpp · 1M Context · Vision + Video)
+## 3. Muse Glimmer 1.5 (33 curated models · Basalt 0.10.0 NVFP4, Strata & llama.cpp · 1M Context · Vision + Video)
 
 Meta Superintelligence Labs' 30B dense hybrid-attention architecture (52 layers: 39 SWA w=2048 + 13 global layers, 2 KV heads, 1M context, native vision + video, Meta DFlash-2 speculative drafter). Includes 4 hardware-adapted 1-click presets (**Speed**, **Official · 1M**, **Uncensored**, **Security / Red-Team**).
 
@@ -83,6 +83,49 @@ Meta Superintelligence Labs' 30B dense hybrid-attention architecture (52 layers:
 | `muse-glimmer-uncensored-gsq-iq2` | llama.cpp (CUDA / Vulkan / ROCm) | Uncensored | AtomicChat Uncensored `GSQ-RCO-7950M-IQ2_XXS_S` (7.95 GB) + ggml-org DFlash-2 Q4_0 | **10–12 GB Uncensored GGUF** — 80.7% top-1, for cards the 9.8 GB file does not fit |
 | `muse-glimmer-heretic-iq4` | llama.cpp (CUDA / Vulkan / ROCm) | Uncensored | `synthetic0x` Heretic imatrix `IQ4_NL` (16.04 GB) + Meta DFlash-2 + Vision/Video `mmproj` | **24–32 GB Heretic Uncensored GGUF** |
 | `muse-glimmer-cyberdefend-q4` | llama.cpp (CUDA / Vulkan / ROCm) | Cybersecurity | `zapabobouj` CyberDefend Abliterated `Q4_K_M` (16.94 GB, **Muse Glimmer 1.0** · 34L pruned) | **24–32 GB Dedicated CyberDefend GGUF** — dedicated abliterated security/red-team fine-tune based on Muse Glimmer 1.0 (no dedicated Muse Glimmer 1.5 Cyber SFT exists on Hugging Face yet as of Dec 2026) |
+
+### Strata Glimmer
+
+AI Station pairs [Strata Control 0.1.96](https://github.com/Niko1221/Strata/releases/tag/v0.2.44) with
+[the Glimmer 0.1.94 engine](https://github.com/Niko1221/Strata/releases/tag/v0.2.42) for CUDA and HIP.
+It reads the original GGUF on one GPU and exports its tokenizer into station storage.
+Existing matching files in the model and scan directories are reused. The Basalt NVFP4 pack is separate.
+The default context is 131,072 tokens per slot. The engine can move KV cache and dense layers to RAM.
+Vision uses a Q8_0 projector on the CPU when VRAM is tight. The optional DFlash-2 drafter uses Q4_K.
+Use `--glimmer-kv` for the KV format and `--strata-drafting` for the drafter.
+
+| Model ID | GGUF | Size | Suggested VRAM |
+|---|---|---:|---:|
+| `muse-glimmer-strata-iq2xs` | ISTA GSQ-RCO IQ2_XS | 10.99 GB | 12 GB |
+| `muse-glimmer-strata-iq2s` | ISTA GSQ-RCO IQ2_S | 11.81 GB | 12 GB |
+| `muse-glimmer-strata-iq3xxs` (`muse-strata`) | ISTA GSQ-RCO IQ3_XXS | 12.63 GB | 12 GB |
+| `muse-glimmer-strata-iq3s` | ISTA GSQ-RCO IQ3_S | 13.44 GB | 16 GB |
+| `muse-glimmer-strata-atomic-iq2xxs` | AtomicChat GSQ-RCO IQ2_XXS_S | 7.95 GB | 10 GB |
+| `muse-glimmer-strata-atomic-iq2` | AtomicChat RCO IQ2_XXS_RL | 9.80 GB | 12 GB |
+| `muse-glimmer-strata-atomic-iq3` (`muse-strata-atomic`) | AtomicChat RCO IQ3_S_RCO | 10.65 GB | 12 GB |
+| `muse-glimmer-strata-atomic-iq3xxs` | AtomicChat IQ3_XXS | 11.14 GB | 12 GB |
+| `muse-glimmer-strata-atomic-iq3s` | AtomicChat IQ3_S | 12.52 GB | 16 GB |
+| `muse-glimmer-strata-atomic-iq4xs` | AtomicChat IQ4_XS | 15.22 GB | 16 GB |
+| `muse-glimmer-strata-atomic-q4km` | AtomicChat Q4_K_M | 16.94 GB | 24 GB |
+
+**RTX 3080 Ti 12 GB on Windows, CUDA 13.** For [AtomicChat](https://huggingface.co/AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF)
+we measured streaming decode from the first output delta through completion, including reasoning tokens.
+One slot, automatic KV, temperature 0, low effort, no DFlash-2 or Vision. After warm-up we used three short
+prompts with up to 192 output tokens. Context below means configured capacity. The longer input was a
+separate 14,513-token request.
+
+| GGUF | Context | Short prompt decode | Longer input decode | Time to first token on longer input |
+|---|---:|---:|---:|---:|
+| IQ2_XXS_RL | 128K | 53.6 tok/s median | — | — |
+| IQ3_S_RCO | 128K | 52.7 tok/s median | 48.8 tok/s | 20.0 s |
+| IQ3_XXS | 128K | 55.6 tok/s median | 47.7 tok/s | 20.9 s |
+| IQ3_S | 128K | 5.0 tok/s, one run | — | — |
+| IQ4_XS | 128K | 2.4 tok/s, one run | — | — |
+| Q4_K_M | 32K | 2.9 tok/s, one 64-token run | — | — |
+
+The 12 GB NVIDIA Uncensored preset selects IQ3_S_RCO. After the longer request it left 678 MiB free
+compared with 362 MiB for IQ3_XXS. Forcing DFlash-2 on IQ3_S_RCO at 32K yielded only 6.2 tok/s in a short
+test. IQ3_S reached 9.3 tok/s with `--cpu-ffn 0 --prefill-chunk 128` at 32K, still well below both smaller files.
 
 > **Basalt 0.10.0 Prerequisite:** Native Basalt `museglimmer` support is introduced in upstream `jesdga95/basalt` PR #3307 (`release/muse-glimmer`, Basalt 0.10.0) + PR #3363 (16 GB Blackwell offload). Place a Basalt 0.10.0+ build in `engine/basalt-0.10.0` (or update via Settings once released upstream); all llama.cpp GGUF variants work immediately on CUDA, Vulkan, and ROCm.
 

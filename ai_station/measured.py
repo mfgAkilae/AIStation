@@ -70,6 +70,8 @@ def candidates(config, model, engine, limit, max_context):
         "strata": ("strata_kv", ("int8", "k8v4")),
         "q27": ("q27_kv", ("fp8", "nvfp4")),
     }.get(engine, ("kv_cache", ("q8_0/q8_0", "q4_0/q4_0")))
+    if engine == "strata" and catalog.family_of(model) == "muse":
+        kv, values = "glimmer_kv", ("q8_0", "q4_1")
     if adjustable(kv):
         for value in values:
             if getattr(cfg, kv) != value:
