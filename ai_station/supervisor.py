@@ -12,6 +12,7 @@ import logging
 import os
 import re
 import signal
+import socket
 import subprocess
 import tempfile
 import threading
@@ -116,7 +117,7 @@ def probe_api(config: Config, timeout: float = 1.5, *, require_ready: bool = Fal
                     health = {}
                 if isinstance(health, dict) and (
                     health.get("loading") is True
-                    or (health.get("service") in ("basalt", "strata") and health.get("loaded") is False)
+                    or health.get("loaded") is False
                 ):
                     return None
         except urllib.error.HTTPError as exc:
@@ -967,6 +968,8 @@ class Supervisor:
         self._start_wake = threading.Event()
         self._proc: subprocess.Popen | None = None
         self._adopted_pid: int | None = None
+        self._adoption = object()
+        self._external_refused = False
         self._job: _WinJobObject | None = None
         self.state: str = "stopped"  # stopped | starting | running | sleeping | stopping | error
         self.model_id: str = ""
@@ -1048,6 +1051,7 @@ class Supervisor:
         if not probe:
             _clear_engine_state(self.config)
             return False
+        ready = probe_api(self.config, timeout=1.0, require_ready=True)
         detected_engine = ""
         detected_label = ""
         base = f"http://{self.config.local_host}:{self.config.api_port}"
@@ -1102,7 +1106,10 @@ class Supervisor:
         with self._lock:
             if self._proc is not None and self._proc.poll() is None:
                 return False
-            self.state = "running"
+            self._proc = None
+            self.state = "running" if ready else "starting"
+            self._adoption = object()
+            self._external_refused = False
             self._adopted_pid = adopted_pid
             self.external = adopted_pid is None
             self.error = ""
@@ -1126,7 +1133,7 @@ class Supervisor:
             if models and not self.api_model_id:
                 self.api_model_id = str(models[0])
             self.started_at = self.started_at or time.time()
-            self.ready_at = self.ready_at or time.time()
+            self.ready_at = time.time() if ready else 0.0
             if adopted_pid is not None:
                 _write_engine_state(self.config, {
                     "pid": adopted_pid,
@@ -1141,21 +1148,48 @@ class Supervisor:
         return True
 
     def poll_adopted(self) -> None:
-        """Detect if a recovered station-owned engine exited on its own."""
+        """Track readiness and disappearance without taking ownership of an external listener."""
         with self._lock:
             pid = self._adopted_pid
-            proc = self._proc
+            external = self.external
+            adoption = self._adoption
             state = self.state
-        if proc is not None or pid is None or state not in ("running", "sleeping"):
-            return
-        if not _pid_alive(pid):
-            _clear_engine_state(self.config, expected_pid=pid)
-            with self._lock:
-                if self._adopted_pid == pid and self._proc is None:
-                    self._adopted_pid = None
-                    self.free_before = {}
-                    if self.state in ("running", "sleeping"):
-                        self.state = "stopped"
+            if self._proc is not None or (pid is None and not external) or state not in ("starting", "running", "sleeping"):
+                return
+
+        gone = pid is not None and not _pid_alive(pid)
+        ready = None
+        if state == "starting" and not gone:
+            ready = probe_api(self.config, timeout=1.0, require_ready=True)
+        refused = False
+        if external and not ready:
+            # A busy engine can time out or return HTTP errors. Only repeated TCP
+            # refusals indicate that the unmanaged listener has actually closed.
+            try:
+                with socket.create_connection((self.config.local_host, self.config.api_port), timeout=3.0):
+                    pass
+            except ConnectionRefusedError:
+                refused = True
+            except OSError:
+                pass
+
+        with self._lock:
+            if (self._adoption is not adoption or self._proc is not None or self._adopted_pid != pid
+                    or self.external != external or self.state != state):
+                return
+            if gone or (refused and self._external_refused):
+                if pid is not None:
+                    _clear_engine_state(self.config, expected_pid=pid)
+                self._adopted_pid = None
+                self.external = False
+                self.free_before = {}
+                self.state = "stopped"
+            elif ready:
+                self.state = "running"
+                self.ready_at = time.time()
+                if not self.api_model_id and ready.get("models"):
+                    self.api_model_id = str(ready["models"][0])
+            self._external_refused = refused
 
     def prepare_keep_on_exit(self) -> None:
         """Release the Job Object kill-on-close flag so intentional --keep exits preserve the engine."""
@@ -1512,12 +1546,7 @@ class Supervisor:
 
     def stop(self) -> tuple[bool, str]:
         with self._lock:
-            if (
-                self._proc is None
-                and self._adopted_pid is None
-                and self.external
-                and self.state in ("running", "sleeping")
-            ):
+            if self.external:
                 return False, "AI Station adopted an external server and cannot stop it"
             self._start_cancel.set()
             self._start_wake.set()

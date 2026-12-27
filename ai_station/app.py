@@ -21,6 +21,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import webbrowser
+from dataclasses import dataclass
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -318,6 +319,41 @@ OVERVIEW_PRESETS = {
 }
 
 
+@dataclass(frozen=True)
+class _PoolStart:
+    target: str
+    status: str
+    done: threading.Event
+    errors: list[BaseException]
+
+    def lifecycle_response(self, *, wait: bool, timeout: float) -> tuple[int, dict]:
+        model = {"mode": "pool", "model_id": self.target, "api_model_id": self.target}
+        if self.status == "already_loaded":
+            return 200, {**model, "ok": True, "status": "already_loaded", "state": "running"}
+        if not wait:
+            return 202, {**model, "ok": True, "status": "loading", "state": "starting"}
+        if not self.done.wait(timeout=timeout):
+            return 504, {
+                "ok": False,
+                "error": "load_timeout",
+                "message": "Timed out waiting for AI Station pool model to become ready",
+                "state": "starting",
+                "mode": "pool",
+            }
+        if self.errors:
+            exc = self.errors[0]
+            if isinstance(exc, model_pool.PoolConflictError):
+                return 409, {"ok": False, "error": exc.code, "message": str(exc)}
+            return 500, {
+                "ok": False,
+                "error": "load_failed",
+                "message": str(exc),
+                "state": "error",
+                "mode": "pool",
+            }
+        return 200, {**model, "ok": True, "status": "loaded", "state": "running"}
+
+
 class Station:
     """Coordinates hardware discovery, local library, setup, inference supervisor, and telemetry."""
 
@@ -352,6 +388,7 @@ class Station:
 
         self._catalog_cache: tuple[float, list[dict]] | None = None
         self._lifecycle_lock = threading.RLock()
+        self._single_launch = object()
         self._switch_lock = threading.Lock()
         self._switching_to: str = ""
         self._launch_gpu: str | None = None
@@ -915,14 +952,28 @@ class Station:
         wait: bool = False,
     ) -> tuple[bool, str]:
         with self._lifecycle_lock:
-            pool = self.desktop_pool.pool
-            if pool is not None and not pool.automatic:
-                return False, "Stop the model pool before starting a single model"
-            if not self.config.mock and not self.supervisor.external and self._has_pool_gpu():
-                return self._start_in_pool(
-                    model_id, auto_download=auto_download, force_reload=force_reload, wait=wait,
-                )
-            return self._start_single(model_id, auto_download=auto_download)
+            result = self._begin_model_start(model_id, auto_download=auto_download, force_reload=force_reload)
+        if not isinstance(result, _PoolStart):
+            return result
+        if result.status == "already_loaded":
+            return True, "Already running"
+        if not wait:
+            return True, "Starting"
+        result.done.wait()
+        if result.errors:
+            return False, str(result.errors[0])
+        return True, "Started"
+
+    def _begin_model_start(
+        self, model_id: str | None, *, auto_download: bool, force_reload: bool = False,
+    ) -> tuple[bool, str] | _PoolStart:
+        """Initiate under the lifecycle lock. Leave any worker wait to the caller."""
+        pool = self.desktop_pool.pool
+        if pool is not None and not pool.automatic:
+            return False, "Stop the model pool before starting a single model"
+        if not self.config.mock and not self.supervisor.external and self._has_pool_gpu():
+            return self._start_in_pool(model_id, auto_download=auto_download, force_reload=force_reload)
+        return self._start_single(model_id, auto_download=auto_download)
 
     def _start_in_pool(
         self,
@@ -930,8 +981,7 @@ class Station:
         *,
         auto_download: bool,
         force_reload: bool = False,
-        wait: bool = False,
-    ) -> tuple[bool, str]:
+    ) -> tuple[bool, str] | _PoolStart:
         mid = catalog.resolve_model_id(model_id or self.active_model_id)
         spec = catalog.get_model(mid, self.library)
         if spec is None:
@@ -992,14 +1042,7 @@ class Station:
             status, done, errors = pool.start_async(mid, preferred_gpus=preferred, force_reload=force_reload)
         except (model_pool.PoolConflictError, ValueError, RuntimeError, OSError) as exc:
             return False, str(exc)
-        if status == "already_loaded":
-            return True, "Already running"
-        if wait:
-            done.wait()
-            if errors:
-                return False, str(errors[0])
-            return True, "Started"
-        return True, "Starting"
+        return _PoolStart(mid, status, done, errors)
 
     def _start_single(self, model_id: str | None, *, auto_download: bool) -> tuple[bool, str]:
         mid = catalog.resolve_model_id(model_id or self.active_model_id)
@@ -1050,6 +1093,7 @@ class Station:
             backend = self.effective_backend(card, model_id=mid)
         self.tracker.reset()
         self._launch_gpu = hardware.gpu_key(card) if card else None
+        self._single_launch = object()
         return self.supervisor.start(
             mid, backend, card,
             all_gpus=rows,
@@ -1186,6 +1230,20 @@ class Station:
         # Wait for a fresh heartbeat or an explicit close before trusting idle time.
         return not self._awaiting_resume and idle > 150.0
 
+    def _select_switch_model(self, mid: str, *, persist: bool) -> None:
+        prev_mid = self.active_model_id
+        self.active_model_id = mid
+        if prev_mid and prev_mid != mid:
+            self.vram_guard.clear_event()
+        self.config.sync_active_model(mid)
+        self.config.model_explicit = True
+        if persist:
+            try:
+                save_settings({"model": mid}, path=self.config.save_path())
+            except OSError:
+                pass
+        self.invalidate_catalog()
+
     def switch_model(
         self,
         model_id: str,
@@ -1201,18 +1259,7 @@ class Station:
         mid = catalog.resolve_model_id(model_id)
         if catalog.get_model(mid, self.library) is None:
             return False, f"Unknown model: {model_id}"
-        prev_mid = self.active_model_id
-        self.active_model_id = mid
-        if prev_mid and prev_mid != mid:
-            self.vram_guard.clear_event()
-        self.config.sync_active_model(mid)
-        self.config.model_explicit = True
-        if persist:
-            try:
-                save_settings({"model": mid}, path=self.config.save_path())
-            except OSError:
-                pass
-        self.invalidate_catalog()
+        self._select_switch_model(mid, persist=persist)
         if not async_start:
             return self.start_model(mid, auto_download=auto_download, force_reload=force_reload, wait=True)
 
@@ -1813,7 +1860,7 @@ class Station:
                 loaded.append(model_id)
             elif api_model_id:
                 loaded.append(api_model_id)
-        loading = [model_id] if (is_loading and model_id) else []
+        loading = [model_id or api_model_id] if is_loading and (model_id or api_model_id) else []
         spec = catalog.get_model(model_id or self.active_model_id, self.library) or {}
         family = (sup.get("family") or "") if (is_resident or is_loading) else str(spec.get("family") or "")
         engine = (sup.get("engine") or "") if (is_resident or is_loading) else str(spec.get("engine") or "")
@@ -2001,7 +2048,6 @@ class Station:
     ) -> tuple[int, dict]:
         """Load or restore a ready model (or pool slot) and optionally block until ready."""
         wait_limit = max(1.0, min(float(timeout), 900.0))
-        pool_wait: tuple[str, threading.Event, list[BaseException]] | None = None
         with self._lifecycle_lock:
             pool = self.desktop_pool.pool
             if pool is not None:
@@ -2057,122 +2103,83 @@ class Station:
                             "state": "error",
                             "mode": "pool",
                         }
-                if start_status == "already_loaded":
+                result = _PoolStart(target, start_status, done_event, errors)
+            else:
+                try:
+                    target = self.resolve_lifecycle_model_id(model)
+                except ValueError as exc:
+                    return 400, {"ok": False, "error": "unknown_model", "message": str(exc)}
+                sup = self.supervisor.snapshot()
+                with self._switch_lock:
+                    switching_to = self._switching_to
+                state = str(sup.get("state") or "stopped")
+                if state == "starting" or switching_to:
+                    return 409, {
+                        "ok": False,
+                        "error": "model_loading",
+                        "model_id": sup.get("model_id") or switching_to or None,
+                        "message": "AI Station is already loading a model",
+                    }
+                if state == "running" and sup.get("model_id") == target:
                     return 200, {
                         "ok": True,
                         "status": "already_loaded",
                         "model_id": target,
-                        "api_model_id": target,
+                        "api_model_id": sup.get("api_model_id") or catalog.model_api_id(target, self.library),
                         "state": "running",
-                        "mode": "pool",
                     }
-                if not wait:
-                    return 202, {
-                        "ok": True,
-                        "status": "loading",
-                        "model_id": target,
-                        "api_model_id": target,
-                        "state": "starting",
-                        "mode": "pool",
-                    }
-                pool_wait = (target, done_event, errors)
-        if pool_wait is not None:
-            target, done_event, errors = pool_wait
-            if not done_event.wait(timeout=wait_limit):
-                return 504, {
-                    "ok": False,
-                    "error": "load_timeout",
-                    "message": "Timed out waiting for AI Station pool model to become ready",
-                    "state": "starting",
-                    "mode": "pool",
-                }
-            if errors:
-                exc = errors[0]
-                if isinstance(exc, model_pool.PoolConflictError):
-                    return 409, {"ok": False, "error": exc.code, "message": str(exc)}
-                return 500, {
-                    "ok": False,
-                    "error": "load_failed",
-                    "message": str(exc),
-                    "state": "error",
-                    "mode": "pool",
-                }
-            return 200, {
-                "ok": True,
-                "status": "loaded",
-                "model_id": target,
-                "api_model_id": target,
-                "state": "running",
-                "mode": "pool",
-            }
-        with self._lifecycle_lock:
-            if self.desktop_pool.pool is not None:
-                return 409, {
-                    "ok": False,
-                    "error": "model_loading",
-                    "message": "AI Station model pool started concurrently; retry load",
-                }
-            try:
-                target = self.resolve_lifecycle_model_id(model)
-            except ValueError as exc:
-                return 400, {"ok": False, "error": "unknown_model", "message": str(exc)}
-            sup = self.supervisor.snapshot()
-            with self._switch_lock:
-                switching_to = self._switching_to
-            state = str(sup.get("state") or "stopped")
-            if state == "starting" or switching_to:
-                return 409, {
-                    "ok": False,
-                    "error": "model_loading",
-                    "model_id": sup.get("model_id") or switching_to or None,
-                    "message": "AI Station is already loading a model",
-                }
-            if state == "running" and sup.get("model_id") == target:
-                return 200, {
-                    "ok": True,
-                    "status": "already_loaded",
-                    "model_id": target,
-                    "api_model_id": sup.get("api_model_id") or catalog.model_api_id(target, self.library),
-                    "state": "running",
-                }
-            if state in ("running", "sleeping") and sup.get("external"):
-                return 409, {
-                    "ok": False,
-                    "error": "external_server",
-                    "message": "AI Station adopted an external server and cannot switch models",
-                }
-            if state in ("running", "sleeping") and not force:
-                active = self.active_requests_count()
-                if active > 0:
+                if state in ("running", "sleeping") and sup.get("external"):
                     return 409, {
                         "ok": False,
-                        "error": "active_generations",
-                        "active_requests": active,
-                        "message": f"AI Station has {active} active generation(s); wait or pass force=true",
+                        "error": "external_server",
+                        "message": "AI Station adopted an external server and cannot switch models",
                     }
-            prev_active = self.active_model_id
-            prev_cfg_model = self.config.model
-            if persist:
-                ok, msg = self.switch_model(target, auto_download=False, persist=True)
-            else:
-                ok, msg = self.start_model(target, auto_download=False)
-            if not ok:
-                if not persist:
-                    self.active_model_id = prev_active
-                    self.config.model = prev_cfg_model
-                return 400, {"ok": False, "error": "load_refused", "message": msg}
-            if not wait:
-                return 202, {
-                    "ok": True,
-                    "status": "loading",
-                    "model_id": target,
-                    "api_model_id": catalog.model_api_id(target, self.library),
-                    "state": self.supervisor.snapshot()["state"],
-                }
-            deadline = time.monotonic() + wait_limit
-            while time.monotonic() < deadline:
+                if state in ("running", "sleeping") and not force:
+                    active = self.active_requests_count()
+                    if active > 0:
+                        return 409, {
+                            "ok": False,
+                            "error": "active_generations",
+                            "active_requests": active,
+                            "message": f"AI Station has {active} active generation(s); wait or pass force=true",
+                        }
+                prev_active = self.active_model_id
+                prev_cfg_model = self.config.model
+                if persist:
+                    self._select_switch_model(target, persist=True)
+                result = self._begin_model_start(target, auto_download=False)
+                if not isinstance(result, _PoolStart):
+                    ok, msg = result
+                    if not ok:
+                        if not persist:
+                            self.active_model_id = prev_active
+                            self.config.model = prev_cfg_model
+                        return 400, {"ok": False, "error": "load_refused", "message": msg}
+                    if not wait:
+                        return 202, {
+                            "ok": True,
+                            "status": "loading",
+                            "model_id": target,
+                            "api_model_id": catalog.model_api_id(target, self.library),
+                            "state": self.supervisor.snapshot()["state"],
+                        }
+            launch = self._single_launch
+
+        if isinstance(result, _PoolStart):
+            return result.lifecycle_response(wait=wait, timeout=wait_limit)
+
+        deadline = time.monotonic() + wait_limit
+        while time.monotonic() < deadline:
+            with self._lifecycle_lock:
                 cur = self.supervisor.snapshot()
                 cur_state = cur["state"]
+                if self._single_launch is not launch:
+                    return 500, {
+                        "ok": False,
+                        "error": "load_aborted",
+                        "message": "Another launch superseded this model startup",
+                        "state": cur_state,
+                    }
                 if cur_state == "running" and cur["model_id"] == target:
                     return 200, {
                         "ok": True,
@@ -2196,13 +2203,13 @@ class Station:
                         "message": "Model startup stopped before becoming ready",
                         "state": "stopped",
                     }
-                time.sleep(0.25)
-            return 504, {
-                "ok": False,
-                "error": "load_timeout",
-                "message": "Timed out waiting for AI Station model to become ready",
-                "state": self.supervisor.snapshot()["state"],
-            }
+            time.sleep(0.25)
+        return 504, {
+            "ok": False,
+            "error": "load_timeout",
+            "message": "Timed out waiting for AI Station model to become ready",
+            "state": self.supervisor.snapshot()["state"],
+        }
 
     def routing_state(self):
         pool = self.desktop_pool.pool

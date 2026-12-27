@@ -12,7 +12,7 @@ English and German keywords in recent user text identify review, debugging, rese
 
 In automatic placement, virtual requests track concurrency and estimated context demand per model for ten minutes, up to 32 observations. The pool targets one slot for serial work, two for overlap and up to four at peak demand, subject to engine limits. For parallel demand it rounds estimated context up to a power of two with an 8K minimum. Serial demand returns to the engine's auto context. Saved settings are unchanged. Explicit per-model slot overrides, non-default effective slot counts and main-first workers retain their tuning. A specified context is preserved.
 
-The next suitable request can resize an idle worker. Active requests keep their leases. A two-minute cooldown limits reloads unless a larger context is needed. The planner retries original tuning if the parallel plan cannot fit. Recent use favors keeping a worker resident. RAM parking and desktop-aware placement still use the configured memory budgets.
+The next suitable request can resize an idle worker. A request that needs a larger context waits for active requests to finish, even if the worker has a free slot. A two-minute cooldown limits reloads unless a larger context is needed. The planner retries original tuning if the parallel plan cannot fit. Recent use favors keeping a worker resident. RAM parking and desktop-aware placement still use the configured memory budgets.
 
 ## Benchmark-based autotuning
 

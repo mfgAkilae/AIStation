@@ -481,6 +481,11 @@ class Resident:
     goal: tuple[str, int] | None = None
     poll: threading.Thread | None = None  # Telemetry sample in flight.
 
+    def capacity(self, helper: bool) -> int:
+        cfg = self.worker.config
+        slots = self.plan.get("slots") or cfg.slots or 1
+        return routing.helper_capacity(self.plan, cfg, slots) if helper else slots
+
 
 class Pool:
     def __init__(
@@ -1702,13 +1707,14 @@ class Pool:
                     slot = self.live.get(name)
                     live = slot and slot.worker.state == "running" and self.starting != name
                     shape = self._auto_shape(name, demand_context) if not self.starting else None
-                    if live and (shape or (required_gpu and slot.device_ids != (required_gpu,))):
+                    # _auto_shape defers resizing until idle. Keep this ticket queued
+                    # even if a spare slot exists while the smaller context drains.
+                    expand = (live and slot.plan.get("adaptive_context")
+                              and demand_context > (slot.plan.get("context") or demand_context))
+                    if live and (expand or shape or (required_gpu and slot.device_ids != (required_gpu,))):
                         live = False
                     if live:
-                        capacity = slot.plan.get("slots") or slot.worker.config.slots or 1
-                        if helper:
-                            capacity = routing.helper_capacity(slot.plan, slot.worker.config, capacity)
-                        if not self.automatic or (slot.active < capacity and self._has_turn(ticket, False)):
+                        if not self.automatic or (slot.active < slot.capacity(helper) and self._has_turn(ticket, False)):
                             break
                     elif (not self.starting and (not self.automatic or self._has_turn(ticket, True))
                           and not any(self.live[n].active for n in self._conflicts(name))):
@@ -1810,6 +1816,68 @@ def _reserve_gemma_answer(plan: dict | None, body: dict) -> None:
             if limit // 2 < tuning["reasoning_budget"]:
                 body["reasoning_budget_tokens"] = limit // 2
             return
+
+
+class _StreamCompletion:
+    """Observe routed SSE events without holding back bytes sent to the client."""
+
+    _LIMIT = 1024 * 1024  # Bound inspection of a single event, even without line breaks.
+
+    def __init__(self, path):
+        self.responses = path == "/v1/responses"
+        self.complete = False
+        self.trailing_cr = False
+        self.line = bytearray()
+        self.event = b""
+        self.data = bytearray()
+
+    def feed(self, chunk):
+        if self.complete:
+            return
+        # SSE accepts CR, LF and CRLF, including a CRLF split between reads.
+        if self.trailing_cr:
+            chunk = chunk.removeprefix(b"\n")
+        self.trailing_cr = chunk.endswith(b"\r")
+        parts = chunk.replace(b"\r\n", b"\n").replace(b"\r", b"\n").split(b"\n")
+        for i, part in enumerate(parts):
+            self.line.extend(part[:self._LIMIT + 1 - len(self.line)])
+            if i == len(parts) - 1:
+                break
+            line, self.line = self.line, bytearray()
+            if not line:
+                if self.data and self._terminal():
+                    self.complete = True
+                    return
+                self.event = b""
+                self.data.clear()
+            elif line.startswith(b"event:"):
+                self.event = line[6:].strip()
+            elif line.startswith(b"data:") and len(self.data) <= self._LIMIT:
+                self.data.extend(line[5:].removeprefix(b" ")[:self._LIMIT - len(self.data)])
+                self.data.extend(b"\n")
+
+    def _terminal(self):
+        if self.responses and self.event == b"response.completed":
+            return True
+        if len(self.data) > self._LIMIT:
+            return False
+        if not self.responses and self.data.strip() == b"[DONE]":
+            return True
+        marker = b"response.completed" if self.responses else b"finish_reason"
+        if marker not in self.data:
+            return False
+        try:
+            obj = json.loads(self.data)
+        except (ValueError, RecursionError):
+            return False
+        if not isinstance(obj, dict):
+            return False
+        if self.responses:
+            return obj.get("type") == "response.completed"
+        choices = obj.get("choices")
+        reasons = ("stop", "length", "tool_calls", "function_call", "content_filter")
+        return isinstance(choices, list) and bool(choices) and all(
+            isinstance(c, dict) and c.get("finish_reason") in reasons for c in choices)
 
 
 def handler_for(pool: Pool):
@@ -2133,6 +2201,7 @@ def handler_for(pool: Pool):
         def route_local(self, body, target, task):
             cards = pool.router.devices()
             rows = routing.evidence(pool.config)
+            helper = body["model"] == "station/subagent"
             with pool.changed:
                 report = dict(request_id=self.request_id)
                 choices = pool.router.rank(pool, task, cards, rows, alias=body["model"], report=report)
@@ -2145,8 +2214,7 @@ def handler_for(pool: Pool):
                     overflow = sorted((p for p in pool.peers.values() if body["model"] in p.aliases),
                                       key=lambda p: p.active/p.capacity)
                 busy = bool(choices) and all(
-                    name in pool.live and pool.live[name].active + pool.waiting[name] >=
-                    (pool.live[name].plan.get("slots") or pool.live[name].worker.config.slots or 1)
+                    name in pool.live and pool.live[name].active + pool.waiting[name] >= pool.live[name].capacity(helper)
                     for name, _ in choices)
             if (busy or not choices) and any(self.try_peer(p, body, task, report) for p in overflow):
                 return
@@ -2163,7 +2231,7 @@ def handler_for(pool: Pool):
                     timeout = 120 if attempt == len(choices) else 1
                     with pool.lease(name, timeout=timeout, preferred_gpus=order,
                                     priority=report["priority"], required_gpu=report["required_gpu"],
-                                    helper=body["model"] == "station/subagent", demand_context=task.context, role=task.role) as worker:
+                                    helper=helper, demand_context=task.context, role=task.role) as worker:
                         slot = pool.live[name]
                         if task.kind == "vision" and not slot.vision:
                             with pool.changed:
@@ -2175,7 +2243,7 @@ def handler_for(pool: Pool):
                             continue
                         payload = dict(body, model=worker.api_model_id)
                         sub_ctx = slot.plan.get("subagent_context")
-                        if body["model"] == "station/subagent" and worker.config.main_first and sub_ctx:
+                        if helper and worker.config.main_first and sub_ctx:
                             if sub_ctx < task.context:
                                 continue
                             payload["model"] = catalog.subagent_api_id(pool.routes[name].model, pool.library)
@@ -2248,16 +2316,23 @@ def handler_for(pool: Pool):
                     self.send_response(result.status)
                     if routed:
                         self.send_header("X-Station-Model", urllib.parse.quote(name, safe=":-._"))
-                    self.send_header("Content-Type", result.getheader("Content-Type", "application/json"))
+                    content_type = result.getheader("Content-Type", "application/json")
+                    self.send_header("Content-Type", content_type)
                     self.send_header("Connection", "close")
                     self.end_headers()
                     if head_only:
                         return
+                    stream = None
+                    if (routed and 200 <= result.status < 300
+                            and content_type.partition(";")[0].strip().lower() == "text/event-stream"):
+                        stream = _StreamCompletion(target_path)
                     complete = False
                     try:
                         while chunk := result.read1(65536):
                             self.wfile.write(chunk)
-                        complete = not result.length
+                            if stream:
+                                stream.feed(chunk)
+                        complete = not result.length and (stream is None or stream.complete)
                     except (OSError, http.client.HTTPException):
                         # The response has started. Never inject a second HTTP header into an SSE stream.
                         self.close_connection = True

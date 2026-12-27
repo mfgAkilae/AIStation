@@ -1,6 +1,7 @@
 """Placement, idle-only eviction, routing and memory lifetime checks without CUDA."""
 
 import http.client
+import io
 import json
 import tempfile
 import threading
@@ -410,6 +411,40 @@ class PoolTests(unittest.TestCase):
         pool.config.model_settings[MAIN] = {"slots": 2}
         self.assertIsNone(pool._auto_shape(MAIN, 5000))
 
+    def test_adaptive_context_waits_for_partial_worker_to_drain(self):
+        pool = self.automatic_pool()
+        waiting = threading.Event()
+        wait = pool.changed.wait
+
+        def signal_wait(timeout):
+            waiting.set()
+            return wait(timeout)
+
+        def expand():
+            with pool.lease(MAIN, timeout=5, demand_context=12000) as worker:
+                return worker
+
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            with pool.lease(MAIN) as original:
+                slot = pool.live[MAIN]
+                slot.plan.update(slots=2, context=8192, adaptive_context=True)
+                pool.router.demand.changed[MAIN] = time.monotonic()
+                with self.assertRaises(mp.PoolConflictError), pool.lease(MAIN, timeout=0, demand_context=12000):
+                    self.fail("Spare slot cannot fit this request")
+                with patch.object(pool.changed, "wait", side_effect=signal_wait):
+                    job = executor.submit(expand)
+                    self.assertTrue(waiting.wait(2))
+                    with self.assertRaises(mp.PoolConflictError), pool.lease(MAIN, timeout=0, demand_context=100):
+                        self.fail("Later requests must not prevent the worker from draining")
+                self.assertEqual(slot.active, 1)
+                original.stop.assert_not_called()
+            expanded = job.result(timeout=6)
+        original.stop.assert_called_once()
+        self.assertIsNot(expanded, original)
+        self.assertEqual(expanded.config.context_size, 16384)
+        self.assertFalse(pool._queue)
+        self.assertEqual(pool.waiting[MAIN], 0)
+
     def test_sizing_uses_target_model_instead_of_selected_model_slots(self):
         pool = self.automatic_pool()
         pool.config.model = GEMMA
@@ -516,6 +551,28 @@ class PoolTests(unittest.TestCase):
                 self.fail("Only one slot")
             self.assertTrue(cancel.is_set())
         self.assertFalse(pool.live[MAIN].active)
+
+    def test_helper_overflows_before_waiting_on_unusable_slots(self):
+        pool = self.automatic_pool()
+        alias = "station/subagent"
+        pool.routes = {MAIN: pool.routes[MAIN]}
+        pool.peers = mp.peers.parse([dict(name="lab", origin="https://lab.invalid", model="remote",
+                                         overflow=[alias])], mp.routing.ALIASES)
+        handler = object.__new__(mp.handler_for(pool))
+        handler.headers = {}
+        handler.try_peer = Mock(return_value=True)
+        with pool.lease(MAIN) as worker:
+            worker.config.main_first = True
+            pool.live[MAIN].plan.update(slots=4, subagent_fits=False, subagent_context=4096)
+            with pool.lease(MAIN, timeout=0) as ordinary:
+                self.assertIs(ordinary, worker)
+            with self.assertRaises(mp.PoolConflictError), pool.lease(MAIN, timeout=0, helper=True):
+                self.fail("Helpers cannot share the active main context")
+            with patch.object(pool, "lease", side_effect=AssertionError("Tried local worker before peer")), \
+                    patch.object(mp.routing, "evidence", return_value=[]):
+                handler.route_virtual(dict(model=alias, messages=[]), "/v1/chat/completions")
+        handler.try_peer.assert_called_once()
+        self.assertIs(handler.try_peer.call_args.args[0], pool.peers["station/host/lab"])
 
     def test_peer_stream_overflow_and_restricted_profiles(self):
         pool = self.automatic_pool()
@@ -1015,6 +1072,51 @@ class PoolTests(unittest.TestCase):
         with pool.lease(GEMMA):
             with pool.changed:
                 self.assertEqual(pool.router.rank(pool, work, cards, [])[0][0], MAIN)
+
+    def test_routed_stream_requires_completion_before_affinity(self):
+        pool = self.automatic_pool()
+        self.patch(mp.routing, "evidence", return_value=[])
+        for name in (MAIN, GEMMA):
+            with pool.lease(name):
+                pool.live[name].plan.update(slots=1, context=8192)
+        handler = object.__new__(mp.handler_for(pool))
+        handler.headers = {}
+        handler.send_response = Mock()
+        handler.send_header = Mock()
+        handler.end_headers = Mock()
+        chat = "/v1/chat/completions"
+        responses = "/v1/responses"
+        sse = "text/event-stream; charset=utf-8"
+        delta = b'data: {"choices":[{"delta":{"content":"[DONE]"},"finish_reason":null}]}\n\n'
+        for target, content_type, chunks, success in (
+            (chat, sse, [delta], False),
+            (chat, sse, [b"data: [DONE]\n"], False),
+            (chat, sse, [delta, b"data: [DO", b"NE]\r", b"\n\r\n"], True),
+            ("/v1/completions", sse, [b"data: [DONE]\r\r"], True),
+            (chat, sse, [b'data: {"choices":[{"finish_reason":"stop"}]}\n\n'], True),
+            (responses, sse, [b'event: response.output_text.done\ndata: {}\n\n'], False),
+            (responses, sse, [b'data: {"type":"response.failed"}\n\n'], False),
+            (responses, sse, [b"event: response.comp", b"leted\ndata: {}\n\n"], True),
+            (responses, sse, [b'data: {"type":"response.', b'completed"}\n\n'], True),
+            (chat, "application/json", [b'{"choices":[]}'], True),
+        ):
+            with self.subTest(target=target, chunks=chunks):
+                pool.router.sticky.clear()
+                handler.wfile = io.BytesIO()
+                result = Mock(status=200, length=None)
+                result.getheader.return_value = content_type
+                result.read1.side_effect = [*chunks, b""]
+                with patch.object(http.client, "HTTPConnection") as connect:
+                    conn = connect.return_value
+                    conn.getresponse.return_value.__enter__.return_value = result
+                    handler.route_virtual(dict(model="station/auto", prompt_cache_key="session"), target)
+                    conn.request.assert_called_once()
+                    connect.assert_called_once()
+                self.assertEqual(handler.wfile.getvalue(), b"".join(chunks))
+                self.assertEqual(pool.router.decisions[0]["outcome"], "HTTP 200" if success else "Interrupted")
+                self.assertEqual(pool.router.demand.outcomes[-1][-1], success)
+                self.assertEqual(bool(pool.router.sticky), success)
+                self.assertFalse(any(slot.active for slot in pool.live.values()))
 
     def test_virtual_http_fallback_then_stream_once(self):
         pool = self.automatic_pool()
