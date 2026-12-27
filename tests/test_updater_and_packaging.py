@@ -576,6 +576,71 @@ class UpdaterAndPackagingTests(unittest.TestCase):
             self.assertEqual(ready_paths[0].read_bytes(), payload_bytes)
             self.assertEqual(checker.snapshot()["status"], "restarting")
 
+    def test_release_checks_and_installs_are_mutually_exclusive(self) -> None:
+        checker = updater.UpdateChecker(allow_self_update=True)
+        checker.release = {"version": "1.1.0", "url": "", "asset_url": ""}
+        checker.status = "available"
+        with (
+            mock.patch.object(updater.threading, "Thread") as thread,
+            mock.patch.object(updater, "open_release_api", return_value=_FakeResponse(b"[]")) as api,
+        ):
+            self.assertTrue(checker.check_async())
+            self.assertFalse(checker.start_install(mock.Mock())["ok"])
+            self.assertEqual(checker.snapshot()["status"], "checking")
+            thread.assert_called_once()
+            worker = thread.call_args.kwargs
+            with mock.patch.object(updater, "pick_release", return_value=checker.release):
+                worker["target"](**worker["kwargs"])
+            self.assertTrue(checker.start_install(mock.Mock())["ok"])
+            self.assertFalse(checker.check_async(manual=True))
+            self.assertEqual(checker.check_sync()["status"], "downloading")
+            self.assertFalse(checker.start_install(mock.Mock())["ok"])
+            api.assert_called_once()
+            self.assertEqual(thread.call_count, 2)
+
+    def test_channel_switch_during_unsuccessful_install_drops_beta_and_etag(self) -> None:
+        for enabled in (True, False):
+            for failure in (InterruptedError(), OSError("offline"), updater.provenance.ProvenanceError("invalid")):
+                with self.subTest(enabled=enabled, failure=type(failure).__name__):
+                    cfg = Config(update_channel="beta")
+                    checker = updater.UpdateChecker(enabled=enabled, config=cfg, allow_self_update=True)
+                    checker.release = {
+                        "version": "1.1.0-rc.1", "url": "", "asset_url": "",
+                        "asset_name": "test.AppImage", "sha256_url": "test.sha256",
+                    }
+                    checker.status = "available"
+                    checker._etag = '"beta-list"'
+                    checker.dismiss()
+                    ready = mock.Mock()
+                    with (
+                        mock.patch.object(updater.threading, "Thread") as thread,
+                        mock.patch.object(checker, "_fetch_text_with_retry", side_effect=failure),
+                        mock.patch.object(updater, "open_release_api", return_value=_FakeResponse(b"[]")) as api,
+                    ):
+                        self.assertTrue(checker.start_install(ready)["ok"])
+                        install = thread.call_args.kwargs
+                        cfg.update_channel = "stable"
+                        checker.channel_changed()
+                        thread.assert_called_once()
+                        self.assertEqual(checker.snapshot()["status"], "downloading")
+                        self.assertIsNotNone(checker.release)
+                        install["target"](*install["args"])
+                        ready.assert_not_called()
+                        self.assertEqual((checker.release, checker._etag, checker.dismissed_version), (None, "", ""))
+                        self.assertIsNone(checker.snapshot()["progress"])
+                        self.assertFalse(checker.start_install(ready)["ok"])
+                        if enabled:
+                            self.assertEqual(thread.call_count, 2)
+                            check = thread.call_args.kwargs
+                            check["target"](**check["kwargs"])
+                            self.assertNotIn("If-None-Match", api.call_args.args[1])
+                            self.assertEqual(checker.snapshot()["status"], "up_to_date")
+                        else:
+                            thread.assert_called_once()
+                            api.assert_not_called()
+                            expected = "idle" if isinstance(failure, InterruptedError) else "error"
+                            self.assertEqual(checker.snapshot()["status"], expected)
+
     def test_changing_the_channel_forgets_the_old_offer_and_checks_again(self) -> None:
         cfg = Config()
         checker = updater.UpdateChecker(enabled=True, config=cfg, current_version="1.0.0")
@@ -644,6 +709,38 @@ class UpdaterAndPackagingTests(unittest.TestCase):
                     installer.install_linux_app(source)
             self.assertTrue((old_app / "MARKER").is_file())
             self.assertEqual((old_app / "MARKER").read_text(encoding="utf-8"), "previous-install")
+
+    def test_linux_handover_repairs_interrupted_registration_without_replacing_app(self) -> None:
+        with isolated_env() as root:
+            source = root / "mount"
+            paths = {name: root / name / name for name in ("app", "launcher", "desktop", "icon")}
+            for folder in (source, paths["app"]):
+                folder.mkdir(parents=True)
+                (folder / installer.BUILD_FILE).write_text("1.2.3", encoding="utf-8")
+                (folder / installer.START_FILE).write_bytes(b"start")
+                (folder / "ai-station.png").write_bytes(b"icon")
+            start = str(paths["app"] / installer.START_FILE)
+            with (
+                mock.patch.object(installer, "linux_paths", return_value=paths),
+                mock.patch.object(installer, "image_dir", return_value=source),
+                mock.patch.object(installer.shutil, "copytree") as copytree,
+                mock.patch.object(installer.os, "execve") as execute,
+            ):
+                for missing in (None, "launcher", "desktop", "icon"):
+                    if missing:
+                        paths[missing].unlink()
+                    execute.reset_mock()
+                    self.assertIsNone(installer.linux_handover(["--test"]))
+                    execute.assert_called_once_with(start, [start, "--test"], mock.ANY)
+                    self.assertIn(start, paths["launcher"].read_text(encoding="utf-8"))
+                    self.assertEqual(paths["desktop"].read_text(encoding="utf-8"), installer.desktop_entry(str(paths["launcher"])))
+                    self.assertEqual(paths["icon"].read_bytes(), b"icon")
+                paths["icon"].unlink()
+                execute.reset_mock()
+                with mock.patch.object(installer.shutil, "copyfile", side_effect=PermissionError("read-only")):
+                    self.assertIsNone(installer.linux_handover([]))
+                execute.assert_called_once_with(start, [start], mock.ANY)
+                copytree.assert_not_called()
 
     def test_update_http_endpoints_and_settings_sync(self) -> None:
         with isolated_env():

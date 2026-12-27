@@ -332,9 +332,14 @@ def install_linux_app(source: Path) -> Path:
     else:
         if moved_old:
             shutil.rmtree(backup, ignore_errors=True)
+    _register_linux_app(paths)
+    return app / START_FILE
+
+
+def _register_linux_app(paths: dict[str, Path], *, repair: bool = False) -> None:
+    """Finish registration independently of the atomic application directory swap."""
+    app = paths["app"]
     start = app / START_FILE
-    for path in (paths["launcher"], paths["desktop"], paths["icon"]):
-        path.parent.mkdir(parents=True, exist_ok=True)
     quoted = "'" + str(start).replace("'", "'\\''") + "'"
     launcher_sh = (
         "#!/bin/sh\n"
@@ -348,26 +353,39 @@ def install_linux_app(source: Path) -> Path:
         "fi\n"
         f"exec {quoted} \"$@\"\n"
     )
-    paths["launcher"].write_text(launcher_sh, encoding="utf-8", newline="\n")
-    paths["launcher"].chmod(0o755)
-    paths["desktop"].write_text(desktop_entry(str(paths["launcher"])), encoding="utf-8", newline="\n")
-    shutil.copyfile(app / "ai-station.png", paths["icon"])
-    return start
+    launcher, desktop, icon = paths["launcher"], paths["desktop"], paths["icon"]
+    if not repair or not launcher.is_file() or not os.access(launcher, os.X_OK):
+        launcher.parent.mkdir(parents=True, exist_ok=True)
+        launcher.write_text(launcher_sh, encoding="utf-8", newline="\n")
+        launcher.chmod(0o755)
+    if not repair or not desktop.is_file():
+        desktop.parent.mkdir(parents=True, exist_ok=True)
+        desktop.write_text(desktop_entry(str(launcher)), encoding="utf-8", newline="\n")
+    if not repair or not icon.is_file():
+        icon.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(app / "ai-station.png", icon)
 
 
 def linux_handover(arguments: list[str]) -> str | None:
     source = image_dir()
     if source is None:
         return None
-    start = linux_paths()["app"] / START_FILE
+    paths = linux_paths()
+    start = paths["app"] / START_FILE
     try:
         if _build_of(start.parent) != _build_of(source) or not start.is_file():
             install_linux_app(source)
             print(
                 f"{APP_NAME} {__version__} is installed. Start it from the menu or with: "
-                f"{linux_paths()['launcher']}",
+                f"{paths['launcher']}",
                 flush=True,
             )
+        else:
+            try:
+                _register_linux_app(paths, repair=True)
+            except OSError as exc:
+                # Broken menu integration must not block an already installed app.
+                print(f"Could not repair {APP_NAME} registration: {exc}", file=sys.stderr)
         appimage_name = Path(os.environ.get("APPIMAGE") or "").name.lower()
         environment = {name: value for name, value in os.environ.items() if name not in IMAGE_VARIABLES}
         if not environment.get("AIS_MIGRATE_FROM"):

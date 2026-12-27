@@ -775,6 +775,7 @@ class UpdateChecker:
         self.checked_at: float | None = None
         self.error: str = ""
         self._cancelled = False
+        self._recheck_after_install = False
         self._etag: str = ""
         self._last_check_mono: float = 0.0
         self._last_success_mono: float = 0.0
@@ -784,14 +785,18 @@ class UpdateChecker:
     def channel(self) -> str:
         return (self.config.update_channel if self.config else "") or default_channel(self.current_version)
 
+    def _forget_offer_locked(self) -> None:
+        self._etag = ""
+        self.release = None
+        self.dismissed_version = ""
+
     def channel_changed(self) -> None:
         """Forget the offer of the previous channel and look again."""
         with self._lock:
             if self.status in ("downloading", "verifying", "restarting"):
+                self._recheck_after_install = True
                 return
-            self._etag = ""
-            self.release = None
-            self.dismissed_version = ""
+            self._forget_offer_locked()
             self.error = ""
             if self.status != "checking":
                 self.status = "idle"
@@ -835,9 +840,7 @@ class UpdateChecker:
                 return False
         return self.check_async(manual=False)
 
-    def check_async(self, manual: bool = False) -> bool:
-        if not self.enabled and not manual:
-            return False
+    def _begin_check(self, manual: bool) -> bool:
         with self._lock:
             if self.status in ("checking", "downloading", "verifying", "restarting"):
                 return False
@@ -845,10 +848,22 @@ class UpdateChecker:
             if manual:
                 self.error = ""
                 self.dismissed_version = ""
-        threading.Thread(target=self.check_sync, kwargs={"manual": manual}, name="update-check", daemon=True).start()
+            return True
+
+    def check_async(self, manual: bool = False) -> bool:
+        if not self.enabled and not manual:
+            return False
+        if not self._begin_check(manual):
+            return False
+        threading.Thread(target=self._run_check, kwargs={"manual": manual}, name="update-check", daemon=True).start()
         return True
 
     def check_sync(self, manual: bool = False) -> dict:
+        if not self._begin_check(manual):
+            return self.snapshot()
+        return self._run_check(manual)
+
+    def _run_check(self, manual: bool) -> dict:
         now_mono = time.monotonic()
         channel = self.channel
         with self._lock:
@@ -884,7 +899,11 @@ class UpdateChecker:
                 self._failed_checks = 0
                 self._etag = new_etag
                 self.error = ""
-                if not_modified:
+                switched = channel != self.channel
+                if switched:
+                    self._forget_offer_locked()
+                    self.status = "idle"
+                elif not_modified:
                     self.status = "available" if self.release else "up_to_date"
                 elif rel is not None:
                     self.release = rel
@@ -892,9 +911,8 @@ class UpdateChecker:
                 else:
                     self.release = None
                     self.status = "up_to_date"
-                switched = channel != self.channel
             if switched:
-                self.channel_changed()
+                self.check_async()
         except Exception as exc:
             LOG.warning("Update check failed (manual=%s): %s", manual, exc)
             with self._lock:
@@ -910,7 +928,7 @@ class UpdateChecker:
 
     def start_install(self, on_ready: Callable[[Path], None]) -> dict:
         with self._lock:
-            if self.status in ("downloading", "verifying", "restarting"):
+            if self.status in ("checking", "downloading", "verifying", "restarting"):
                 return {"ok": False, "error": "An update is already in progress."}
             if not self.release:
                 return {"ok": False, "error": "No update available."}
@@ -985,6 +1003,24 @@ class UpdateChecker:
         if last_exc is not None:
             raise last_exc
 
+    def _finish_unsuccessful_install(self, part: Path | None, error: str | None = None) -> None:
+        if part is not None:
+            try:
+                part.unlink(missing_ok=True)
+            except OSError as exc:
+                LOG.warning("Could not remove partial update %s: %s", part, exc)
+        with self._lock:
+            recheck = self._recheck_after_install
+            if recheck:
+                # Drop the old channel's offer before another install can claim it.
+                self._recheck_after_install = False
+                self._forget_offer_locked()
+            self.progress = None
+            self.error = error or ""
+            self.status = "error" if error is not None else ("available" if self.release else "idle")
+        if recheck:
+            self.check_async()
+
     def _run_install(self, rel: dict, on_ready: Callable[[Path], None]) -> None:
         part: Path | None = None
         try:
@@ -1027,26 +1063,15 @@ class UpdateChecker:
             on_ready(dest)
         except InterruptedError:
             LOG.info("Update download cancelled by user.")
-            if part is not None:
-                part.unlink(missing_ok=True)
-            with self._lock:
-                self.status = "available"
-                self.progress = None
-                self.error = ""
+            self._finish_unsuccessful_install(part)
         except provenance.ProvenanceError as exc:
             LOG.error("Update refused: %s", exc)
-            with self._lock:
-                self.status = "error"
-                self.progress = None
-                self.error = f"Update refused because its origin could not be confirmed: {exc}. Nothing was installed."
+            self._finish_unsuccessful_install(
+                part, f"Update refused because its origin could not be confirmed: {exc}. Nothing was installed."
+            )
         except Exception as exc:
             LOG.error("Auto-update failed: %s", exc)
-            if part is not None:
-                part.unlink(missing_ok=True)
-            with self._lock:
-                self.status = "error"
-                self.progress = None
-                self.error = str(exc)
+            self._finish_unsuccessful_install(part, str(exc))
 
     def snapshot(self) -> dict:
         with self._lock:

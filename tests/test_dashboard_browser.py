@@ -50,6 +50,76 @@ class DashboardBrowserTests(unittest.TestCase):
     def click(self, element_id: str) -> None:
         self.page.run(f"document.getElementById('{element_id}').click()")
 
+    def poll(self) -> None:
+        self.page.run("window.dispatchEvent(new PageTransitionEvent('pageshow', {persisted: true}))")
+
+    def test_install_buttons_disabled_during_update_check(self) -> None:
+        update = {"status": "available", "available": {"version": "99.0.0"}, "can_self_update": True}
+        buttons = "[btnInstallUpdate, btnSettingsInstallUpdate]"
+        with mock.patch.object(self.station.updates, "snapshot", return_value=update):
+            self.poll()
+            self.page.wait("updateBanner.classList.contains('show')")
+            self.assertTrue(self.page.run(buttons + ".every(b => !b.disabled && !b.classList.contains('hidden'))"))
+            for status, marker in (("checking", "btnCheckUpdates.disabled"),
+                                   ("downloading", "!updateProgressTrack.classList.contains('hidden')"),
+                                   ("available", "!btnCheckUpdates.disabled")):
+                with self.subTest(status=status):
+                    update["status"] = status
+                    self.poll()
+                    self.page.wait(marker)
+                    self.assertEqual(self.page.run(buttons + ".map(b => b.disabled)"), [status != "available"] * 2)
+                    self.assertEqual(self.page.run("settingsUpdateProgressTrack.classList.contains('hidden')"),
+                                     status != "downloading")
+            # Disable immediately, even before the POST has reached the updater.
+            self.page.run("""const original = fetch;
+                window.fetch = (url, opts) => url === '/api/update/check' ? new Promise(() => {}) : original(url, opts);
+                btnCheckUpdates.click()""")
+            self.assertTrue(self.page.run(buttons + ".every(b => b.disabled)"))
+
+    def test_parked_selection_is_not_the_running_telemetry_worker(self) -> None:
+        self.click("tabStudio")
+        selected, other = self.page.run(
+            "[...document.querySelectorAll('.m-row:not(.too-large)')].slice(0, 2).map(b => b.dataset.mid)")
+        self.page.run(f"""document.querySelector('.m-row[data-mid="{selected}"]').click()""")
+        snapshot = self.station.state_payload()
+        snapshot.update(active_model_id=selected, telemetry_model_id="worker-a",
+                        server={"state": "running", "model_id": other},
+                        recommendation={"model_id": selected, "model_short": "B"},
+                        qwen4_profiles=[{"id": "test", "model_id": selected, "active": True, "ok": True, "ready": True}],
+                        residency={"enabled": True, "loaded": [{"id": "worker-a", "model": other, "state": "running"}],
+                                   "parked": [{"id": "worker-b", "model": selected, "state": "parked"}]})
+        profile = """document.querySelector('[data-q4-apply="test"]')"""
+        with mock.patch.object(self.station, "state_payload", return_value=snapshot):
+            self.poll()
+            self.page.wait("!!" + profile)
+            self.assertEqual(self.page.run("document.querySelector('.m-row.selected .m-status').textContent"), "In RAM")
+            self.assertEqual(self.page.run("document.querySelector('.m-row .is-running').closest('button').dataset.mid"), other)
+            self.assertEqual(self.page.run("btnLoadSelected.textContent.trim()"), "Load from RAM")
+            self.assertTrue(self.page.run("detailPane.textContent.includes('Parked in RAM')"))
+            self.assertIsNone(self.page.run("document.getElementById('btnParkSelected')"))
+            self.assertNotEqual(self.page.run("btnLoadIdeal.textContent"), "View telemetry")
+            self.assertEqual(self.page.run(profile + ".textContent"), "Load")
+            # Intercept all load actions before they can reach even the simulated station.
+            self.page.run("""const original = fetch, actions = [];
+                window.fetch = (url, opts) => {
+                    if (!['/api/switch', '/api/preset'].includes(url)) return original(url, opts);
+                    actions.push([url, JSON.parse(opts.body)]);
+                    return new Promise(() => {});
+                };
+                btnLoadSelected.click(); btnLoadIdeal.click(); document.querySelector('[data-q4-apply="test"]').click()""")
+            self.assertEqual(self.page.run("actions.map(([url, body]) => [url, body.model || body.preset])"),
+                             [["/api/switch", selected], ["/api/switch", selected], ["/api/preset", "test"]])
+            # Keep server.state unchanged. Residency alone must refresh the cached profile controls.
+            snapshot["residency"] = {"loaded": [{"id": "worker-b", "model": selected, "state": "running"}]}
+            self.poll()
+            self.page.wait(profile + ".textContent === 'Telemetry'")
+            self.assertEqual(self.page.run("btnLoadIdeal.textContent"), "View telemetry")
+            self.assertEqual(self.page.run("btnLoadSelected.textContent.trim()"), "View telemetry")
+            snapshot["residency"] = {}
+            self.poll()
+            self.page.wait(profile + ".textContent === 'Load'")
+            self.assertEqual(self.page.run("document.querySelector('.m-row .is-running').closest('button').dataset.mid"), other)
+
     def test_page_loads_its_files_and_every_tab_shows_one_view(self) -> None:
         for path, kind in (("", "text/html"), ("dashboard.css", "text/css"), ("dashboard.js", "text/javascript")):
             with self.subTest(path=path), urllib.request.urlopen(self.url + path, timeout=10) as response:
@@ -128,15 +198,51 @@ class DashboardBrowserTests(unittest.TestCase):
             self.assertEqual(self.page.run(f"document.getElementById('s_{mirror}_drafting').value"), expected)
         self.page.run("document.getElementById('settingsModal').close()")
 
+    def test_delayed_autotune_cannot_overwrite_manual_edits_or_another_dialog(self) -> None:
+        self.page.run("""const original = fetch;
+            let delayNext = false, reply;
+            window.fetch = (url, opts) => {
+                if (url !== '/api/autotune') return original(url, opts);
+                const {mode} = JSON.parse(opts.body);
+                const data = {reasons: [mode], patch: {autotune_mode: mode, context_size: 32768, slots: 1}};
+                const response = {ok: true, json: async () => data};
+                if (!delayNext) return Promise.resolve(response);
+                delayNext = false;
+                return new Promise(resolve => { reply = () => resolve(response); });
+            };
+            const speed = () => { delayNext = true; document.querySelector('[data-at=max_speed]').click(); };
+            const edit = () => { s_context_size.value = 98304; s_context_size.dispatchEvent(new Event('input')); };
+            const form = () => [s_autotune_mode.value, s_context_size.value, s_slots.value, autotuneReasons.textContent];
+            btnSettings.click()""")
+        # A current reply should still apply. Use a fresh request for each kind of invalidation.
+        self.page.run("speed(); reply()")
+        self.page.wait("autotuneReasons.textContent === 'max_speed'")
+        self.assertEqual(self.page.run("form()"), ["max_speed", "32768", "1", "max_speed"])
+        for edit in ("document.querySelector('[data-at=custom]').click(); edit()", "edit()",
+                     """document.querySelector('[data-ctx="65536"]').click()""",
+                     """document.querySelector('[data-slot="4"]').click()""",
+                     "btnCancelSettings.click(); btnSettings.click()",
+                     """btnCancelSettings.click(); document.querySelector('.m-row:not(.selected)').click();
+                        btnTuneSelected.click()"""):
+            with self.subTest(edit=edit):
+                self.page.run("speed(); " + edit)
+                expected = self.page.run("form()")
+                self.page.run("reply()")
+                self.assertEqual(self.page.run("form()"), expected)
+
     def test_update_channel_can_be_switched(self) -> None:
-        self.addCleanup(setattr, self.station.config, "update_channel", "")
-        self.station.config.update_channel = "stable"  # The default depends on the version under test.
-        for channel in ("beta", "stable"):
+        config = self.station.config
+        self.addCleanup(setattr, config, "update_channel", config.update_channel)
+        self.addCleanup(setattr, config, "idle_unload_minutes", config.idle_unload_minutes)
+        self.addCleanup(setattr, config, "context_size", config.context_size)
+        self.addCleanup(setattr, config, "model_settings", config.model_settings.copy())
+        # Block state refreshes so an immediate reopen always races the post-save poll.
+        self.page.run("""const original = fetch;
+            window.fetch = (url, opts) => url.startsWith('/api/state') ? new Promise(() => {}) : original(url, opts);
+            btnSettings.click()""")
+        initial = self.page.run("s_update_channel.value")
+        for channel in ("beta" if initial == "stable" else "stable", initial):
             with self.subTest(channel):
-                # Saving closes the dialog before the page has fetched the new state, so reopen it until it is there.
-                self.page.wait("(() => { document.getElementById('settingsModal').close();"
-                               " document.getElementById('btnSettings').click();"
-                               f" return document.getElementById('s_update_channel').value !== '{channel}'; }})()")
                 self.page.run("(() => { const s = document.getElementById('s_update_channel');"
                               f" s.value = '{channel}'; s.dispatchEvent(new Event('change')); }})()")
                 self.assertTrue(self.page.run("document.getElementById('updateChannelHelp').textContent"))
@@ -144,6 +250,40 @@ class DashboardBrowserTests(unittest.TestCase):
                 self.page.wait("!document.getElementById('settingsModal').open")
                 self.assertEqual(self.station.config.update_channel, channel)
                 self.assertEqual(self.station.updates.snapshot()["channel"], channel)
+                self.click("btnSettings")
+                self.assertEqual(self.page.run("s_update_channel.value"), channel)
+                # Another client edits an unrelated field while the dialog is open.
+                self.station.config.idle_unload_minutes = 42
+                self.page.run("s_context_size.value = 65536")
+                self.click("btnSaveOnly")
+                self.page.wait("!settingsModal.open")
+                self.assertEqual(self.station.config.update_channel, channel)
+                self.assertEqual(self.station.config.idle_unload_minutes, 42)
+                self.click("btnSettings")
+                self.assertEqual(self.page.run("s_context_size.value"), "65536")
+
+    def test_edit_while_saving_keeps_dialog_open(self) -> None:
+        self.page.run("""const original = fetch, submissions = [];
+            let finish;
+            window.fetch = (url, opts) => {
+                if (url !== '/api/settings') return original(url, opts);
+                submissions.push(JSON.parse(opts.body));
+                return new Promise(resolve => { finish = () => resolve({ok: true, json: async () => ({})}); });
+            };
+            btnSettings.click();
+            s_idle_unload_minutes.value = 27;
+            btnSaveOnly.click();
+            document.querySelector('[data-ctx="131072"]').click();
+            finish()""")
+        self.page.wait("!btnSaveOnly.disabled")
+        self.assertTrue(self.page.run("settingsModal.open"))
+        self.assertEqual(self.page.run("s_context_size.value"), "131072")
+        self.page.run("btnSaveOnly.click(); finish()")
+        self.page.wait("!settingsModal.open")
+        first, second = self.page.run("submissions")
+        self.assertEqual(first["idle_unload_minutes"], 27)
+        self.assertNotIn("idle_unload_minutes", second)
+        self.assertEqual(second["context_size"], 131072)
 
     def test_start_and_stop_follow_the_station_state(self) -> None:
         self.click("btnStart")

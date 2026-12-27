@@ -1054,9 +1054,9 @@
           state.data?.engine_updates?.engines.map(e => e.current).join() !== d.engine_updates?.engines.map(e => e.current).join()
         );
         const prevActive = state.data ? state.data.active_model_id : "";
-        const loadedIds = (d.residency?.loaded || []).map((x) => `${x.id}:${x.state}:${x.active}`).join(",");
-        const parkedIds = (d.residency?.parked || []).map((x) => `${x.id}:${x.state}`).join(",");
-        const nextResSig = `${loadedIds}|${parkedIds}`;
+        const loadedIds = (d.residency?.loaded || []).map((x) => `${x.id}:${x.model}:${x.state}:${x.active}`).join(",");
+        const parkedIds = (d.residency?.parked || []).map((x) => `${x.id}:${x.model}:${x.state}`).join(",");
+        const nextResSig = `${d.server?.model_id}|${loadedIds}|${parkedIds}`;
         const residencyChanged = nextResSig !== state.residencySig;
         state.residencySig = nextResSig;
         if (state.inspectModel && !(d.residency?.loaded || []).some((x) => x.id === state.inspectModel)) {
@@ -1379,6 +1379,7 @@
           + (g.saved ? "" : " · kept until you quit");
     }
 
+    let requestingCheck = false;
     function renderUpdateBanner(d) {
       const u = d.update || {};
       const rel = u.available;
@@ -1392,6 +1393,7 @@
       const sBar = $("settingsUpdateBar");
       const st = u.status || (rel ? "available" : "idle");
       const busy = ["downloading", "verifying", "restarting"].includes(st);
+      const checking = requestingCheck || state.manualUpdateCheck || st === "checking";
       const prog = Array.isArray(u.progress) && u.progress.length === 2 ? u.progress : null;
       const doneBytes = prog ? Number(prog[0] || 0) : 0;
       const totalBytes = prog ? Number(prog[1] || 0) : 0;
@@ -1410,13 +1412,13 @@
       }
 
       if (checkBtn) {
-        checkBtn.disabled = u.status === "checking" || busy;
-        checkBtn.textContent = u.status === "checking" ? "Checking…" : "Check for Updates Now";
+        checkBtn.disabled = checking || busy;
+        checkBtn.textContent = checking ? "Checking…" : "Check for Updates Now";
       }
       if (sInstallBtn) {
         const showInstall = Boolean(rel && u.can_self_update);
         sInstallBtn.classList.toggle("hidden", !showInstall);
-        sInstallBtn.disabled = busy;
+        sInstallBtn.disabled = checking || busy;
         if (st === "downloading") sInstallBtn.textContent = "Downloading…";
         else if (st === "verifying") sInstallBtn.textContent = "Verifying…";
         else if (st === "restarting") sInstallBtn.textContent = "Restarting…";
@@ -1441,7 +1443,7 @@
       }
       if (checkNote) {
         const checkedStr = u.checked_at ? new Date(u.checked_at * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : "";
-        if (u.status === "checking") {
+        if (checking) {
           checkNote.style.color = "var(--muted)";
           checkNote.textContent = "Checking GitHub Releases…";
         } else if (rel && busy) {
@@ -1502,7 +1504,7 @@
 
       const btn = $("btnInstallUpdate");
       btn.classList.toggle("hidden", !u.can_self_update);
-      btn.disabled = busy;
+      btn.disabled = checking || busy;
       if (st === "downloading") btn.textContent = "Downloading…";
       else if (st === "verifying") btn.textContent = "Verifying…";
       else if (st === "restarting") btn.textContent = "Restarting…";
@@ -1575,6 +1577,22 @@
       pollState();
     };
 
+    // The selected model can be parked while the server snapshot follows a different worker.
+    function modelResidency(d, mid) {
+      const matches = (entry) => (entry.model || entry.id) === mid;
+      const loaded = (d?.residency?.loaded || []).filter(matches);
+      const loadedEntry = loaded.find((x) => x.state === "running") || loaded[0];
+      const parkedEntry = d?.residency?.parked?.find(matches);
+      const running = loadedEntry ? loadedEntry.state === "running"
+        : !parkedEntry && d?.server?.model_id === mid && d?.server?.state === "running";
+      return {loadedEntry, parkedEntry, running};
+    }
+
+    function inspectRunningModel(mid) {
+      state.inspectModel = modelResidency(state.data, mid).loadedEntry?.id || mid;
+      setView("telemetry");
+    }
+
     function renderHero(d) {
       const rec = d.recommendation || {};
       const tierTxt = [(rec.tier || "").toUpperCase(), rec.blackwell ? "Blackwell" : ""].filter(Boolean).join(" · ");
@@ -1599,7 +1617,7 @@
       const btnLoad = $("btnLoadIdeal");
       if (recItem) {
         readyPill.classList.remove("hidden");
-        const runningIdeal = d.active_model_id === rec.model_id && d.server.state === "running";
+        const runningIdeal = modelResidency(d, rec.model_id).running;
         if (runningIdeal || recItem.ready) {
           const src = recItem.reused_from && recItem.reused_from.length ? ` · reused from ${recItem.reused_from.join(", ")}` : "";
           readyPill.className = "pill good";
@@ -1659,15 +1677,15 @@
       if (d.host && d.host.ram_total_gib) subParts.push(`${d.host.ram_total_gib} GiB RAM`);
       $("qwen4ProfilesSub").textContent = subParts.length ? `Tuned for ${subParts.join(" · ")}` : "Tuned for this PC";
 
-      const srvState = (d.server && d.server.state) || "stopped";
-      const profileKey = JSON.stringify([srvState, state.profileTab, profiles.map(p => [p.id, p.model_id, p.badge, p.summary, p.ok, p.active, p.ready, p.missing_gb, p.recommended])]);
+      const runningProfiles = new Set(profiles.filter(p => p.active && modelResidency(d, p.model_id).running).map(p => p.id));
+      const profileKey = JSON.stringify([[...runningProfiles], state.profileTab, profiles.map(p => [p.id, p.model_id, p.badge, p.summary, p.ok, p.active, p.ready, p.missing_gb, p.recommended])]);
       if (grid.dataset.key === profileKey) return;
       grid.dataset.key = profileKey;
       grid.innerHTML = profiles.map((p) => {
         const catItem = state.catalog.find((x) => x.id === p.model_id);
         const ready = p.ready != null ? p.ready : !!(catItem && catItem.ready);
         const missingGb = p.missing_gb != null ? p.missing_gb : (catItem ? catItem.missing_gb : 0);
-        const isRunning = p.active && srvState === "running";
+        const isRunning = runningProfiles.has(p.id);
         const badgeCls = p.recommended ? "pill good" : ((p.id === "qwen4_deep" || p.id === "inkling_long" || (p.id === "glm5_peer" && String(p.badge || "").startsWith("Free"))) ? "pill warn" : "pill accent");
         let tagHtml = `<span class="q4-prof-tag">${ready ? "On disk" : (missingGb > 0 ? `${missingGb} GB` : "Setup")}</span>`;
         if (isRunning) tagHtml = `<span class="q4-prof-tag accent">Running</span>`;
@@ -1706,8 +1724,8 @@
           e.stopPropagation();
           const pid = btn.dataset.q4Apply;
           const prof = profiles.find((x) => x.id === pid);
-          if (prof && prof.active && srvState === "running") {
-            setView("telemetry");
+          if (prof && runningProfiles.has(pid)) {
+            inspectRunningModel(prof.model_id);
             return;
           }
           await applyQwen4Preset(pid, btn);
@@ -1808,14 +1826,10 @@
       if (!items.length) {
         list.innerHTML = `<div style="padding:24px 16px;color:var(--muted);font-size:13px">No models match the current filters.</div>`;
       } else {
-        const loadedByModel = new Map((state.data?.residency?.loaded || []).map((x) => [x.model || x.id, x]));
-        const parkedByModel = new Map((state.data?.residency?.parked || []).map((x) => [x.model || x.id, x]));
         list.innerHTML = items.map((m) => {
           const sel = m.id === state.selectedModel ? "selected" : "";
-          const loadedEntry = loadedByModel.get(m.id);
-          const parkedEntry = parkedByModel.get(m.id);
+          const {loadedEntry, parkedEntry, running} = modelResidency(state.data, m.id);
           const active = state.data && state.data.active_model_id === m.id;
-          const running = Boolean(loadedEntry && loadedEntry.state === "running") || (active && state.data.server.state === "running");
           const loading = Boolean(loadedEntry && loadedEntry.state === "starting");
           let statusHtml = `<span class="m-status">${m.missing_gb > 0 ? `${m.missing_gb} GB` : "Setup"}</span>`;
           if (running) statusHtml = `<span class="m-status is-running"><span class="sdot"></span>Running</span>`;
@@ -1931,10 +1945,7 @@
         return;
       }
       const gpuTot = Number(m.gpu_total_gib) || state.data?.gpu?.mem_total / 1024 || 0;
-      const loadedEntry = (state.data?.residency?.loaded || []).find((x) => (x.model || x.id) === m.id);
-      const parkedEntry = (state.data?.residency?.parked || []).find((x) => (x.model || x.id) === m.id);
-      const activeRunning = Boolean(loadedEntry && loadedEntry.state === "running")
-        || Boolean(state.data && state.data.active_model_id === m.id && state.data.server.state === "running");
+      const {loadedEntry, parkedEntry, running: activeRunning} = modelResidency(state.data, m.id);
       const activeLoading = Boolean(loadedEntry && loadedEntry.state === "starting");
       const livePlan = (activeRunning && state.data?.server?.model_id === m.id) ? state.data.server.plan : null;
       const dispVram = Number(
@@ -2063,8 +2074,7 @@
       if (loadBtn) {
         loadBtn.onclick = () => {
           if (activeRunning) {
-            state.inspectModel = loadedEntry?.id || m.id;
-            setView("telemetry");
+            inspectRunningModel(m.id);
             return;
           }
           switchAndLoadModel(m, loadBtn);
@@ -3052,8 +3062,8 @@
       if (!state.data || !state.data.recommendation) return;
       const rec = state.data.recommendation;
       const mid = rec.model_id;
-      if (state.data.active_model_id === mid && state.data.server.state === "running") {
-        setView("telemetry");
+      if (modelResidency(state.data, mid).running) {
+        inspectRunningModel(mid);
         return;
       }
       const matchingPreset = (state.data.qwen4_profiles || []).find((p) => p.id === rec.recommended_preset && p.model_id === mid);
@@ -3478,7 +3488,15 @@
       syncMuseMirrors();
     }
 
+    // A reply belongs to the exact dialog, mode and edits that requested it.
+    let settingsRevision = 0, settingsBaseline = {};
+    function settingsEdited() { settingsRevision++; }
+    settingsModal.addEventListener("input", settingsEdited, true);
+    settingsModal.addEventListener("change", settingsEdited, true);
+
     async function refreshAutotunePreview(applyToForm = false) {
+      const revision = ++settingsRevision;
+      $("autotuneReasons").replaceChildren();
       try {
         const mode = $("s_autotune_mode").value || "balanced";
         const res = await api("/api/autotune", {
@@ -3486,6 +3504,7 @@
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ model: state.settingsModelId || undefined, mode, apply: false }),
         });
+        if (!settingsModal.open || revision !== settingsRevision) return;
         if (res.machine) {
           const m = res.machine;
           const desk = m.desktop_vram_gib > 0 ? ` · ${m.desktop_vram_gib.toFixed(1)}G desktop` : "";
@@ -3498,7 +3517,7 @@
           updateSettingsPlanPreview();
         }
       } catch (e) {
-        $("autotuneReasons").innerHTML = "";
+        if (settingsModal.open && revision === settingsRevision) $("autotuneReasons").innerHTML = "";
       }
     }
 
@@ -3612,6 +3631,7 @@
 
       syncQuickPills();
       syncMuseMirrors();
+      settingsBaseline = collectSettingsPayload();
       switchSettingsTab(tab);
       if (!settingsModal.open) settingsModal.showModal();
       refreshAutotunePreview(false);
@@ -3638,6 +3658,7 @@
     $("ctxQuickPills").addEventListener("click", (e) => {
       const b = e.target.closest("[data-ctx]");
       if (!b) return;
+      settingsEdited();
       $("s_context_size").value = b.dataset.ctx;
       syncQuickPills();
       schedulePlanPreview();
@@ -3645,6 +3666,7 @@
     $("slotQuickPills").addEventListener("click", (e) => {
       const b = e.target.closest("[data-slot]");
       if (!b) return;
+      settingsEdited();
       $("s_slots").value = b.dataset.slot;
       syncQuickPills();
       schedulePlanPreview();
@@ -3752,6 +3774,7 @@
       const bytes = crypto.getRandomValues(new Uint8Array(24));
       const key = "ais-" + btoa(String.fromCharCode(...bytes)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
       $("s_api_key").value = key;
+      settingsEdited();
       $("s_api_key").type = "text";
       $("btnToggleKeyVis").textContent = "Hide";
       toast("Generated API key — save to apply");
@@ -3788,15 +3811,19 @@
     $("btnGithubCli").onclick = () => changeGithubAccount("connect", { use_gh: true }, (g) => `Connected to GitHub as ${g.login}`);
     $("btnGithubDisconnect").onclick = () => changeGithubAccount("disconnect", {}, () => "GitHub account disconnected");
     $("btnCheckUpdates").onclick = async () => {
+      requestingCheck = true;
+      renderUpdateBanner(state.data);
       try {
-        state.manualUpdateCheck = true;
         await api("/api/update/check", { method: "POST" });
+        state.manualUpdateCheck = true;
         toast("Checking GitHub Releases…");
         pollState();
         setTimeout(pollState, 1200);
       } catch (e) {
-        state.manualUpdateCheck = false;
         toast("Update check failed: " + e.message, "bad");
+      } finally {
+        requestingCheck = false;
+        renderUpdateBanner(state.data);
       }
     };
 
@@ -3886,22 +3913,45 @@
     }
     settingsModal.addEventListener("change", schedulePlanPreview);
 
+    async function persistSettings(restart) {
+      const baseline = settingsBaseline;
+      const submitted = collectSettingsPayload();
+      const target = state.settingsModelId;
+      // Only write edits from this dialog. Another window may have changed other fields.
+      const patch = Object.fromEntries(Object.entries(submitted).filter(([key, value]) =>
+        JSON.stringify(value) !== JSON.stringify(baseline[key])));
+      if ("lan" in patch) patch.api_host = submitted.api_host;
+      const res = await api("/api/settings", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({...patch, target_model: target || undefined, restart}),
+      });
+
+      // A successful POST can be followed by another open before the next state poll.
+      const settings = state.data.settings;
+      const perModel = settings.per_model_keys || Object.keys(settings.defaults || {});
+      const effective = getModelEffectiveSettings(target);
+      for (const [key, value] of Object.entries(patch)) {
+        if (!target || !perModel.includes(key) || target === state.data.active_model_id) settings.values[key] = value;
+      }
+      if (target && perModel.some(key => key in patch)) {
+        const values = {...effective, ...patch};
+        const overrides = perModel.filter(key => values[key] !== settings.defaults[key]);
+        if (overrides.length) settings.model_settings[target] = Object.fromEntries(overrides.map(key => [key, values[key]]));
+        else delete settings.model_settings[target];
+      }
+      if (settingsBaseline === baseline) settingsBaseline = submitted;
+      return res;
+    }
+
     async function syncAgentsNow(saveFirst = false) {
       try {
-        if (saveFirst) {
-          const payload = collectSettingsPayload();
-          if (state.settingsModelId) payload.target_model = state.settingsModelId;
-          payload.restart = false;
-          await api("/api/settings", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify(payload),
-          });
-        }
+        const revision = saveFirst ? ++settingsRevision : settingsRevision;
+        if (saveFirst) await persistSettings(false);
         const res = await api("/api/agents/sync", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
         const list = res.agents || [];
         await pollState();
-        if (settingsModal.open) openSettings("api", state.settingsModelId);
+        if (settingsModal.open && revision === settingsRevision) openSettings("api", state.settingsModelId);
         if (!list.length) {
           toast("No coding agents opted in — toggle an agent on first", "warn");
           return;
@@ -3920,18 +3970,13 @@
     $("btnSyncAgentsModal").onclick = () => syncAgentsNow(true);
 
     async function saveSettings(restart) {
+      const revision = ++settingsRevision;
+      $("btnSaveOnly").disabled = $("btnSaveRestart").disabled = true;
       try {
-        const payload = collectSettingsPayload();
-        if (state.settingsModelId) payload.target_model = state.settingsModelId;
-        payload.restart = restart;
         const targetModel = state.catalog.find((m) => m.id === state.settingsModelId) || {};
         const modelShort = targetModel.short || state.settingsModelId || "model";
-        const res = await api("/api/settings", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(payload),
-        });
-        settingsModal.close();
+        const res = await persistSettings(restart);
+        if (revision === settingsRevision) settingsModal.close();
         const agRes = res.agent_results || [];
         const agBad = agRes.filter((r) => !r.ok);
         if (agBad.length) {
@@ -3946,10 +3991,11 @@
         } else {
           toast(`Saved settings for ${modelShort}`, "good");
         }
-        await pollState();
-        await refreshCatalog(true);
+        pollState().then(() => refreshCatalog(true));
       } catch (e) {
         toast("Invalid setting: " + e.message, "bad");
+      } finally {
+        $("btnSaveOnly").disabled = $("btnSaveRestart").disabled = false;
       }
     }
     $("btnResetModelSettings").onclick = async () => {
