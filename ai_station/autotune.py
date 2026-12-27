@@ -7,7 +7,6 @@ tailored settings patches and clear human-readable tuning rationales.
 
 from __future__ import annotations
 
-import copy
 import os
 
 from . import catalog, hardware, vram
@@ -39,6 +38,16 @@ AUTOTUNE_PROFILES: dict[str, dict[str, str]] = {
 }
 
 
+def _preview_config(config: Config, mid: str, patch: dict) -> Config:
+    candidate = config.for_model(mid)
+    # plan_fit resolves the model again. Keep the resolved values without replaying saved overrides.
+    candidate.model_settings.pop(mid, None)
+    for key, value in patch.items():
+        setattr(candidate, key, value)
+    candidate.validate()
+    return candidate
+
+
 def compute_autotune(
     config: Config,
     model_id: str,
@@ -55,9 +64,8 @@ def compute_autotune(
     spec = catalog.get_model(mid, library)
     if spec is None:
         return {"ok": False, "error": f"Unknown model: {model_id}"}
-    base_cfg = config.for_model(mid)
 
-    eff_mode = str(mode or base_cfg.autotune_mode or "balanced").strip().lower()
+    eff_mode = str(mode or config.for_model(mid).autotune_mode or "balanced").strip().lower()
     if eff_mode not in AUTOTUNE_MODES:
         raise ValueError(f"autotune_mode must be one of {AUTOTUNE_MODES}")
 
@@ -439,10 +447,7 @@ def compute_autotune(
             if total_gib <= 24.5 and spec.get("vram_gib", 0) >= 16:
                 use_second = True
             else:
-                probe_single = copy.deepcopy(base_cfg)
-                probe_single.context_size = 0
-                probe_single.slots = 1
-                probe_single.second_gpu = False
+                probe_single = _preview_config(config, mid, {**patch, "second_gpu": False})
                 single_plan = vram.plan_fit(
                     probe_single, mid, card,
                     host_ram_gib=host_ram_gib, avail_ram_gib=avail_ram_gib, second_card=None, library=library,
@@ -527,12 +532,7 @@ def compute_autotune(
                     f"({patch['ram_cache_gib']} GiB RAM prompt cache)."
                 )
 
-    # Preview resulting launch plan cleanly without mutating caller's config
-    cand = copy.deepcopy(base_cfg)
-    for k, v in patch.items():
-        setattr(cand, k, v)
-    cand.validate()
-
+    cand = _preview_config(config, mid, patch)
     plan_sec = sec if cand.second_gpu else None
     plan = vram.plan_fit(
         cand, mid, card,
@@ -1261,11 +1261,7 @@ def build_qwen4_profiles(
         mid = raw["model_id"]
         spec = catalog.get_model(mid, library) or {}
         engine = str(spec.get("engine") or "")
-        cand = config.for_model(mid)
-        for k, v in raw["patch"].items():
-            setattr(cand, k, v)
-        cand.model = mid
-        cand.validate()
+        cand = _preview_config(config, mid, raw["patch"])
         plan_sec = sec if cand.second_gpu else None
         plan = vram.plan_fit(
             cand, mid, card,
@@ -1599,11 +1595,7 @@ def build_inkling_profiles(
         mid = raw["model_id"]
         spec = catalog.get_model(mid, library) or {}
         engine = str(spec.get("engine") or "llama_inkling")
-        cand = config.for_model(mid)
-        for k, v in raw["patch"].items():
-            setattr(cand, k, v)
-        cand.model = mid
-        cand.validate()
+        cand = _preview_config(config, mid, raw["patch"])
         plan_sec = sec if cand.second_gpu else None
         plan = vram.plan_fit(
             cand, mid, card,
@@ -1825,11 +1817,7 @@ def build_glm5_profiles(
         mid = raw["model_id"]
         spec = catalog.get_model(mid, library) or {}
         engine = str(spec.get("engine") or "basalt")
-        cand = config.for_model(mid)
-        for k, v in raw["patch"].items():
-            setattr(cand, k, v)
-        cand.model = mid
-        cand.validate()
+        cand = _preview_config(config, mid, raw["patch"])
         plan_sec = sec_nvidia if cand.second_gpu else None
         plan = vram.plan_fit(
             cand, mid, card,
@@ -2136,11 +2124,7 @@ def build_muse_profiles(
         mid = raw["model_id"]
         spec = catalog.get_model(mid, library) or {}
         engine = str(spec.get("engine") or "basalt")
-        cand = config.for_model(mid)
-        for k, v in raw["patch"].items():
-            setattr(cand, k, v)
-        cand.model = mid
-        cand.validate()
+        cand = _preview_config(config, mid, raw["patch"])
         plan_sec = sec if cand.second_gpu else None
         plan = vram.plan_fit(
             cand, mid, card,
@@ -2413,11 +2397,7 @@ def build_mistral5_profiles(
         mid = raw["model_id"]
         spec = catalog.get_model(mid, library) or {}
         engine = str(spec.get("engine") or "basalt")
-        cand = config.for_model(mid)
-        for k, v in raw["patch"].items():
-            setattr(cand, k, v)
-        cand.model = mid
-        cand.validate()
+        cand = _preview_config(config, mid, raw["patch"])
         plan_sec = sec if cand.second_gpu else None
         plan = vram.plan_fit(
             cand, mid, card,

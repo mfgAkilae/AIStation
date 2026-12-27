@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import http.client
+import io
 import json
 import os
 import threading
@@ -31,6 +32,103 @@ def _req(url: str, body: dict | None = None, headers: dict | None = None):
             return exc.code, exc.read().decode("utf-8")
         finally:
             exc.close()
+
+
+class ModelSettingsTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.saved = {}
+        self.path = mock.Mock()
+        self.path.is_file.return_value = True
+        self.path.open.side_effect = lambda *a, **kw: io.StringIO(json.dumps(self.saved))
+        for patcher in (
+            mock.patch.object(config_mod, "Path", return_value=self.path),
+            mock.patch.object(config_mod, "discover_sibling_assets", return_value={"model_dirs": []}),
+            mock.patch.object(config_mod, "_atomic_write_json", side_effect=self._write),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def _write(self, path, values) -> None:
+        self.assertIs(path, self.path)
+        self.saved = values
+
+    def test_preset_switch_resolves_destination_before_applying_patch(self) -> None:
+        self.saved = {"model": "a", "model_settings": {"a": {"extra_args": "--only-a", "slots": 2}}}
+        cfg = config_mod.load_config("test.json")
+        result = settings_mod.apply_settings(cfg, {"model": "b", "slots": 2}, model_id="b", active_model_id="b")
+        self.assertEqual(cfg.extra_args, "")
+        self.assertEqual(result["changed_model"], ["slots"])
+        self.assertEqual(cfg.model_settings["b"], {"slots": 2})
+        self.assertEqual(config_mod.load_config("test.json").extra_args, "")
+        settings_mod.apply_settings(cfg, {"model": "a", "slots": 3})
+        self.assertEqual(cfg.extra_args, "--only-a")
+        self.assertEqual(cfg.for_model("b").slots, 2)
+
+    def test_model_only_switch_and_rejected_switch(self) -> None:
+        cfg = Config(model="a", extra_args="--only-a", scan_dirs=[])
+        with self.assertRaises(ValueError):
+            settings_mod.apply_settings(cfg, {"model": "b", "slots": 99}, persist=False)
+        self.assertEqual((cfg.model, cfg.extra_args), ("a", "--only-a"))
+        settings_mod.apply_settings(cfg, {"model": "b"}, persist=False)
+        self.assertEqual((cfg.model, cfg.extra_args), ("b", ""))
+
+    def test_last_override_immediately_restores_active_default(self) -> None:
+        self.saved = {"model": "a", "model_settings": {"a": {"slots": 2}, "b": {"slots": 3}}}
+        cfg = config_mod.load_config("test.json")
+        settings_mod.apply_settings(cfg, {"slots": 1}, model_id="b")
+        self.assertEqual(cfg.slots, 2)
+        result = settings_mod.apply_settings(cfg, {"slots": 1})
+        self.assertTrue(result["needs_restart"])
+        self.assertEqual(cfg.model_settings, {})
+        self.assertEqual(cfg.slots, 1)
+        self.assertEqual(cfg.for_model("a").slots, 1)
+        self.assertEqual(config_mod.load_config("test.json").slots, 1)
+        self.assertFalse(settings_mod.apply_settings(cfg, {"slots": 1})["changed"])
+
+    def test_legacy_tuning_stays_with_saved_model_on_switch(self) -> None:
+        self.saved = {"model": "a", "slots": 2, "extra_args": "--only-a", "unknown": [1], "api_port": 9000}
+        cfg = config_mod.load_config("test.json", overrides={"model": "c", "slots": 3})
+        config_mod._atomic_write_json.assert_not_called()
+        self.assertEqual(cfg.slots, 3)
+        config_mod.save_settings({"model": "b"}, path=cfg.save_path())
+        self.assertEqual(self.saved, {
+            "model": "b", "unknown": [1], "api_port": 9000,
+            "model_settings": {"a": {"slots": 2, "extra_args": "--only-a"}},
+        })
+        loaded = config_mod.load_config("test.json")
+        self.assertEqual((loaded.slots, loaded.extra_args), (1, ""))
+        self.assertEqual(loaded.for_model("a").slots, 2)
+
+    def test_scoped_save_excludes_cli_and_clears_legacy_values_on_reset(self) -> None:
+        self.saved = {"model": "a", "slots": 2}
+        cfg = config_mod.load_config("test.json", overrides={"slots": 3, "extra_args": "--cli"})
+        settings_mod.apply_settings(cfg, {"vision": True})
+        self.assertEqual(self.saved["model_settings"], {"a": {"slots": 2, "vision": True}})
+        self.assertEqual((cfg.slots, cfg.extra_args), (3, "--cli"))
+        settings_mod.apply_settings(cfg, {}, reset_model=True)
+        self.assertEqual(config_mod.load_config("test.json").slots, 1)
+
+    def test_scoped_map_supersedes_stale_mirror_and_keeps_unrelated_fields(self) -> None:
+        self.saved = {"model": "b", "slots": 4, "model_settings": {"a": {"slots": 2, "unknown": 7}}}
+        cfg = config_mod.load_config("test.json")
+        self.assertEqual(cfg.slots, 1)
+        settings_mod.apply_settings(cfg, {"vision": True}, model_id="a")
+        self.assertEqual(self.saved["model_settings"], {"a": {"slots": 2, "unknown": 7, "vision": True}})
+        self.assertNotIn("slots", self.saved)
+        self.assertFalse(cfg.vision)
+
+    def test_direct_save_updates_legacy_tuning_without_replacing_other_keys(self) -> None:
+        self.saved = {"model": "a", "slots": 2, "vision": True}
+        config_mod.save_settings({"slots": 3}, path=self.path)
+        self.assertEqual(self.saved["model_settings"], {"a": {"slots": 3, "vision": True}})
+        self.assertEqual(config_mod.load_config("test.json").slots, 3)
+
+    def test_modelless_legacy_settings_stay_top_level(self) -> None:
+        self.saved = {"slots": 2}
+        cfg = config_mod.load_config("test.json")
+        self.assertEqual(cfg.slots, 2)
+        settings_mod.apply_settings(cfg, {"slots": 3})
+        self.assertEqual(self.saved, {"slots": 3})
 
 
 class AppIntegrationTests(unittest.TestCase):

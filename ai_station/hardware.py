@@ -895,13 +895,15 @@ def select_relevant_gpu(
 
     if match:
         low = match.lower()
-        for row in annotated:
-            if low in row["name"].lower() or low == str(row["index"]):
-                chosen = row
-                auto = False
-                gib = (row.get("mem_total") or 0) / 1024.0
-                reason = f"Selected GPU: {row['short_name']} ({gib:.1f} GiB, {row['backend']})"
-                break
+        chosen = next((row for row in annotated if low == str(row["index"])), None)
+        if chosen is None:
+            chosen = next((row for row in annotated if low == row["name"].lower()), None)
+        if chosen is None:
+            chosen = next((row for row in annotated if low in row["name"].lower()), None)
+        if chosen is not None:
+            auto = False
+            gib = (chosen.get("mem_total") or 0) / 1024.0
+            reason = f"Selected GPU: {chosen['short_name']} ({gib:.1f} GiB, {chosen['backend']})"
 
     if chosen is None:
         capable_free = [r for r in annotated if r["discrete"] and r["supported"] and r["fits_now"]]

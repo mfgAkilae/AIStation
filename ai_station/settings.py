@@ -255,6 +255,14 @@ def coerce_patch(raw: dict) -> dict:
     return patch
 
 
+def _set_global(config: Config, key: str, value) -> None:
+    if key == "model" and value:
+        # Resolve against the previous identity before replacing the active mirror.
+        config.sync_active_model(value)
+    else:
+        setattr(config, key, value)
+
+
 def apply_settings(
     config: Config,
     raw: dict,
@@ -286,7 +294,7 @@ def apply_settings(
     # 1. Validate global patch atomically before any mutation
     candidate_global = copy.deepcopy(config)
     for k, v in global_patch.items():
-        setattr(candidate_global, k, v)
+        _set_global(candidate_global, k, v)
     candidate_global.validate()
 
     # 2. Validate per-model patch atomically against target model's effective config
@@ -310,7 +318,7 @@ def apply_settings(
     changed_global: list[str] = []
     for k, v in global_patch.items():
         if getattr(config, k) != v:
-            setattr(config, k, v)
+            _set_global(config, k, v)
             changed_global.append(k)
     if "model" in changed_global and config.model:
         config.model_explicit = True
@@ -342,16 +350,9 @@ def apply_settings(
 
     if persist and (changed or (reset_model and target_mid)):
         to_save: dict = {k: getattr(config, k) for k in changed_global}
-        if target_mid:
-            if changed_model or reset_model:
-                to_save["model_settings"] = {
-                    mid: dict(entry) for mid, entry in config.model_settings.items() if entry
-                }
-        elif changed_model:
-            for k in changed_model:
-                to_save[k] = getattr(config, k)
-        if to_save:
-            save_settings(to_save, path=config.save_path())
+        if changed_model or reset_model:
+            to_save.update(model_patch)
+        save_settings(to_save, path=config.save_path(), model_id=target_mid, reset_model=reset_model)
 
     global_model_keys = MODEL_KEYS - PER_MODEL_KEYS
     needs_restart = any(k in global_model_keys for k in changed_global) or (

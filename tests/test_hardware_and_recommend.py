@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import copy
+import tempfile
 import unittest
 from pathlib import Path
-import tempfile
 
-from ai_station import hardware
+from ai_station import autotune, catalog, hardware
+from ai_station.config import Config
 
 
 class HardwareRecommendTests(unittest.TestCase):
@@ -88,6 +90,71 @@ class HardwareRecommendTests(unittest.TestCase):
         sel_3080 = hardware.select_relevant_gpu(rows, match="3080 Ti", host_ram_gib=128.0)
         self.assertEqual(sel_3080["card"]["name"], "NVIDIA GeForce RTX 3080 Ti")
         self.assertEqual(sel_3080["recommended_model"], "qwen4-ista-iq2s")
+
+    def test_manual_gpu_prefers_index_then_full_name_then_substring(self) -> None:
+        rows = [
+            {"index": 0, "name": "NVIDIA GeForce GTX 1080", "vendor": "nvidia", "mem_total": 8192},
+            {"index": 1, "name": "AMD Radeon RX 7900 XTX", "vendor": "amd", "mem_total": 24576},
+            {"index": 2, "name": "AMD Radeon RX 7900 XT", "vendor": "amd", "mem_total": 20480},
+        ]
+        for match, index in (("1", 1), ("amd radeon rx 7900 xt", 2), ("7900", 1), ("1080", 0)):
+            with self.subTest(match=match):
+                selection = hardware.select_relevant_gpu(rows, match=match, host_ram_gib=64)
+                self.assertFalse(selection["auto"])
+                self.assertEqual(selection["card"]["index"], index)
+
+    def test_autotune_and_muse_preset_preview_override_saved_context(self) -> None:
+        card = {"index": 0, "name": "NVIDIA GeForce RTX 3080 Ti", "vendor": "nvidia",
+                "mem_total": 12288, "mem_free": 11865}
+        mid = "muse-glimmer-strata-atomic-iq3"
+        cfg = Config(model_settings={mid: {"context_size": 1_048_576, "vision": True}})
+        original = copy.deepcopy(cfg)
+        tuned = autotune.compute_autotune(cfg, mid, card, mode="max_speed", plat="windows")
+        self.assertEqual(tuned["patch"]["context_size"], 32_768)
+        self.assertEqual(tuned["plan"]["context"], 32_768)
+        self.assertEqual(tuned["plan"]["vision_mode"], "cpu")
+
+        profiles = autotune.build_muse_profiles(cfg, card, plat="windows")
+        preset = next(profile for profile in profiles if profile["id"] == "muse_uncensored")
+        self.assertEqual(preset["model_id"], mid)
+        self.assertEqual(preset["plan"]["context"], preset["patch"]["context_size"])
+        self.assertEqual(preset["plan"]["vision_mode"], "off")
+        self.assertEqual(cfg, original)
+
+    def test_autotune_single_gpu_probe_ignores_saved_short_context(self) -> None:
+        primary = {"index": 0, "name": "NVIDIA GeForce RTX 5090", "vendor": "nvidia",
+                   "mem_total": 32768, "mem_free": 30000}
+        peer = {"index": 1, "name": "NVIDIA GeForce RTX 3080 Ti", "vendor": "nvidia",
+                "mem_total": 12288, "mem_free": 11000}
+        mid = "muse-glimmer-fast-iq2"
+        cfg = Config(model_settings={mid: {"context_size": 8192, "second_gpu": True}})
+        tuned = autotune.compute_autotune(cfg, mid, primary, all_gpus=[primary, peer], mode="balanced")
+        self.assertFalse(tuned["patch"]["second_gpu"])
+        self.assertGreaterEqual(tuned["plan"]["context"], 32_768)
+
+    def test_preset_builders_plan_with_effective_patch(self) -> None:
+        from unittest import mock
+
+        card = {"index": 0, "name": "NVIDIA GeForce RTX 5090", "vendor": "nvidia",
+                "mem_total": 32768, "mem_free": 30000}
+        cfg = Config(model_settings={mid: {"context_size": 8192, "slots": 4} for mid in catalog.MODELS})
+        original = copy.deepcopy(cfg)
+
+        def capture_plan(candidate, mid, card, **kwargs):
+            return {"model_id": mid, "resolved": candidate.for_model(mid)}
+
+        with mock.patch.object(autotune.vram, "plan_fit", side_effect=capture_plan):
+            for build in (autotune.build_qwen4_profiles, autotune.build_inkling_profiles,
+                          autotune.build_glm5_profiles, autotune.build_muse_profiles,
+                          autotune.build_mistral5_profiles):
+                profiles = build(cfg, card, host={"ram_total_gib": 128}, plat="windows")
+                self.assertTrue(profiles, build.__name__)
+                for profile in profiles:
+                    with self.subTest(preset=profile["id"]):
+                        resolved = profile["plan"]["resolved"]
+                        for key, value in profile["patch"].items():
+                            self.assertEqual(getattr(resolved, key), value, key)
+        self.assertEqual(cfg, original)
 
     def test_display_telemetry_preserves_uuid_and_older_driver_fallback(self):
         from unittest.mock import Mock, patch

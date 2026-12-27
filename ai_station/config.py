@@ -690,7 +690,8 @@ class Config:
         if entry:
             self.model_settings[mid] = entry
         else:
-            self.model_settings.pop(mid, None)
+            # With no entry, for_model would fall back to the old active mirror.
+            self.reset_model_settings(mid)
         return changed
 
     def reset_model_settings(self, model_id: str) -> list[str]:
@@ -1009,7 +1010,30 @@ def _atomic_write_json(path: Path, payload: dict) -> None:
         Path(tmp).unlink(missing_ok=True)
 
 
-def save_settings(values: dict, path: Path | None = None) -> Path:
+def _scope_legacy_tuning(values: dict, path: Path) -> None:
+    """Move pre-v1.1.5 tuning to the file's original model before changing its selection."""
+    mid = str(values.get("model") or "").strip()
+    if not mid:
+        return
+    legacy = {key: values.pop(key) for key in PER_MODEL_KEYS if key in values}
+    if not legacy or "model_settings" in values:
+        # A scoped map (including an empty one after reset) supersedes stale mirrors.
+        return
+    defaults = per_model_defaults()
+    entry = {key: _coerce_loaded_field(path, key, value) for key, value in legacy.items()}
+    entry = {key: value for key, value in entry.items() if value != defaults[key]}
+    if entry:
+        values["model_settings"] = {mid: entry}
+
+
+def save_settings(
+    values: dict,
+    path: Path | None = None,
+    *,
+    model_id: str = "",
+    reset_model: bool = False,
+) -> Path:
+    """Merge explicit changes into the file, scoping tuning to its target model when known."""
     path = path or settings_path()
     with _SETTINGS_LOCK:
         current: dict = {}
@@ -1025,7 +1049,27 @@ def save_settings(values: dict, path: Path | None = None) -> Path:
             except ValueError as exc:
                 backup = _backup_corrupt_config(path)
                 LOG.warning("Config %s was corrupted (%s); backed up to %s", path, exc, backup)
+        _scope_legacy_tuning(current, path)
         current.update(values)
+        target = model_id or str(current.get("model") or "").strip()
+        tuning_keys = PER_MODEL_KEYS.intersection(values)
+        if target and (reset_model or tuning_keys):
+            # Merge only explicit edits. The runtime map also contains CLI overrides.
+            scoped = current.setdefault("model_settings", {})
+            entry = scoped.get(target)
+            if reset_model or not isinstance(entry, dict):
+                entry = {}
+            defaults = per_model_defaults()
+            for key in tuning_keys:
+                value = _coerce_loaded_field(path, key, current.pop(key))
+                if value == defaults[key]:
+                    entry.pop(key, None)
+                else:
+                    entry[key] = value
+            if entry:
+                scoped[target] = entry
+            else:
+                scoped.pop(target, None)
         _atomic_write_json(path, current)
     return path
 
@@ -1052,6 +1096,7 @@ def load_config(explicit_path: str | None = None, overrides: dict | None = None)
             config.config_path = str(path)
     elif explicit_path:
         raise FileNotFoundError(explicit_path)
+    _scope_legacy_tuning(file_values, path)
     for key in _FILE_KEYS:
         if key not in file_values:
             continue
@@ -1103,18 +1148,6 @@ def load_config(explicit_path: str | None = None, overrides: dict | None = None)
             if cleaned:
                 loaded_ms[mid] = cleaned
         config.model_settings = loaded_ms
-    elif file_values.get("model"):
-        # Seamless one-time migration from pre-v1.1.5 global tuning keys:
-        # scope legacy top-level overrides strictly to the previously configured active model
-        # so other models start clean instead of inheriting stale global values.
-        defaults = per_model_defaults()
-        migrated = {
-            k: getattr(config, k)
-            for k in PER_MODEL_KEYS
-            if k in file_values and getattr(config, k) != defaults[k]
-        }
-        if migrated:
-            config.model_settings[str(file_values["model"]).strip()] = migrated
     if "api_host" not in file_values and file_values.get("lan"):
         config.api_host = ANY_HOST
     if file_values.get("model"):
