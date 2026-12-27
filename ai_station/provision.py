@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
 import sys
 import threading
 from dataclasses import dataclass
@@ -517,14 +516,13 @@ def _add_strata_ple(a: _Assets, req: _Request, is_gguf: bool) -> tuple[str, Path
 
 
 def _add_strata_gguf_prep(a: _Assets, req: _Request, build: dict, mtp_on: bool) -> tuple[dict | None, Path | None]:
-    paths = strata_engine.gguf_prep_paths(req.models / strata_engine.MODEL_DIR, build)
-    ready = strata_engine.is_gguf_prepared(paths, need_mtp=mtp_on)
+    paths = strata_engine.find_gguf_prep_paths(req.models, build, need_mtp=mtp_on)
     need_gb = strata_engine.gguf_disk_need_bytes(build, mtp=mtp_on) / 1e9
     a.add_local_step(
         "strata_gguf_prep", f"Strata main pack for {build['build']} (~{need_gb:.1f} GB disk, 0 GB download)",
-        "convert", path=paths["gguf"] if ready else None,
+        "convert", path=paths["gguf"] if paths else None,
     )
-    if not ready:
+    if not paths:
         return None, None
     tokenizer = paths["pack"] / "tokenizer"
     return paths, tokenizer if (tokenizer / "vocab.json").is_file() else None
@@ -643,6 +641,7 @@ def _strata_assets(req: _Request) -> dict:
         strata_pkg=pkg,
         strata_ple=ple_kind,
         strata_route=route,
+        strata_drafting="mtp" if mtp_on else ("dflash2" if dflash2_on else "off"),
         strata_data_root=str(data_root),
         prep_paths={k: str(v) for k, v in prep_paths.items()} if prep_paths else {},
         dflash2_path=str(df2_path) if df2_path else "",
@@ -1129,6 +1128,33 @@ def _conversion_callbacks(s: _Setup, verb: str, out_pack: Path) -> dict:
     }
 
 
+def _reuse_shard(s: _Setup, source: Path, dest: Path, size: int) -> None:
+    """A competing setup or a custom file must never be overwritten, even on a different drive."""
+    try:
+        os.link(source, dest)
+        return
+    except FileExistsError:
+        raise
+    except OSError:
+        pass  # Cross-device link or a filesystem without hardlinks.
+
+    with source.open("rb") as src:
+        out = dest.open("xb")
+        identity = None
+        try:
+            with out:
+                identity = os.fstat(out.fileno())
+                while chunk := src.read(4 * 1024 * 1024):
+                    s.check_cancelled()
+                    out.write(chunk)
+                if out.tell() != size:
+                    raise OSError(f"Checkpoint changed while copying {source}")
+        except BaseException:
+            if identity and identity.st_ino and dest.exists() and os.path.samestat(identity, dest.lstat()):
+                dest.unlink(missing_ok=True)
+            raise
+
+
 def _shard_downloads(s: _Setup, files: dict | None, folder: Path, find, repo: str, rev: str, *, prefix: str = "",
                      reused_from: Callable[[Path], str] | None = None) -> list[_Download]:
     """Hardlink shards that another folder already holds and return the rest as downloads."""
@@ -1139,12 +1165,10 @@ def _shard_downloads(s: _Setup, files: dict | None, folder: Path, find, repo: st
             continue
         existing = find(s.models, s.mid, fname)
         if existing is not None and existing.resolve() != dest.resolve():
-            try:
-                os.link(existing, dest)
-            except OSError:
-                shutil.copy2(existing, dest)
+            s.check_cancelled()
+            _reuse_shard(s, existing, dest, int(size))
             if reused_from:
-                s.log(f"Reused verified shard {fname} zero-copy from {reused_from(existing)}")
+                s.log(f"Reused shard {fname} from {reused_from(existing)}")
             continue
         rows.append(_Download(prefix + fname, dest, _hf_url(repo, rev, remote), int(size), str(sha or ""), repo))
     return rows
@@ -1475,37 +1499,36 @@ def _strata_downloads(s: _Setup, missing: list[dict]) -> list[_Download]:
     return rows
 
 
-def _prepare_strata_gguf(s: _Setup, control: Path, build: dict, pkg: dict | None, wanted_drafter: str) -> None:
+def _prepare_strata_gguf(s: _Setup, control: Path, build: dict, pkg: dict | None, drafting: str) -> None:
     shard = strata_engine.find_gguf_file(s.models, build["file"])
     if shard is None:
         raise RuntimeError(f"Missing downloaded GSQ-RCO shard: {build['file']}")
-    want_mtp = (s.plan.get("spec_type") != "none") if s.plan else bool(s.config.spec_enabled)
     s.emit("model", 0, 1, f"Preparing {build['build']} for Strata main engine")
     strata_engine.ensure_gguf_prepared(
         control, shard, build,
         backend=str((pkg or {}).get("backend") or "hip"),
-        prepare_mtp=want_mtp and wanted_drafter != "dflash2",
+        prepare_mtp=drafting == "mtp",
         out_base=s.models / strata_engine.MODEL_DIR,
         data_root=strata_engine.strata_data_dir(s.work),
+        cancelled=s.cancelled,
         log=s.log,
     )
 
 
 def _prepare_strata_main(s: _Setup, control: Path, build: dict, ple_kind: str, eng_dir: Path | None,
-                         wanted_drafter: str) -> None:
+                         drafting: str) -> None:
     model = strata_engine.find_model_file(s.models, build["file"])
     ple = strata_engine.find_model_file(s.models, strata_engine.PLE_FILES[ple_kind])
     tokenizer = strata_engine.find_raw_tokenizer_dir(s.models)
-    want_mtp = bool(s.config.spec_enabled) and s.config.strata_loop != "t2" and wanted_drafter != "off"
-    mtp = strata_engine.find_model_file(s.models, strata_engine.MTP_FILE) if want_mtp else None
+    mtp = strata_engine.find_model_file(s.models, strata_engine.MTP_FILE) if drafting == "mtp" else None
     vision = strata_engine.find_model_file(s.models, strata_engine.VISION_FILE) if s.config.vision else None
     if model is None or ple is None or tokenizer is None:
         return
     s.emit("model", 0, 1, f"Preparing Strata {build['build']} for main engine")
     res = strata_engine.ensure_main_tier_prepared(
         control, model, ple, tokenizer, build["build"],
-        mtp_path=mtp, vision_path=vision, out_base=model.parent,
-        data_root=strata_engine.strata_data_dir(s.work), log=s.log,
+        mtp_path=mtp, vision_path=vision, out_base=s.models / strata_engine.MODEL_DIR,
+        data_root=strata_engine.strata_data_dir(s.work), log=s.log, cancelled=s.cancelled,
     )
     if res.get("ok"):
         return
@@ -1525,34 +1548,44 @@ def _fetch_strata(s: _Setup) -> None:
     pkg = (s.plan or {}).get("strata_pkg") or strata_engine.select_engine_package(s.card)
     assets = resolve_model_assets(s.config, s.mid, s.library, plan=s.plan, card=s.card, host_ram_gib=s.host_ram_gib)
     build = strata_engine.BUILDS[s.mid]
-    (s.models / strata_engine.MODEL_DIR).mkdir(parents=True, exist_ok=True)
+    # Downloads create their own parents. A local conversion can use the data-dir
+    # fallback even when the shared models volume does not allow new directories.
     missing = {item["key"] for item in assets["missing"]}
     s.download(_strata_downloads(s, assets["missing"]))
 
     control, eng_dir, _, _ = strata_engine.resolve_runtime(s.work, pkg)
-    if control is None or s.cancelled():
+    s.check_cancelled()
+    if control is None:
         return
-    wanted_drafter = str(getattr(s.config, "strata_drafting", "auto") or "auto").lower()
+    drafting = assets["strata_drafting"]
     if strata_engine.is_gguf_build(s.mid):
         if "strata_gguf_prep" in missing:
-            _prepare_strata_gguf(s, control, build, pkg, wanted_drafter)
+            _prepare_strata_gguf(s, control, build, pkg, drafting)
     elif assets.get("strata_route") == "main" and "strata_main_prep" in missing:
-        _prepare_strata_main(s, control, build, str(assets.get("strata_ple") or "q8"), eng_dir, wanted_drafter)
+        _prepare_strata_main(s, control, build, str(assets.get("strata_ple") or "q8"), eng_dir, drafting)
     else:
         tokenizer = strata_engine.find_tokenizer_dir(s.models)
         if tokenizer is not None and not strata_engine.is_compiled_tokenizer_dir(tokenizer):
             try:
-                strata_engine.ensure_compiled_tokenizer(control, tokenizer, log=s.log)
+                strata_engine.ensure_compiled_tokenizer(
+                    control, tokenizer, compiled_dir=strata_engine.station_tokenizer_dir(s.models),
+                    log=s.log, cancelled=s.cancelled,
+                )
+            except DownloadCancelled:
+                raise
             except Exception as exc:
                 s.log(f"Deferred Strata tokenizer compilation to launch ({exc})")
 
-    if "strata_dflash2" in missing and not s.cancelled():
+    s.check_cancelled()
+    if "strata_dflash2" in missing:
         s.emit("drafter", 0, 1, "Downloading & packing Qwen4 DFlash-2 drafter")
         has_main = eng_dir and strata_engine.has_main_engine(eng_dir)
         strata_engine.ensure_dflash2_pack(
             control, strata_engine.strata_data_dir(s.work),
             engine_exe=eng_dir / strata_engine.main_engine_exe_name() if has_main else None, log=s.log,
+            cancelled=s.cancelled,
         )
+        s.check_cancelled()
 
 
 # ---- Qwen4 on llama.cpp ----

@@ -28,10 +28,43 @@ class Choice:
     preview: dict
 
 
-def _free_gb(folder: Path) -> float:
+def _existing_parent(folder: Path) -> Path:
     while not folder.exists() and folder.parent != folder:
         folder = folder.parent
-    return round(shutil.disk_usage(folder).free / 1e9, 1)
+    return folder
+
+
+def _free_gb(folder: Path) -> float:
+    return round(shutil.disk_usage(_existing_parent(folder)).free / 1e9, 1)
+
+
+def _same_volume(source: Path, folder: Path) -> bool:
+    try:
+        return source.stat().st_dev == _existing_parent(folder).stat().st_dev
+    except OSError:
+        return False
+
+
+def _checkpoint_copy_bytes(models: Path, files: list[dict]) -> int:
+    """Setup can hardlink local shards only on the destination volume."""
+    spec = basalt.pack_spec(basalt.KEY_MUSE_OFFICIAL)
+    base = models / spec["dir"]
+    drafter = [f for f in files if f["key"].startswith("muse_draft_")]
+    # A complete drafter in one directory stays in place, even on a different drive.
+    reuse_drafter = all(f["present"] for f in drafter) and len({Path(f["path"]).parent for f in drafter}) == 1
+    copied = 0
+    for row in files:
+        if not row["present"]:
+            continue
+        if row["key"].startswith("muse_ckpt_"):
+            folder = base / spec["checkpoint_subdir"]
+        elif not reuse_drafter and row["key"].startswith("muse_draft_"):
+            folder = base / spec["drafter_subdir"]
+        else:
+            continue
+        if not _same_volume(Path(row["path"]), folder):
+            copied += row["bytes"]
+    return copied
 
 
 def choices(config: Config, mid: str, library: gguf_meta.LocalLibrary, card: dict | None) -> list[Choice]:
@@ -96,6 +129,10 @@ def choices(config: Config, mid: str, library: gguf_meta.LocalLibrary, card: dic
             if not present and not basalt.find_model_file(models, basalt.KEY_MUSE_OFFICIAL):
                 extra += basalt.MUSE_PACK_EST_SIZE
                 detail += " Includes building the official base pack first."
+                copied = _checkpoint_copy_bytes(models, status["assets"]["files"])
+                if copied:
+                    extra += copied
+                    detail += f" Includes copying {copied / 1e9:.2f} GB from another volume."
             work = config.resolved_work_dir()
             if not present and not basalt.find_converter_root(work, basalt.find_runtime(work, model_id=target)):
                 detail += " The converter tools will also be downloaded."

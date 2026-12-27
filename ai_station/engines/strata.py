@@ -14,6 +14,7 @@ import shlex
 import stat
 import subprocess
 import tempfile
+import time
 from pathlib import Path
 from typing import Callable
 
@@ -1063,11 +1064,57 @@ def find_tokenizer_dir(own_models_dir: Path) -> Path | None:
     return None
 
 
+def station_tokenizer_dir(models: Path) -> Path:
+    return models / MODEL_DIR / "strata-pack" / "tokenizer"
+
+
+def _launch_tokenizer_dir(config, raw: Path) -> Path:
+    existing = compiled_tokenizer_dir(raw)
+    if is_compiled_tokenizer_dir(existing):
+        return existing.resolve()
+    # The runner can compile missing files here. A discovered raw tokenizer is read-only.
+    own = station_tokenizer_dir(config.resolved_models_dir())
+    fallback = data_dir() / "strata-packs" / MODEL_DIR / "tokenizer"
+    return (fallback if not is_compiled_tokenizer_dir(own) and is_compiled_tokenizer_dir(fallback) else own).resolve()
+
+
+def _run_helper(cmd: list[str], *, timeout: float, cancelled: Callable[[], bool] | None,
+                **kwargs) -> subprocess.CompletedProcess:
+    """Drain both pipes while checking cancellation, even when Control produces no output."""
+    if cancelled and cancelled():
+        raise DownloadCancelled("Strata preparation cancelled")
+    deadline = time.monotonic() + timeout
+    with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                          start_new_session=os.name != "nt",
+                          encoding="utf-8", errors="replace", creationflags=NO_WINDOW, **kwargs) as proc:
+        try:
+            while True:
+                if cancelled and cancelled():
+                    raise DownloadCancelled("Strata preparation cancelled")
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise subprocess.TimeoutExpired(cmd, timeout)
+                try:
+                    stdout, stderr = proc.communicate(timeout=min(remaining, 0.25) if cancelled else remaining)
+                    return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
+                except subprocess.TimeoutExpired:
+                    continue
+        except BaseException:
+            # Control can spawn a packer that inherits its pipes. Stop both before draining.
+            from ..supervisor import _terminate_process_tree
+
+            if not _terminate_process_tree(proc):
+                proc.kill()
+            proc.communicate()
+            raise
+
+
 def ensure_compiled_tokenizer(
     control_root: Path,
     raw_tokenizer_dir: Path,
     compiled_dir: Path | None = None,
     log: Callable[[str], None] | None = None,
+    cancelled: Callable[[], bool] | None = None,
 ) -> Path:
     """Compile HF `tokenizer.json` -> Strata `vocab.json`/`merges.txt`/`token_type.json` using Strata's bundled Python."""
     if is_compiled_tokenizer_dir(raw_tokenizer_dir):
@@ -1111,13 +1158,9 @@ def ensure_compiled_tokenizer(
         "finally:\n"
         "  shutil.rmtree(tmp_root, ignore_errors=True)\n"
     )
-    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
-    proc = subprocess.run(
+    proc = _run_helper(
         [str(py), "-I", "-B", "-c", code, str(control_root.resolve()), str(raw_tokenizer_dir.resolve()), str(out_parent.resolve()), TOKENIZER_PRE],
-        capture_output=True,
-        text=True,
-        timeout=120,
-        creationflags=creationflags,
+        timeout=120, cancelled=cancelled,
     )
     if proc.returncode != 0 or not is_compiled_tokenizer_dir(target):
         err = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
@@ -1229,6 +1272,14 @@ def is_gguf_prepared(paths: dict[str, Path], *, need_mtp: bool = False) -> bool:
         return False
 
 
+def find_gguf_prep_paths(models: Path, build: dict, *, need_mtp: bool) -> dict[str, Path] | None:
+    for base in (models / MODEL_DIR, data_dir() / "strata-packs" / MODEL_DIR):
+        paths = gguf_prep_paths(base, build)
+        if is_gguf_prepared(paths, need_mtp=need_mtp):
+            return paths
+    return None
+
+
 def _run_control_script(
     control_root: Path,
     code: str,
@@ -1237,6 +1288,7 @@ def _run_control_script(
     data_root: Path | None = None,
     timeout: int = 3600,
     log: Callable[[str], None] | None = None,
+    cancelled: Callable[[], bool] | None = None,
 ) -> dict:
     py = control_python(control_root.resolve())
     if not py.is_file():
@@ -1245,18 +1297,13 @@ def _run_control_script(
     if data_root is not None:
         env["STRATA_DATA_DIR"] = str(data_root.resolve())
     env.setdefault("PYTHONIOENCODING", "utf-8")
-    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
     prelude = "import sys\nif sys.platform == 'win32': sys.modules['_wmi'] = None\n"
-    proc = subprocess.run(
+    proc = _run_helper(
         [str(py), "-I", "-B", "-u", "-c", prelude + code, str(control_root.resolve()), *args],
         cwd=str(control_root.resolve()),
         env=env,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
         timeout=timeout,
-        creationflags=creationflags,
+        cancelled=cancelled,
     )
     payload: dict | None = None
     for raw in (proc.stdout or "").splitlines():
@@ -1276,9 +1323,8 @@ def _run_control_script(
 def _writable_prep_base(preferred: Path) -> Path:
     try:
         preferred.mkdir(parents=True, exist_ok=True)
-        probe = preferred / ".ai-station-write-test"
-        probe.write_text("", encoding="utf-8")
-        probe.unlink(missing_ok=True)
+        with tempfile.NamedTemporaryFile(dir=preferred, prefix=".ai-station-write-test-"):
+            pass
         return preferred
     except OSError:
         fallback = data_dir() / "strata-packs" / MODEL_DIR
@@ -1295,12 +1341,13 @@ def ensure_main_tier_prepared(
     *,
     mtp_path: Path | None = None,
     vision_path: Path | None = None,
-    out_base: Path | None = None,
+    out_base: Path,
     data_root: Path | None = None,
     log: Callable[[str], None] | None = None,
+    cancelled: Callable[[], bool] | None = None,
 ) -> dict:
     """Run Strata Control's one-time `setup.qwen4_main_prepare` (local conversion, 0 GB download)."""
-    base = _writable_prep_base(out_base or model_path.parent)
+    base = _writable_prep_base(out_base)
     paths = main_tier_paths(base, build_name)
     if is_main_tier_prepared(paths, need_mtp=mtp_path is not None, need_vision=vision_path is not None):
         return {"ok": True, "reason": None, "paths": paths, "mtp_ok": mtp_path is not None, "vision_ok": vision_path is not None}
@@ -1346,6 +1393,7 @@ print("AI_STATION_JSON:" + json.dumps({
         ],
         data_root=data_root,
         log=log,
+        cancelled=cancelled,
     )
     res["paths"] = paths
     return res
@@ -1358,12 +1406,13 @@ def ensure_gguf_prepared(
     *,
     backend: str = "hip",
     prepare_mtp: bool = True,
-    out_base: Path | None = None,
+    out_base: Path,
     data_root: Path | None = None,
     log: Callable[[str], None] | None = None,
+    cancelled: Callable[[], bool] | None = None,
 ) -> dict:
     """Run Strata Control's one-time GGUF trunk split, native pack, profile, and blk.40 MTP extraction."""
-    base = _writable_prep_base(out_base or shard1_path.parent)
+    base = _writable_prep_base(out_base)
     paths = gguf_prep_paths(base, build)
     if is_gguf_prepared(paths, need_mtp=prepare_mtp):
         return {"ok": True, "paths": paths, "mtp_ok": prepare_mtp}
@@ -1406,6 +1455,7 @@ print("AI_STATION_JSON:" + json.dumps({
         ],
         data_root=data_root,
         log=log,
+        cancelled=cancelled,
     )
     if res.get("trunk"):
         paths["gguf"] = Path(str(res["trunk"]))
@@ -1421,6 +1471,7 @@ def ensure_dflash2_pack(
     engine_exe: Path | None = None,
     *,
     log: Callable[[str], None] | None = None,
+    cancelled: Callable[[], bool] | None = None,
 ) -> Path:
     """Download, verify, and pack `RadixArk/Qwen4-35B-A3B-Dflash2` using Strata Control's `drafting_fetch`."""
     existing = find_dflash2_pack(data_root)
@@ -1446,6 +1497,7 @@ print("AI_STATION_JSON:" + json.dumps({"ok": bool(pack and Path(pack).is_file())
         [str(data_root.resolve()), str(engine_exe.resolve()) if engine_exe is not None else ""],
         data_root=data_root,
         log=log,
+        cancelled=cancelled,
     )
     pack = Path(str(res["pack"]))
     if not pack.is_file():
@@ -1870,15 +1922,15 @@ def plan_strata(
         while ctx > 32_768 and (trunk_overhead + cur_kv_gib > usable_vram_gib - min_exp_headroom):
             ctx //= 2
             cur_kv_gib = kv_gib(ctx, slots, kv_mode)
-    elif trunk_overhead + cur_kv_gib > usable_vram_gib - 0.5:
-        # Hard VRAM guard for explicit 512K/1M + wide KV (e.g. FP16/INT8) that cannot physically fit
+    if trunk_overhead + cur_kv_gib > usable_vram_gib - 0.5:
+        # Even the smallest automatic context must fit alongside the fixed allocations.
         need_min = trunk_overhead + cur_kv_gib
         q4_need = trunk_overhead + kv_gib(ctx, slots, "q4_0")
         ctx_lbl = "1M" if ctx >= 1_000_000 else f"{ctx // 1024}K"
         if kv_mode != "q4_0" and q4_need <= usable_vram_gib - 0.5:
             advice = f"Switch Strata KV to Auto or Q4_0 (~{q4_need:.1f} GiB), or lower Context Size."
         else:
-            advice = "Lower Context Size (e.g. 256K or 512K), reduce Slots to 1, or lower Desktop VRAM Reserve."
+            advice = "Free VRAM, reduce context or slots, or lower Desktop VRAM Reserve."
         err = (
             f"{ctx_lbl} context with {kv_mode.upper()} KV needs ~{need_min:.1f} GiB VRAM for trunk + KV alone "
             f"(only {usable_vram_gib:.1f} GiB usable after {vram_reserve_mib} MiB desktop reserve). {advice}"
@@ -2207,7 +2259,7 @@ def build_run_config(
 
         pack_tok = pack_dir / "tokenizer"
         tok_out = pack_tok if is_compiled_tokenizer_dir(pack_tok) else (
-            compiled_tokenizer_dir(tokenizer_dir).resolve() if tokenizer_dir is not None else pack_tok
+            _launch_tokenizer_dir(config, tokenizer_dir) if tokenizer_dir is not None else pack_tok
         )
         exe_path = (engine_dir / main_engine_exe_name()).resolve()
         eff_mtp = Path(prep_paths["mtp_rt"]).resolve() if (prep_paths.get("mtp_rt") and Path(prep_paths["mtp_rt"]).is_dir()) else None
@@ -2235,7 +2287,7 @@ def build_run_config(
             engine_args += extra_tokens
 
         assert tokenizer_dir is not None
-        tok_out = compiled_tokenizer_dir(tokenizer_dir).resolve()
+        tok_out = _launch_tokenizer_dir(config, tokenizer_dir)
         exe_path = (engine_dir / engine_exe_name()).resolve()
         eff_mtp = mtp_path.resolve() if mtp_path is not None else None
         reader = None

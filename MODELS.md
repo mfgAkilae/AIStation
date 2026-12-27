@@ -172,6 +172,8 @@ Drop any `.gguf` into your models folder, add a folder to `scan_dirs`, or run `p
 
 In **Models**, select the installed source and open **GGUF converter**. The preview checks the GGUF and estimates downloads and additional disk usage. Leave at least 1 GB of headroom. The selected model continues running during conversion. After setup, the new entry has its own model ID, tuning settings and **Load Model** action.
 
+Setup can hardlink checkpoint files on the same volume. The preview includes space for copies from other volumes. If a different-sized file already occupies a checkpoint destination, setup stops and leaves it intact. Move it aside before retrying. Strata writes newly prepared packs to AI Station's models folder or its data folder when the preferred location is read-only.
+
 | Source | Basalt | Strata |
 |---|---|---|
 | Single-file Muse Glimmer 1.5 30B GGUF v3, including compatible fine-tunes | Requantize text weights to NVFP4, about 19.3 GB per pack | Run the same GGUF in place on CUDA or HIP |

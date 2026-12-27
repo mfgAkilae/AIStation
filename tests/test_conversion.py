@@ -58,6 +58,22 @@ class ConversionTests(unittest.TestCase):
         self.assertTrue(native.preview["enough_space"])
         self.assertFalse(self.cfg.resolved_models_dir().exists())
 
+    def test_reused_shards_need_space_only_when_copied_to_the_models_volume(self):
+        source = self.path.parent / "shard"
+        source.touch()
+        with (mock.patch.object(basalt, "find_muse_checkpoint_file", return_value=source),
+              mock.patch.object(basalt, "find_muse_drafter_file", return_value=source),
+              mock.patch.object(conversion, "_free_gb", return_value=41)):
+            linked = self.choices()[0].preview
+            with mock.patch.object(conversion, "_same_volume", return_value=False):
+                copied = self.choices()[0].preview
+        self.assertTrue(linked["enough_space"])
+        self.assertFalse(copied["enough_space"])
+        spec = basalt.pack_spec(basalt.KEY_MUSE_OFFICIAL)
+        checkpoint = sum(size for _, size, _ in spec["checkpoint_files"].values())
+        self.assertEqual(copied["disk_gb"], round((2 * basalt.MUSE_PACK_EST_SIZE + checkpoint) / 1e9, 2))
+        self.assertEqual(linked["download_gb"], copied["download_gb"])
+
     def test_ista_routes_require_the_selected_file(self):
         source_id = "qwen4-ista-iq3xxs"
         prof = qwen4.GGUF_PROFILES[source_id]
