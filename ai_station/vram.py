@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
+from pathlib import Path
 
 from . import catalog
 from .config import (
@@ -751,6 +752,13 @@ def basalt_headroom_mib(loop_mode: str) -> int:
     return 6656 if loop_mode != "off" else 6144
 
 
+def minimum_second_gpu_free_mib(model_id: str) -> int:
+    mid = catalog.resolve_model_id(model_id)
+    if basalt_engine.is_glm5(mid) or basalt_engine.is_mxfp8(mid) or basalt_engine.is_mistral5(mid):
+        return MIN_BASALT_PEER_FREE_MIB
+    return MIN_SECOND_GPU_FREE_MIB
+
+
 @dataclass(frozen=True)
 class _FitRequest:
     """Inputs every engine planner shares. `notes` and `warnings` collect messages for the returned plan."""
@@ -769,8 +777,19 @@ class _FitRequest:
     library: LocalLibrary | None
     extra_vram_reserve_mib: int
     require_split: bool
+    llama_kv_fallbacks: dict[str, str]
     notes: list[str]
     warnings: list[str]
+
+
+def _llama_kv_pair(req: _FitRequest, kv_k: str, kv_v: str) -> tuple[str, str]:
+    pair = req.llama_kv_fallbacks.get(kv_k, kv_k), req.llama_kv_fallbacks.get(kv_v, kv_v)
+    if pair != (kv_k, kv_v):
+        req.notes.append(f"llama.cpp runtime uses {pair[0]}/{pair[1]} KV instead of {kv_k}/{kv_v}")
+    supported = kv_for_card(*pair, req.card)
+    if supported != pair:
+        req.notes.append("NVFP4 KV swapped to Q4_0 on non-Blackwell GPU/backend")
+    return supported
 
 
 def _plan_basalt_muse(req: _FitRequest) -> dict:
@@ -1020,7 +1039,7 @@ def _plan_basalt_mistral5(req: _FitRequest) -> dict:
     use_peer = bool(
         config.second_gpu
         and second_card
-        and (second_card.get("mem_free") or 0) >= MIN_BASALT_PEER_FREE_MIB
+        and (second_card.get("mem_free") or 0) >= minimum_second_gpu_free_mib(mid)
         and (not card or second_card.get("index") != card.get("index"))
     )
     mem_mode = config.basalt_memory
@@ -1041,7 +1060,7 @@ def _plan_basalt_mistral5(req: _FitRequest) -> dict:
     # Basalt 0.10.0 mistral5: ~5.9 GiB projections/head + 0.3 GiB MTP non-expert + 0.201 GiB DeltaProduct state/slot.
     proj_gib = 5.9 + (0.3 if config.spec_enabled else 0.0)
     state_gib = 0.201 * slots
-    fixed_gib = round(proj_gib + state_gib, 2)
+    fixed_gib = proj_gib + state_gib
     reserve_gib = float(spec_pack.get("vram_reserve_mib", 512)) / 1024.0
     kv_kib_per_pos = 6.4  # 528 B attn + 132 B indexer per position (both fp8 & int8)
     req_ctx = int(config.context_size or 0)
@@ -1056,23 +1075,19 @@ def _plan_basalt_mistral5(req: _FitRequest) -> dict:
         basalt_ctx = 262_144
     else:
         basalt_ctx = 65_536
-    kv_gib = round((basalt_ctx * kv_kib_per_pos) / (1024.0 ** 2), 2)
+    kv_gib = (basalt_ctx * kv_kib_per_pos) / (1024.0 ** 2)
     free_gib = free_mib / 1024.0
-    avail_experts_gib = max(0.0, free_gib - fixed_gib - kv_gib - reserve_gib)
+    primary_gib = fixed_gib + kv_gib + reserve_gib
+    avail_experts_gib = max(0.0, free_gib - primary_gib)
     experts_per_layer = min(512, int((avail_experts_gib / 44.6) * 512)) if avail_experts_gib > 0 else 0
     cache_slots = experts_per_layer * 28
-    # Basalt caches as many hot experts as fit into remaining VRAM up to the card's usable budget.
-    needed_gib = round(min(free_gib, fixed_gib + kv_gib + reserve_gib + min(44.6, avail_experts_gib)) if card else (fixed_gib + kv_gib + reserve_gib + 18.0), 1)
     min_total_req = float(spec_pack.get("min_total_mib", 11_500))
     min_free_req = float(spec_pack.get("min_free_mib", 8_500))
-    min_fit_gib = fixed_gib + kv_gib + reserve_gib + 1.5
-    ok = (not card) or (
-        blackwell
-        and total_mib >= min_total_req
-        and (free_mib >= min_free_req or use_peer)
-        and (free_gib >= min_fit_gib or use_peer)
-    )
-    if use_peer and second_card:
+    # Peer VRAM can hold hot experts. Projections, KV and reserve still live on the primary.
+    min_fit_gib = primary_gib if use_peer else max(primary_gib + 1.5, min_free_req / 1024.0)
+    ok = blackwell and total_mib >= min_total_req and free_gib >= min_fit_gib
+    needed_gib = round(max(min_fit_gib, primary_gib + min(44.6, avail_experts_gib)), 1)
+    if ok and use_peer and second_card:
         notes.append(
             f"2-GPU peer offload active (--gpu-mode peer): {second_card.get('name', 'GPU 1')} "
             f"(~{float(second_card.get('mem_free') or 0) / 1024.0:.1f} GiB free)"
@@ -1105,7 +1120,7 @@ def _plan_basalt_mistral5(req: _FitRequest) -> dict:
         "kv_label": kv_note,
         "kv_downgraded": False,
         "fixed_gib": round(fixed_gib, 1),
-        "kv_gib": kv_gib,
+        "kv_gib": round(kv_gib, 2),
         "needed_gib": needed_gib,
         "free_gib": round(free_gib, 2),
         "spec_type": basalt_spec,
@@ -1124,7 +1139,7 @@ def _plan_basalt_mistral5(req: _FitRequest) -> dict:
         "error": "" if ok else (
             "Requires 12 GB+ RTX 50-series Blackwell GPU (sm_120)"
             if not blackwell or total_mib < min_total_req
-            else f"Only {free_gib:.1f} GiB VRAM free (need >= {min_fit_gib:.1f} GiB for projections + KV)"
+            else f"Only {free_gib:.1f} GiB VRAM free on the primary GPU (need >= {min_fit_gib:.1f} GiB)"
         ),
     }
 
@@ -1265,7 +1280,7 @@ def _plan_basalt(req: _FitRequest) -> dict:
         (is_glm5 or is_mxfp8)
         and config.second_gpu
         and second_card
-        and (second_card.get("mem_free") or 0) >= MIN_BASALT_PEER_FREE_MIB
+        and (second_card.get("mem_free") or 0) >= minimum_second_gpu_free_mib(mid)
         and (not card or second_card.get("index") != card.get("index"))
     )
     if use_peer:
@@ -1501,9 +1516,6 @@ def _plan_llama_inkling(req: _FitRequest) -> dict:
     kv_explicit = config.kv_cache != "auto" and "/" in config.kv_cache
     default_k, default_v = kv_for_card(spec.get("kv_k", "q8_0"), spec.get("kv_v", "q4_0"), card)
     kv_pair = parse_kv_cache(config.kv_cache, default_k, default_v)
-    if not has_fp4(card) and "nvfp4" in kv_pair:
-        kv_pair = kv_for_card(kv_pair[0], kv_pair[1], card)
-        notes.append("NVFP4 KV swapped to Q4_0 on non-Blackwell GPU/backend")
     explicit_ctx = config.context_size > 0
     at_mode = str(config.autotune_mode or "balanced").strip().lower()
     total_gib = total_mib / 1024.0
@@ -1522,6 +1534,7 @@ def _plan_llama_inkling(req: _FitRequest) -> dict:
     else:
         target_ctx = int(spec.get("context", 262_144))
 
+    kv_pair = _llama_kv_pair(req, *kv_pair)
     eff_free = free_mib if card else 16_000.0
     has_neural_drafter = bool(config.spec_enabled and spec.get("drafter"))
 
@@ -1744,9 +1757,6 @@ def _plan_llama_mistral5(req: _FitRequest) -> dict:
     kv_explicit = config.kv_cache != "auto" and "/" in config.kv_cache
     default_k, default_v = kv_for_card(spec.get("kv_k", "q8_0"), spec.get("kv_v", "q8_0"), card)
     kv_k, kv_v = parse_kv_cache(config.kv_cache, default_k, default_v)
-    if not has_fp4(card) and ("nvfp4" in (kv_k, kv_v)):
-        kv_k, kv_v = kv_for_card(kv_k, kv_v, card)
-        notes.append("NVFP4 KV swapped to Q4_0 on non-Blackwell GPU/backend")
 
     use_split = bool(
         config.second_gpu
@@ -1772,6 +1782,10 @@ def _plan_llama_mistral5(req: _FitRequest) -> dict:
         target_ctx = 65_536
     else:
         target_ctx = int(spec.get("context") or 262_144)
+
+    kv_k, kv_v = _llama_kv_pair(req, kv_k, kv_v)
+    if use_split:
+        kv_k, kv_v = kv_for_card(kv_k, kv_v, second_card)
 
     def _m5_kv_bpt(ck: str, cv: str) -> float:
         bpt_map = {"f16": 10_240.0, "bf16": 10_240.0, "q8_0": 6_554.0, "f8_e4m3": 6_554.0, "q4_0": 4_096.0, "nvfp4": 4_096.0}
@@ -1958,11 +1972,6 @@ def _plan_llama_gguf(req: _FitRequest) -> dict:
     else:
         default_k, default_v = recommend_kv_for_local(weight_bytes, geom, card)
     kv_k, kv_v = parse_kv_cache(config.kv_cache, default_k, default_v)
-    if not has_fp4(card) and ("nvfp4" in (kv_k, kv_v)):
-        kv_k, kv_v = kv_for_card(kv_k, kv_v, card)
-
-    if family == "gemma4" and drafter_bytes > 0 and "mtp" in spec_type and breaks_mtp_drafter(kv_k, kv_v, card):
-        warnings.append("FP8 KV breaks Gemma 4 MTP drafter acceptance on RTX 50-series; switch KV to Auto, Q8_0/NVFP4, or F16.")
 
     b, ub = gemma_default_batch_sizes(spec if not spec.get("is_local") else None, geom)
     target_ctx = config.context_size if config.context_size > 0 else int(spec.get("context", geom.context_length or GEMMA_NATIVE_MAX_CONTEXT))
@@ -1970,35 +1979,38 @@ def _plan_llama_gguf(req: _FitRequest) -> dict:
         target_ctx = max(target_ctx, int(geom.context_length or GEMMA_NATIVE_MAX_CONTEXT))
         if not kv_explicit:
             kv_k, kv_v = kv_for_card("nvfp4", "nvfp4", card)
+    kv_k, kv_v = _llama_kv_pair(req, kv_k, kv_v)
+    if family == "gemma4" and drafter_bytes > 0 and "mtp" in spec_type and breaks_mtp_drafter(kv_k, kv_v, card):
+        warnings.append("FP8 KV breaks Gemma 4 MTP drafter acceptance on RTX 50-series; switch KV to Auto, Q8_0/NVFP4, or F16.")
+
     context_explicit = config.context_size > 0
     eff_free = free_mib if card else 31_000.0
     card_total = total_mib if card else 32_607.0
     fp4 = has_fp4(card) if card else True
-    if require_split and second_card and not has_fp4(second_card):
-        fp4 = False
-        kv_k, kv_v = kv_for_card(kv_k, kv_v, second_card)
 
-    def _run_fit(f_mib: float, d_bytes: int, d_type: str, sec_total: float | None = None) -> dict | None:
+    def _run_fit(d_bytes: int, d_type: str, peer: dict | None = None) -> dict | None:
+        peer_free = float(peer["mem_free"]) if peer else 0.0
+        peer_total = float(peer.get("mem_total") or peer_free) if peer else None
+        fit_k, fit_v = kv_for_card(kv_k, kv_v, peer)
         return fit_gemma_for_model(
-            f_mib, weight_bytes, geom,
+            eff_free + peer_free, weight_bytes, geom,
             target_ctx=target_ctx,
-            kv_k=kv_k, kv_v=kv_v, kv_explicit=kv_explicit,
+            kv_k=fit_k, kv_v=fit_v, kv_explicit=kv_explicit,
             drafter_bytes=d_bytes, drafter_type=d_type,
             mmproj_bytes=mmproj_bytes, vision=config.vision,
             slots=slots, batch_size=b, ubatch_size=ub,
-            card_total_mib=card_total, second_card_total_mib=sec_total, fp4_kv=fp4,
+            card_total_mib=card_total, second_card_total_mib=peer_total,
+            fp4_kv=fp4 and (peer is None or has_fp4(peer)),
         )
 
-    fit = _run_fit(eff_free, drafter_bytes, drafter_type)
+    fit = _run_fit(drafter_bytes, drafter_type)
     dropped_drafter = False
     used_second_gpu = False
     split_reason = ""
 
     # Check if optional 2nd GPU split helps when enabled
     if config.second_gpu and second_card and (second_card.get("mem_free") or 0) >= MIN_SECOND_GPU_FREE_MIB:
-        both_free = eff_free + float(second_card["mem_free"])
-        sec_total = float(second_card.get("mem_total") or second_card["mem_free"])
-        fit_both = _run_fit(both_free, drafter_bytes, drafter_type, sec_total=sec_total)
+        fit_both = _run_fit(drafter_bytes, drafter_type, peer=second_card)
         split_reason = second_gpu_reason(fit, fit_both, target_ctx, context_explicit)
         if require_split:
             split_reason = "explicit placement"
@@ -2006,10 +2018,11 @@ def _plan_llama_gguf(req: _FitRequest) -> dict:
             fit = fit_both
             used_second_gpu = True
             notes.append(f"2-GPU layer split active ({split_reason})")
+            kv_k, kv_v = kv_for_card(kv_k, kv_v, second_card)
 
     # Check drafter tradeoff if single-GPU fit is tight or impossible
     if drafter_bytes > 0 and not used_second_gpu and config.gemma_spec_mode == "auto":
-        fit_no_draft = _run_fit(eff_free, 0, "")
+        fit_no_draft = _run_fit(0, "")
         tradeoff = drafter_tradeoff(fit, fit_no_draft, target_ctx, context_explicit)
         if tradeoff and fit_no_draft is not None:
             fit = fit_no_draft
@@ -2140,8 +2153,10 @@ def plan_fit(
     library: LocalLibrary | None = None,
     extra_vram_reserve_mib: int = 0,
     require_split: bool = False,
+    backend: str | None = None,
+    server_bin: Path | None = None,
 ) -> dict:
-    """Compute the exact launch plan & VRAM budget for any model across all 4 engines."""
+    """Compute the launch plan and VRAM budget. Supply the backend for runtime-aware KV sizing."""
     mid = catalog.resolve_model_id(model_id)
     spec = catalog.get_model(mid, library)
     if spec is None:
@@ -2180,6 +2195,17 @@ def plan_fit(
         planner = _plan_basalt_muse
     elif engine == "basalt" and basalt_engine.is_mistral5(mid):
         planner = _plan_basalt_mistral5
+    llama_kv_fallbacks = {}
+    if backend is not None and engine in ("llama_gemma", "llama_inkling", "llama_local", "llama_mistral5", "llama_muse"):
+        kv_types = ("nvfp4",) if has_fp4(card) else ()
+        if "f8_e4m3" in (spec.get("kv_k"), spec.get("kv_v"), *config.kv_cache.split("/")):
+            kv_types += ("f8_e4m3",)
+        llama_kv_fallbacks = llamacpp_engine.resolve_kv_fallbacks(
+            config, backend, family=family, nemochonk=engine == "llama_mistral5", server_bin=server_bin,
+            kv_types=kv_types,
+        )
+        if "nvfp4" in llama_kv_fallbacks:
+            card = dict(card, nvfp4=False)
     return planner(_FitRequest(
         config=config,
         mid=mid,
@@ -2195,6 +2221,7 @@ def plan_fit(
         library=library,
         extra_vram_reserve_mib=extra_vram_reserve_mib,
         require_split=require_split,
+        llama_kv_fallbacks=llama_kv_fallbacks,
         notes=[],
         warnings=[],
     ))

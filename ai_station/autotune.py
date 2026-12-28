@@ -450,6 +450,7 @@ def compute_autotune(
                 probe_single = _preview_config(config, mid, {**patch, "second_gpu": False})
                 single_plan = vram.plan_fit(
                     probe_single, mid, card,
+                    backend=resolve_backend(probe_single.backend, card) if plat is None else None,
                     host_ram_gib=host_ram_gib, avail_ram_gib=avail_ram_gib, second_card=None, library=library,
                 )
                 if not single_plan.get("ok") or int(single_plan.get("context") or 0) < 32_768:
@@ -536,6 +537,7 @@ def compute_autotune(
     plan_sec = sec if cand.second_gpu else None
     plan = vram.plan_fit(
         cand, mid, card,
+        backend=resolve_backend(cand.backend, card) if plat is None else None,
         host_ram_gib=host_ram_gib,
         avail_ram_gib=avail_ram_gib,
         second_card=plan_sec,
@@ -1265,6 +1267,7 @@ def build_qwen4_profiles(
         plan_sec = sec if cand.second_gpu else None
         plan = vram.plan_fit(
             cand, mid, card,
+            backend=resolve_backend(cand.backend, card) if plat is None else None,
             host_ram_gib=host_ram_gib,
             avail_ram_gib=avail_ram_gib,
             second_card=plan_sec,
@@ -1599,6 +1602,7 @@ def build_inkling_profiles(
         plan_sec = sec if cand.second_gpu else None
         plan = vram.plan_fit(
             cand, mid, card,
+            backend=resolve_backend(cand.backend, card) if plat is None else None,
             host_ram_gib=host_ram_gib,
             avail_ram_gib=avail_ram_gib,
             second_card=plan_sec,
@@ -1821,6 +1825,7 @@ def build_glm5_profiles(
         plan_sec = sec_nvidia if cand.second_gpu else None
         plan = vram.plan_fit(
             cand, mid, card,
+            backend=resolve_backend(cand.backend, card) if plat is None else None,
             host_ram_gib=host_ram_gib,
             avail_ram_gib=avail_ram_gib,
             second_card=plan_sec,
@@ -2128,6 +2133,7 @@ def build_muse_profiles(
         plan_sec = sec if cand.second_gpu else None
         plan = vram.plan_fit(
             cand, mid, card,
+            backend=resolve_backend(cand.backend, card) if plat is None else None,
             host_ram_gib=host_ram_gib,
             avail_ram_gib=avail_ram_gib,
             second_card=plan_sec,
@@ -2401,6 +2407,7 @@ def build_mistral5_profiles(
         plan_sec = sec if cand.second_gpu else None
         plan = vram.plan_fit(
             cand, mid, card,
+            backend=resolve_backend(cand.backend, card) if plat is None else None,
             host_ram_gib=host_ram_gib,
             avail_ram_gib=avail_ram_gib,
             second_card=plan_sec,

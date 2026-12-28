@@ -198,13 +198,14 @@ def _build_launch_spec(
         return {"ok": False, "error": f"Unknown model: {model_id}"}
     config = config.for_model(mid)
 
-    plan = vram.plan_fit(
-        config, mid, card,
+    fit_options = dict(
+        backend=backend,
         host_ram_gib=host_ram_gib, avail_ram_gib=avail_ram_gib,
         second_card=second_card, library=library,
         extra_vram_reserve_mib=extra_vram_reserve_mib,
         require_split=require_split,
     )
+    plan = vram.plan_fit(config, mid, card, **fit_options)
     if not plan.get("ok"):
         return {"ok": False, "error": plan.get("error") or "Model does not fit", "plan": plan}
     if require_split and not plan.get("split"):
@@ -251,6 +252,23 @@ def _build_launch_spec(
 
     assets = inst["assets"]
     engine = spec["engine"]
+    if engine in ("llama_gemma", "llama_local", "llama_inkling", "llama_mistral5", "llama_muse"):
+        # A trial or fallback may have selected a different binary during provisioning.
+        server_bin = Path(assets["engine_path"])
+        if llamacpp_engine.sanitize_kv_for_server(server_bin, plan["kv_k"], plan["kv_v"], backend=backend) != (
+            plan["kv_k"], plan["kv_v"]
+        ):
+            plan = vram.plan_fit(config, mid, card, server_bin=server_bin, **fit_options)
+            if not plan.get("ok") or (require_split and not plan.get("split")):
+                return {"ok": False, "error": plan.get("error") or "Model does not fit the selected server", "plan": plan}
+            # A different KV budget can change the selected drafter, too.
+            inst = provision.check_installation(
+                config, mid, backend, library=library, plan=plan, card=card, host_ram_gib=host_ram_gib,
+            )
+            if not inst.get("ready") or Path(inst["assets"]["engine_path"]) != server_bin:
+                return {"ok": False, "error": "Model assets changed during planning. Retry Setup/Load.",
+                        "plan": plan, "install": inst}
+            assets = inst["assets"]
     gpu_idx = int(card["index"]) if (card and card.get("index") is not None) else None
     sec_idx = int(second_card["index"]) if (plan.get("split") and second_card and second_card.get("index") is not None) else None
     free_mib = float(card["mem_free"]) if (card and card.get("mem_free") is not None) else None
@@ -473,22 +491,6 @@ def _build_launch_spec(
     return out
 
 
-_ENGINE_CMD_MARKERS = (
-    "basalt_runner.py",
-    "strata_runner.py",
-    "strata-q4-lite",
-    "strata-glimmer",
-    "strata.exe",
-    "/strata",
-    "\\strata",
-    "q27_runner.py",
-    "llama-server",
-    "basalt.exe",
-    "/basalt",
-    "\\basalt",
-)
-
-
 WARN_INTERVAL = 60.0
 _warned: dict[str, float] = {}
 
@@ -695,6 +697,7 @@ def _engine_state_path(config: Config) -> Path:
 
 def _write_engine_state(config: Config, payload: dict) -> None:
     path = _engine_state_path(config)
+    payload = dict(payload, process_identity=_process_identity(payload["pid"]))
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
@@ -822,35 +825,35 @@ def _listening_pid_on_port(port: int) -> int | None:
     return None
 
 
-def _process_cmdline(pid: int) -> str:
-    if not isinstance(pid, int) or pid <= 0:
-        return ""
+def _process_identity(pid: int) -> str | None:
+    """Return a creation stamp that distinguishes reuse of the same process ID."""
+    if type(pid) is not int or pid <= 0:
+        return None
     if IS_WINDOWS:
+        import ctypes.wintypes as wt
+
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
+        kernel.OpenProcess.restype = wt.HANDLE
+        kernel.GetProcessTimes.argtypes = [wt.HANDLE] + [ctypes.POINTER(wt.FILETIME)] * 4
+        kernel.CloseHandle.argtypes = [wt.HANDLE]
+        handle = kernel.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
+            return None
         try:
-            res = subprocess.run(
-                [
-                    "powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
-                    f"(Get-CimInstance Win32_Process -Filter 'ProcessId={pid}').CommandLine",
-                ],
-                capture_output=True, text=True, timeout=6, creationflags=NO_WINDOW,
-            )
-            if res.returncode == 0:
-                return (res.stdout or "").strip()
-        except (OSError, subprocess.SubprocessError):
-            return ""
-        return ""
+            created, exited, system, user = (wt.FILETIME() for _ in range(4))
+            if kernel.GetProcessTimes(handle, created, exited, system, user):
+                return str((created.dwHighDateTime << 32) | created.dwLowDateTime)
+        finally:
+            kernel.CloseHandle(handle)
+        return None
     try:
-        raw = Path(f"/proc/{pid}/cmdline").read_bytes()
-        return raw.replace(b"\x00", b" ").decode("utf-8", errors="replace").strip()
-    except OSError:
-        return ""
-
-
-def _is_station_engine_pid(pid: int) -> bool:
-    cmd = _process_cmdline(pid).lower()
-    if not cmd:
-        return False
-    return any(marker in cmd for marker in _ENGINE_CMD_MARKERS)
+        boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+        # The command name in field 2 can contain spaces and closing parentheses.
+        fields = Path(f"/proc/{pid}/stat").read_bytes().rsplit(b")", 1)[1].split()
+        return f"{boot}:{int(fields[19])}"  # /proc field 22, start time in ticks
+    except (OSError, ValueError, IndexError):
+        return None
 
 
 def _group_gone(pgid: int) -> bool:
@@ -968,6 +971,7 @@ class Supervisor:
         self._start_wake = threading.Event()
         self._proc: subprocess.Popen | None = None
         self._adopted_pid: int | None = None
+        self._adopted_identity: str | None = None
         self._adoption = object()
         self._external_refused = False
         self._job: _WinJobObject | None = None
@@ -1094,14 +1098,14 @@ class Supervisor:
         # so Stop / Switch / Lifecycle Unload remain fully functional instead of deadlocking.
         saved = _read_engine_state(self.config)
         adopted_pid: int | None = None
-        if saved and saved.get("port") == self.config.api_port and _pid_alive(int(saved["pid"])):
-            adopted_pid = int(saved["pid"])
-        else:
-            if saved:
-                _clear_engine_state(self.config)
-            listener_pid = _listening_pid_on_port(self.config.api_port)
-            if listener_pid and _pid_alive(listener_pid) and _is_station_engine_pid(listener_pid):
-                adopted_pid = listener_pid
+        if saved:
+            pid = saved["pid"]
+            if (saved.get("port") == self.config.api_port and saved.get("process_identity")
+                    and _listening_pid_on_port(self.config.api_port) == pid
+                    and _process_identity(pid) == saved["process_identity"]):
+                adopted_pid = pid
+            else:
+                _clear_engine_state(self.config, expected_pid=pid)
 
         with self._lock:
             if self._proc is not None and self._proc.poll() is None:
@@ -1111,6 +1115,7 @@ class Supervisor:
             self._adoption = object()
             self._external_refused = False
             self._adopted_pid = adopted_pid
+            self._adopted_identity = saved["process_identity"] if adopted_pid else None
             self.external = adopted_pid is None
             self.error = ""
             self.hint = ""
@@ -1134,30 +1139,20 @@ class Supervisor:
                 self.api_model_id = str(models[0])
             self.started_at = self.started_at or time.time()
             self.ready_at = time.time() if ready else 0.0
-            if adopted_pid is not None:
-                _write_engine_state(self.config, {
-                    "pid": adopted_pid,
-                    "port": self.config.api_port,
-                    "model_id": self.model_id,
-                    "api_model_id": self.api_model_id,
-                    "engine": self.engine,
-                    "engine_label": self.engine_label.replace(" (recovered)", ""),
-                    "family": self.family,
-                    "started_at": self.started_at,
-                })
         return True
 
     def poll_adopted(self) -> None:
         """Track readiness and disappearance without taking ownership of an external listener."""
         with self._lock:
             pid = self._adopted_pid
+            identity = self._adopted_identity
             external = self.external
             adoption = self._adoption
             state = self.state
             if self._proc is not None or (pid is None and not external) or state not in ("starting", "running", "sleeping"):
                 return
 
-        gone = pid is not None and not _pid_alive(pid)
+        gone = pid is not None and (not _pid_alive(pid) or _process_identity(pid) != identity)
         ready = None
         if state == "starting" and not gone:
             ready = probe_api(self.config, timeout=1.0, require_ready=True)
@@ -1229,7 +1224,7 @@ class Supervisor:
         free_snap = {hardware.gpu_key(r): float(r["mem_free"]) for r in rows if r.get("mem_free") is not None}
         resolved_mid = catalog.resolve_model_id(model_id)
         model_cfg = self.config.for_model(resolved_mid)
-        sec_min = vram.MIN_BASALT_PEER_FREE_MIB if basalt_engine.is_glm5(resolved_mid) or basalt_engine.is_mxfp8(resolved_mid) else vram.MIN_SECOND_GPU_FREE_MIB
+        sec_min = vram.minimum_second_gpu_free_mib(resolved_mid)
         sec = hardware.second_card(rows, card, min_free_mib=sec_min) if model_cfg.second_gpu else None
 
         def plan_again() -> dict:
@@ -1552,6 +1547,7 @@ class Supervisor:
             self._start_wake.set()
             proc = self._proc
             adopted_pid = self._adopted_pid
+            identity = self._adopted_identity
             job = self._job
             if self.state != "stopped":
                 self.state = "stopping"
@@ -1568,7 +1564,10 @@ class Supervisor:
             elif proc.poll() is None:
                 terminated = _terminate_process_tree(proc) and terminated
         if adopted_pid is not None:
-            terminated = _terminate_pid_tree(adopted_pid) and terminated
+            # Recheck just before stopping. The recovered engine may have exited
+            # since the last poll and the OS may have reassigned its PID.
+            if identity and _process_identity(adopted_pid) == identity:
+                terminated = _terminate_pid_tree(adopted_pid) and terminated
         if job is not None:
             job.close()
 

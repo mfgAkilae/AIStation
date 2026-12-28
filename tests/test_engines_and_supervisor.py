@@ -636,7 +636,8 @@ class EngineCommandTests(unittest.TestCase):
                     "family": "qwen4",
                     "started_at": time.time(),
                 })
-                with mock.patch.object(sup_mod, "probe_api", return_value={"ok": True, "models": ["qwen4-35b-a3b-basalt"]}):
+                with mock.patch.object(sup_mod, "probe_api", return_value={"ok": True, "models": ["qwen4-35b-a3b-basalt"]}), \
+                        mock.patch.object(sup_mod, "_listening_pid_on_port", return_value=dummy.pid):
                     self.assertTrue(sup2.adopt_external())
                 self.assertEqual(sup2.state, "running")
                 self.assertFalse(sup2.external)

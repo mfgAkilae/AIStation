@@ -84,7 +84,7 @@ STOCK_KV = {"nvfp4": "q4_0", "f8_e4m3": "q8_0"}
 SPLIT_FIT_TARGET_MIB = 768
 
 _version_cache: dict[tuple[str, int, int], str] = {}
-_kv_support_cache: dict[tuple[str, float, str], bool] = {}
+_kv_support_cache: dict[tuple[str, int, str, str], bool] = {}
 _engine_cache: dict[tuple[str, str, str], tuple[float, Path]] = {}
 
 
@@ -418,13 +418,13 @@ def server_help(server_bin: Path, backend: str = "cuda") -> str:
 def server_supports_kv_type(server_bin: Path, kv_type: str, backend: str = "cuda") -> bool:
     if kv_type in ("f16", "f32", "bf16", "q8_0", "q4_0", "q4_1", "q5_0", "q5_1", "iq4_nl"):
         return True
-    if not server_bin.is_file():
+    if (kv_type == "nvfp4" and backend != "cuda") or not server_bin.is_file():
         return False
     try:
-        mtime = server_bin.stat().st_mtime
+        mtime = server_bin.stat().st_mtime_ns
     except OSError:
-        mtime = 0.0
-    cache_key = (str(server_bin), mtime, kv_type)
+        return False
+    cache_key = (str(server_bin), mtime, backend, kv_type)
     cached = _kv_support_cache.get(cache_key)
     if cached is not None:
         return cached
@@ -441,10 +441,40 @@ def server_supports_kv_type(server_bin: Path, kv_type: str, backend: str = "cuda
 def engine_has_kv(config: Config, backend: str, kv_type: str = "nvfp4", server_bin: Path | None = None) -> bool:
     if kv_type not in STOCK_KV:
         return True
-    server = Path(server_bin) if server_bin else installed_server(config, backend)
-    if server is None:
-        return kv_type != "nvfp4" or (backend == "cuda" and os.name == "nt")
-    return server_supports_kv_type(server, kv_type, backend=backend)
+    return kv_type not in resolve_kv_fallbacks(config, backend, server_bin=server_bin, kv_types=(kv_type,))
+
+
+def resolve_kv_fallbacks(
+    config: Config,
+    backend: str,
+    *,
+    family: str = "",
+    nemochonk: bool = False,
+    server_bin: Path | None = None,
+    kv_types: tuple[str, ...] = tuple(STOCK_KV),
+) -> dict[str, str]:
+    """Resolve stock KV substitutes for the server selected for this launch."""
+    fallbacks = {kv_type: STOCK_KV[kv_type] for kv_type in kv_types}
+    probe_types = [kv_type for kv_type in fallbacks if kv_type != "nvfp4" or backend == "cuda"]
+    if not probe_types:
+        return fallbacks
+
+    if server_bin is None:
+        find_server = installed_nemochonk_server if nemochonk else installed_server
+        if family:
+            with runtime_store.for_family(family):
+                server_bin = find_server(config, backend)
+        else:
+            server_bin = find_server(config, backend)
+    if server_bin is not None:
+        for kv_type in probe_types:
+            if server_supports_kv_type(server_bin, kv_type, backend=backend):
+                del fallbacks[kv_type]
+    elif backend == "cuda" and os.name == "nt" and not nemochonk and not config.llama_server_bin:
+        # First-time setup prefers the custom Windows CUDA build for standard installs.
+        # The next plan probes the installed build, including when setup falls back to stock.
+        fallbacks.pop("nvfp4", None)
+    return fallbacks
 
 
 def sanitize_kv_for_server(server_bin: Path, kv_k: str, kv_v: str, backend: str = "cuda") -> tuple[str, str]:

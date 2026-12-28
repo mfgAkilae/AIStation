@@ -136,7 +136,8 @@ class AdoptedServerTests(unittest.TestCase):
 
         for target, name, kwargs in (
             (supervisor.urllib.request, "urlopen", {"side_effect": response}),
-            (supervisor, "_listening_pid_on_port", {"return_value": None}),
+            (supervisor, "_listening_pid_on_port", {"return_value": 42}),
+            (supervisor, "_process_identity", {"return_value": "original"}),
             (supervisor, "_pid_alive", {"return_value": True}),
             (supervisor.socket, "create_connection", {}),
             (supervisor, "_terminate_pid_tree", {"return_value": True}),
@@ -174,9 +175,28 @@ class AdoptedServerTests(unittest.TestCase):
         supervisor._terminate_pid_tree.assert_not_called()
         supervisor._terminate_process_tree.assert_not_called()
 
+    def test_standalone_listener_and_stale_launch_records_remain_external(self):
+        state = {"pid": 42, "model_id": MODEL, "port": self.sup.config.api_port}
+        for saved in (None, state, dict(state, process_identity="previous"),
+                      dict(state, pid=99, process_identity="original")):
+            with self.subTest(saved=saved), patch.object(supervisor, "_read_engine_state", return_value=saved):
+                self.assertTrue(self.sup.adopt_external())
+                self.assertTrue(self.sup.external)
+                self.assertFalse(self.sup.stop()[0])
+        supervisor._terminate_pid_tree.assert_not_called()
+
+    def test_stop_does_not_terminate_reused_pid(self):
+        saved = {"pid": 42, "process_identity": "original", "port": self.sup.config.api_port}
+        with patch.object(supervisor, "_read_engine_state", return_value=saved):
+            self.assertTrue(self.sup.adopt_external())
+        self.assertFalse(self.sup.external)
+        supervisor._process_identity.return_value = "replacement"
+        self.assertTrue(self.sup.stop()[0])
+        supervisor._terminate_pid_tree.assert_not_called()
+
     def test_recovered_loading_engine_keeps_ownership_and_tracks_pid(self):
         sup = self.sup
-        saved = {"pid": 42, "model_id": MODEL, "port": sup.config.api_port}
+        saved = {"pid": 42, "model_id": MODEL, "port": sup.config.api_port, "process_identity": "original"}
         with patch.object(supervisor, "_read_engine_state", return_value=saved), \
                 patch.object(supervisor, "_write_engine_state"):
             self.assertTrue(sup.adopt_external())
@@ -192,7 +212,7 @@ class AdoptedServerTests(unittest.TestCase):
 
     def test_late_readiness_probe_cannot_revive_a_stopped_recovered_engine(self):
         sup = self.sup
-        saved = {"pid": 42, "model_id": MODEL, "port": sup.config.api_port}
+        saved = {"pid": 42, "model_id": MODEL, "port": sup.config.api_port, "process_identity": "original"}
         with patch.object(supervisor, "_read_engine_state", return_value=saved), \
                 patch.object(supervisor, "_write_engine_state"):
             self.assertTrue(sup.adopt_external())

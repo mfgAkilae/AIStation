@@ -769,6 +769,10 @@ def _merge_gpu_rows(nv_rows: list[dict], win_rows: list[dict]) -> list[dict]:
             if attached or (gpu.get("display_active") is None and
                             all(r.get("display_active") is False for r in matches)):
                 gpu["display_active"] = attached
+            budgets = [row["mem_budget"] for row in matches if (row.get("mem_budget") or 0) > 0]
+            if budgets:
+                # Identically named adapters can have different budgets and no shared index.
+                gpu["mem_budget"] = min(budgets)
     next_idx = max((r["index"] for r in nv_rows), default=-1) + 1
     for row in win_rows:
         if row["name"].lower() in nv_names or (row.get("vendor") == "nvidia" and nv_rows):
@@ -1086,10 +1090,13 @@ class GpuMonitor:
             nv_rows = [r for r in rows if r.get("vendor") == "nvidia"]
             if nv_rows:
                 non_nv = [dict(g) for g in prev_all if g.get("vendor") != "nvidia"]
-                attached = {gpu_key(g) for g in prev_all if g.get("desktop_attached")}
+                previous = {gpu_key(g): g for g in prev_all}
                 for gpu in nv_rows:
-                    if gpu_key(gpu) in attached:
+                    prior = previous.get(gpu_key(gpu), {})
+                    if prior.get("desktop_attached"):
                         gpu.update(desktop_attached=True, display_active=True)
+                    if prior.get("mem_budget") is not None:
+                        gpu.setdefault("mem_budget", prior["mem_budget"])
                 rows = _merge_gpu_rows(nv_rows, non_nv)
                 nvidia_only = True
             elif any(g.get("vendor") == "nvidia" for g in prev_all):
