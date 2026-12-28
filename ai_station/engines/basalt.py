@@ -14,6 +14,7 @@ import tarfile
 import tempfile
 import threading
 import zipfile
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Callable
 
@@ -2130,65 +2131,54 @@ def convert_museglimmer_via_basalt_python(
             f"Basalt Muse Glimmer 1.5 converter not found at {conv}. "
             "Run Setup/Load to install the Basalt 0.10.0 converter tools automatically."
         )
-    out_pack.parent.mkdir(parents=True, exist_ok=True)
-    tmp_out = out_pack.with_suffix(out_pack.suffix + ".tmp")
-    script_args = [
-        "--checkpoint", str(checkpoint_dir.resolve()),
-        "--out", str(tmp_out.resolve()),
-        "--name", name,
-        "--force",
-    ]
-    if drafter_dir is not None and drafter_dir.is_dir():
-        script_args.extend(["--drafter", str(drafter_dir.resolve())])
+    stage = (nullcontext(out_pack.parent) if basalt_ista.managed_stage_for(out_pack) is not None
+             else basalt_ista.owned_build_stage(out_pack.parent))
+    with stage as output:
+        tmp_out = output / "model.basalt.tmp"
+        script_args = [
+            "--checkpoint", str(checkpoint_dir.resolve()),
+            "--out", str(tmp_out.resolve()),
+            "--name", name,
+            "--force",
+        ]
+        if drafter_dir is not None and drafter_dir.is_dir():
+            script_args.extend(["--drafter", str(drafter_dir.resolve())])
+        if gguf_base is not None:
+            from ..config import resource_path
+            conv = resource_path("engines/betta.py")
+            script_args = [str(tool_root.resolve()), str((checkpoint_dir / gguf_source).resolve()),
+                           str(gguf_base.resolve()), str(tmp_out.resolve()), name]
+            if local_gguf:
+                script_args.append("--local")
 
-    if gguf_base is not None:
-        from ..config import resource_path
-        conv = resource_path("engines/betta.py")
-        script_args = [str(tool_root.resolve()), str((checkpoint_dir / gguf_source).resolve()),
-                       str(gguf_base.resolve()), str(tmp_out.resolve()), name]
-        if local_gguf:
-            script_args.append("--local")
-
-    cmd, env = _converter_subprocess_spec(py_exe, vendor_dir, tool_root, conv, script_args)
-
-    proc = subprocess.Popen(
-        cmd,
-        cwd=str(tool_root.resolve()),
-        env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-    )
-    tail: list[str] = []
-    pct = 5
-    if progress_cb:
-        progress_cb(pct, 100)
-    assert proc.stdout is not None
-    cancelled_run = False
-    finished = threading.Event()
-    if local_gguf and cancel_event is not None:
-        # Hashing the input and verifying the output can each run for minutes without emitting a line.
-        def watch_cancel() -> None:
-            while not finished.wait(0.25):
-                if cancel_event.is_set():
-                    try:
-                        proc.terminate()
-                    except OSError:
-                        pass
-                    return
-
-        threading.Thread(target=watch_cancel, name="gguf-cancel", daemon=True).start()
-    try:
-        for line in proc.stdout:
-            if cancel_event and cancel_event.is_set():
-                cancelled_run = True
-                proc.terminate()
-                raise InterruptedError("Muse Glimmer Basalt conversion cancelled")
-            msg = line.strip()
-            if msg:
+        # PyInstaller stores the import as bytecode. The vendor interpreter needs
+        # the source bundled alongside it, even when its Python version differs.
+        guard = Path(basalt_ista.__file__).with_suffix(".py").resolve()
+        args = ["--stage-worker", str(output.parent.resolve()), str(conv.resolve()), *script_args]
+        cmd, env = _converter_subprocess_spec(py_exe, vendor_dir, tool_root, guard, args)
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(tool_root.resolve()),
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        tail: list[str] = []
+        pct = 5
+        with basalt_ista.watch_conversion(proc, cancel_event):
+            if progress_cb:
+                progress_cb(pct, 100)
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                if cancel_event and cancel_event.is_set():
+                    raise InterruptedError("Muse Glimmer Basalt conversion cancelled")
+                msg = line.strip()
+                if not msg:
+                    continue
                 tail.append(msg)
                 if len(tail) > 25:
                     tail.pop(0)
@@ -2206,32 +2196,15 @@ def convert_museglimmer_via_basalt_python(
                     pct = 98
                 if progress_cb:
                     progress_cb(pct, 100)
-        rc = proc.wait()
-    finally:
-        finished.set()
-        if proc.poll() is None:
-            proc.terminate()
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait(timeout=5)
-        try:
-            proc.stdout.close()
-        except OSError:
-            pass
-        if cancelled_run:
-            _cleanup_tmp_pack(tmp_out)
-    if cancel_event and cancel_event.is_set():
-        _cleanup_tmp_pack(tmp_out)
-        raise InterruptedError("Muse Glimmer Basalt conversion cancelled")
-    if rc != 0:
-        _cleanup_tmp_pack(tmp_out)
-        detail = tail[-1] if tail else f"exit code {rc}"
-        raise RuntimeError(f"Basalt Muse Glimmer conversion failed: {detail}")
-    if not tmp_out.is_file():
-        raise RuntimeError("Basalt Muse Glimmer conversion finished without producing output pack.")
-    os.replace(tmp_out, out_pack)
+            rc = proc.wait()
+        if cancel_event and cancel_event.is_set():
+            raise InterruptedError("Muse Glimmer Basalt conversion cancelled")
+        if rc != 0:
+            detail = tail[-1] if tail else f"exit code {rc}"
+            raise RuntimeError(f"Basalt Muse Glimmer conversion failed: {detail}")
+        if not tmp_out.is_file():
+            raise RuntimeError("Basalt Muse Glimmer conversion finished without producing output pack.")
+        os.replace(tmp_out, out_pack)
     if progress_cb:
         progress_cb(100, 100)
     return out_pack

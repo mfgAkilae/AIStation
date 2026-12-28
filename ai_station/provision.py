@@ -1138,21 +1138,18 @@ def _reuse_shard(s: _Setup, source: Path, dest: Path, size: int) -> None:
     except OSError:
         pass  # Cross-device link or a filesystem without hardlinks.
 
-    with source.open("rb") as src:
-        out = dest.open("xb")
-        identity = None
-        try:
-            with out:
-                identity = os.fstat(out.fileno())
-                while chunk := src.read(4 * 1024 * 1024):
-                    s.check_cancelled()
-                    out.write(chunk)
-                if out.tell() != size:
-                    raise OSError(f"Checkpoint changed while copying {source}")
-        except BaseException:
-            if identity and identity.st_ino and dest.exists() and os.path.samestat(identity, dest.lstat()):
-                dest.unlink(missing_ok=True)
-            raise
+    if os.path.lexists(dest):
+        raise FileExistsError(f"Checkpoint file already exists: {dest}")
+    with basalt_ista.owned_build_stage(dest.parent) as output:
+        staged = output / "shard"
+        with source.open("rb") as src, staged.open("xb") as out:
+            while chunk := src.read(4 * 1024 * 1024):
+                s.check_cancelled()
+                out.write(chunk)
+            if out.tell() != size:
+                raise OSError(f"Checkpoint changed while copying {source}")
+        s.check_cancelled()
+        basalt_ista.move_no_replace(staged, dest)
 
 
 def _shard_downloads(s: _Setup, files: dict | None, folder: Path, find, repo: str, rev: str, *, prefix: str = "",
@@ -1266,19 +1263,26 @@ def _build_muse_pack(s: _Setup, pack: dict) -> None:
     )
 
 
-def _bf16_downloads(s: _Setup, pack: dict) -> tuple[Path, list[_Download]]:
+def _bf16_downloads(s: _Setup, pack: dict) -> list[_Download]:
     folder = s.models / pack["dir"] / pack.get("bf16_subdir", "bf16")
     if not pack.get("bf16_files"):
-        return folder, []
-    return folder, _missing_downloads(
+        return []
+    return _missing_downloads(
         s, pack["bf16_files"], folder, basalt_engine.find_bf16_override_file, pack["bf16_repo"], pack["bf16_rev"],
     )
 
 
-def _bf16_folder(s: _Setup, pack: dict, default: Path) -> Path:
-    sample = next(iter(pack.get("bf16_files") or {}), "")
-    found = basalt_engine.find_bf16_override_file(s.models, s.mid, sample) if sample else None
-    return found.parent if found is not None else default
+def _override_manifest(s: _Setup, files: dict, find, label: str) -> dict[str, Path]:
+    """Resolve the pinned files explicitly. The converter must never glob a sibling checkpoint."""
+    manifest = {}
+    for name in files:
+        path = find(s.models, s.mid, name)
+        if path is None:
+            raise RuntimeError(f"Missing required {label} file: {name}")
+        manifest[name] = path
+    if not manifest:
+        raise RuntimeError(f"No files specified for the {label} manifest")
+    return manifest
 
 
 def _build_spliced_pack(s: _Setup, pack: dict) -> None:
@@ -1291,18 +1295,18 @@ def _build_spliced_pack(s: _Setup, pack: dict) -> None:
             _hf_url(base["repo"], base["rev"], base.get("remote") or base["file"]),
             int(base["size"]), str(base.get("sha256") or ""), base["repo"],
         ))
-    bf16_dir, bf16_rows = _bf16_downloads(s, pack)
+    bf16_rows = _bf16_downloads(s, pack)
     s.download(rows + bf16_rows)
     s.check_cancelled()
     base_pack = basalt_engine.find_model_file(s.models, base_key, need_loop=False)
-    bf16_dir = _bf16_folder(s, pack, bf16_dir)
-    if base_pack is None or not bf16_dir.is_dir():
-        raise RuntimeError("Missing base NVFP4 pack or BF16 diff shards for Basalt splice.")
+    if base_pack is None:
+        raise RuntimeError("Missing base NVFP4 pack for Basalt splice.")
+    bf16 = _override_manifest(s, pack["bf16_files"], basalt_engine.find_bf16_override_file, "BF16 override")
     rt, python, vendor = _basalt_python(s)
     out_pack = _basalt_output(s, pack)
-    s.log(f"Splicing {bf16_dir.name} BF16 dense weights onto {base_pack.name} -> {out_pack.name}")
+    s.log(f"Splicing BF16 dense weights onto {base_pack.name} -> {out_pack.name}")
     basalt_ista.splice_via_basalt_python(
-        python, vendor, rt, base_pack, bf16_dir, out_pack,
+        python, vendor, rt, base_pack, None, out_pack, bf16_files=bf16,
         name=out_pack.stem, script_path=resource_path("engines/basalt_ista.py"),
         **_conversion_callbacks(s, "Splicing", out_pack),
     )
@@ -1330,16 +1334,17 @@ def _build_ista_pack(s: _Setup, pack: dict) -> None:
     if from_rco:
         sources, note, options = _fetch_rco_sources(s, pack, rows, lambda: find_gguf(prof["ple"]))
     else:
-        bf16_dir, bf16_rows = _bf16_downloads(s, pack)
+        bf16_rows = _bf16_downloads(s, pack)
         s.download(rows + bf16_rows)
         s.check_cancelled()
         sources = (find_gguf(prof["base"]), find_gguf(prof["ple"]))
         if None in sources:
             raise RuntimeError("Missing required ISTA GGUF source files for Basalt pack conversion.")
-        override = _bf16_folder(s, pack, bf16_dir) if pack.get("bf16_files") else None
-        note = f" (+ BF16 dense override {override.name})" if override else ""
+        override = (_override_manifest(s, pack["bf16_files"], basalt_engine.find_bf16_override_file, "BF16 override")
+                    if pack.get("bf16_files") else None)
+        note = " (+ BF16 dense override)" if override else ""
         note += f" (grafting drafters/vision from {base_pack.name})" if base_pack else " (standalone Dec-7 MTP)"
-        options = {"bf16_override_dir": override}
+        options = {"bf16_files": override}
     rt, python, vendor = _basalt_python(s)
     out_pack = _basalt_output(s, pack)
     s.log(f"Converting {sources[0].name} + {sources[1].name} -> {out_pack.name}{note}")
@@ -1372,13 +1377,14 @@ def _fetch_rco_sources(s: _Setup, pack: dict, rows: list[_Download], find_ple) -
     s.download(rows)
     s.check_cancelled()
     base, ple, dense = basalt_engine.find_rco_base_file(s.models, s.mid), find_ple(), find_dense()
-    lora = basalt_engine.find_lora_file(s.models, s.mid, "adapter_model.safetensors")
-    if base is None or ple is None or (dense is None and lora is None):
-        raise RuntimeError("Missing required RCO base GGUF, Q8_0 PLE, or rezraf dense/LoRA weights.")
+    if base is None or ple is None:
+        raise RuntimeError("Missing required RCO base GGUF or Q8_0 PLE.")
+    lora = (_override_manifest(s, pack.get("lora_files", {}), basalt_engine.find_lora_file, "LoRA adapter")
+            if dense is None else None)
     return (base, ple), f" (dense_i8 from {dense.name})" if dense else " (PEFT LoRA merge)", {
         "ple_shard": ple,
         "dense_i8_source_pack": dense,
-        "lora_dir": None if dense is not None else lora.parent,
+        "lora_files": lora,
     }
 
 

@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
-import tempfile
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -49,12 +49,16 @@ def profile(models: Path, engine: str, source: dict) -> dict:
 def publish(models: Path, item: dict):
     """Keep incomplete builds out of scans. Never overwrite another conversion or the input."""
     root = models / "converted"
-    root.mkdir(parents=True, exist_ok=True)
+    if not _ID.fullmatch(item["id"]):
+        raise ValueError(f"Invalid conversion profile ID: {item['id']}")
     dest = root / item["id"]
-    if dest.exists():
+    if os.path.lexists(dest):
+        if is_basalt(item["id"]) and not valid_pack(dest / "model.basalt"):
+            raise FileExistsError(
+                f"Conversion folder is incomplete: {dest}. Move it to a backup location and retry conversion."
+            )
         raise FileExistsError(f"Conversion folder already exists: {dest}. Rescan the library.")
-    with tempfile.TemporaryDirectory(dir=root, prefix=".building-") as tmp:
-        stage = Path(tmp)
+    with basalt_ista.owned_build_stage(root) as stage:
         yield stage / "model.basalt"
         source = item["source"]
         if profile_id(item["engine"], Path(source["path"])) != item["id"]:
@@ -63,7 +67,7 @@ def publish(models: Path, item: dict):
             raise ValueError("Incomplete converted Basalt pack")
         record = {"name": item["name"], "quant": item["quant"], "source_id": source["id"]}
         (stage / "profile.json").write_text(json.dumps(record), encoding="utf-8")
-        stage.rename(dest)
+        basalt_ista.move_no_replace(stage, dest)
 
 
 def scan(models: Path, library: gguf_meta.LocalLibrary) -> None:

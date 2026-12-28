@@ -246,18 +246,34 @@ def find_runtime(own_prefix: Path) -> Path | None:
 
 
 def is_checkpoint_complete(folder: Path) -> bool:
-    if not (folder / "config.json").is_file():
-        return False
-    index = folder / "model.safetensors.index.json"
-    if index.is_file():
-        try:
-            weight_map = json.loads(index.read_text(encoding="utf-8")).get("weight_map", {})
-        except (OSError, ValueError):
+    from .basalt_ista import safetensors_header
+
+    try:
+        config_path = folder / "config.json"
+        if not config_path.is_file() or config_path.stat().st_size > 4 << 20:
             return False
-        shards = sorted(set(weight_map.values()))
-        return bool(shards) and all((folder / shard).is_file() and (folder / shard).stat().st_size > 0 for shard in shards)
-    single = folder / "model.safetensors"
-    return single.is_file() and single.stat().st_size > 0
+        config = json.loads(config_path.read_text(encoding="utf-8"))
+        if not isinstance(config, dict) or not config:
+            return False
+        index = folder / "model.safetensors.index.json"
+        if not os.path.lexists(index):
+            safetensors_header(folder / "model.safetensors")
+            return True
+        if not index.is_file() or index.stat().st_size > 64 << 20:
+            return False
+        data = json.loads(index.read_text(encoding="utf-8"))
+        weight_map = data.get("weight_map") if isinstance(data, dict) else None
+        if not isinstance(weight_map, dict) or not weight_map:
+            return False
+        shards: dict[str, set[str]] = {}
+        for name, shard in weight_map.items():
+            if (not name or not isinstance(shard, str) or not shard.endswith(".safetensors")
+                    or any(char in shard for char in "/\\:")):
+                return False
+            shards.setdefault(shard, set()).add(name)
+        return all(names <= safetensors_header(folder / shard)[1].keys() for shard, names in shards.items())
+    except (OSError, ValueError, RecursionError):
+        return False
 
 
 def find_checkpoint_dir(own_models_dir: Path, dir_name: str) -> Path | None:

@@ -20,18 +20,216 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import errno
 import json
 import math
 import os
 import re
+import runpy
+import stat
 import struct
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Callable
+
+_STAGE_PREFIX = ".ai-station-building-"
+_STAGE_MARKER = ".owner"
+_STAGE_OUTPUTS = frozenset({
+    "model.basalt", "model.basalt.part", "model.basalt.tmp", "model.basalt.tmp.part",
+    "model.basalt.tmp.partial", "profile.json", "shard",
+})
+
+
+def move_no_replace(source: Path, dest: Path) -> None:
+    """Atomically publish a file or directory on the same filesystem."""
+    if os.name == "nt":
+        source.rename(dest)
+        return
+    import ctypes
+
+    libc = ctypes.CDLL(None, use_errno=True)
+    if sys.platform == "linux" and hasattr(libc, "renameat2"):
+        result = libc.renameat2(-100, os.fsencode(source), -100, os.fsencode(dest), 1)
+    elif sys.platform == "darwin" and hasattr(libc, "renamex_np"):
+        result = libc.renamex_np(os.fsencode(source), os.fsencode(dest), 4)
+    elif source.is_file():
+        os.link(source, dest)
+        source.unlink()
+        return
+    else:
+        raise OSError(errno.ENOTSUP, "Atomic directory publication is unavailable", str(dest))
+    if result != 0:
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code), str(dest))
+
+
+def _stage_entry(path: Path, kind, device: int) -> os.stat_result:
+    info = path.lstat()
+    if (not info.st_ino or not kind(info.st_mode) or info.st_dev != device
+            or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+        raise OSError(f"Unexpected staging entry: {path}")
+    return info
+
+
+def _stage_identity(stage: Path) -> tuple[os.stat_result, bytes]:
+    parent = stage.parent.stat()
+    info = _stage_entry(stage, stat.S_ISDIR, parent.st_dev)
+    if (not stage.name.startswith(_STAGE_PREFIX) or stage.resolve() != stage.parent.resolve() / stage.name):
+        raise OSError(f"Unexpected staging directory: {stage}")
+    return info, f"AIStation stage v1 {stage.name} {info.st_dev}:{info.st_ino} ".encode()
+
+
+def _lock_stage(handle, role: str) -> None:
+    # Windows range locks are exclusive. Reserve separate bytes for parent and
+    # child, and acquire both for recovery. POSIX flock supports shared readers.
+    if os.name == "nt":
+        import msvcrt
+
+        handle.seek(4097 if role == "child" else 4096)
+        msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 2 if role == "cleanup" else 1)
+    else:
+        import fcntl
+
+        flag = fcntl.LOCK_EX if role == "cleanup" else fcntl.LOCK_SH
+        fcntl.flock(handle.fileno(), flag | fcntl.LOCK_NB)
+
+
+@contextmanager
+def _open_stage(stage: Path, role: str):
+    info, identity = _stage_identity(stage)
+    marker = stage / _STAGE_MARKER
+    marker_info = _stage_entry(marker, stat.S_ISREG, info.st_dev)
+    if marker_info.st_nlink != 1:
+        raise OSError(f"Unexpected staging marker: {marker}")
+    with marker.open("r+b", buffering=0) as handle:
+        _lock_stage(handle, role)
+        handle.seek(0)
+        record = handle.read(512)
+        output_inode = record[1 + len(identity):].strip()
+        if (not os.path.samestat(marker_info, os.fstat(handle.fileno()))
+                or not os.path.samestat(marker_info, marker.lstat())
+                or not os.path.samestat(info, stage.lstat())
+                or not record[1:].startswith(identity) or not output_inode.isdigit()
+                or record[:1] not in ((b"A", b"R") if role == "cleanup" else (b"A",))):
+            raise OSError(f"Staging ownership could not be verified: {stage}")
+        yield handle, info, marker_info, int(output_inode)
+
+
+def _reclaim_stage(stage: Path) -> None:
+    """Remove only known scratch files in an inactive directory created by this protocol."""
+    marker = stage / _STAGE_MARKER
+    output = stage / "output"
+    try:
+        with _open_stage(stage, "cleanup") as (handle, info, marker_info, output_inode):
+            if {entry.name for entry in stage.iterdir()} - {_STAGE_MARKER, output.name}:
+                return
+            # A just-spawned child must not adopt a stage once recovery starts.
+            handle.seek(0)
+            handle.write(b"R")
+            handle.flush()
+            if os.path.lexists(output):
+                output_info = _stage_entry(output, stat.S_ISDIR, info.st_dev)
+                if output_info.st_ino != output_inode:
+                    return
+                files = list(output.iterdir())
+                if any(path.name not in _STAGE_OUTPUTS for path in files):
+                    return
+                entries = [(path, _stage_entry(path, stat.S_ISREG, info.st_dev)) for path in files]
+                if any(entry.st_nlink != 1 for _, entry in entries):
+                    return
+                for path, entry in entries:
+                    if not os.path.samestat(output_info, output.lstat()) or not os.path.samestat(entry, path.lstat()):
+                        return
+                    path.unlink()
+                if not os.path.samestat(output_info, output.lstat()):
+                    return
+                output.rmdir()
+        if os.path.samestat(info, stage.lstat()) and os.path.samestat(marker_info, marker.lstat()):
+            marker.unlink()
+            stage.rmdir()
+    except (OSError, RuntimeError):
+        # Active stages, foreign entries, and filesystem errors leave the directory alone.
+        return
+
+
+@contextmanager
+def owned_build_stage(root: Path):
+    """Allocate same-volume scratch space and reclaim abandoned stages on a subsequent build."""
+    root.mkdir(parents=True, exist_ok=True)
+    root = root.resolve(strict=True)
+    for previous in root.glob(_STAGE_PREFIX + "*"):
+        _reclaim_stage(previous)
+    stage = Path(tempfile.mkdtemp(dir=root, prefix=_STAGE_PREFIX))
+    _, identity = _stage_identity(stage)
+    try:
+        with (stage / _STAGE_MARKER).open("x+b", buffering=0) as marker:
+            _lock_stage(marker, "parent")
+            output = stage / "output"
+            output.mkdir()
+            marker.seek(0)
+            marker.write(b"A" + identity + str(output.stat().st_ino).encode() + b"\n")
+            marker.flush()
+            yield output
+    finally:
+        _reclaim_stage(stage)
+
+
+def managed_stage_for(path: Path) -> Path | None:
+    stage = path.parent.parent
+    if path.parent.name == "output" and stage.name.startswith(_STAGE_PREFIX):
+        return stage
+    return None
+
+
+def run_stage_worker(stage: Path, script: str, args: list[str]) -> None:
+    with _open_stage(stage, "child") as (_, info, _, output_inode):
+        output = _stage_entry(stage / "output", stat.S_ISDIR, info.st_dev)
+        if output.st_ino != output_inode:
+            raise OSError(f"Unexpected staging output directory: {stage}")
+        sys.argv = [script, *args]
+        runpy.run_path(script, run_name="__main__")
+
+
+@contextmanager
+def watch_conversion(proc: subprocess.Popen, cancelled: threading.Event | None):
+    """Terminate a converter even if its output pipe stays silent."""
+    finished = threading.Event()
+    watcher = None
+
+    def stop():
+        if proc.poll() is None:
+            with suppress(ProcessLookupError):
+                proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                with suppress(ProcessLookupError):
+                    proc.kill()
+                proc.wait()
+
+    def watch():
+        while not finished.wait(0.1):
+            if cancelled.is_set():
+                stop()
+                return
+
+    if cancelled is not None:
+        watcher = threading.Thread(target=watch, name="basalt-conversion-cancel", daemon=True)
+        watcher.start()
+    try:
+        yield
+    finally:
+        finished.set()
+        if watcher is not None:
+            watcher.join()
+        stop()
+        if proc.stdout is not None:
+            proc.stdout.close()
 
 GGUF_MAGIC = b"GGUF"
 BASALT_MAGIC = b"BASALTMF"
@@ -391,24 +589,79 @@ def _form_of(name: str) -> str | None:
     return QWEN4_FORM.get(suf)
 
 
-def _index_safetensors_dir(st_dir: Path) -> dict[str, tuple[Path, int, str, list[int]]]:
-    """Index all `.safetensors` files in `st_dir` -> {tensor_name: (path, data_off, dtype, shape)}."""
+def safetensors_header(path: Path) -> tuple[int, dict]:
+    """Read and validate a safetensors header without reading the tensor data."""
+    if not path.is_file():
+        raise ValueError(f"{path}: missing safetensors file")
+    with path.open("rb") as fh:
+        size = os.fstat(fh.fileno()).st_size
+        hlen = int.from_bytes(fh.read(8), "little")
+        if not 2 <= hlen <= min(100_000_000, size - 9):
+            raise ValueError(f"{path}: invalid safetensors header length")
+        header = json.loads(fh.read(hlen))
+    if not isinstance(header, dict):
+        raise ValueError(f"{path}: expected a safetensors header object")
+    header.pop("__metadata__", None)
+    if not header:
+        raise ValueError(f"{path}: no tensors in safetensors header")
+    base = 8 + hlen
+    data_end = 0
+    for name, info in header.items():
+        offsets = info.get("data_offsets") if isinstance(info, dict) else None
+        if (not isinstance(offsets, list) or len(offsets) != 2
+                or any(type(offset) is not int for offset in offsets)
+                or not 0 <= offsets[0] <= offsets[1] <= size - base):
+            raise ValueError(f"{path}: invalid or truncated safetensors data for {name}")
+        data_end = max(data_end, offsets[1])
+    if data_end != size - base:
+        raise ValueError(f"{path}: safetensors data length does not match the header")
+    return base, header
+
+
+def _index_safetensors_dir(st_dir: Path | None, files: dict[str, Path] | None = None,
+                           *, adapter: bool = False) -> dict[str, tuple[Path, int, str, list[int]]]:
+    """Index the explicitly selected shards, or the shards in a manually supplied directory."""
+    if files is None:
+        if st_dir is None or not st_dir.is_dir():
+            raise ValueError(f"Missing safetensors override directory: {st_dir}")
+        files = {path.name: path for path in st_dir.iterdir()}
+    if adapter:
+        files = {"adapter_model.safetensors": files["adapter_model.safetensors"]}
+    index = files.get("model.safetensors.index.json")
+    by_shard = {}
     out: dict[str, tuple[Path, int, str, list[int]]] = {}
-    for path in sorted(Path(st_dir).glob("*.safetensors")):
-        if not path.is_file():
+    for shard, path in sorted(files.items()):
+        if not shard.endswith(".safetensors"):
             continue
-        with path.open("rb") as fh:
-            raw_len = fh.read(8)
-            if len(raw_len) < 8:
-                continue
-            hlen = struct.unpack("<Q", raw_len)[0]
-            hdr = json.loads(fh.read(hlen).decode("utf-8"))
-        base = 8 + hlen
+        base, hdr = safetensors_header(path)
+        by_shard[shard] = set(hdr)
         for name, info in hdr.items():
-            if name == "__metadata__":
-                continue
-            a, _ = info["data_offsets"]
-            out[name] = (path, base + int(a), str(info["dtype"]), [int(d) for d in info["shape"]])
+            if name in out:
+                raise ValueError(f"{path}: duplicate override tensor {name}")
+            start, end = info["data_offsets"]
+            dtype, shape = info.get("dtype"), info.get("shape")
+            if (not isinstance(dtype, str) or not isinstance(shape, list)
+                    or any(type(dim) is not int or dim < 0 for dim in shape)):
+                raise ValueError(f"{path}: invalid safetensors type or shape for {name}")
+            width = {"BF16": 2, "F16": 2, "F32": 4}.get(dtype)
+            if width and end - start != width * math.prod(shape):
+                raise ValueError(f"{path}: invalid safetensors data length for {name}")
+            out[name] = (path, base + start, dtype, shape)
+    if not out:
+        raise ValueError(f"No safetensors override tensors found in {st_dir or 'the manifest'}")
+    if index is not None:
+        data = json.loads(index.read_text(encoding="utf-8"))
+        weights = data.get("weight_map") if isinstance(data, dict) else None
+        if not isinstance(weights, dict) or not weights or not all(isinstance(shard, str) for shard in weights.values()):
+            raise ValueError(f"{index}: invalid safetensors weight_map")
+        # A pinned BF16 diff intentionally uses only the changed shards of a full checkpoint.
+        expected = {shard: set() for shard in by_shard}
+        for name, shard in weights.items():
+            if shard in expected:
+                expected[shard].add(name)
+        for shard, names in by_shard.items():
+            if names != expected[shard]:
+                raise ValueError(f"{index}: tensor manifest does not match {files[shard]}")
     return out
 
 
@@ -425,6 +678,20 @@ def _read_safetensors_f32(entry: tuple[Path, int, str, list[int]], np):
     else:
         raise ValueError(f"{path.name}: unsupported safetensors dtype {dtype}")
     return arr.reshape(shape) if shape else arr
+
+
+def _lora_pairs(index: dict) -> dict[str, tuple[str, str]]:
+    a_suffix, b_suffix = ".lora_A.weight", ".lora_B.weight"
+    stems = {name[:-len(a_suffix)] for name in index if name.endswith((a_suffix, b_suffix))}
+    if not stems:
+        raise ValueError("No LoRA tensor pairs found in the adapter")
+    pairs = {}
+    for stem in sorted(stems):
+        pair = (stem + a_suffix, stem + b_suffix)
+        if any(name not in index for name in pair):
+            raise ValueError(f"Incomplete LoRA tensor pair: {stem}")
+        pairs[stem] = pair
+    return pairs
 
 
 def _gdn_block_source(v_heads: int, k_heads: int, np):
@@ -504,8 +771,10 @@ def convert_ista_to_basalt(
     dflash2_dir: Path | None = None,
     ple_shard: Path | None = None,
     bf16_override_dir: Path | None = None,
+    bf16_files: dict[str, Path] | None = None,
     dense_i8_source_pack: Path | None = None,
     lora_dir: Path | None = None,
+    lora_files: dict[str, Path] | None = None,
     progress_cb: Callable[[int, int, str], None] | None = None,
     cancel_check: Callable[[], bool] | None = None,
 ) -> Path:
@@ -828,9 +1097,9 @@ def convert_ista_to_basalt(
                 arr = dequant_tensor(raw_bytes(sh, t), t.type_name, t.type_id)
                 q8_overrides[tname] = quant_q8_0(arr)
 
-        if bf16_override_dir is not None and bf16_override_dir.is_dir():
+        if bf16_override_dir is not None or bf16_files is not None:
             _emit(min(done_bytes, total_est), total_est, "Splicing BF16 dense overrides")
-            hf_idx = _index_safetensors_dir(bf16_override_dir)
+            hf_idx = _index_safetensors_dir(bf16_override_dir, bf16_files)
             n_q8_ov = 0
             n_flt_ov = 0
             for tname, (sh, t) in where.items():
@@ -858,6 +1127,8 @@ def convert_ista_to_basalt(
                     arr = _apply_hf_transform(arr, how, v_heads=v_heads, k_heads=k_heads, head=S_sz, np=np)
                 else:
                     continue
+                if arr.size != math.prod(t.shape):
+                    raise ValueError(f"BF16 override shape mismatch for {tname}: {arr.shape} vs {t.shape}")
                 if NATIVE_PROJECTION_RE.match(tname):
                     q8_overrides[tname] = quant_q8_0(arr)
                     n_q8_ov += 1
@@ -872,7 +1143,10 @@ def convert_ista_to_basalt(
                         blob = arr.astype("<f4").tobytes()
                     float_overrides[tname] = (dst_form, blob)
                     n_flt_ov += 1
-            override_notes.append(f"bf16_override({bf16_override_dir.name}: {n_q8_ov} q8 + {n_flt_ov} float)")
+            if not (n_q8_ov or n_flt_ov):
+                raise ValueError("BF16 override has no tensors matching the ISTA model")
+            source_name = bf16_override_dir.name if bf16_override_dir else "manifest"
+            override_notes.append(f"bf16_override({source_name}: {n_q8_ov} q8 + {n_flt_ov} float)")
 
         if dense_i8_source_pack is not None and dense_i8_source_pack.is_file():
             _emit(min(done_bytes, total_est), total_est, "Importing 8-bit dense projections from Basalt pack")
@@ -891,30 +1165,27 @@ def convert_ista_to_basalt(
                     n_d8 += 1
             override_notes.append(f"dense_i8_source({dense_i8_source_pack.name}: {n_d8} q8)")
 
-        elif lora_dir is not None and (lora_dir / "adapter_model.safetensors").is_file():
+        elif lora_dir is not None or lora_files is not None:
             _emit(min(done_bytes, total_est), total_est, "Merging PEFT LoRA dense deltas")
-            acfg = json.loads((lora_dir / "adapter_config.json").read_text(encoding="utf-8"))
+            if lora_files is None:
+                lora_files = {name: lora_dir / name for name in ("adapter_config.json", "adapter_model.safetensors")}
+            if not {"adapter_config.json", "adapter_model.safetensors"} <= lora_files.keys():
+                raise ValueError("LoRA adapter requires adapter_config.json and adapter_model.safetensors")
+            acfg = json.loads(lora_files["adapter_config.json"].read_text(encoding="utf-8"))
+            if not isinstance(acfg, dict) or not acfg:
+                raise ValueError("Invalid LoRA adapter_config.json")
             lora_scale = float(acfg.get("lora_alpha", acfg.get("r", 1))) / max(1.0, float(acfg.get("r", 1)))
-            lora_idx = _index_safetensors_dir(lora_dir)
-            pairs: dict[str, tuple[str, str]] = {}
-            for k in lora_idx:
-                if k.endswith(".lora_A.weight"):
-                    stem = k[:-len(".lora_A.weight")]
-                    b_key = stem + ".lora_B.weight"
-                    if b_key in lora_idx:
-                        pairs[stem] = (k, b_key)
+            lora_idx = _index_safetensors_dir(lora_dir, lora_files, adapter=True)
             n_lora = 0
-            for stem, (ak, bk) in sorted(pairs.items()):
+            for stem, (ak, bk) in _lora_pairs(lora_idx).items():
                 m = re.search(r"layers\.(\d+)\.(.+)$", stem)
-                if not m:
-                    continue
+                if not m or m.group(2) not in PEFT_MODULE_TO_GGUF:
+                    raise ValueError(f"Unsupported LoRA tensor: {stem}")
                 layer_i, mod = int(m.group(1)), m.group(2)
-                if mod not in PEFT_MODULE_TO_GGUF:
-                    continue
                 gsuf, how = PEFT_MODULE_TO_GGUF[mod]
                 tname = f"blk.{layer_i}.{gsuf}"
                 if tname not in where:
-                    continue
+                    raise ValueError(f"LoRA tensor has no corresponding base weight: {tname}")
                 _check_cancel()
                 sh, t = where[tname]
                 ne0, ne1 = int(t.shape[0]), int(t.shape[1])
@@ -928,7 +1199,8 @@ def convert_ista_to_basalt(
                     raise ValueError(f"LoRA shape mismatch for {tname}: delta {delta.shape} vs base {base_w.shape}")
                 q8_overrides[tname] = quant_q8_0(base_w + delta)
                 n_lora += 1
-            override_notes.append(f"lora({lora_dir.name}: {n_lora} q8)")
+            source_name = lora_dir.name if lora_dir else "manifest"
+            override_notes.append(f"lora({source_name}: {n_lora} q8)")
 
         # 2c. Write `dense` pool & `dense.index` (and capture BF16 hyper-connection matrices for hc8)
         dense_rows: list[list[str]] = []
@@ -1352,11 +1624,12 @@ def convert_ista_to_basalt(
 
 def splice_bf16_into_basalt_pack(
     base_pack: Path,
-    bf16_dir: Path,
+    bf16_dir: Path | None,
     out_path: Path,
     *,
     name: str,
     basalt_root: Path,
+    bf16_files: dict[str, Path] | None = None,
     progress_cb: Callable[[int, int, str], None] | None = None,
     cancel_check: Callable[[], bool] | None = None,
 ) -> Path:
@@ -1398,9 +1671,8 @@ def splice_bf16_into_basalt_pack(
     k_heads = int(kv.get("qwen4exp.ssm.group_count", 16))
     v_heads = int(kv.get("qwen4exp.ssm.time_step_rank", 32))
 
-    hf_idx = _index_safetensors_dir(bf16_dir)
-    if not hf_idx:
-        raise ValueError(f"{bf16_dir}: no .safetensors shards found")
+    hf_idx = _index_safetensors_dir(bf16_dir, bf16_files)
+    matched = set()
 
     def _resolve_hf_tensor(tname: str) -> np.ndarray | None:
         m = re.match(r"^blk\.(\d+)\.(.+)$", tname)
@@ -1411,6 +1683,7 @@ def splice_bf16_into_basalt_pack(
             hf_name = f"model.language_model.layers.{layer_i}.{HF_INDEXER_QK}"
             if hf_name not in hf_idx:
                 return None
+            matched.add(hf_name)
             full = _read_safetensors_f32(hf_idx[hf_name], np)
             q_rows = int(kv.get("qwen4exp.indexer.head_count", 4)) * int(kv.get("qwen4exp.indexer.head_dim", 128))
             return np.ascontiguousarray(full[:q_rows] if gsuf.startswith("indexer.q_") else full[q_rows:], dtype=np.float32)
@@ -1420,6 +1693,7 @@ def splice_bf16_into_basalt_pack(
         hf_name = f"model.language_model.layers.{layer_i}.{hf_suf}"
         if hf_name not in hf_idx:
             return None
+        matched.add(hf_name)
         arr = _read_safetensors_f32(hf_idx[hf_name], np)
         return _apply_hf_transform(arr, how, v_heads=v_heads, k_heads=k_heads, head=S_sz, np=np)
 
@@ -1531,6 +1805,8 @@ def splice_bf16_into_basalt_pack(
                 raise ValueError(f"dense_i8 total size mismatch: wrote {at}, expected {d8_sec_sz}")
 
         w.add_chunks("dense_i8", _d8_chunks())
+        if not matched:
+            raise ValueError("BF16 override has no tensors matching the base NVFP4 pack")
 
         # 4. Write updated `meta`
         meta["name"] = name
@@ -1538,7 +1814,7 @@ def splice_bf16_into_basalt_pack(
         meta["dense_i8"] = d8_meta
         meta["splice"] = {
             "base_pack": base_pack.name,
-            "bf16_dir": bf16_dir.name,
+            "bf16_dir": bf16_dir.name if bf16_dir else "manifest",
             "dense_i8_modified": d8_patched,
             "dense_float_modified": dense_patched,
         }
@@ -1573,8 +1849,10 @@ def convert_via_basalt_python(
     dflash2_dir: Path | None = None,
     ple_shard: Path | None = None,
     bf16_override_dir: Path | None = None,
+    bf16_files: dict[str, Path] | None = None,
     dense_i8_source_pack: Path | None = None,
     lora_dir: Path | None = None,
+    lora_files: dict[str, Path] | None = None,
     progress_cb: Callable[[int, int], None] | None = None,
     cancel_event: threading.Event | None = None,
     log_cb: Callable[[str], None] | None = None,
@@ -1582,9 +1860,7 @@ def convert_via_basalt_python(
     """Invoke this module under Basalt's Python 3.14 + vendor/ numpy with streaming progress & cancel support."""
     script = (script_path or Path(__file__)).resolve()
     cmd = [
-        str(py_exe), "-I", "-B", "-u", str(script),
         "--shard1", str(shard1),
-        "--out", str(out_path),
         "--name", name,
         "--basalt-root", str(basalt_root),
     ]
@@ -1600,15 +1876,19 @@ def convert_via_basalt_python(
         cmd.extend(["--dflash2-dir", str(dflash2_dir)])
     if ple_shard is not None and ple_shard.is_file():
         cmd.extend(["--ple-shard", str(ple_shard)])
-    if bf16_override_dir is not None and bf16_override_dir.is_dir():
+    if bf16_override_dir is not None:
         cmd.extend(["--bf16-override-dir", str(bf16_override_dir)])
+    if bf16_files is not None:
+        cmd.extend(["--bf16-files", json.dumps({name: str(path) for name, path in bf16_files.items()})])
     if dense_i8_source_pack is not None and dense_i8_source_pack.is_file():
         cmd.extend(["--dense-i8-source-pack", str(dense_i8_source_pack)])
-    if lora_dir is not None and lora_dir.is_dir():
+    if lora_dir is not None:
         cmd.extend(["--lora-dir", str(lora_dir)])
+    if lora_files is not None:
+        cmd.extend(["--lora-files", json.dumps({name: str(path) for name, path in lora_files.items()})])
 
     return _run_basalt_subprocess(
-        cmd,
+        py_exe, script, cmd,
         out_path,
         required_sections=REQUIRED_SECTIONS,
         err_prefix="ISTA -> Basalt pack conversion failed",
@@ -1623,11 +1903,12 @@ def splice_via_basalt_python(
     vendor_dir: Path | None,
     basalt_root: Path,
     base_pack: Path,
-    bf16_dir: Path,
+    bf16_dir: Path | None,
     out_path: Path,
     *,
     name: str,
     script_path: Path | None = None,
+    bf16_files: dict[str, Path] | None = None,
     progress_cb: Callable[[int, int], None] | None = None,
     cancel_event: threading.Event | None = None,
     log_cb: Callable[[str], None] | None = None,
@@ -1635,18 +1916,19 @@ def splice_via_basalt_python(
     """Invoke BF16 -> NVFP4 pack splice under Basalt's bundled Python + NumPy."""
     script = (script_path or Path(__file__)).resolve()
     cmd = [
-        str(py_exe), "-I", "-B", "-u", str(script),
         "--mode", "splice-nvfp4",
         "--base-pack", str(base_pack),
-        "--bf16-override-dir", str(bf16_dir),
-        "--out", str(out_path),
         "--name", name,
         "--basalt-root", str(basalt_root),
     ]
     if vendor_dir is not None and vendor_dir.is_dir():
         cmd.extend(["--vendor-dir", str(vendor_dir)])
+    if bf16_dir is not None:
+        cmd.extend(["--bf16-override-dir", str(bf16_dir)])
+    if bf16_files is not None:
+        cmd.extend(["--bf16-files", json.dumps({name: str(path) for name, path in bf16_files.items()})])
     return _run_basalt_subprocess(
-        cmd,
+        py_exe, script, cmd,
         out_path,
         required_sections=REQUIRED_NVFP4_SECTIONS,
         err_prefix="BF16 -> Basalt NVFP4 splice failed",
@@ -1657,7 +1939,9 @@ def splice_via_basalt_python(
 
 
 def _run_basalt_subprocess(
-    cmd: list[str],
+    py_exe: Path,
+    script: Path,
+    args: list[str],
     out_path: Path,
     *,
     required_sections: frozenset[str],
@@ -1666,60 +1950,56 @@ def _run_basalt_subprocess(
     cancel_event: threading.Event | None = None,
     log_cb: Callable[[str], None] | None = None,
 ) -> Path:
-    creation = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    proc = subprocess.Popen(
-        cmd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        creationflags=creation,
-    )
-    last_lines: list[str] = []
-    last_stage = ""
-    try:
-        assert proc.stdout is not None
-        for raw_line in proc.stdout:
-            if cancel_event and cancel_event.is_set():
-                proc.terminate()
-                raise InterruptedError("Conversion cancelled")
-            line = raw_line.strip()
-            if not line:
-                continue
-            if line.startswith("{") and line.endswith("}"):
-                try:
-                    ev = json.loads(line)
-                    if "done" in ev and "total" in ev:
-                        if progress_cb:
-                            progress_cb(int(ev["done"]), max(1, int(ev["total"])))
-                        st = str(ev.get("stage") or "")
-                        if st and st != last_stage:
-                            last_stage = st
-                            if log_cb:
-                                log_cb(f"[basalt-convert] {st}")
-                        continue
-                except ValueError:
-                    pass
-            last_lines.append(line)
-            if len(last_lines) > 20:
-                last_lines.pop(0)
-            if log_cb:
-                log_cb(f"[basalt-convert] {line}")
-        rc = proc.wait()
+    with owned_build_stage(out_path.parent) as output:
+        staged = output / "model.basalt"
+        cmd = [str(py_exe), "-I", "-B", "-u", str(Path(__file__).with_suffix(".py").resolve()),
+               "--stage-worker", str(output.parent), str(script), *args, "--out", str(staged)]
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        last_lines: list[str] = []
+        last_stage = ""
+        with watch_conversion(proc, cancel_event):
+            assert proc.stdout is not None
+            for raw_line in proc.stdout:
+                if cancel_event and cancel_event.is_set():
+                    raise InterruptedError("Conversion cancelled")
+                line = raw_line.strip()
+                if not line:
+                    continue
+                if line.startswith("{") and line.endswith("}"):
+                    try:
+                        ev = json.loads(line)
+                        if "done" in ev and "total" in ev:
+                            if progress_cb:
+                                progress_cb(int(ev["done"]), max(1, int(ev["total"])))
+                            st = str(ev.get("stage") or "")
+                            if st and st != last_stage:
+                                last_stage = st
+                                if log_cb:
+                                    log_cb(f"[basalt-convert] {st}")
+                            continue
+                    except ValueError:
+                        pass
+                last_lines.append(line)
+                if len(last_lines) > 20:
+                    last_lines.pop(0)
+                if log_cb:
+                    log_cb(f"[basalt-convert] {line}")
+            rc = proc.wait()
         if cancel_event and cancel_event.is_set():
             raise InterruptedError("Conversion cancelled")
-        if rc != 0 or not verify_pack_header(out_path, required_sections=required_sections):
+        if rc != 0 or not verify_pack_header(staged, required_sections=required_sections):
             tail = " | ".join(last_lines[-5:]) if last_lines else f"exit code {rc}"
             raise RuntimeError(f"{err_prefix}: {tail}")
+        os.replace(staged, out_path)
         return out_path
-    finally:
-        if proc.poll() is None:
-            proc.terminate()
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                proc.kill()
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1736,9 +2016,14 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--dflash2-dir", default="")
     ap.add_argument("--ple-shard", default="")
     ap.add_argument("--bf16-override-dir", default="")
+    ap.add_argument("--bf16-files", type=json.loads)
     ap.add_argument("--dense-i8-source-pack", default="")
     ap.add_argument("--lora-dir", default="")
+    ap.add_argument("--lora-files", type=json.loads)
     args = ap.parse_args(argv)
+    bf16_dir = Path(args.bf16_override_dir) if args.bf16_override_dir else None
+    bf16_files = {name: Path(path) for name, path in args.bf16_files.items()} if args.bf16_files is not None else None
+    lora_files = {name: Path(path) for name, path in args.lora_files.items()} if args.lora_files is not None else None
 
     if args.vendor_dir and os.path.isdir(args.vendor_dir):
         sys.path.insert(0, args.vendor_dir)
@@ -1752,14 +2037,15 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps({"done": done, "total": total, "stage": stage}), flush=True)
 
     if args.mode == "splice-nvfp4":
-        if not args.base_pack or not args.bf16_override_dir:
-            ap.error("--mode splice-nvfp4 requires --base-pack and --bf16-override-dir")
+        if not args.base_pack or (bf16_dir is None and bf16_files is None):
+            ap.error("--mode splice-nvfp4 requires --base-pack and --bf16-override-dir or --bf16-files")
         splice_bf16_into_basalt_pack(
             Path(args.base_pack),
-            Path(args.bf16_override_dir),
+            bf16_dir,
             Path(args.out),
             name=args.name,
             basalt_root=Path(args.basalt_root),
+            bf16_files=bf16_files,
             progress_cb=_prog,
         )
         return 0
@@ -1776,13 +2062,18 @@ def main(argv: list[str] | None = None) -> int:
         mmproj_path=Path(args.mmproj) if args.mmproj else None,
         dflash2_dir=Path(args.dflash2_dir) if args.dflash2_dir else None,
         ple_shard=Path(args.ple_shard) if args.ple_shard else None,
-        bf16_override_dir=Path(args.bf16_override_dir) if args.bf16_override_dir else None,
+        bf16_override_dir=bf16_dir,
+        bf16_files=bf16_files,
         dense_i8_source_pack=Path(args.dense_i8_source_pack) if args.dense_i8_source_pack else None,
         lora_dir=Path(args.lora_dir) if args.lora_dir else None,
+        lora_files=lora_files,
         progress_cb=_prog,
     )
     return 0
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["--stage-worker"]:
+        run_stage_worker(Path(sys.argv[2]), sys.argv[3], sys.argv[4:])
+        raise SystemExit(0)
     raise SystemExit(main())
