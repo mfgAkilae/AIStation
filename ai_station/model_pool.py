@@ -9,6 +9,7 @@ import logging
 import os
 import re
 import secrets
+import select
 import shlex
 import signal
 import socket
@@ -17,6 +18,7 @@ import threading
 import time
 import urllib.parse
 from collections import Counter, OrderedDict, deque
+from collections.abc import Callable
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -89,6 +91,10 @@ class PoolConflictError(RuntimeError):
     def __init__(self, code: str, message: str):
         super().__init__(message)
         self.code = code
+
+
+class _ClientDisconnected(Exception):
+    """The inference client closed its connection before forwarding finished."""
 
 
 class PoolHTTPServer(ThreadingHTTPServer):
@@ -1005,6 +1011,7 @@ class Pool:
         self.changed.notify_all()
 
     def _park_loop(self) -> None:
+        thread = threading.current_thread()
         try:
             while True:
                 to_close: list[ExitStack] = []
@@ -1012,6 +1019,9 @@ class Pool:
                     while self.starting is not None and not self.closing.is_set() and self._park_queue:
                         self.changed.wait()
                     if self.closing.is_set() or not self._park_queue:
+                        # Allow the next producer to start a worker before releasing the lock.
+                        self._park_thread = None
+                        self.changed.notify_all()
                         return
                     name, (gen, paths) = self._park_queue.popitem(last=False)
                     if self._park_generation.get(name) != gen:
@@ -1087,12 +1097,12 @@ class Pool:
                     item.close()
         finally:
             with self.changed:
-                self._parking_name = None
-                self._parking_bytes = 0
-                self._parking_cancel = None
-                if self._park_thread is threading.current_thread():
+                if self._park_thread is thread:
+                    self._parking_name = None
+                    self._parking_bytes = 0
+                    self._parking_cancel = None
                     self._park_thread = None
-                self.changed.notify_all()
+                    self.changed.notify_all()
 
     def unload(self, name: str, cold: bool) -> None:
         with self.changed:
@@ -1204,6 +1214,7 @@ class Pool:
         *,
         preferred_gpus: tuple[int, ...] | None = None,
         required_gpu: str | None = None,
+        check_client: Callable[[], None] | None = None,
     ) -> tuple:
         """Prefer a live fit. Only consider eviction on devices that could run this model."""
         route = self.routes[name]
@@ -1215,6 +1226,8 @@ class Pool:
         while not self.closing.is_set():
             if self._await_exit(name):
                 retry_until = time.monotonic() + 3
+            if check_client:
+                check_client()
             rows = pool_cards()
             if self.automatic:
                 rows = {i: dict(card, desktop_reserve_mib=routing.desktop_reserve(card))
@@ -1292,6 +1305,8 @@ class Pool:
                 self.changed.wait(0.05)
                 continue
             if victims:
+                if check_client:
+                    check_client()
                 victim = min(victims, key=lambda n: self.live[n].last_used + self.router.demand.retention(n)) if self.automatic else victims[0]
                 self._event(victim, f"Making room for {name}")
                 stopped[victim] = self._stop(victim)
@@ -1315,11 +1330,15 @@ class Pool:
                 self.changed.wait(0.05)
 
     def _start(self, name: str, stopped: dict[str, Resident], *,
-                preferred_gpus: tuple[int, ...] | None = None, required_gpu: str | None = None) -> Resident:
+                preferred_gpus: tuple[int, ...] | None = None, required_gpu: str | None = None,
+                check_client: Callable[[], None] | None = None) -> Resident:
         while True:
             try:
-                return self._launch(name, stopped, preferred_gpus=preferred_gpus, required_gpu=required_gpu)
+                return self._launch(name, stopped, preferred_gpus=preferred_gpus, required_gpu=required_gpu,
+                                    check_client=check_client)
             except _GpuAllocationError as exc:
+                if check_client:
+                    check_client()
                 # The engine exceeded its estimate. Each retry must free a real worker.
                 devices = set(exc.gpus)
                 others = [n for n in self.live if devices.intersection(self._gpus(n))]
@@ -1334,12 +1353,15 @@ class Pool:
                 stopped[victim] = self._stop(victim)
 
     def _launch(self, name: str, stopped: dict[str, Resident], *,
-                preferred_gpus: tuple[int, ...] | None = None, required_gpu: str | None = None) -> Resident:
+                preferred_gpus: tuple[int, ...] | None = None, required_gpu: str | None = None,
+                check_client: Callable[[], None] | None = None) -> Resident:
         route = self.routes[name]
         # Avoid competing with an unfinished background VirtualLock for the model about to load.
         self._cancel_park(name, wait=True)
         if self.closing.is_set():
             raise RuntimeError("Pool is stopping")
+        if check_client:
+            check_client()
         cfg = worker_config(self.config, route, self.root, dynamic=self.dynamic, preserve_extras=self._preserve_extras)
         if self.dynamic:
             shape = self._sizing.get(name)
@@ -1348,19 +1370,21 @@ class Pool:
                 cfg.context_size = shape[1] or cfg.context_size
             try:
                 cards, launch = self._dynamic_plan(name, cfg, stopped, preferred_gpus=preferred_gpus,
-                                                   required_gpu=required_gpu)
+                                                   required_gpu=required_gpu, check_client=check_client)
             except RuntimeError:
                 if not shape or shape[0] == 1:
                     raise
                 cfg = worker_config(self.config, route, self.root, dynamic=True, preserve_extras=self._preserve_extras)
                 cards, launch = self._dynamic_plan(name, cfg, stopped, preferred_gpus=preferred_gpus,
-                                                   required_gpu=required_gpu)
-            if name in self.live:
-                # Migration was deferred until the target plan succeeded.
-                stopped[name] = self._stop(name)
+                                                   required_gpu=required_gpu, check_client=check_client)
         else:
             waited = self._await_exit(name)
             cards, launch = self._fixed_plan(route, cfg, waited or bool(stopped))
+        if check_client:
+            check_client()
+        if self.dynamic and name in self.live:
+            # Migration was deferred until the target plan succeeded.
+            stopped[name] = self._stop(name)
         self._make_ram_room(name, launch)
         if self.automatic and name in self._goals:
             role, context = self._goals[name]
@@ -1369,12 +1393,16 @@ class Pool:
             except (ValueError, KeyError, TypeError, RuntimeError, OSError):
                 recipe = None
             if recipe:
+                if check_client:
+                    check_client()
                 try:
                     return self._activate(name, recipe[0], cards, recipe[1])
                 except (RuntimeError, OSError):
                     if name in self.live or self.closing.is_set():
                         raise
                     self._event(name, "Measured configuration unavailable, retrying planner settings")
+        if check_client:
+            check_client()
         return self._activate(name, cfg, cards, launch)
 
     def _activate(self, name, cfg, cards, launch):
@@ -1438,6 +1466,7 @@ class Pool:
         queued: bool = False,
         preferred_gpus: tuple[int, ...] | None = None,
         required_gpu: str | None = None,
+        check_client: Callable[[], None] | None = None,
     ) -> Resident:
         """Execute a start whose `self.starting == name` reservation is already held."""
         stopped: dict[str, Resident] = {}
@@ -1446,10 +1475,15 @@ class Pool:
             for n in self._conflicts(name):
                 if required_gpu and required_gpu not in self.live[n].device_ids:
                     continue
+                if check_client:
+                    check_client()
                 stopped[n] = self._stop(n)
             started = time.monotonic()
             self._event(name, "Loading parked weights" if name in self.cache.entries else "Starting engine")
-            if required_gpu:
+            if check_client:
+                slot = self._start(name, stopped, preferred_gpus=preferred_gpus, required_gpu=required_gpu,
+                                   check_client=check_client)
+            elif required_gpu:
                 slot = self._start(name, stopped, required_gpu=required_gpu)
             elif preferred_gpus is not None:
                 slot = self._start(name, stopped, preferred_gpus=preferred_gpus)
@@ -1488,6 +1522,8 @@ class Pool:
         Returns `(status, done_event, error_box)` where `status` is `"already_loaded"`
         or `"loading"`. `self.starting` is visible before returning so an immediate
         status poll observes `"starting"` and concurrent mutations cannot race ahead.
+        Reservation errors, including an overlapping load, are raised to the caller
+        before any background work starts. Worker failures are reported in `error_box`.
         """
         done = threading.Event()
         errors: list[BaseException] = []
@@ -1687,7 +1723,8 @@ class Pool:
 
     @contextmanager
     def lease(self, name: str, timeout: float = 120, *, preferred_gpus: tuple[int, ...] | None = None,
-              priority: str = "normal", required_gpu: str | None = None, helper: bool = False, demand_context: int = 0, role: str = ""):
+              priority: str = "normal", required_gpu: str | None = None, helper: bool = False,
+              demand_context: int = 0, role: str = "", check_client: Callable[[], None] | None = None):
         # Inference and streaming run outside the condition. Never preempt a lease.
         deadline = time.monotonic() + timeout
         level = routing.PRIORITIES[priority]
@@ -1702,6 +1739,8 @@ class Pool:
             self.waiting[name] += 1
             try:
                 while True:
+                    if check_client:
+                        check_client()
                     if self.closing.is_set():
                         raise RuntimeError("Pool is stopping")
                     slot = self.live.get(name)
@@ -1728,7 +1767,7 @@ class Pool:
                         try:
                             try:
                                 slot = self._run_reserved_start(name, queued=True, preferred_gpus=preferred_gpus,
-                                                                required_gpu=required_gpu)
+                                                                required_gpu=required_gpu, check_client=check_client)
                             finally:
                                 self._sizing.pop(name, None)
                                 self._goals.pop(name, None)
@@ -1742,8 +1781,18 @@ class Pool:
                         if self.starting:
                             raise PoolConflictError("model_loading", f"Pool is currently loading {self.starting}")
                         raise PoolConflictError("active_generations", "GPU in use by active requests")
-                    self.changed.wait(min(remaining, 15))
+                    wait = min(remaining, 15)
+                    if check_client:
+                        # Poll the socket without increasing the placement retry rate.
+                        retry_at = time.monotonic() + wait
+                        while wait > 0 and not self.changed.wait(min(wait, 0.25)):
+                            check_client()
+                            wait = retry_at - time.monotonic()
+                    else:
+                        self.changed.wait(wait)
                     self._blocked.discard(name)
+                if check_client:
+                    check_client()
                 slot.active += 1
             finally:
                 self.waiting[name] -= 1
@@ -1823,8 +1872,10 @@ class _StreamCompletion:
 
     _LIMIT = 1024 * 1024  # Bound inspection of a single event, even without line breaks.
 
-    def __init__(self, path):
+    def __init__(self, path, expected_choices=1):
         self.responses = path == "/v1/responses"
+        self.expected_choices = expected_choices if type(expected_choices) is int and expected_choices > 0 else 1
+        self.finished_choices = set()
         self.complete = False
         self.trailing_cr = False
         self.line = bytearray()
@@ -1875,9 +1926,15 @@ class _StreamCompletion:
         if self.responses:
             return obj.get("type") == "response.completed"
         choices = obj.get("choices")
+        if not isinstance(choices, list):
+            return False
         reasons = ("stop", "length", "tool_calls", "function_call", "content_filter")
-        return isinstance(choices, list) and bool(choices) and all(
-            isinstance(c, dict) and c.get("finish_reason") in reasons for c in choices)
+        for choice in choices:
+            if isinstance(choice, dict) and choice.get("finish_reason") in reasons:
+                index = choice.get("index", 0 if self.expected_choices == 1 else None)
+                if type(index) is int and 0 <= index < self.expected_choices:
+                    self.finished_choices.add(index)
+        return len(self.finished_choices) == self.expected_choices
 
 
 def handler_for(pool: Pool):
@@ -1886,6 +1943,23 @@ def handler_for(pool: Pool):
 
         def log_message(self, format, *args):
             LOG.debug(format, *args)
+
+        def _check_client(self) -> None:
+            connection = getattr(self, "connection", None)
+            if connection is None:
+                return
+            try:
+                readable, _, failed = select.select([connection], [], [connection], 0)
+                if not failed and (not readable or connection.recv(1, socket.MSG_PEEK)):
+                    return
+            except ValueError:
+                # Some platforms cap the file descriptors select can monitor.
+                if connection.fileno() >= 0:
+                    return
+            except OSError:
+                pass
+            self.close_connection = True
+            raise _ClientDisconnected
 
         def reply(self, status: int, data: dict, *, head_only: bool = False) -> None:
             body = json.dumps(data).encode()
@@ -2123,7 +2197,8 @@ def handler_for(pool: Pool):
                     pool.unload(name, body.get("cold") is True)
                     self.reply(200, pool.status())
                     return
-                with pool.lease(name, priority="background" if is_subagent else "normal", helper=is_subagent) as worker:
+                with pool.lease(name, priority="background" if is_subagent else "normal", helper=is_subagent,
+                                check_client=None if is_pool_ctl else self._check_client) as worker:
                     if path == "/pool/load":
                         self.reply(200, pool.status())
                         return
@@ -2142,6 +2217,8 @@ def handler_for(pool: Pool):
                     with pool.changed:
                         pool.requests[name] += 1
                     self.forward(worker.config, "POST", target_path, json.dumps(body).encode())
+            except _ClientDisconnected:
+                return
             except ValueError as exc:
                 self.reply(400, {"error": {"message": str(exc)}})
             except KeyError as exc:
@@ -2184,7 +2261,7 @@ def handler_for(pool: Pool):
             report = dict(report, peer_model=peer.model)
             try:
                 self.forward(None, "POST", "/v1/chat/completions", json.dumps(dict(body, model=peer.model)).encode(),
-                             routed=(task, peer.alias, report), peer=peer)
+                             routed=(task, peer.alias, report), peer=peer, expected_choices=body.get("n", 1))
                 return True
             except (OSError, ValueError, RuntimeError, http.client.HTTPException):
                 if self.response_started:
@@ -2231,7 +2308,8 @@ def handler_for(pool: Pool):
                     timeout = 120 if attempt == len(choices) else 1
                     with pool.lease(name, timeout=timeout, preferred_gpus=order,
                                     priority=report["priority"], required_gpu=report["required_gpu"],
-                                    helper=helper, demand_context=task.context, role=task.role) as worker:
+                                    helper=helper, demand_context=task.context, role=task.role,
+                                    check_client=self._check_client) as worker:
                         slot = pool.live[name]
                         if task.kind == "vision" and not slot.vision:
                             with pool.changed:
@@ -2253,7 +2331,7 @@ def handler_for(pool: Pool):
                             pool.requests[name] += 1
                             pool._event(name, f"Routing {body['model']} ({task.kind}) to GPU {slot.gpus}")
                         self.forward(worker.config, "POST", target, json.dumps(payload).encode(),
-                                     routed=(task, name, report))
+                                     routed=(task, name, report), expected_choices=body.get("n", 1))
                         return
                 except PoolConflictError:
                     with pool.changed:
@@ -2295,7 +2373,9 @@ def handler_for(pool: Pool):
             head_only: bool = False,
             routed: tuple[routing.Workload, str, dict] | None = None,
             peer=None,
+            expected_choices=1,
         ) -> None:
+            inference = method == "POST" and (target_path == "/completion" or target_path in _OPENAI_POST_PATHS)
             if routed:
                 task, name, report = routed
                 with pool.changed:
@@ -2306,8 +2386,12 @@ def handler_for(pool: Pool):
                 headers = {"Authorization": f"Bearer {key}"} if key else {}
                 if body is not None:
                     headers["Content-Type"] = "application/json"
+                if inference:
+                    self._check_client()
                 conn.request(method, target_path, body, headers)
                 with conn.getresponse() as result:
+                    if inference:
+                        self._check_client()
                     if routed:
                         if result.status >= 500 or (peer and result.status in (401, 403, 429)):
                             raise RuntimeError("Upstream engine error")
@@ -2325,7 +2409,7 @@ def handler_for(pool: Pool):
                     stream = None
                     if (routed and 200 <= result.status < 300
                             and content_type.partition(";")[0].strip().lower() == "text/event-stream"):
-                        stream = _StreamCompletion(target_path)
+                        stream = _StreamCompletion(target_path, expected_choices)
                     complete = False
                     try:
                         while chunk := result.read1(65536):

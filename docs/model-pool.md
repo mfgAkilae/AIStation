@@ -56,6 +56,8 @@ Compatibility checks apply first. A recent failure can demote a preferred model,
 
 In the automatic pool, waiting requests compete for a free worker slot or the next model load. Requests for independent running workers can proceed in parallel. Priority defaults to `normal` for main requests and `background` for `station/subagent` and direct helper aliases. Assign `high` to favor an interactive profile. The queue is FIFO within each priority and promotes waiters one level every 15 seconds. Active streams and model loads finish uninterrupted. Manual pools keep engine-managed concurrency.
 
+Keep the HTTP connection open until the response arrives. The pool removes disconnected clients from the queue and treats a TCP write-side close as a disconnect. If a model load has already started, it can finish and serve the next request. A second dashboard model switch during a load returns an error and preserves the current selection.
+
 ### GPU assignment
 
 All six profiles start in **Auto**. Existing settings keep their model order, fallback and priority. Clients continue to send the same virtual IDs. No benchmark or profile edit is required.
