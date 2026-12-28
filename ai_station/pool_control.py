@@ -6,7 +6,7 @@ import copy
 import json
 import tempfile
 import threading
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 from . import model_pool
@@ -115,40 +115,59 @@ class DesktopPool:
                 f"Cannot use port {port}. Stop the other listener or change the API port in Settings."
             ) from exc
         thread = threading.Thread(target=server.serve_forever, args=(0.1,), daemon=True, name="model-pool")
-        thread.start()
+        try:
+            thread.start()
+        except RuntimeError:
+            stack.close()
+            raise
         stack.callback(server.shutdown)
         return stack
 
     def rebind(self) -> None:
         """Move the HTTP listener to updated bind_host / api_port without unloading live workers."""
+        with self.prepare_rebind(self.config):
+            pass
+
+    @contextmanager
+    def prepare_rebind(self, candidate: Config):
+        """Reserve the new listener and roll it back if the settings write fails."""
         pool = self.pool
         if not pool:
+            yield
             return
-        new_host = self.config.bind_host
-        new_port = self.config.api_port
-        new_shared = bool(self.config.shared)
+        new_host = candidate.bind_host
+        new_port = candidate.api_port
         if new_host == self.bound_host and new_port == self.bound_port:
+            yield
             return
-        if new_port == self.config.station_port:
+        if new_port == candidate.station_port:
             raise ValueError("Choose a different port from the station dashboard")
         old_server = self._server_resources
         old_host, old_port = self.bound_host, self.bound_port
-        old_server.close()
-        self._server_resources = ExitStack()
+        # A same-port change (e.g. loopback to LAN) needs the old socket released first.
+        released = old_port == new_port and old_host is not None
+        if released:
+            old_server.close()
         try:
-            self._server_resources = self._bind_listener(pool, new_host, new_port)
-            self.bound_host = new_host
-            self.bound_port = new_port
-            self.bound_shared = new_shared
-            self.settings["port"] = new_port
-        except RuntimeError:
-            # Best-effort restore of previous listener if new bind failed.
-            if old_host is not None and old_port is not None:
+            with self._bind_listener(pool, new_host, new_port) as pending:
+                yield
+                self._server_resources = pending.pop_all()
+        except BaseException:
+            if released:
                 try:
                     self._server_resources = self._bind_listener(pool, old_host, old_port)
-                except RuntimeError:
-                    pass
+                except RuntimeError as exc:
+                    self.bound_host = self.bound_port = None
+                    self.bound_shared = False
+                    self.error = f"Could not restore the previous API listener. {exc}"
+                    raise RuntimeError(self.error) from exc
             raise
+        if not released:
+            old_server.close()
+        self.bound_host = new_host
+        self.bound_port = new_port
+        self.bound_shared = bool(candidate.shared)
+        self.settings["port"] = new_port
 
     def update_limits(
         self,
@@ -260,8 +279,7 @@ class DesktopPool:
         available = _validate_devices(routes, cards)
         if data["profile"].get("automatic") and not available and not start:
             raise ValueError("Automatic placement requires a supported GPU")
-        with ExitStack() as stack:
-            server_stack = None
+        with ExitStack() as stack, ExitStack() as servers:
             if start:
                 bind_host = self.config.bind_host
                 bind_shared = bool(self.config.shared)
@@ -270,14 +288,14 @@ class DesktopPool:
                 root = stack.enter_context(tempfile.TemporaryDirectory(prefix="ai-station-pool-"))
                 pool = model_pool.Pool(self.config, data["profile"], Path(root))
                 stack.callback(pool.close)
-                server_stack = self._bind_listener(pool, bind_host, data["port"])
+                servers.enter_context(self._bind_listener(pool, bind_host, data["port"]))
             if persist and not self.config.mock:
                 _atomic_write_json(self.path, data)
             self.settings = data
             self.error = ""
             if start:
                 self.resources = stack.pop_all()
-                self._server_resources = server_stack
+                self._server_resources = servers.pop_all()
                 self.bound_host = bind_host
                 self.bound_port = data["port"]
                 self.bound_shared = bind_shared

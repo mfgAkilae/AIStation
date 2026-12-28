@@ -57,6 +57,8 @@ from . import (
 from .config import (
     ANY_HOST,
     APP_TITLE,
+    BASALT_DRAFTER_MODES,
+    BASALT_KV_MODES,
     GLIMMER_KV_MODES,
     LOCAL_HOST,
     MAX_SLOTS,
@@ -70,7 +72,6 @@ from .config import (
     resource_path,
     save_settings,
 )
-from .engines import basalt as basalt_engine
 
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 LIFECYCLE_PROTOCOL_VERSION = 1
@@ -492,13 +493,12 @@ class Station:
                 if gkey not in free_before or mem_free > free_before[gkey]:
                     free_before[gkey] = mem_free
         rows = hardware.free_without_model(self.gpu_monitor.all_gpus, free_before)
-        cur = self.current_card()
+        # Backend and server capability depend on the target, not the current model.
+        cur = self.gpu_monitor.latest
         if cur is None:
             return None, rows
         adjusted = next((r for r in rows if hardware.gpu_key(r) == hardware.gpu_key(cur)), cur)
-        out = dict(adjusted)
-        out["nvfp4"] = cur.get("nvfp4", True)
-        return out, rows
+        return dict(adjusted), rows
 
     def get_catalog(self, force: bool = False) -> list[dict]:
         now = time.monotonic()
@@ -565,12 +565,12 @@ class Station:
             cand.model = mid
             cand.validate()
         card, rows = cards or self.planning_cards()
-        sec_min = vram.MIN_BASALT_PEER_FREE_MIB if (basalt_engine.is_glm5(mid) or basalt_engine.is_mxfp8(mid)) else vram.MIN_SECOND_GPU_FREE_MIB
+        sec_min = vram.minimum_second_gpu_free_mib(mid)
         sec = hardware.second_card(rows, card, min_free_mib=sec_min) if cand.second_gpu else None
         host = self.gpu_monitor.host
         backend = resolve_backend(cand.backend, card)
         plan = vram.plan_fit(
-            cand, mid, card,
+            cand, mid, card, backend=backend,
             host_ram_gib=float(host.get("ram_total_gib") or 0.0),
             avail_ram_gib=float(host.get("ram_avail_gib") or 0.0),
             second_card=sec,
@@ -953,6 +953,10 @@ class Station:
     ) -> tuple[bool, str]:
         with self._lifecycle_lock:
             result = self._begin_model_start(model_id, auto_download=auto_download, force_reload=force_reload)
+        return self._start_result(result, wait)
+
+    @staticmethod
+    def _start_result(result: tuple[bool, str] | _PoolStart, wait: bool) -> tuple[bool, str]:
         if not isinstance(result, _PoolStart):
             return result
         if result.status == "already_loaded":
@@ -990,21 +994,23 @@ class Station:
             if self.desktop_pool.pool is not None:
                 return False, f"Engine {spec.get('engine')} is unsupported in background mode"
             return self._start_single(mid, auto_download=auto_download)
-        prev_mid = self.active_model_id
-        self.active_model_id = mid
-        if prev_mid and prev_mid != mid:
-            self.vram_guard.clear_event()
-        self.config.sync_active_model(mid)
+
+        def select() -> None:
+            if self.active_model_id and self.active_model_id != mid:
+                self.vram_guard.clear_event()
+            self.active_model_id = mid
+            self.config.sync_active_model(mid)
+
         model_cfg = self.config.for_model(mid)
         card, rows = self.planning_cards()
         backend = self.effective_backend(card, model_id=mid)
         host = self.gpu_monitor.host
-        sec_min = vram.MIN_BASALT_PEER_FREE_MIB if (basalt_engine.is_glm5(mid) or basalt_engine.is_mxfp8(mid)) else vram.MIN_SECOND_GPU_FREE_MIB
+        sec_min = vram.minimum_second_gpu_free_mib(mid)
         sec = hardware.second_card(rows, card, min_free_mib=sec_min) if model_cfg.second_gpu else None
         host_ram = float(host.get("ram_total_gib") or 0.0)
         extra_reserve = int(getattr(self.vram_guard, "extra_reserve_mib", 0) or 0)
         plan = vram.plan_fit(
-            model_cfg, mid, card,
+            model_cfg, mid, card, backend=backend,
             host_ram_gib=host_ram,
             avail_ram_gib=float(host.get("ram_avail_gib") or 0.0),
             second_card=sec, library=self.library,
@@ -1016,10 +1022,13 @@ class Station:
         if setup_snap["state"] == "needed":
             if not auto_download:
                 return False, f"Model/engine requires {setup_snap['missing_gb']:.1f} GB download"
-            return self.setup.start(
+            result = self.setup.start(
                 mid, backend, library=self.library, plan=plan, card=card, host_ram_gib=host_ram,
                 on_done=lambda ready_mid: self._after_setup_done(ready_mid),
             )
+            if result[0]:
+                select()
+            return result
         if self.supervisor.state in ("running", "sleeping", "starting"):
             stopped_ok, stop_err = self.supervisor.stop()
             if not stopped_ok:
@@ -1035,13 +1044,14 @@ class Station:
             pool.refresh_library(self.library)
         if mid not in pool.routes:
             return False, pool.explain_missing(mid)[1]
-        self.sync_enabled_agents(mid)
         preferred = self._preferred_gpus_for(mid)
-        self._launch_gpu = hardware.gpu_key(card) if card else None
         try:
             status, done, errors = pool.start_async(mid, preferred_gpus=preferred, force_reload=force_reload)
         except (model_pool.PoolConflictError, ValueError, RuntimeError, OSError) as exc:
             return False, str(exc)
+        select()
+        self._launch_gpu = hardware.gpu_key(card) if card else None
+        self.sync_enabled_agents(mid)
         return _PoolStart(mid, status, done, errors)
 
     def _start_single(self, model_id: str | None, *, auto_download: bool) -> tuple[bool, str]:
@@ -1057,12 +1067,12 @@ class Station:
         card, rows = self.planning_cards()
         backend = self.effective_backend(card, model_id=mid)
         host = self.gpu_monitor.host
-        sec_min = vram.MIN_BASALT_PEER_FREE_MIB if (basalt_engine.is_glm5(mid) or basalt_engine.is_mxfp8(mid)) else vram.MIN_SECOND_GPU_FREE_MIB
+        sec_min = vram.minimum_second_gpu_free_mib(mid)
         sec = hardware.second_card(rows, card, min_free_mib=sec_min) if model_cfg.second_gpu else None
         host_ram = float(host.get("ram_total_gib") or 0.0)
         extra_reserve = int(getattr(self.vram_guard, "extra_reserve_mib", 0) or 0)
         plan = vram.plan_fit(
-            model_cfg, mid, card,
+            model_cfg, mid, card, backend=backend,
             host_ram_gib=host_ram,
             avail_ram_gib=float(host.get("ram_avail_gib") or 0.0),
             second_card=sec, library=self.library,
@@ -1259,6 +1269,14 @@ class Station:
         mid = catalog.resolve_model_id(model_id)
         if catalog.get_model(mid, self.library) is None:
             return False, f"Unknown model: {model_id}"
+        if pool is not None or (not self.config.mock and not self.supervisor.external and self._has_pool_gpu()):
+            # start_async reserves the worker synchronously. An overlapping request
+            # must fail before changing the selected model or returning success.
+            with self._lifecycle_lock:
+                result = self._begin_model_start(mid, auto_download=auto_download, force_reload=force_reload)
+                if isinstance(result, _PoolStart) or result[0]:
+                    self._select_switch_model(mid, persist=persist)
+            return self._start_result(result, wait=not async_start)
         self._select_switch_model(mid, persist=persist)
         if not async_start:
             return self.start_model(mid, auto_download=auto_download, force_reload=force_reload, wait=True)
@@ -1274,7 +1292,9 @@ class Station:
                     with self._switch_lock:
                         if self._switch_gen != gen:
                             return
-                    self.start_model(mid, auto_download=auto_download, force_reload=force_reload)
+                    ok, message = self.start_model(mid, auto_download=auto_download, force_reload=force_reload)
+                    if not ok:
+                        LOG.warning("Background model switch to %s failed: %s", mid, message)
             except Exception as exc:
                 LOG.exception("Background model switch to %s failed: %s", mid, exc)
             finally:
@@ -3076,15 +3096,17 @@ def make_http_server(station: Station, on_quit=None) -> ThreadingHTTPServer:
                     self._send_json(400, {"ok": False, "error": str(exc)})
                     return
                 try:
-                    res = settings_mod.apply_settings(
-                        station.config,
-                        body,
-                        model_id=target_mid,
-                        active_model_id=station.active_model_id,
-                        persist=True,
-                        reset_model=reset_flag,
-                    )
-                except ValueError as exc:
+                    with station._lifecycle_lock:
+                        res = settings_mod.apply_settings(
+                            station.config,
+                            body,
+                            model_id=target_mid,
+                            active_model_id=station.active_model_id,
+                            persist=True,
+                            reset_model=reset_flag,
+                            prepare_rebind=station.desktop_pool.prepare_rebind,
+                        )
+                except (OSError, RuntimeError, ValueError) as exc:
                     self._send_json(400, {"ok": False, "error": str(exc)})
                     return
                 if res["needs_rescan"]:
@@ -3095,13 +3117,6 @@ def make_http_server(station: Station, on_quit=None) -> ThreadingHTTPServer:
                         idle_minutes=station.config.idle_unload_minutes,
                         reserve_mib=station.config.pool_reserve_mib,
                     )
-                if any(k in res["changed"] for k in ("lan", "api_host", "api_port")) and station.desktop_pool.pool is not None:
-                    try:
-                        with station._lifecycle_lock:
-                            station.desktop_pool.rebind()
-                    except (OSError, RuntimeError, ValueError) as exc:
-                        self._send_json(400, {"ok": False, "error": str(exc)})
-                        return
                 if "model" in res["changed"] and station.config.model:
                     station.active_model_id = station.config.model
                     station.config.sync_active_model(station.active_model_id)
@@ -3415,8 +3430,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--qwen4-profile", choices=("coding", "coding-ram", "coding-agents", "throughput"))
     p.add_argument("--basalt-memory", choices=("auto", "ram", "ssd"))
     p.add_argument("--basalt-loop", choices=("off", "t2", "t3", "t3_cd"))
-    p.add_argument("--basalt-kv", choices=("auto", "int8", "nvfp4"))
-    p.add_argument("--basalt-drafter", choices=("auto", "dflash2", "mtp"),
+    p.add_argument("--basalt-kv", choices=BASALT_KV_MODES)
+    p.add_argument("--basalt-drafter", choices=BASALT_DRAFTER_MODES,
                    help="Basalt speculative drafter (auto = DFlash-2, or mtp for Dec-7 MTP)")
     p.add_argument("--basalt-conversation-cache", type=int, dest="basalt_conversation_cache_gib", metavar="GIB",
                    help="RAM for parked Basalt conversations in GiB (-1 auto, 0 off)")
@@ -3545,7 +3560,7 @@ def _print_dry_run(station: Station) -> int:
     mid = station.active_model_id
     model_cfg = station.config.for_model(mid)
     card, rows = station.planning_cards()
-    sec_min = vram.MIN_BASALT_PEER_FREE_MIB if (basalt_engine.is_glm5(mid) or basalt_engine.is_mxfp8(mid)) else vram.MIN_SECOND_GPU_FREE_MIB
+    sec_min = vram.minimum_second_gpu_free_mib(mid)
     sec = hardware.second_card(rows, card, min_free_mib=sec_min) if model_cfg.second_gpu else None
     backend = station.effective_backend(card, model_id=mid)
     host = station.gpu_monitor.host
@@ -3580,7 +3595,10 @@ def main(argv: list[str] | None = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     # Self-install Linux AppImage into ~/.local/share/ai-station/app on first run (unless --version/--help/--uninstall)
     if os.name != "nt" and not any(a in raw_argv for a in ("--version", "-h", "--help", "--uninstall")):
-        installer.linux_handover(raw_argv)
+        error = installer.linux_handover(raw_argv)
+        if error:
+            print(f"AI Station installation failed: {error}. Retry by running the AppImage again.", file=sys.stderr)
+            return 1
 
     parser = build_parser()
     args = parser.parse_args(raw_argv)
@@ -3658,19 +3676,21 @@ def main(argv: list[str] | None = None) -> int:
         except Exception as exc:
             LOG.warning("Legacy station migration skipped due to error: %s", exc)
 
-    config = load_config(args.config, overrides=overrides)
-
+    model_path = None
     if args.model_file:
-        p = Path(args.model_file).expanduser().resolve()
-        if not p.is_file():
-            print(f"Error: model file not found: {p}", file=sys.stderr)
+        model_path = Path(args.model_file).expanduser().resolve()
+        if not model_path.is_file():
+            print(f"Error: model file not found: {model_path}", file=sys.stderr)
             return 2
-        if str(p) not in config.custom_models:
-            config.custom_models.append(str(p))
-        meta = gguf_meta.inspect_gguf(p)
-        if meta:
-            config.model = meta["id"]
-            config.model_explicit = True
+        meta = gguf_meta.inspect_gguf(model_path)
+        if not meta:
+            print(f"Error: cannot read model metadata: {model_path}", file=sys.stderr)
+            return 2
+        overrides["model"] = meta["id"]
+
+    config = load_config(args.config, overrides=overrides)
+    if model_path and str(model_path) not in config.custom_models:
+        config.custom_models.append(str(model_path))
 
     if args.model_pool:
         from .model_pool import serve

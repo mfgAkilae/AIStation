@@ -1010,9 +1010,11 @@ def _atomic_write_json(path: Path, payload: dict) -> None:
         Path(tmp).unlink(missing_ok=True)
 
 
-def _scope_legacy_tuning(values: dict, path: Path) -> None:
+def _scope_legacy_tuning(values: dict, path: Path, first_target: str = "") -> None:
     """Move pre-v1.1.5 tuning to the file's original model before changing its selection."""
-    mid = str(values.get("model") or "").strip()
+    from .catalog import resolve_model_id
+
+    mid = resolve_model_id(str(values.get("model") or first_target))
     if not mid:
         return
     legacy = {key: values.pop(key) for key in PER_MODEL_KEYS if key in values}
@@ -1034,6 +1036,8 @@ def save_settings(
     reset_model: bool = False,
 ) -> Path:
     """Merge explicit changes into the file, scoping tuning to its target model when known."""
+    from .catalog import resolve_model_id
+
     path = path or settings_path()
     with _SETTINGS_LOCK:
         current: dict = {}
@@ -1049,16 +1053,21 @@ def save_settings(
             except ValueError as exc:
                 backup = _backup_corrupt_config(path)
                 LOG.warning("Config %s was corrupted (%s); backed up to %s", path, exc, backup)
-        _scope_legacy_tuning(current, path)
+        _scope_legacy_tuning(current, path, model_id or values.get("model") or "")
         current.update(values)
-        target = model_id or str(current.get("model") or "").strip()
+        target = resolve_model_id(model_id or str(current.get("model") or ""))
         tuning_keys = PER_MODEL_KEYS.intersection(values)
         if target and (reset_model or tuning_keys):
             # Merge only explicit edits. The runtime map also contains CLI overrides.
             scoped = current.setdefault("model_settings", {})
-            entry = scoped.get(target)
-            if reset_model or not isinstance(entry, dict):
-                entry = {}
+            entry = {}
+            # Merge aliases using the same precedence as load_config. Reset must
+            # also remove the old alias or it will return on the next launch.
+            for key in list(scoped):
+                if resolve_model_id(key) == target:
+                    old = scoped.pop(key)
+                    if not reset_model and isinstance(old, dict):
+                        entry.update(old)
             defaults = per_model_defaults()
             for key in tuning_keys:
                 value = _coerce_loaded_field(path, key, current.pop(key))
@@ -1075,6 +1084,8 @@ def save_settings(
 
 
 def load_config(explicit_path: str | None = None, overrides: dict | None = None) -> Config:
+    from .catalog import resolve_model_id
+
     config = Config()
     path = Path(explicit_path) if explicit_path else app_dir() / CONFIG_NAME
     if not explicit_path and not path.is_file():
@@ -1136,7 +1147,7 @@ def load_config(explicit_path: str | None = None, overrides: dict | None = None)
         defaults = per_model_defaults()
         loaded_ms: dict[str, dict] = {}
         for mid_raw, entry_raw in raw_ms.items():
-            mid = str(mid_raw or "").strip()
+            mid = resolve_model_id(str(mid_raw or ""))
             if not mid or not isinstance(entry_raw, dict):
                 continue
             cleaned: dict = {}
@@ -1146,17 +1157,18 @@ def load_config(explicit_path: str | None = None, overrides: dict | None = None)
                     if coerced != defaults[k]:
                         cleaned[k] = coerced
             if cleaned:
-                loaded_ms[mid] = cleaned
+                loaded_ms.setdefault(mid, {}).update(cleaned)
         config.model_settings = loaded_ms
     if "api_host" not in file_values and file_values.get("lan"):
         config.api_host = ANY_HOST
     if file_values.get("model"):
+        config.model = resolve_model_id(config.model)
         config.model_explicit = True
         if config.model in config.model_settings:
             config.sync_active_model(config.model)
     ovr = overrides or {}
     if ovr.get("model"):
-        new_mid = str(ovr["model"]).strip()
+        new_mid = resolve_model_id(str(ovr["model"]))
         config.model_explicit = True
         if new_mid != config.model:
             config.sync_active_model(new_mid)

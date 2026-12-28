@@ -9,7 +9,7 @@ from contextlib import ExitStack
 from unittest.mock import patch
 from urllib.request import urlopen
 
-from ai_station import app, pool_control, routing, weight_cache
+from ai_station import app, pool_control, routing, settings, weight_cache
 from ai_station.config import Config
 from tests.dashboard import dashboard_source
 from tests.isolation import isolated_env
@@ -134,6 +134,58 @@ class DesktopPoolTests(unittest.TestCase):
             control.configure(self.data, None, self.cards, start=True)
         self.assertFalse(control.path.exists())
         self.assertIsNone(control.pool)
+
+    def test_failed_pool_save_releases_port_for_immediate_retry(self):
+        control = pool_control.DesktopPool(self.cfg)
+        self.addCleanup(control.stop, shutdown=True)
+        with patch.object(pool_control, "_atomic_write_json", side_effect=OSError("disk full")):
+            with self.assertRaisesRegex(OSError, "disk full"):
+                control.configure(self.data, None, self.cards, start=True)
+        self.assertIsNone(control.pool)
+        control.configure(self.data, None, self.cards, start=True)
+        with urlopen(f"http://127.0.0.1:{control.port}/v1/models", timeout=2) as res:
+            self.assertEqual(json.load(res)["data"][0]["id"], "main")
+
+    def test_failed_rebind_and_failed_save_preserve_old_listener_and_allow_retry(self):
+        control = pool_control.DesktopPool(self.cfg)
+        self.addCleanup(control.stop, shutdown=True)
+        control.configure(self.data, None, self.cards, start=True)
+        old = self.cfg.api_port
+        with socket.socket() as busy:
+            busy.bind(("127.0.0.1", 0))
+            busy.listen()
+            new = busy.getsockname()[1]
+            with self.assertRaisesRegex(RuntimeError, "port"):
+                settings.apply_settings(self.cfg, {"api_port": new}, prepare_rebind=control.prepare_rebind)
+        self.assertFalse(self.cfg.save_path().exists())
+        with patch.object(settings, "save_settings", side_effect=OSError("disk full")), self.assertRaises(OSError):
+            settings.apply_settings(self.cfg, {"api_port": new}, prepare_rebind=control.prepare_rebind)
+        self.assertEqual((self.cfg.api_port, control.port), (old, old))
+        with urlopen(f"http://127.0.0.1:{old}/v1/models", timeout=2) as res:
+            self.assertEqual(res.status, 200)
+        settings.apply_settings(self.cfg, {"api_port": new}, prepare_rebind=control.prepare_rebind)
+        self.assertEqual((self.cfg.api_port, control.port), (new, new))
+        self.assertEqual(json.loads(self.cfg.save_path().read_text())["api_port"], new)
+
+    def test_async_pool_switch_rejects_overlap_before_changing_selection(self):
+        station = app.Station(self.cfg)
+        self.addCleanup(station.shutdown)
+        old, new = "qwen4-basalt", "gemma4-31b-q4xl-32g"
+        station._select_switch_model(old, persist=False)
+        station.gpu_monitor.all_gpus = self.cards
+        pool = pool_control.model_pool.Pool(self.cfg, self.data["profile"], self.root)
+        self.addCleanup(pool.close)
+        pool.automatic = True
+        pool.routes[new] = pool.routes["main"]
+        pool.starting = old
+        with patch.object(station.desktop_pool, "pool", pool), patch.object(station, "planning_cards", return_value=(None, [])), \
+                patch.object(station.setup, "check", return_value={"state": "ready"}), patch.object(app, "save_settings") as save:
+            ok, msg = station.switch_model(new, async_start=True)
+            self.assertFalse(ok)
+            self.assertIn(old, msg)
+            self.assertEqual((station.active_model_id, station.config.model), (old, old))
+            save.assert_not_called()
+        pool.starting = None
 
     def test_legacy_pool_port_follows_station_and_preserves_live_listener(self):
         path = self.root / "station.pool.json"

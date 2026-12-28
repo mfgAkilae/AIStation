@@ -233,6 +233,8 @@ python run-station.py --mock
 
 In **Models**, select an installed GGUF and open **GGUF converter**. Review the engine choices, downloads and extra disk space. Choose **Convert to Basalt** or **Prepare for Strata**. Setup runs in the background and can be cancelled. When it finishes, select **Load Model** to switch. Your original GGUF remains available.
 
+After an interruption, retry the conversion. AI Station can reclaim inactive scratch files it marked as its own. It leaves older unmarked files and existing conversion folders in place. If Setup reports an incomplete conversion folder, move the named folder to a backup location before retrying.
+
 The converter supports compatible single-file **Muse Glimmer 1.5 30B** fine-tunes and selected **Qwen4 ISTA** profiles. Muse on Basalt requires Blackwell for inference. Requantizing to NVFP4 can reduce quality, particularly from a low-bit source. Strata Glimmer uses the original file in place. See [supported layouts and storage requirements](MODELS.md#gguf-converter).
 
 ## Muse Glimmer on Strata
@@ -259,6 +261,8 @@ cap is one eighth of the context, with a minimum of 4,096. A 262,144-token slot 
 uses `"compaction": {"auto": true, "buffer": 123048}` to start compaction at 135,000 tokens.
 
 ## Ports & Coexistence
+
+After a restart, AI Station checks its saved launch record against the process listening on the API port. If it cannot confirm the process identity, it treats the server as external. This includes engines left running by older versions without a creation timestamp. Stop those engines from the application that started them before switching models.
 
 | Station | API Port | Dashboard Port | Config Folder |
 | :--- | :---: | :---: | :--- |

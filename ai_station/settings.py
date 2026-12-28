@@ -11,6 +11,8 @@ import socket
 import subprocess
 import threading
 import time
+from collections.abc import Callable
+from contextlib import AbstractContextManager, nullcontext
 
 from . import catalog
 from .config import (
@@ -271,6 +273,7 @@ def apply_settings(
     active_model_id: str | None = None,
     persist: bool = True,
     reset_model: bool = False,
+    prepare_rebind: Callable[[Config], AbstractContextManager] | None = None,
 ) -> dict:
     """Validate and apply global + per-model settings atomically.
 
@@ -314,12 +317,11 @@ def apply_settings(
             setattr(candidate_global, k, v)
         candidate_global.validate()
 
-    # 3. Apply global keys
-    changed_global: list[str] = []
-    for k, v in global_patch.items():
-        if getattr(config, k) != v:
-            _set_global(config, k, v)
-            changed_global.append(k)
+    # Stage all edits on the validated copy. Keep the shared Config object intact
+    # until both the listener and the settings file have accepted the changes.
+    live = config
+    config = candidate_global
+    changed_global = [k for k in global_patch if getattr(live, k) != getattr(config, k)]
     if "model" in changed_global and config.model:
         config.model_explicit = True
         eff_active = catalog.resolve_model_id(config.model)
@@ -342,17 +344,20 @@ def apply_settings(
             config.sync_active_model(target_mid)
     elif model_patch:
         for k, v in model_patch.items():
-            if getattr(config, k) != v:
-                setattr(config, k, v)
+            if getattr(live, k) != v:
                 changed_model.append(k)
 
     changed = [*changed_global, *(k for k in changed_model if k not in changed_global)]
 
-    if persist and (changed or (reset_model and target_mid)):
-        to_save: dict = {k: getattr(config, k) for k in changed_global}
-        if changed_model or reset_model:
-            to_save.update(model_patch)
-        save_settings(to_save, path=config.save_path(), model_id=target_mid, reset_model=reset_model)
+    updates = {k: v for k, v in vars(config).items() if v != getattr(live, k)}
+    rebind = {"lan", "api_host", "api_port"}.intersection(changed_global)
+    with prepare_rebind(config) if prepare_rebind and rebind else nullcontext():
+        if persist and (changed or (reset_model and target_mid)):
+            to_save: dict = {k: getattr(config, k) for k in changed_global}
+            if changed_model or reset_model:
+                to_save.update(model_patch)
+            save_settings(to_save, path=config.save_path(), model_id=target_mid, reset_model=reset_model)
+        vars(live).update(updates)
 
     global_model_keys = MODEL_KEYS - PER_MODEL_KEYS
     needs_restart = any(k in global_model_keys for k in changed_global) or (

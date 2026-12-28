@@ -130,6 +130,58 @@ class ModelSettingsTests(unittest.TestCase):
         settings_mod.apply_settings(cfg, {"slots": 3})
         self.assertEqual(self.saved, {"slots": 3})
 
+    def test_first_target_keeps_modelless_legacy_tuning(self) -> None:
+        self.saved = {"slots": 3, "vision": True}
+        config_mod.save_settings({"basalt_kv": "int8"}, path=self.path, model_id="qwen4-basalt")
+        restored = config_mod.load_config("test.json").for_model("qwen4-basalt")
+        self.assertEqual((restored.slots, restored.vision, restored.basalt_kv), (3, True, "int8"))
+        self.assertNotIn("slots", self.saved)
+
+    def test_save_failure_then_identical_retry_persists_both_scopes(self) -> None:
+        self.saved = {"model": "a", "slots": 3}
+        cfg = config_mod.load_config("test.json")
+        patch = {"slots": 4, "api_port": 9000}
+        with mock.patch.object(settings_mod, "save_settings", side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                settings_mod.apply_settings(cfg, patch)
+        self.assertEqual((cfg.slots, cfg.api_port), (3, 8003))
+        self.assertCountEqual(settings_mod.apply_settings(cfg, patch)["changed"], patch)
+        restored = config_mod.load_config("test.json")
+        self.assertEqual((restored.slots, restored.api_port), (4, 9000))
+
+    def test_cli_alias_scopes_flags_to_canonical_model(self) -> None:
+        cfg = config_mod.load_config("test.json", overrides={"model": "basalt", "slots": 4})
+        self.assertEqual((cfg.model, cfg.for_model("qwen4-basalt").slots), ("qwen4-basalt", 4))
+        self.assertNotIn("basalt", cfg.model_settings)
+
+    def test_reset_also_clears_legacy_alias(self) -> None:
+        self.saved = {"model": "basalt", "model_settings": {"basalt": {"slots": 4}}}
+        cfg = config_mod.load_config("test.json")
+        self.assertEqual(cfg.slots, 4)
+        settings_mod.apply_settings(cfg, {}, reset_model=True)
+        self.assertEqual(config_mod.load_config("test.json").slots, 1)
+        self.assertEqual(self.saved["model_settings"], {})
+
+    def test_cli_local_file_flags_do_not_inherit_the_previous_model(self) -> None:
+        self.saved = {"model": "qwen4-basalt", "slots": 4, "extra_args": "--only-basalt"}
+        with mock.patch.object(app.gguf_meta, "inspect_gguf", return_value={"id": "local:target"}), \
+                mock.patch.object(app, "Station") as station, mock.patch.object(app, "_print_dry_run", return_value=0):
+            self.assertEqual(app.main(["--dry-run", "--config", "test.json", "--model-file", __file__,
+                                       "--slots", "2", "--basalt-kv", "fp8", "--basalt-drafter", "dmtp"]), 0)
+        cfg = station.call_args.args[0]
+        self.assertEqual((cfg.model, cfg.slots, cfg.extra_args), ("local:target", 2, ""))
+        self.assertEqual(cfg.for_model("qwen4-basalt").slots, 4)
+        self.assertEqual((cfg.basalt_kv, cfg.basalt_drafter), ("fp8", "dmtp"))
+
+    def test_linux_handover_error_stops_before_launch(self) -> None:
+        with mock.patch.object(app.os, "name", "posix"), mock.patch.object(app, "Station") as station, \
+                mock.patch.object(app.installer, "linux_handover", return_value="disk full"), \
+                mock.patch.object(app.sys, "stderr", new_callable=io.StringIO) as stderr:
+            self.assertEqual(app.main([]), 1)
+            self.assertIn("disk full", stderr.getvalue())
+            self.assertIn("AppImage", stderr.getvalue())
+            station.assert_not_called()
+
 
 class AppIntegrationTests(unittest.TestCase):
     def test_auto_preset_rechecks_hardware_download_and_saved_settings(self) -> None:
