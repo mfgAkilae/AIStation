@@ -440,6 +440,17 @@ function Write-Log([string]$msg) {
   } catch {}
 }
 
+function Show-UpdateError([string]$message) {
+  Write-Log "FATAL: $message"
+  if ($logPath) { $message += "`n`nUpdate log: $logPath" }
+  try {
+    $shell = New-Object -ComObject WScript.Shell -ErrorAction Stop
+    [void]$shell.Popup($message, 0, 'AI Station update failed', 16)
+  } catch {
+    Write-Log "Could not show update error: $($_.Exception.Message)"
+  }
+}
+
 if ($logPath) {
   try {
     $logDir = Split-Path -Parent $logPath
@@ -509,6 +520,7 @@ function Replace-ExeWithRetry([string]$src, [string]$dst) {
   return $false
 }
 
+$setupError = ''
 try {
   $argList = @()
   if ($argsJson) {
@@ -549,17 +561,21 @@ try {
     }
     $setupJoined = ($setupArgs | ForEach-Object { Quote-WinArg ([string]$_) }) -join ' '
     Write-Log "Running Inno Setup installer $newExe ($setupJoined)"
-    $setupProc = Start-Process -FilePath $newExe -ArgumentList $setupJoined -Wait -PassThru
-    $setupCode = if ($null -ne $setupProc) { $setupProc.ExitCode } else { -1 }
-    Write-Log "Inno Setup finished (exit=$setupCode)"
-    if ($setupCode -ne 0) {
-      throw "Inno Setup installer exited with code $setupCode"
+    try {
+      $setupProc = Start-Process -FilePath $newExe -ArgumentList $setupJoined -Wait -PassThru -ErrorAction Stop
+      $setupCode = if ($null -ne $setupProc) { $setupProc.ExitCode } else { -1 }
+      Write-Log "Inno Setup finished (exit=$setupCode)"
+      if ($setupCode -ne 0) {
+        throw "Inno Setup installer exited with code $setupCode"
+      }
+    } catch {
+      $setupError = $_.Exception.Message
+      $updatedFrom = ''
     }
-    if ($destExe -and (Test-Path -LiteralPath $destExe)) {
-      $target = $destExe
-    } else {
-      throw "Updated executable not found after Inno Setup: $destExe"
+    if (-not $destExe -or -not (Test-Path -LiteralPath $destExe -PathType Leaf)) {
+      throw "AI Station executable not found after Inno Setup: $destExe"
     }
+    $target = $destExe
   } elseif ($portable) {
     if (Replace-ExeWithRetry $newExe $portable) {
       $target = $portable
@@ -587,13 +603,19 @@ try {
   Write-Log "Launching $target (cwd=$workDir, args=$($argList.Count))"
   if ($argList.Count -gt 0) {
     $joined = ($argList | ForEach-Object { Quote-WinArg ([string]$_) }) -join ' '
-    $proc = Start-Process -FilePath $target -ArgumentList $joined -WorkingDirectory $workDir -PassThru
+    $proc = Start-Process -FilePath $target -ArgumentList $joined -WorkingDirectory $workDir -PassThru -ErrorAction Stop
   } else {
-    $proc = Start-Process -FilePath $target -WorkingDirectory $workDir -PassThru
+    $proc = Start-Process -FilePath $target -WorkingDirectory $workDir -PassThru -ErrorAction Stop
   }
   Write-Log "Launched PID=$($proc.Id)"
+  if ($setupError) {
+    Show-UpdateError $setupError
+    exit 1
+  }
 } catch {
-  Write-Log ("FATAL: " + $_.Exception.Message)
+  $message = $_.Exception.Message
+  if ($setupError) { $message = "$setupError. Could not restart AI Station: $message" }
+  Show-UpdateError $message
   exit 1
 } finally {
   if ($scriptSelf) {
@@ -611,6 +633,9 @@ log() {
 if [ -n "$AIS_HANDOFF_LOG" ]; then
   mkdir -p "$(dirname "$AIS_HANDOFF_LOG")" 2>/dev/null || true
   : > "$AIS_HANDOFF_LOG" 2>/dev/null || true
+  if [ -w "$AIS_HANDOFF_LOG" ]; then
+    exec 2>> "$AIS_HANDOFF_LOG"
+  fi
 fi
 log "Handoff started (old_pid=$AIS_OLD_PID, from=$AIS_UPDATED_FROM, new=$AIS_NEW_APP)"
 i=0
@@ -623,16 +648,16 @@ log "Launching $AIS_NEW_APP"
 NEW_APP="$AIS_NEW_APP"
 unset AIS_OLD_PID AIS_NEW_APP AIS_HANDOFF_LOG AIS_STATION_PORT
 # Extract-and-run works on Ubuntu 24.04+ (no libfuse2 by default) and NixOS alike;
-# linux_handover immediately installs into ~/.local/share/ai-station/app and cleans up the temp extract.
+# linux_handover installs into ~/.local/share/ai-station/app.
 export APPIMAGE_EXTRACT_AND_RUN=1
 if [ -f /etc/NIXOS ] && [ ! -e /lib64/ld-linux-x86-64.so.2 ]; then
   for wrap in appimage-run steam-run; do
     if command -v "$wrap" >/dev/null 2>&1; then
-      exec "$wrap" "$NEW_APP" "$@" >/dev/null 2>&1
+      exec "$wrap" "$NEW_APP" "$@" >/dev/null
     fi
   done
 fi
-exec "$NEW_APP" "$@" >/dev/null 2>&1
+exec "$NEW_APP" "$@" >/dev/null
 rc=$?
 log "exec failed with code $rc"
 exit "$rc"
@@ -776,6 +801,7 @@ class UpdateChecker:
         self.error: str = ""
         self._cancelled = False
         self._recheck_after_install = False
+        self._channel_generation = 0
         self._etag: str = ""
         self._last_check_mono: float = 0.0
         self._last_success_mono: float = 0.0
@@ -793,6 +819,7 @@ class UpdateChecker:
     def channel_changed(self) -> None:
         """Forget the offer of the previous channel and look again."""
         with self._lock:
+            self._channel_generation += 1
             if self.status in ("downloading", "verifying", "restarting"):
                 self._recheck_after_install = True
                 return
@@ -865,9 +892,11 @@ class UpdateChecker:
 
     def _run_check(self, manual: bool) -> dict:
         now_mono = time.monotonic()
-        channel = self.channel
         with self._lock:
+            channel = self.channel
+            generation = self._channel_generation
             etag = "" if manual else self._etag
+        error = None
         try:
             if self.config and self.config.mock:
                 rel = None
@@ -892,38 +921,35 @@ class UpdateChecker:
                         not_modified = True
                     else:
                         raise
-            with self._lock:
-                self.checked_at = round(time.time(), 1)
-                self._last_check_mono = now_mono
-                self._last_success_mono = now_mono
-                self._failed_checks = 0
-                self._etag = new_etag
-                self.error = ""
-                switched = channel != self.channel
-                if switched:
-                    self._forget_offer_locked()
-                    self.status = "idle"
-                elif not_modified:
-                    self.status = "available" if self.release else "up_to_date"
-                elif rel is not None:
-                    self.release = rel
-                    self.status = "available"
-                else:
-                    self.release = None
-                    self.status = "up_to_date"
-            if switched:
-                self.check_async()
         except Exception as exc:
             LOG.warning("Update check failed (manual=%s): %s", manual, exc)
-            with self._lock:
+            error = f"Could not check GitHub for updates: {exc}"
+
+        with self._lock:
+            switched = generation != self._channel_generation or channel != self.channel
+            if switched:
+                self._forget_offer_locked()
+                self.status = "idle"
+            else:
                 self.checked_at = round(time.time(), 1)
                 self._last_check_mono = now_mono
-                self._failed_checks += 1
-                if manual:
-                    self.error = f"Could not check GitHub for updates: {exc}"
-                    self.status = "error"
+                if error is not None:
+                    self._failed_checks += 1
+                    if manual:
+                        self.error = error
+                        self.status = "error"
+                    else:
+                        self.status = "available" if self.release else "idle"
                 else:
-                    self.status = "available" if self.release else "idle"
+                    self._last_success_mono = now_mono
+                    self._failed_checks = 0
+                    self._etag = new_etag
+                    self.error = ""
+                    if not not_modified:
+                        self.release = rel
+                    self.status = "available" if self.release else "up_to_date"
+        if switched:
+            self.check_async(manual=manual)
         return self.snapshot()
 
     def start_install(self, on_ready: Callable[[Path], None]) -> dict:

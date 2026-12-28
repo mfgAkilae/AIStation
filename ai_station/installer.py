@@ -311,13 +311,16 @@ def install_linux_app(source: Path) -> Path:
     app = paths["app"]
     staging = app.with_name(app.name + ".new")
     backup = app.with_name(app.name + ".bak")
+    if not app.exists() and backup.exists():
+        # An interrupted swap may have left the previous app only at the backup path.
+        backup.rename(app)
     shutil.rmtree(staging, ignore_errors=True)
-    shutil.rmtree(backup, ignore_errors=True)
     app.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copytree(source, staging, symlinks=True)
     moved_old = False
     try:
+        shutil.copytree(source, staging, symlinks=True)
         if app.exists():
+            shutil.rmtree(backup, ignore_errors=True)
             app.rename(backup)
             moved_old = True
         staging.rename(app)
@@ -341,17 +344,21 @@ def _register_linux_app(paths: dict[str, Path], *, repair: bool = False) -> None
     app = paths["app"]
     start = app / START_FILE
     quoted = "'" + str(start).replace("'", "'\\''") + "'"
+    backup = app.with_name(app.name + ".bak") / START_FILE
+    quoted_backup = "'" + str(backup).replace("'", "'\\''") + "'"
     launcher_sh = (
         "#!/bin/sh\n"
+        f"start={quoted}\n"
+        f"if [ ! -e \"$start\" ] && [ -x {quoted_backup} ]; then start={quoted_backup}; fi\n"
         "# On NixOS without nix-ld (/lib64/ld-linux-x86-64.so.2), wrap FHS AppRun via steam-run/appimage-run.\n"
         "if [ -f /etc/NIXOS ] && [ ! -e /lib64/ld-linux-x86-64.so.2 ]; then\n"
         "  for wrap in steam-run appimage-run; do\n"
         "    if command -v \"$wrap\" >/dev/null 2>&1; then\n"
-        f"      exec \"$wrap\" {quoted} \"$@\"\n"
+        "      exec \"$wrap\" \"$start\" \"$@\"\n"
         "    fi\n"
         "  done\n"
         "fi\n"
-        f"exec {quoted} \"$@\"\n"
+        "exec \"$start\" \"$@\"\n"
     )
     launcher, desktop, icon = paths["launcher"], paths["desktop"], paths["icon"]
     if not repair or not launcher.is_file() or not os.access(launcher, os.X_OK):
@@ -393,8 +400,7 @@ def linux_handover(arguments: list[str]) -> str | None:
                 environment["AIS_MIGRATE_FROM"] = "qwen-station"
             elif appimage_name.startswith("inkling-station"):
                 environment["AIS_MIGRATE_FROM"] = "inkling-station"
-        if source.name.startswith("appimage_extracted_") and os.access(start, os.X_OK):
-            shutil.rmtree(source, ignore_errors=True)
+        # The AppImage runtime owns its extract directory. Keep it intact if execve fails.
         os.execve(str(start), [str(start), *arguments], environment)
     except OSError as exc:
         return str(exc)

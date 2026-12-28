@@ -77,11 +77,16 @@ def loop_release(account=None) -> Release:
     releases = _json(f"https://api.github.com/repos/{repo}/releases?per_page=100", account=account)
     builds = [r for r in releases if not r.get("draft") and not r.get("prerelease")
               and re.fullmatch(r"runtime-basalt-" + SEMVER + r"-loop\d+", r["tag_name"])]
-    if not builds:
-        raise ValueError("No compatible Basalt Loop release")
-    release = max(builds, key=lambda r: numbers(r["tag_name"]))
-    version = release["tag_name"].removeprefix("runtime-basalt-")
-    return Release(version, (_asset(repo, release, f"basalt-{version}-{PLATFORM}-x64.{SUFFIX}"),))
+    for release in sorted(builds, key=lambda r: numbers(r["tag_name"]), reverse=True):
+        version = release["tag_name"].removeprefix("runtime-basalt-")
+        name = f"basalt-{version}-{PLATFORM}-x64.{SUFFIX}"
+        try:
+            asset = _asset(repo, release, name)
+        except ValueError:
+            continue
+        if asset.size > 0:
+            return Release(version, (asset,))
+    raise ValueError("No compatible Basalt Loop release")
 
 
 def q27_release(account=None) -> Release:

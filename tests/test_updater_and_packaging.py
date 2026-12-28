@@ -883,12 +883,14 @@ class UpdaterAndPackagingTests(unittest.TestCase):
             "ai-station.iss": re.findall(
                 r'#define MyAppVersion "([^"]+)"', (root / "windows" / "ai-station.iss").read_text(encoding="utf-8")),
             "README.md": re.findall(
-                r"(?:Download AI Station v|AI-Station-Setup-|AI-Station-)(\d+\.\d+\.\d+)",
+                r"(?:Download AI Station v|AI-Station-Setup-|AI-Station-)(\d+\.\d+\.\d+(?:-[A-Za-z0-9]+\.\d+)?)",
                 (root / "README.md").read_text(encoding="utf-8")),
         }
         if "-" in __version__:
             # The README keeps pointing at the last stable release while a beta is out.
-            self.assertFalse([v for v in found.pop("README.md") if "-" in v])
+            readme_versions = found.pop("README.md")
+            self.assertTrue(readme_versions, "README.md must identify a stable release")
+            self.assertFalse([v for v in readme_versions if "-" in v], "README.md must link to stable releases")
         for name, versions in found.items():
             self.assertEqual(set(versions), {__version__}, name)
 
