@@ -17,7 +17,7 @@ import math
 import re
 import threading
 import time
-from collections import deque
+from collections import OrderedDict, deque
 
 _SAMPLE = re.compile(r"^([A-Za-z_:][A-Za-z0-9_:]*)(?:\{(.*)\})?\s+(\S+)(?:\s+\S+)?$")
 _LABEL = re.compile(r'([A-Za-z_][A-Za-z0-9_]*)="((?:[^"\\]|\\.)*)"')
@@ -451,8 +451,9 @@ class Tracker:
         self._llama_ttft_count: int = 0
         self._llama_req_seq: int = 0
 
-        # Basalt request ledger (deduplicated by Basalt request id)
-        self._basalt_req_ids: set[str] = set()
+        # Basalt and Strata expose overlapping windows of completed requests.
+        self._engine_req_ids: OrderedDict[str, None] = OrderedDict()
+        self._engine_req_window = self._requests.maxlen
         self._strata_finish: dict[str, int] = {}
         self._basalt_prev_reqs: float | None = None
         self._basalt_prev_gen: float | None = None
@@ -583,7 +584,8 @@ class Tracker:
             (self._basalt_prev_reqs is not None and requests < self._basalt_prev_reqs)
             or (self._basalt_prev_gen is not None and generated < self._basalt_prev_gen)
         ):
-            self._basalt_req_ids.clear()
+            self._engine_req_ids.clear()
+            self._engine_req_window = self._requests.maxlen
             self._strata_finish.clear()
             self._basalt_mark = None
             self._totals["peak_gen_tps"] = 0.0
@@ -593,16 +595,19 @@ class Tracker:
 
     def _new_requests_locked(self, rows: list) -> list[dict]:
         """Requests that were not recorded before, oldest first so the newest ends up on top."""
+        self._engine_req_window = max(self._engine_req_window, len(rows))
         fresh = []
         for raw in reversed(rows):
             if not isinstance(raw, dict):
                 continue
             rid = str(raw.get("id") or "")
-            if rid and rid in self._basalt_req_ids:
+            if rid and rid in self._engine_req_ids:
                 continue
             if rid:
-                self._basalt_req_ids.add(rid)
+                self._engine_req_ids[rid] = None
             fresh.append(raw)
+        while len(self._engine_req_ids) > self._engine_req_window:
+            self._engine_req_ids.popitem(last=False)
         return fresh
 
     def _record_engine_request_locked(self, raw: dict, gen_tps: float | None, ttft_s) -> None:

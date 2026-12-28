@@ -515,9 +515,11 @@ def compare(pool, name, device, opt, options, work):
             (select(rows, profile, base) or base) is not base for profile in GOALS):
         # The unchanged launch always runs first. Do not let one slow start decide.
         progress("Measuring the unchanged launch again")
-        with pool.tuning_trial(name, device, {}, opt.cancel) as (slot, key, shape):
+        with pool.tuning_trial(name, device, {}, opt.cancel, expected=base["shape"]) as (slot, key, shape):
             if key != scope_key:
                 raise b.Cancelled
+            if shape != base["shape"]:
+                raise ValueError("Measured settings no longer fit")
             merge(base, screen(slot, {}, shape, opt), True)
     progress("Comparing configurations")
     baseline = dict(base["validation"], quality=base["quality"])

@@ -261,7 +261,8 @@ def request(worker, cancelled, messages, **options):
                 decode=round((n-1)/(end-first), 2) if first and end > first and n > 1 else None,
                 prefill=round((inputs-(cached or 0))/(first-start), 2) if inputs and first and first > start else None,
                 answer=benchmark_checks.recalled(content) if content.strip() and finished else None,
-                stream=None if exhausted else finished and bool(content.strip()),
+                stream=bool(content.strip()) if finished and not exhausted else None,
+                stream_note=None if finished else "Stream ended before completion",
                 no_loop=loop_check(content, reasoning, finished))
 
 
@@ -326,10 +327,11 @@ def measure(worker, cancel, size, parallel, sensors):
     row["grading"] = GRADING
     row["stream_limit"] = limit
     notes = row["check_notes"] = {}
+    stream_note = row.pop("stream_note", None)
     if row["checks"]["stream"] is None:
-        notes["stream"] = f"Output limit reached before a visible answer ({limit} tokens)"
+        notes["stream"] = stream_note or f"Output limit reached before a visible answer ({limit} tokens)"
     elif not row["checks"]["stream"]:
-        notes["stream"] = "Missing visible output or incomplete stream"
+        notes["stream"] = "Missing visible output"
     warm = stream()
     row.update(warm_ttft=warm["ttft"], warm_cached=warm["cached"])
     for name in ("json", "tools", "multi_turn", "coding", "reasoning"):
@@ -550,9 +552,10 @@ class Optimizer:
     def action(self, body):
         action = body.get("action")
         if action == "recheck" and type(body.get("enabled")) is bool:
-            self.recheck = body["enabled"]
-            if not self.recheck:
-                self.pending.clear()
+            with self.lock:
+                self.recheck = body["enabled"]
+                if not self.recheck:
+                    self.pending.clear()
             return
         if action == "qualify" and type(body.get("enabled")) is bool:
             self.qualify = body["enabled"]
@@ -726,6 +729,8 @@ class Optimizer:
         if not self.pending or self.running or not pool.automatic:
             return
         with pool.changed:
+            if pool.starting or pool._queue or any(s.active for s in pool.live.values()):
+                return
             ready = {name: s.worker.engine_label for name, s in pool.live.items()
                      if name in self.pending and s.worker.state == "running"}
         if not ready:
@@ -742,7 +747,7 @@ class Optimizer:
             label = ready.pop(row["model"], None)
             if label and label != row["build"]:
                 try:
-                    self.start([row["model"]], False)
+                    self.start([row["model"]], False, idle=True)
                 except ValueError:
                     pass
                 return
@@ -769,7 +774,10 @@ class Optimizer:
             LOG.warning("Cannot reload %s after tuning: %s", name, exc)
 
     def run(self, pool, names, full, extended=False):
+        from .model_pool import PoolConflictError
+
         state = "failed"
+        recheck_run = self.idle_run and self.suite == "quick"
         try:
             for i, name in enumerate(names, 1):
                 if self.cancel.is_set() or pool.closing.is_set():
@@ -809,6 +817,8 @@ class Optimizer:
                                 self.trial(pool, name, slot, worker, size, extended)
                             except (RuntimeError,) + ERRORS as exc:
                                 self.record_issue(name, f"{size//1024}K test", exc)
+                    if recheck_run and self.cancel.is_set():
+                        raise Cancelled
                     if full and not self.cancel.is_set():
                         from .model_pool import slot_limit
                         other = 2 if (slot.plan.get("slots") or 1) == 1 else 1
@@ -818,6 +828,8 @@ class Optimizer:
                             with pool.trial_slots(name, other, preferred) as alternate:
                                 self.trial(pool, name, pool.live[name], alternate, SIZES[0], extended)
                 except (RuntimeError,) + ERRORS as exc:
+                    if recheck_run and isinstance(exc, PoolConflictError) and exc.code == "active_generations":
+                        raise Cancelled from exc
                     self.record_issue(name, stage, exc)
                 self.finished = i
                 self.store_batch("running")
@@ -825,6 +837,10 @@ class Optimizer:
             state = "completed"
         except Cancelled:
             state = "cancelled"
+            if recheck_run:
+                with self.lock:
+                    if self.recheck and not self.user_cancelled:
+                        self.pending.update(names[self.finished:])
             if self.suite == "tune" and self.idle_run and not self.user_cancelled:
                 with pool.changed:
                     pool.tuner.pending[name] = self.tune_device
@@ -885,5 +901,7 @@ class Optimizer:
 
             row["cyber"] = cyberbench.run(worker, self.cancel, self.station.config,
                                           self.cyber_suites, progress=cyber_progress, on_step=cyber_step)
+        if self.idle_run and self.cancel.is_set():
+            raise Cancelled
         row["comparison"] = changes(row, history(self.path))
         save(self.path, row)
