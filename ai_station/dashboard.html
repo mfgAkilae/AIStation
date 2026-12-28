@@ -739,7 +739,7 @@
       <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true">
         <circle cx="7" cy="7" r="4.8"/><path d="M10.7 10.7L14 14"/>
       </svg>
-      <input class="cmd-input" id="cmdInput" type="text" placeholder="Jump to a model, GPU, or action…" autocomplete="off" spellcheck="false" />
+      <input class="cmd-input" id="cmdInput" type="text" role="combobox" aria-label="Search commands" aria-autocomplete="list" aria-expanded="true" aria-controls="cmdList" placeholder="Jump to a model, GPU, or action…" autocomplete="off" spellcheck="false" />
       <span class="kbd">Esc</span>
     </div>
     <div class="cmd-list" id="cmdList" role="listbox"></div>
@@ -1387,6 +1387,7 @@
       </div>
     </div>
 
+    <div id="settingsError" role="status" aria-live="polite" style="padding:0 20px;color:var(--warn)"></div>
     <div class="dlg-foot">
       <span style="font-size:12px;color:var(--muted)" id="settingsHint">Changes are saved to ai-station.json</span>
       <div style="display:flex;gap:8px;align-items:center">

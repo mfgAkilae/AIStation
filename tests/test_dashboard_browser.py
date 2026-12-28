@@ -176,6 +176,59 @@ class DashboardBrowserTests(unittest.TestCase):
         self.page.run("document.querySelector('.cmd-item').click()")
         self.assertNotEqual(self.page.run("document.documentElement.dataset.theme || ''"), before)
 
+    def test_command_selection_exposes_active_option(self) -> None:
+        self.click("statusPill")
+        self.page.run("cmdInput.dispatchEvent(new KeyboardEvent('keydown', {key: 'ArrowDown', bubbles: true}))")
+        self.assertEqual(self.page.run("cmdInput.getAttribute('aria-activedescendant')"), "cmdOption1")
+        self.assertEqual(self.page.run("cmdOption1.getAttribute('aria-selected')"), "true")
+        self.page.run("cmdInput.value = 'no matching command'; cmdInput.oninput()")
+        self.assertIsNone(self.page.run("cmdInput.getAttribute('aria-activedescendant')"))
+
+    def test_copy_and_settings_failures_are_visible(self) -> None:
+        self.click("btnSettings")
+        self.page.run("""Object.defineProperty(navigator, 'clipboard', {value: {writeText: () => Promise.reject(new Error('denied'))}, configurable: true});
+            lanUrlPreview.value = "http://example.test"; btnCopyLanUrl.click()""")
+        self.page.wait("settingsError.textContent.includes('Clipboard unavailable')")
+        self.page.run("""const original = fetch; window.fetch = (url, opts) => url === '/api/settings' && opts?.method === 'POST'
+            ? Promise.resolve(new Response(JSON.stringify({error: 'Bad setting'}), {status: 400})) : original(url, opts);
+            btnSaveOnly.click()""")
+        self.page.wait("settingsError.textContent.includes('Invalid setting')")
+        self.assertTrue(self.page.run("settingsModal.open"))
+
+    def test_benchmark_retries_after_transient_failure(self) -> None:
+        self.page.run("""const original = fetch; window.benchRequests = 0;
+            window.fetch = (url, opts) => {
+                if (url === '/api/benchmark' && ++benchRequests === 1)
+                    return Promise.resolve(new Response(JSON.stringify({error: 'temporary'}), {status: 503}));
+                return original(url, opts);
+            }; tabBench.click()""")
+        self.page.wait("benchRequests >= 2")
+
+    def test_residency_counts_keep_detail_focus_and_pool_load_uses_pool(self) -> None:
+        self.click("tabStudio")
+        selected = self.page.run("document.querySelector('.m-row.selected').dataset.mid")
+        snapshot = self.station.state_payload()
+        snapshot.update(active_model_id=selected, server={"state": "running", "model_id": selected},
+                        residency={"enabled": True, "loaded": [{"id": "worker", "model": selected,
+                                   "state": "running", "active": 0}],
+                                   "parked": [{"id": "parked-worker", "model": selected, "state": "parked"}]})
+        with mock.patch.object(self.station, "state_payload", return_value=snapshot):
+            self.poll()
+            self.page.wait("!!document.getElementById('btnParkSelected')")
+            self.page.run("detailPane.querySelector('details').open = true; detailPane.querySelector('summary').focus()")
+            snapshot["residency"]["loaded"][0]["active"] = 1
+            self.poll()
+            self.page.wait("btnParkSelected.disabled")
+            self.assertTrue(self.page.run("detailPane.querySelector('details').open && document.activeElement === detailPane.querySelector('summary')"))
+            self.click("tabHome")
+            self.page.wait("!!document.querySelector('[data-mem-action=load]')")
+            self.page.run("""const original = fetch; window.poolRequest = null;
+                window.fetch = (url, opts) => {
+                    if (url === '/api/pool') { poolRequest = JSON.parse(opts.body); return new Promise(() => {}); }
+                    return original(url, opts);
+                }; document.querySelector('[data-mem-action="load"]').click()""")
+            self.assertEqual(self.page.run("poolRequest"), {"action": "load", "name": "parked-worker"})
+
     def test_settings_are_saved_to_the_station(self) -> None:
         self.click("btnSettings")
         self.assertTrue(self.page.run("document.getElementById('settingsModal').open"))

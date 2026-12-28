@@ -391,6 +391,8 @@
         }
         if (d.running || d.tune_enabled) benchTimer=setTimeout(refreshBench,d.running?1500:10000);
       } catch(e) {
+        if (seq !== benchSeq || state.view !== "bench") return;
+        benchTimer = setTimeout(refreshBench, 1500);
         $("bmStatus").classList.remove("hidden");
         $("benchProgress").textContent=e.message;
         if (bmData) bmControls();
@@ -1054,7 +1056,7 @@
           state.data?.engine_updates?.engines.map(e => e.current).join() !== d.engine_updates?.engines.map(e => e.current).join()
         );
         const prevActive = state.data ? state.data.active_model_id : "";
-        const loadedIds = (d.residency?.loaded || []).map((x) => `${x.id}:${x.model}:${x.state}:${x.active}`).join(",");
+        const loadedIds = (d.residency?.loaded || []).map((x) => `${x.id}:${x.model}:${x.state}`).join(",");
         const parkedIds = (d.residency?.parked || []).map((x) => `${x.id}:${x.model}:${x.state}`).join(",");
         const nextResSig = `${d.server?.model_id}|${loadedIds}|${parkedIds}`;
         const residencyChanged = nextResSig !== state.residencySig;
@@ -1063,6 +1065,8 @@
           state.inspectModel = "";
         }
         state.data = d;
+        const parkButton = $("btnParkSelected");
+        if (parkButton) parkButton.disabled = Boolean(modelResidency(d, state.selectedModel).loadedEntry?.active);
         if (state.frozen && (state.frozen.server.state !== d.server.state ||
             state.frozen.server.model_id !== d.server.model_id ||
             (d.server.uptime || 0) < (state.frozen.server.uptime || 0))) {
@@ -2065,10 +2069,7 @@
 
       const copyIdBtn = $("btnCopyModelId");
       if (copyIdBtn) {
-        copyIdBtn.onclick = () => {
-          navigator.clipboard?.writeText(m.id);
-          toast(`Copied model ID: ${m.id}`, "good");
-        };
+        copyIdBtn.onclick = () => copyText(m.id, `Copied model ID: ${m.id}`);
       }
       const loadBtn = $("btnLoadSelected");
       if (loadBtn) {
@@ -2803,9 +2804,9 @@
     async function memoryAction(action, name) {
       try {
         if (action === "load") {
-          const res = await api("/api/switch", {
+          const res = await api("/api/pool", {
             method: "POST", headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ model: name, auto_download: false }),
+            body: JSON.stringify({ action, name }),
           });
           state.inspectModel = name;
           toast(res.message || `Loading ${name}…`, "good");
@@ -2945,12 +2946,14 @@
       const groups = buildCmdItems($("cmdInput").value);
       const flat = [];
       let html = "";
+      const count = groups.reduce((n, g) => n + g.items.length, 0);
+      state.cmdIndex = Math.min(state.cmdIndex, Math.max(0, count - 1));
       for (const g of groups) {
         html += `<div class="cmd-group-lbl">${esc(g.title)}</div>`;
         for (const item of g.items) {
           const idx = flat.length;
           flat.push(item);
-          html += `<button type="button" class="cmd-item${idx === state.cmdIndex ? " active" : ""}" role="option" data-cidx="${idx}">
+          html += `<button type="button" class="cmd-item${idx === state.cmdIndex ? " active" : ""}" role="option" id="cmdOption${idx}" aria-selected="${idx === state.cmdIndex}" data-cidx="${idx}">
             <span>${esc(item.label)}</span>
             <span class="cmd-item-sub">${esc(item.sub)}</span>
           </button>`;
@@ -2958,6 +2961,8 @@
       }
       state.cmdItems = flat;
       if (state.cmdIndex >= flat.length) state.cmdIndex = Math.max(0, flat.length - 1);
+      if (flat.length) $("cmdInput").setAttribute("aria-activedescendant", `cmdOption${state.cmdIndex}`);
+      else $("cmdInput").removeAttribute("aria-activedescendant");
       $("cmdList").innerHTML = html || `<div style="padding:18px;text-align:center;color:var(--muted);font-size:13px">No matching models or actions.</div>`;
       $("cmdList").querySelectorAll("[data-cidx]").forEach((btn) => {
         btn.onclick = () => runCmdItem(Number(btn.dataset.cidx));
@@ -3332,38 +3337,40 @@
     }
     $("routingPanel").ontoggle = refreshDecisions;
 
+    async function copyText(value, success) {
+      try {
+        if (!navigator.clipboard?.writeText) throw new Error("Clipboard unavailable");
+        await navigator.clipboard.writeText(value);
+        if (settingsModal.open) $("settingsError").textContent = success;
+        else toast(success, "good");
+      } catch {
+        const message = "Clipboard unavailable. Copy the value manually.";
+        if (settingsModal.open) $("settingsError").textContent = message;
+        else toast(message, "bad");
+      }
+    }
     for (const id of ["auto","fast","coding","reasoning","subagent","vision"]) {
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = "btn sm";
       btn.textContent = "station/" + id;
-      btn.onclick = async () => {
-        try {
-          await navigator.clipboard.writeText(btn.textContent);
-          toast("Copied " + btn.textContent, "good");
-        } catch { toast("Select the ID and copy it manually"); }
-      };
+      btn.onclick = () => copyText(btn.textContent, "Copied " + btn.textContent);
       $("routeIds").append(btn);
     }
     $("btnCopyApi").onclick = () => {
-      if (!state.data) return;
-      const url = state.data.api_url;
-      navigator.clipboard?.writeText(url);
-      toast("Copied API URL: " + url, "good");
+      if (state.data) copyText(state.data.api_url, "Copied API URL: " + state.data.api_url);
     };
     $("btnCopyCurl").onclick = () => {
       if (!state.data) return;
       const model = state.data.telemetry_model_id || state.data.active_model_id || state.data.active_model?.api_model_id || "ai-station";
       const url = state.data.api_url;
       const snippet = `curl ${url}/chat/completions -H "Content-Type: application/json" -d '${JSON.stringify({model,messages:[{role:"user",content:"Hello!"}]}).replaceAll("'","'\\''")}'`;
-      navigator.clipboard?.writeText(snippet);
-      toast("Copied curl snippet", "good");
+      copyText(snippet, "Copied curl snippet");
     };
     $("btnCopyLog").onclick = () => {
       const txt = ($("logBox") && $("logBox").textContent) || "";
       if (!txt.trim()) { toast("Log is empty"); return; }
-      navigator.clipboard?.writeText(txt);
-      toast("Copied engine log to clipboard", "good");
+      copyText(txt, "Copied engine log to clipboard");
     };
 
     function readA4x2(envStr) {
@@ -3631,6 +3638,7 @@
 
       syncQuickPills();
       syncMuseMirrors();
+      $("settingsError").textContent = "";
       settingsBaseline = collectSettingsPayload();
       switchSettingsTab(tab);
       if (!settingsModal.open) settingsModal.showModal();
@@ -3717,7 +3725,7 @@
     $("s_api_port").addEventListener("input", updateLanHelper);
     $("btnCopyLanUrl").onclick = () => {
       const u = $("lanUrlPreview").value;
-      if (u) { navigator.clipboard?.writeText(u); toast("Copied LAN URL: " + u, "good"); }
+      if (u) copyText(u, "Copied LAN URL: " + u);
     };
     $("btnCopyFirewall").onclick = () => {
       const script = (state.data && state.data.lan_script) || "";
@@ -3726,8 +3734,7 @@
       const port = Number($("s_api_port").value) || 8003;
       const stPort = Number($("s_station_port").value) || 8013;
       const cmd = `powershell -ExecutionPolicy Bypass -File "${script}" -ListenAddress ${host} -Port ${port} -StationPort ${stPort}`;
-      navigator.clipboard?.writeText(cmd);
-      toast("Copied Windows Firewall PowerShell command", "good");
+      copyText(cmd, "Copied Windows Firewall PowerShell command");
     };
     $("s_q27_precision").addEventListener("change", () => {
       $("s_extra_env").value = writeA4x2($("s_extra_env").value, $("s_q27_precision").value);
@@ -3971,6 +3978,7 @@
 
     async function saveSettings(restart) {
       const revision = ++settingsRevision;
+      $("settingsError").textContent = "";
       $("btnSaveOnly").disabled = $("btnSaveRestart").disabled = true;
       try {
         const targetModel = state.catalog.find((m) => m.id === state.settingsModelId) || {};
@@ -3993,7 +4001,8 @@
         }
         pollState().then(() => refreshCatalog(true));
       } catch (e) {
-        toast("Invalid setting: " + e.message, "bad");
+        if (settingsModal.open) $("settingsError").textContent = "Invalid setting: " + e.message;
+        else toast("Invalid setting: " + e.message, "bad");
       } finally {
         $("btnSaveOnly").disabled = $("btnSaveRestart").disabled = false;
       }
