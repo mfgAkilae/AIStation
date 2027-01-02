@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import shutil
 import threading
 import time
@@ -9,7 +10,7 @@ from collections import deque
 from pathlib import Path
 
 from . import catalog, installer, provision
-from .config import Config, save_settings, suggest_storage_dir
+from .config import _CONFIG_LOCK, Config, save_settings, suggest_storage_dir
 from .engines.runtime_download import DownloadCancelled
 
 
@@ -43,14 +44,14 @@ class SetupManager:
         with self._lock:
             self.log.append(f"[{ts}] {msg}")
 
-    def _disk_free_gb(self, folder: Path) -> float:
+    def _disk_free_gb(self, folder: Path) -> float | None:
         probe = folder
         while not probe.exists() and probe.parent != probe:
             probe = probe.parent
         try:
             return round(shutil.disk_usage(probe).free / 1e9, 1)
         except OSError:
-            return 0.0
+            return None
 
     def check(
         self,
@@ -84,7 +85,7 @@ class SetupManager:
                 self.backend = backend
                 self.missing_gb = float(status.get("missing_gb") or 0.0)
                 self.upgrade = provision.setup_needed(status)
-                self.disk_free_gb = free_gb
+                self.disk_free_gb = free_gb if free_gb is not None else 0.0
                 self.reused_from = list(status.get("reused_from") or [])
                 self.state = "done" if status.get("ready") else "needed"
                 self.error = ""
@@ -123,26 +124,30 @@ class SetupManager:
             self.started_at = time.time()
             self.log.clear()
 
-        if storage_dir:
-            self.config.storage_dir = storage_dir
-        elif not self.config.storage_dir and installer.is_packaged():
-            self.config.storage_dir = suggest_storage_dir()
-        if models_dir:
-            self.config.models_dir = models_dir
-
-        # A long conversion must keep its original storage paths even if settings change.
-        config = self.config.for_model(mid) if conversion_gb is not None else self.config
+        # Work on an isolated copy so concurrent config edits never race deepcopy
+        # and failed or cancelled setups never mutate live config.
+        with _CONFIG_LOCK:
+            has_storage = bool(self.config.storage_dir)
+            work_cfg = copy.deepcopy(self.config.for_model(mid) if conversion_gb is not None else self.config)
+        proposed_storage = storage_dir or (
+            suggest_storage_dir() if (not has_storage and installer.is_packaged()) else ""
+        )
+        proposed_models = models_dir or ""
+        if proposed_storage:
+            work_cfg.storage_dir = proposed_storage
+        if proposed_models:
+            work_cfg.models_dir = proposed_models
 
         def worker() -> None:
             try:
                 status = provision.check_installation(
-                    config, mid, backend, library=library, plan=plan, card=card, host_ram_gib=host_ram_gib,
+                    work_cfg, mid, backend, library=library, plan=plan, card=card, host_ram_gib=host_ram_gib,
                 )
                 needed_gb = max(float(status.get("missing_gb") or 0.0), conversion_gb or 0.0)
-                free_gb = self._disk_free_gb(config.resolved_models_dir())
-                if needed_gb > 0 and free_gb > 0 and free_gb < needed_gb + 1.0:
+                free_gb = self._disk_free_gb(work_cfg.resolved_models_dir())
+                if needed_gb > 0 and free_gb is not None and free_gb < needed_gb + 1.0:
                     raise RuntimeError(
-                        f"Not enough disk space in {config.resolved_models_dir()}: "
+                        f"Not enough disk space in {work_cfg.resolved_models_dir()}: "
                         f"need ~{needed_gb:.1f} GB, only {free_gb:.1f} GB free."
                     )
 
@@ -160,7 +165,7 @@ class SetupManager:
                             self.progress = round(min(100.0, max(0.0, done * 100.0 / total)), 1)
 
                 result = provision.provision_model(
-                    config, mid, backend,
+                    work_cfg, mid, backend,
                     library=library,
                     plan=plan,
                     card=card,
@@ -169,31 +174,40 @@ class SetupManager:
                     cancel_event=cancel_ev,
                     log_cb=self._log,
                 )
-                if cancel_ev.is_set() and not (conversion_gb is not None and result.get("ready")):
+                ready = bool(result.get("ready"))
+                if cancel_ev.is_set():
                     raise DownloadCancelled("Cancelled")
 
                 if conversion_gb is not None:
-                    if result.get("ready") and on_done:
+                    if ready and not cancel_ev.is_set() and on_done:
                         on_done(mid)
-                else:
+                elif ready and not cancel_ev.is_set():
+                    with _CONFIG_LOCK:
+                        if proposed_storage:
+                            self.config.storage_dir = proposed_storage
+                        if proposed_models:
+                            self.config.models_dir = proposed_models
+                        save_path = self.config.save_path()
                     save_patch: dict = {"model": mid}
-                    if config.storage_dir:
-                        save_patch["storage_dir"] = config.storage_dir
-                    if config.models_dir:
-                        save_patch["models_dir"] = config.models_dir
+                    if work_cfg.storage_dir:
+                        save_patch["storage_dir"] = work_cfg.storage_dir
+                    if work_cfg.models_dir:
+                        save_patch["models_dir"] = work_cfg.models_dir
                     try:
-                        save_settings(save_patch, path=config.save_path())
+                        save_settings(save_patch, path=save_path)
                     except OSError:
                         pass
 
                 with self._lock:
-                    self.state = "done" if result.get("ready") else "failed"
-                    self.progress = 100.0 if result.get("ready") else self.progress
+                    if cancel_ev.is_set():
+                        raise DownloadCancelled("Cancelled")
+                    self.state = "done" if ready else "failed"
+                    self.progress = 100.0 if ready else self.progress
                     self.missing_gb = float(result.get("missing_gb") or 0.0)
                     self.reused_from = list(result.get("reused_from") or [])
-                    if not result.get("ready"):
+                    if not ready:
                         self.error = "Some required files are still missing after provisioning."
-                if conversion_gb is None and result.get("ready") and on_done:
+                if conversion_gb is None and ready and not cancel_ev.is_set() and on_done:
                     on_done(mid)
             except (DownloadCancelled, InterruptedError):
                 message = "Conversion cancelled" if conversion_gb is not None else "Download cancelled"
@@ -216,6 +230,9 @@ class SetupManager:
             self._cancel.set()
 
     def snapshot(self) -> dict:
+        with _CONFIG_LOCK:
+            storage_dir = self.config.storage_dir
+            models_dir = str(self.config.resolved_models_dir())
         with self._lock:
             return {
                 "state": self.state,
@@ -232,7 +249,7 @@ class SetupManager:
                 "upgrade": self.upgrade,
                 "disk_free_gb": self.disk_free_gb,
                 "reused_from": list(self.reused_from),
-                "storage_dir": self.config.storage_dir or suggest_storage_dir(),
-                "models_dir": str(self.config.resolved_models_dir()),
+                "storage_dir": storage_dir or suggest_storage_dir(),
+                "models_dir": models_dir,
                 "log": list(self.log),
             }

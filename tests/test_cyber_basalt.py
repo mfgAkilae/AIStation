@@ -447,6 +447,89 @@ class CyberBasaltSpliceTests(unittest.TestCase):
             self.assertIsNotNone(w_back)
             self.assertTrue(np.allclose(w_back, -1.25, atol=0.02))
 
+    def test_run_basalt_subprocess_move_no_replace_and_watch_conversion_kills_tree(self) -> None:
+        import os
+        import subprocess
+        import sys
+        import threading
+        import time
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            # 1. _run_basalt_subprocess publishes via move_no_replace (never overwrites existing file)
+            out_pack = tdir / "existing.basalt"
+            out_pack.write_bytes(b"KEEP_USER_PACK")
+            writer = tdir / "emit.py"
+            writer.write_text(
+                "import pathlib, struct, sys\n"
+                "out = pathlib.Path(sys.argv[sys.argv.index('--out') + 1])\n"
+                "hdr = bytearray(65536)\n"
+                "struct.pack_into('<8sIIQ', hdr, 0, b'BASALTMF', 2, 0, 65536)\n"
+                "out.write_bytes(bytes(hdr))\n",
+                encoding="utf-8",
+            )
+            real_verify = basalt_ista.verify_pack_header
+            with mock.patch.object(
+                basalt_ista, "verify_pack_header",
+                side_effect=lambda p, **kw: real_verify(p, min_bytes=65536, required_sections=kw.get("required_sections", frozenset())),
+            ):
+                with self.assertRaises(FileExistsError):
+                    basalt_ista._run_basalt_subprocess(
+                        Path(sys.executable), writer, [], out_pack,
+                        required_sections=frozenset(), err_prefix="failed",
+                    )
+            self.assertEqual(out_pack.read_bytes(), b"KEEP_USER_PACK")
+
+            # 2. watch_conversion kills a silent subprocess and its spawned child process on cancel
+            child_pid_file = tdir / "child.pid"
+            spawner = tdir / "spawn_tree.py"
+            spawner.write_text(
+                "import pathlib, subprocess, sys, time\n"
+                "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])\n"
+                f"pathlib.Path({str(child_pid_file)!r}).write_text(str(child.pid), encoding='utf-8')\n"
+                "time.sleep(30)\n",
+                encoding="utf-8",
+            )
+            proc = subprocess.Popen(
+                [sys.executable, str(spawner)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                start_new_session=os.name != "nt",
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            cancel = threading.Event()
+            with basalt_ista.watch_conversion(proc, cancel):
+                deadline = time.monotonic() + 5
+                while not child_pid_file.is_file() and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                self.assertTrue(child_pid_file.is_file())
+                child_pid = int(child_pid_file.read_text(encoding="utf-8").strip())
+                cancel.set()
+                proc.wait(timeout=10)
+            self.assertIsNotNone(proc.poll())
+            # Verify grandchild was also terminated
+            deadline = time.monotonic() + 5
+            alive = True
+            while time.monotonic() < deadline:
+                if os.name == "nt":
+                    chk = subprocess.run(
+                        ["tasklist", "/FI", f"PID eq {child_pid}", "/NH"],
+                        capture_output=True, text=True, encoding="utf-8", errors="replace",
+                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                    )
+                    alive = str(child_pid) in (chk.stdout or "")
+                else:
+                    try:
+                        os.kill(child_pid, 0)
+                        alive = True
+                    except OSError:
+                        alive = False
+                if not alive:
+                    break
+                time.sleep(0.05)
+            self.assertFalse(alive, f"Grandchild process {child_pid} survived watch_conversion cancel")
+
 
 if __name__ == "__main__":
     unittest.main()

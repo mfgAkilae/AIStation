@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import struct
 import tempfile
 import threading
 import unittest
@@ -13,7 +14,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from unittest import mock
 
-from ai_station import app, autotune, catalog, clients, config as cfg_mod, gguf_meta, hardware, model_pool, provision, vram
+from ai_station import app, autotune, catalog, clients, config as cfg_mod, gguf_meta, hardware, model_pool, provision, supervisor, vram
 from ai_station.engines import basalt as basalt_engine, llamacpp as llamacpp_engine
 
 RTX_5090 = {
@@ -568,6 +569,130 @@ class Mistral5NanoTests(unittest.TestCase):
                 httpd.shutdown()
                 httpd.server_close()
                 station.shutdown()
+
+    def test_local_mistral5_gguf_with_local_mtp_drafter_launches_with_spec_draft_model(self) -> None:
+        # BH-055: _plan_llama_mistral5 must include "drafter" so local Mistral 5 Nano GGUFs pass --spec-draft-model.
+        def _write_gguf(path: Path, kv_pairs: dict) -> None:
+            buf = bytearray(b"GGUF")
+            buf += struct.pack("<IQQ", 3, 0, len(kv_pairs))
+            for k, v in kv_pairs.items():
+                kb = k.encode("utf-8")
+                buf += struct.pack("<Q", len(kb)) + kb
+                if isinstance(v, str):
+                    vb = v.encode("utf-8")
+                    buf += struct.pack("<IQ", 8, len(vb)) + vb
+                elif isinstance(v, int):
+                    buf += struct.pack("<II", 4, v)
+            path.write_bytes(bytes(buf))
+
+        with isolated_env() as tmp:
+            work_dir = tmp / "work"
+            models_dir = tmp / "models"
+            models_dir.mkdir(parents=True)
+            target_p = models_dir / "Custom-NemoChonk-Nano-95B-IQ2_XXS.gguf"
+            mtp_p = models_dir / "mtp-Custom-NemoChonk-Nano-95B-Q8_0.gguf"
+            _write_gguf(target_p, {
+                "general.architecture": "nemochonk",
+                "general.name": "Custom NemoChonk Nano 95B",
+                "nemochonk.block_count": 40,
+                "nemochonk.embedding_length": 3072,
+                "nemochonk.attention.head_count": 16,
+                "nemochonk.attention.head_count_kv": 1,
+                "nemochonk.attention.key_length": 256,
+                "nemochonk.expert_count": 512,
+                "nemochonk.expert_used_count": 10,
+                "nemochonk.context_length": 1_048_576,
+            })
+            _write_gguf(mtp_p, {
+                "general.architecture": "nemochonk",
+                "general.name": "MTP Custom NemoChonk Nano 95B",
+                "nemochonk.block_count": 1,
+                "nemochonk.embedding_length": 3072,
+            })
+            _make_fake_llama_bin(work_dir / "bin" / f"{llamacpp_engine.NEMOCHONK_LLAMA_TAG}-cuda", backend="cuda")
+
+            lib = gguf_meta.scan_local_library([models_dir])
+            self.assertEqual(len(lib.models), 1)
+            self.assertEqual(len(lib.drafters), 1)
+            local_id = lib.models[0]["id"]
+            # Size target & drafter realistically (~20 GiB + ~2 GiB) so drafter fits cleanly on 32 GB GPU
+            lib.models[0]["bytes"] = 20 * (1024 ** 3)
+            lib.drafters[0]["bytes"] = 2 * (1024 ** 3)
+
+            cfg = cfg_mod.Config(
+                storage_dir=str(work_dir), models_dir=str(models_dir), scan_dirs=[],
+                model=local_id, context_size=262_144, vision=False, spec_enabled=True,
+            )
+            plan = vram.plan_fit(cfg, local_id, RTX_5090, library=lib, host_ram_gib=64.0)
+            self.assertTrue(plan["ok"], plan.get("error"))
+            self.assertFalse(plan["drafter_dropped"])
+            self.assertEqual(plan["spec_type"], "ngram-mod,draft-mtp")
+            self.assertIsNotNone(plan.get("drafter"))
+            self.assertEqual(Path(plan["drafter"]["path"]), mtp_p.resolve())
+
+            launch = supervisor.build_launch_spec(cfg, local_id, "cuda", RTX_5090, library=lib, host_ram_gib=64.0)
+            self.assertTrue(launch["ok"], launch.get("error"))
+            cmd = launch["cmd"]
+            self.assertIn("--spec-draft-model", cmd)
+            self.assertEqual(Path(cmd[cmd.index("--spec-draft-model") + 1]), mtp_p.resolve())
+
+            # When VRAM is tight and drafter is dropped to save MoE layers, plan["drafter"] must be None
+            tight_card = dict(RTX_3080_TI, index=0)
+            lib.models[0]["bytes"] = 26 * (1024 ** 3)
+            lib.drafters[0]["bytes"] = 4 * (1024 ** 3)
+            plan_dropped = vram.plan_fit(cfg, local_id, tight_card, library=lib, host_ram_gib=64.0)
+            self.assertTrue(plan_dropped["ok"], plan_dropped.get("error"))
+            self.assertTrue(plan_dropped["drafter_dropped"])
+            self.assertIsNone(plan_dropped.get("drafter"))
+
+    def test_mistral5_gguf_split_budget_consistency_and_q4_stepdown(self) -> None:
+        # BH-056 Part A: Multi-GPU split accounts for 2nd-GPU overhead and keeps cpu_layers/offload_gib/needed_gib consistent.
+        cfg_split = cfg_mod.Config(model="mistral5-nano-official-mxfp4", second_gpu=True, vision=False, spec_enabled=False)
+        p_overflow = vram.plan_fit(
+            cfg_split, "mistral5-nano-official-mxfp4", RTX_5090, second_card=RTX_3080_TI, host_ram_gib=64.0,
+        )
+        self.assertTrue(p_overflow["ok"], p_overflow.get("error"))
+        self.assertTrue(p_overflow["split"])
+        # 53.4 GB (~49.7 GiB) exceeds RTX 5090 (30,000 MiB) + RTX 3080 Ti (11,500 MiB) = ~40.5 GiB combined -> must spill!
+        self.assertGreater(p_overflow["cpu_layers"], 0)
+        self.assertLess(p_overflow["gpu_expert_pct"], 100)
+        self.assertGreater(p_overflow["offload_gib"], 0.0)
+        combined_free_gib = (RTX_5090["mem_free"] + RTX_3080_TI["mem_free"]) / 1024.0
+        self.assertLessEqual(p_overflow["needed_gib"], combined_free_gib + 0.05)
+        self.assertGreater(p_overflow["fixed_gib"] + p_overflow["offload_gib"], 49.0)
+
+        # Model that fits 100% across both GPUs reports 0 cpu_layers/offload_gib and includes 2nd-GPU split overhead vs solo
+        cfg_iq2_solo = cfg_mod.Config(model="mistral5-nano-fast-iq2", second_gpu=False, vision=False, spec_enabled=False, context_size=131_072)
+        cfg_iq2_split = cfg_mod.Config(model="mistral5-nano-fast-iq2", second_gpu=True, vision=False, spec_enabled=False, context_size=131_072)
+        p_solo = vram.plan_fit(cfg_iq2_solo, "mistral5-nano-fast-iq2", RTX_5090, host_ram_gib=64.0)
+        p_split = vram.plan_fit(cfg_iq2_split, "mistral5-nano-fast-iq2", RTX_5090, second_card=RTX_3080_TI, host_ram_gib=64.0)
+        self.assertTrue(p_solo["ok"] and p_split["ok"])
+        self.assertTrue(p_split["split"])
+        self.assertEqual(p_split["cpu_layers"], 0)
+        self.assertEqual(p_split["gpu_expert_pct"], 100)
+        self.assertEqual(p_split["offload_gib"], 0.0)
+        self.assertGreater(p_split["needed_gib"], p_solo["needed_gib"])
+
+        # BH-056 Part B: Q4_0 step-down includes 1M and 512K instead of dropping straight to 256K.
+        cfg_1m = cfg_mod.Config(
+            model="mistral5-nano-official-mxfp4", context_size=1_048_576, kv_cache="auto",
+            vision=False, spec_enabled=False, fit_context=True,
+        )
+        # ~13.0 GiB free: Q8_0 1M fails on Windows & Linux, Q4_0 1M fits on both
+        card_1m_q4 = dict(RTX_4090, mem_free=13_300.0)
+        p_1m = vram.plan_fit(cfg_1m, "mistral5-nano-official-mxfp4", card_1m_q4, host_ram_gib=64.0)
+        self.assertTrue(p_1m["ok"], p_1m.get("error"))
+        self.assertTrue(p_1m["kv_downgraded"])
+        self.assertEqual((p_1m["kv_k"], p_1m["kv_v"]), ("q4_0", "q4_0"))
+        self.assertEqual(p_1m["context"], 1_048_576)
+
+        # ~10.7 GiB free: Q4_0 1M fails on Windows & Linux, Q4_0 512K fits on both
+        card_512k_q4 = dict(RTX_4090, mem_free=11_000.0)
+        p_512k = vram.plan_fit(cfg_1m, "mistral5-nano-official-mxfp4", card_512k_q4, host_ram_gib=64.0)
+        self.assertTrue(p_512k["ok"], p_512k.get("error"))
+        self.assertTrue(p_512k["kv_downgraded"])
+        self.assertEqual((p_512k["kv_k"], p_512k["kv_v"]), ("q4_0", "q4_0"))
+        self.assertEqual(p_512k["context"], 524_288)
 
 
 if __name__ == "__main__":

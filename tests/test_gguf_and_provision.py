@@ -263,8 +263,10 @@ class GgufAndProvisionTests(unittest.TestCase):
                 out_path.write_bytes(b"converted")
                 return out_path
 
+            fake_conv_root = own / "engine" / basalt_engine.V0100_CONVERTER_BUILD
             with (
                 mock.patch.object(basalt_engine, "discover_sibling_assets", return_value=fake_sibs),
+                mock.patch.object(basalt_engine, "install_v0100_converter", return_value=fake_conv_root) as install_conv,
                 mock.patch.object(qwen4_engine, "find_profile_file", side_effect=fake_find_prof),
                 mock.patch.object(qwen4_engine, "find_executable", return_value=own / "engine" / "llama-server.exe"),
                 mock.patch.object(basalt_engine, "find_base_pack_for_graft", return_value=base_pack),
@@ -278,14 +280,61 @@ class GgufAndProvisionTests(unittest.TestCase):
                 self.assertEqual([m["key"] for m in chk["missing"]], ["basalt_ista_pack"])
 
                 provision.provision_model(cfg, "qwen4-basalt-ista-iq3xxs", "cuda")
+                install_conv.assert_called_once()
                 self.assertEqual(len(converted_calls), 1)
                 c = converted_calls[0]
+                self.assertEqual(c["basalt_root"], fake_conv_root)
                 self.assertEqual(c["shard1"], s1)
                 self.assertEqual(c["shard2"], s2)
                 self.assertEqual(c["mmproj_path"], mm)
                 self.assertEqual(c["base_pack"], base_pack)
                 self.assertTrue(str(c["script_path"]).endswith("basalt_ista.py"))
                 self.assertEqual(c["out_path"].name, basalt_engine.ISTA_IQ3_PACK)
+
+    def test_windows_basalt_engine_ready_requires_cublas13(self) -> None:
+        with isolated_env() as root:
+            own = root / "own"
+            rt = own / "engine" / basalt_engine.BUILD
+            (rt / "bin").mkdir(parents=True)
+            (rt / "serve").mkdir(parents=True)
+            (rt / "vendor" / "numpy").mkdir(parents=True)
+            (rt / "bin" / ("basalt.exe" if os.name == "nt" else "basalt")).write_bytes(b"bin")
+            (rt / "serve" / "server.py").write_text("# srv", encoding="utf-8")
+            (rt / "vendor" / "numpy" / "__init__.py").write_text("", encoding="utf-8")
+            if os.name == "nt":
+                (rt / "python").mkdir(parents=True)
+                (rt / "python" / "python.exe").write_bytes(b"py")
+
+            cfg = Config(storage_dir=str(own), scan_dirs=[])
+            fake_sibs = {"qwen_prefixes": [], "llama_bin_roots": [], "model_dirs": []}
+            with (
+                mock.patch.object(basalt_engine, "discover_sibling_assets", return_value=fake_sibs),
+                mock.patch.object(qwen4_engine, "discover_sibling_assets", return_value=fake_sibs),
+                mock.patch.object(qwen4_engine, "find_executable", return_value=None),
+                mock.patch.object(qwen4_engine, "_system_cublas", return_value=False),
+                mock.patch.object(provision.os, "name", "nt"),
+                mock.patch.object(qwen4_engine.os, "name", "nt"),
+                mock.patch.object(provision.shutil, "which", return_value=None),
+            ):
+                chk = provision.check_installation(cfg, "qwen4-basalt", "cuda")
+                self.assertFalse(chk["engine_ready"])
+                self.assertGreaterEqual(chk["missing_bytes"], qwen4_engine.RUNTIME_BYTES)
+
+                # Explicit cublas_missing=True mock is respected even if _system_cublas is True
+                with (
+                    mock.patch.object(qwen4_engine, "_system_cublas", return_value=True),
+                    mock.patch.object(qwen4_engine, "cublas_missing", return_value=True),
+                ):
+                    self.assertFalse(provision.resolve_model_assets(cfg, "qwen4-basalt")["engine_ready"])
+
+                # cuBLAS 13 DLLs on Windows PATH satisfy the dependency
+                with mock.patch.object(provision.shutil, "which", side_effect=lambda dll: f"C:\\CUDA\\{dll}"):
+                    self.assertTrue(provision.resolve_model_assets(cfg, "qwen4-basalt")["engine_ready"])
+
+                # cuBLAS 13 DLLs bundled in rt/bin satisfy the dependency
+                (rt / "bin" / "cublas64_13.dll").write_bytes(b"dll")
+                (rt / "bin" / "cublasLt64_13.dll").write_bytes(b"dll")
+                self.assertTrue(provision.resolve_model_assets(cfg, "qwen4-basalt")["engine_ready"])
 
     def test_q27_provision_uses_download_repo_and_two_arg_progress(self) -> None:
         with isolated_env() as root:

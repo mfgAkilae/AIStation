@@ -209,3 +209,201 @@ function New-Object {
                         f'restarted={target} args=--lan --model "with spaces" updatedFrom=',
                         "popup=AI Station update failed - Inno Setup installer exited with code 5",
                     ], result.stderr)
+
+    def test_failed_inno_setup_wiping_internal_restores_exe_and_internal_dir(self):
+        powershell = shutil.which("powershell" if os.name == "nt" else "pwsh")
+        if not powershell:
+            self.skipTest("PowerShell is required to exercise the handoff script with mocked commands")
+
+        prelude = r"""
+function Start-Process {
+  [CmdletBinding()]
+  param([string]$FilePath, [string]$ArgumentList, [string]$WorkingDirectory, [switch]$Wait, [switch]$PassThru)
+  if ($FilePath -eq $env:AIS_TEST_SETUP) {
+    $destDir = $env:AIS_TEST_DESTDIR
+    $internalDir = Join-Path $destDir '_internal'
+    $destExe = Join-Path $destDir 'AI-Station.exe'
+    # Simulate Inno Setup [InstallDelete] wiping _internal/ before extraction fails.
+    if (Test-Path -LiteralPath $internalDir) {
+      Remove-Item -LiteralPath $internalDir -Recurse -Force
+    }
+    if ($env:AIS_TEST_SCENARIO -eq 'nonzero_wipe') {
+      # Also simulate corrupting/removing AI-Station.exe and leaving a partial _internal file.
+      Remove-Item -LiteralPath $destExe -Force -ErrorAction SilentlyContinue
+      [void][System.IO.Directory]::CreateDirectory($internalDir)
+      Set-Content -LiteralPath (Join-Path $internalDir 'partial.tmp') -Value 'CORRUPT' -Encoding ASCII
+      [Console]::WriteLine("setup=nonzero_wipe")
+      return [PSCustomObject]@{ ExitCode = 5 }
+    }
+    if ($env:AIS_TEST_SCENARIO -eq 'zero_missing_internal') {
+      [Console]::WriteLine("setup=zero_missing_internal")
+      return [PSCustomObject]@{ ExitCode = 0 }
+    }
+    if ($env:AIS_TEST_SCENARIO -eq 'success') {
+      [void][System.IO.Directory]::CreateDirectory($internalDir)
+      [System.IO.File]::WriteAllText($destExe, 'NEW_EXE_BYTES')
+      [System.IO.File]::WriteAllText((Join-Path $internalDir 'python312.dll'), 'NEW_PY_DLL')
+      [Console]::WriteLine("setup=success")
+      return [PSCustomObject]@{ ExitCode = 0 }
+    }
+    throw "Unknown scenario: $env:AIS_TEST_SCENARIO"
+  }
+  [Console]::WriteLine("restarted=$FilePath updatedFrom=$env:AIS_UPDATED_FROM")
+  return [PSCustomObject]@{ Id = 321 }
+}
+function New-Object {
+  [CmdletBinding()]
+  param([string]$ComObject)
+  if ($ComObject -ne 'WScript.Shell') { throw "Unexpected COM object: $ComObject" }
+  $popup = [PSCustomObject]@{}
+  $popup | Add-Member -MemberType ScriptMethod -Name Popup -Value {
+    param($message, $timeout, $title, $style)
+    [Console]::WriteLine("popup=$title - $message")
+    return 0
+  }
+  return $popup
+}
+"""
+        for scenario in ("nonzero_wipe", "zero_missing_internal", "success"):
+            for dest_var in ("AIS_INSTALLED_EXE", "AIS_PORTABLE_EXE"):
+                with self.subTest(scenario=scenario, dest_var=dest_var):
+                    with tempfile.TemporaryDirectory(prefix="ai-station-inno-bak-") as directory:
+                        root = Path(directory)
+                        script = root / "test-handoff.ps1"
+                        script.write_text(prelude + updater._WIN_HANDOFF_PS, encoding="utf-8")
+                        install_dir = root / "AI Station"
+                        internal_dir = install_dir / "_internal"
+                        (internal_dir / "sub").mkdir(parents=True)
+                        target = install_dir / "AI-Station.exe"
+                        target.write_bytes(b"OLD_EXE_BYTES")
+                        (internal_dir / "python312.dll").write_bytes(b"OLD_PY_DLL")
+                        (internal_dir / "sub" / "mod.pyd").write_bytes(b"OLD_SUB_PYD")
+                        backup_dir = root / "AI Station.update-bak"
+                        setup = root / "AI-Station-Setup.exe"
+
+                        environment = updater.clean_handoff_env(is_windows=True)
+                        environment.update({
+                            dest_var: str(target),
+                            "AIS_TEST_SETUP": str(setup),
+                            "AIS_TEST_DESTDIR": str(install_dir),
+                            "AIS_TEST_SCENARIO": scenario,
+                            "AIS_NEW_EXE": str(setup),
+                            "AIS_INSTALL_MODE": "inno",
+                            "AIS_UPDATED_FROM": "2.7.0",
+                        })
+                        result = subprocess.run(
+                            [powershell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "RemoteSigned",
+                             "-File", str(script)],
+                            env=environment, capture_output=True, text=True, timeout=15,
+                            creationflags=updater.NO_WINDOW,
+                        )
+                        lines = result.stdout.splitlines()
+                        self.assertFalse(backup_dir.exists(), f"Backup dir was left behind: {backup_dir}")
+                        self.assertFalse((install_dir / ".update-bak").exists())
+
+                        if scenario == "success":
+                            self.assertEqual(result.returncode, 0, (result.stdout, result.stderr))
+                            self.assertEqual(target.read_bytes(), b"NEW_EXE_BYTES")
+                            self.assertEqual((internal_dir / "python312.dll").read_bytes(), b"NEW_PY_DLL")
+                            self.assertEqual(lines, [
+                                "setup=success",
+                                f"restarted={target} updatedFrom=2.7.0",
+                            ], result.stderr)
+                        else:
+                            self.assertEqual(result.returncode, 1, (result.stdout, result.stderr))
+                            self.assertEqual(target.read_bytes(), b"OLD_EXE_BYTES")
+                            self.assertEqual((internal_dir / "python312.dll").read_bytes(), b"OLD_PY_DLL")
+                            self.assertEqual((internal_dir / "sub" / "mod.pyd").read_bytes(), b"OLD_SUB_PYD")
+                            self.assertFalse((internal_dir / "partial.tmp").exists())
+                            self.assertEqual(lines[0], f"setup={scenario}")
+                            self.assertEqual(lines[1], f"restarted={target} updatedFrom=")
+                            self.assertTrue(lines[2].startswith("popup=AI Station update failed - "), lines)
+                            if scenario == "nonzero_wipe":
+                                self.assertIn("exited with code 5", lines[2])
+                            else:
+                                self.assertIn("_internal", lines[2])
+
+    def test_failed_replace_mode_reports_error_restores_bak_and_restarts_old_exe(self):
+        powershell = shutil.which("powershell" if os.name == "nt" else "pwsh")
+        if not powershell:
+            self.skipTest("PowerShell is required to exercise the handoff script with mocked commands")
+
+        prelude = r"""
+function Start-Sleep {
+  param([int]$Milliseconds = 0, [int]$Seconds = 0)
+}
+function Move-Item {
+  [CmdletBinding()]
+  param(
+    [string]$LiteralPath,
+    [string]$Destination,
+    [switch]$Force,
+    [string]$ErrorAction
+  )
+  if ($LiteralPath -like '*.tmp' -and $Destination -eq $env:AIS_TEST_TARGET) {
+    if ($env:AIS_TEST_REPLACE_MODE -eq 'delete_then_fail' -and (Test-Path -LiteralPath $Destination)) {
+      Remove-Item -LiteralPath $Destination -Force
+    }
+    throw "The process cannot access the file because it is being used by another process."
+  }
+  Microsoft.PowerShell.Management\Move-Item -LiteralPath $LiteralPath -Destination $Destination -Force:$Force -ErrorAction:$ErrorAction
+}
+function Start-Process {
+  [CmdletBinding()]
+  param([string]$FilePath, [string]$ArgumentList, [string]$WorkingDirectory, [switch]$Wait, [switch]$PassThru)
+  [Console]::WriteLine("restarted=$FilePath updatedFrom=$env:AIS_UPDATED_FROM")
+  return [PSCustomObject]@{ Id = 456 }
+}
+function New-Object {
+  [CmdletBinding()]
+  param([string]$ComObject)
+  if ($ComObject -ne 'WScript.Shell') { throw "Unexpected COM object: $ComObject" }
+  $popup = [PSCustomObject]@{}
+  $popup | Add-Member -MemberType ScriptMethod -Name Popup -Value {
+    param($message, $timeout, $title, $style)
+    [Console]::WriteLine("popup=$title - $message")
+    return 0
+  }
+  return $popup
+}
+"""
+        for mode in ("locked", "delete_then_fail"):
+            for dest_var in ("AIS_INSTALLED_EXE", "AIS_PORTABLE_EXE"):
+                with self.subTest(mode=mode, dest_var=dest_var):
+                    with tempfile.TemporaryDirectory(prefix="ai-station-replace-recovery-") as directory:
+                        root = Path(directory)
+                        script = root / "test-handoff.ps1"
+                        script.write_text(prelude + updater._WIN_HANDOFF_PS, encoding="utf-8")
+                        target = root / "Programs" / "AI-Station.exe"
+                        target.parent.mkdir(parents=True)
+                        target.write_bytes(b"OLD_EXE_BYTES")
+                        staged = root / "updates" / "AI-Station-New.exe"
+                        staged.parent.mkdir(parents=True)
+                        staged.write_bytes(b"NEW_EXE_BYTES")
+
+                        environment = updater.clean_handoff_env(is_windows=True)
+                        environment.update({
+                            dest_var: str(target),
+                            "AIS_TEST_TARGET": str(target),
+                            "AIS_TEST_REPLACE_MODE": mode,
+                            "AIS_NEW_EXE": str(staged),
+                            "AIS_INSTALL_MODE": "replace",
+                            "AIS_UPDATED_FROM": "2.7.0",
+                        })
+                        result = subprocess.run(
+                            [powershell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "RemoteSigned",
+                             "-File", str(script)],
+                            env=environment, capture_output=True, text=True, timeout=15,
+                            creationflags=updater.NO_WINDOW,
+                        )
+                        self.assertEqual(result.returncode, 1, (result.stdout, result.stderr))
+                        # Target restored (or intact) with original bytes, never running from updates\
+                        self.assertTrue(target.is_file())
+                        self.assertEqual(target.read_bytes(), b"OLD_EXE_BYTES")
+                        self.assertTrue(staged.is_file())
+                        self.assertFalse(Path(str(target) + ".bak").exists())
+                        self.assertFalse(Path(str(target) + ".tmp").exists())
+                        self.assertEqual(result.stdout.splitlines(), [
+                            f"restarted={target} updatedFrom=",
+                            f"popup=AI Station update failed - Could not replace {target} (file remained locked)",
+                        ], result.stderr)

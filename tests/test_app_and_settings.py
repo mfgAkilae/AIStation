@@ -173,6 +173,25 @@ class ModelSettingsTests(unittest.TestCase):
         self.assertEqual(cfg.for_model("qwen4-basalt").slots, 4)
         self.assertEqual((cfg.basalt_kv, cfg.basalt_drafter), ("fp8", "dmtp"))
 
+    def test_cli_api_host_syncs_lan_override(self) -> None:
+        self.saved = {"lan": True, "api_host": "0.0.0.0"}
+        with mock.patch.object(app, "Station") as station, mock.patch.object(app, "_print_dry_run", return_value=0):
+            self.assertEqual(app.main(["--dry-run", "--config", "test.json", "--api-host", "127.0.0.1"]), 0)
+        cfg = station.call_args.args[0]
+        self.assertEqual(cfg.api_host, "127.0.0.1")
+        self.assertFalse(cfg.lan)
+        self.assertEqual(cfg.bind_host, "127.0.0.1")
+        self.assertFalse(cfg.shared)
+
+        self.saved = {"lan": False, "api_host": "127.0.0.1"}
+        with mock.patch.object(app, "Station") as station, mock.patch.object(app, "_print_dry_run", return_value=0):
+            self.assertEqual(app.main(["--dry-run", "--config", "test.json", "--api-host", "192.168.1.50"]), 0)
+        cfg2 = station.call_args.args[0]
+        self.assertEqual(cfg2.api_host, "192.168.1.50")
+        self.assertTrue(cfg2.lan)
+        self.assertEqual(cfg2.bind_host, "192.168.1.50")
+        self.assertTrue(cfg2.shared)
+
     def test_linux_handover_error_stops_before_launch(self) -> None:
         with mock.patch.object(app.os, "name", "posix"), mock.patch.object(app, "Station") as station, \
                 mock.patch.object(app.installer, "linux_handover", return_value="disk full"), \
@@ -489,8 +508,41 @@ class AppIntegrationTests(unittest.TestCase):
             # 400 means the request reached the action handler.
             self.assertEqual(send(), 400)
             self.assertEqual(send(Origin=f"http://{own}"), 400)
-            self.assertEqual(send(Host="endorian:8013", Origin="http://endorian:8013"), 400)
-            self.assertEqual(send(Host="pc.tail1.ts.net", Origin="https://pc.tail1.ts.net"), 400)
+            self.assertEqual(send(Host=f"localhost:{port}", Origin=f"http://localhost:{port}"), 400)
+            self.assertEqual(send(Host=f"app.localhost:{port}", Origin=f"http://app.localhost:{port}"), 400)
+            # Loopback must reject wildcard local suffixes and single-label hostnames (DNS rebinding).
+            for loopback_rebound in (
+                "endorian:8013",
+                "pc.tail1.ts.net",
+                "box.local:8013",
+                "box.lan:8013",
+                "box.internal:8013",
+                "box.home.arpa:8013",
+            ):
+                with self.subTest(loopback_rebound=loopback_rebound):
+                    self.assertEqual(send(Host=loopback_rebound, Origin=f"http://{loopback_rebound}"), 403)
+                    self.assertEqual(send("GET", "/api/state", Host=loopback_rebound), 403)
+            # Non-loopback LAN/Tailscale connections still trust local/Tailscale hostnames.
+            self.assertTrue(app._trusted_host("endorian:8013"))
+            self.assertTrue(app._trusted_host("pc.tail1.ts.net"))
+            self.assertFalse(app._trusted_host("endorian:8013", loopback=True))
+            self.assertFalse(app._trusted_host("pc.tail1.ts.net", loopback=True))
+            self.assertTrue(app._trusted_host("127.0.0.1:8013", loopback=True))
+            self.assertTrue(app._trusted_host("[::1]:8013", loopback=True))
+            self.assertTrue(app._trusted_host("localhost:8013", loopback=True))
+            self.assertTrue(app._trusted_host("sub.localhost:8013", loopback=True))
+            with mock.patch.object(app, "_is_loopback_ip", return_value=False):
+                self.assertEqual(send("GET", "/api/ping", Host="endorian:8013"), 200)
+                self.assertEqual(send("GET", "/api/ping", Host="pc.tail1.ts.net"), 200)
+            # HTTP/1.0 request without a Host header is rejected unless keyed with a valid Bearer API key.
+            import socket as _socket
+
+            def send_raw_http10(extra_headers: str = "") -> bytes:
+                with _socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
+                    sock.sendall(f"GET /api/ping HTTP/1.0\r\n{extra_headers}\r\n".encode("ascii"))
+                    return sock.recv(4096)
+
+            self.assertTrue(send_raw_http10().startswith(b"HTTP/1.0 403 "))
             for origin in ("https://evil.example", "null", "http://127.0.0.1:1", "", "http://[bad"):
                 with self.subTest(origin=origin):
                     self.assertEqual(send(Origin=origin), 403)
@@ -506,6 +558,8 @@ class AppIntegrationTests(unittest.TestCase):
             self.assertEqual(send(Host=rebound, Authorization="Bearer secret-key"), 400)
             self.assertEqual(send(Host=rebound, Authorization="Bearer wrong"), 403)
             self.assertEqual(send(Origin="https://evil.example", Authorization="Bearer secret-key"), 403)
+            self.assertTrue(send_raw_http10("Authorization: Bearer secret-key\r\n").startswith(b"HTTP/1.0 200 "))
+            self.assertTrue(send_raw_http10("Authorization: Bearer wrong\r\n").startswith(b"HTTP/1.0 403 "))
 
     def test_lan_bind_bearer_auth_and_remote_admin_guard(self) -> None:
         with isolated_env():
@@ -1025,6 +1079,335 @@ class AppIntegrationTests(unittest.TestCase):
                 _, html = _req(f"{base}/")
                 self.assertIn("btnResetModelSettings", html)
                 self.assertIn("settingsScopeName", html)
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+                station.shutdown()
+
+    def test_plan_preview_ignores_disallowed_overrides_and_blocks_remote_llama_bin(self) -> None:
+        with isolated_env():
+            cfg = Config(mock=True, station_port=0, api_port=8003, open_window=False, scan_dirs=[])
+            station = app.Station(cfg)
+            httpd = app.make_http_server(station)
+            port = httpd.server_address[1]
+            threading.Thread(target=httpd.serve_forever, daemon=True).start()
+            base = f"http://127.0.0.1:{port}"
+            try:
+                seen_cands: list[Config] = []
+                real_check = app.provision.check_installation
+
+                def capture_check(cand, *args, **kwargs):
+                    seen_cands.append(cand)
+                    return real_check(cand, *args, **kwargs)
+
+                with mock.patch.object(app.provision, "check_installation", side_effect=capture_check):
+                    # Local Settings modal sends all form fields; disallowed keys are silently ignored.
+                    code, raw = _req(
+                        f"{base}/api/plan",
+                        {
+                            "model": "gemma4-12b-q8-16g",
+                            "slots": 2,
+                            "llama_server_bin": "/bin/sh",
+                            "storage_dir": "/tmp/evil-storage",
+                            "models_dir": "/tmp/evil-models",
+                            "scan_dirs": ["/etc"],
+                            "custom_models": ["/etc/passwd"],
+                            "extra_args": "--evil-flag",
+                            "extra_env": "LD_PRELOAD=/tmp/evil.so",
+                            "api_key": "injected-key-1234",
+                            "api_host": "0.0.0.0",
+                            "lan": True,
+                        },
+                    )
+                    self.assertEqual(code, 200, raw)
+                    data = json.loads(raw)
+                    self.assertEqual(data["plan"]["slots"], 2)
+                    self.assertEqual(len(seen_cands), 1)
+                    cand = seen_cands[0]
+                    self.assertEqual(cand.llama_server_bin, "")
+                    self.assertEqual(cand.storage_dir, "")
+                    self.assertEqual(cand.models_dir, "")
+                    self.assertEqual(cand.extra_args, "")
+                    self.assertEqual(cand.extra_env, "")
+                    self.assertEqual(cand.api_key, "")
+                    self.assertFalse(cand.lan)
+
+                # Remote caller attempting to set llama_server_bin receives 403 and never invokes preview_plan.
+                with mock.patch.object(app, "_is_loopback_ip", return_value=False), \
+                        mock.patch.object(station, "preview_plan", wraps=station.preview_plan) as preview_spy:
+                    code, err_raw = _req(
+                        f"{base}/api/plan",
+                        {"model": "gemma4-12b-q8-16g", "llama_server_bin": "C:\\Windows\\System32\\calc.exe"},
+                    )
+                    self.assertEqual(code, 403)
+                    self.assertEqual(json.loads(err_raw)["error"], "forbidden")
+                    preview_spy.assert_not_called()
+
+                    # Empty llama_server_bin (as sent by Settings UI) still works remotely for safe fields.
+                    code2, ok_raw = _req(
+                        f"{base}/api/plan",
+                        {"model": "gemma4-12b-q8-16g", "slots": 2, "llama_server_bin": "", "storage_dir": "/etc"},
+                    )
+                    self.assertEqual(code2, 200, ok_raw)
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+                station.shutdown()
+
+    def test_remote_api_key_cannot_escalate_to_host_execution_or_admin_routes(self) -> None:
+        with isolated_env() as root:
+            secret = "station-secret-12345"
+            cfg = Config(
+                mock=True,
+                lan=True,
+                api_host="0.0.0.0",
+                api_key=secret,
+                station_port=0,
+                api_port=8003,
+                open_window=False,
+                scan_dirs=[],
+                config_path=str(root / "ai-station.json"),
+            )
+            station = app.Station(cfg)
+            httpd = app.make_http_server(station)
+            port = httpd.server_address[1]
+            threading.Thread(target=httpd.serve_forever, daemon=True).start()
+            base = f"http://127.0.0.1:{port}"
+            auth = {"Authorization": f"Bearer {secret}"}
+            try:
+                with mock.patch.object(app, "_is_loopback_ip", return_value=False):
+                    # Safe model-tuning fields still work remotely with a valid Bearer API key.
+                    code, raw = _req(f"{base}/api/settings", {"slots": 2, "context_size": 65536}, headers=auth)
+                    self.assertEqual(code, 200, raw)
+                    self.assertEqual(station.config.slots, 2)
+
+                    # Unchanged loopback-only value alongside safe tuning still succeeds.
+                    code, raw = _req(f"{base}/api/settings", {"api_port": 8003, "slots": 3}, headers=auth)
+                    self.assertEqual(code, 200, raw)
+                    self.assertEqual(station.config.slots, 3)
+
+                    # Unresolved target_model alias ("basalt" -> "qwen4-basalt") must not bypass
+                    # _LOOPBACK_ONLY_SETTINGS comparison to wipe loopback extra_args / extra_env.
+                    station.config.set_model_overrides(
+                        "qwen4-basalt",
+                        {"extra_args": "--loopback-arg", "extra_env": "LOOPBACK_SECRET=1"},
+                    )
+                    station.config.sync_active_model(station.active_model_id)
+                    code, err_raw = _req(
+                        f"{base}/api/settings",
+                        {"target_model": "basalt", "extra_args": "", "extra_env": ""},
+                        headers=auth,
+                    )
+                    self.assertEqual(code, 403, err_raw)
+                    self.assertEqual(json.loads(err_raw)["error"], "loopback_required")
+                    basalt_cfg = station.config.for_model("qwen4-basalt")
+                    self.assertEqual(basalt_cfg.extra_args, "--loopback-arg")
+                    self.assertEqual(basalt_cfg.extra_env, "LOOPBACK_SECRET=1")
+                    # Passing unchanged values with the alias alongside safe tuning still succeeds.
+                    code, ok_raw = _req(
+                        f"{base}/api/settings",
+                        {
+                            "target_model": "basalt",
+                            "extra_args": "--loopback-arg",
+                            "extra_env": "LOOPBACK_SECRET=1",
+                            "slots": 2,
+                        },
+                        headers=auth,
+                    )
+                    self.assertEqual(code, 200, ok_raw)
+                    self.assertEqual(station.config.for_model("qwen4-basalt").slots, 2)
+                    station.config.set_model_overrides("qwen4-basalt", {"extra_args": "", "extra_env": ""})
+                    station.config.sync_active_model(station.active_model_id)
+
+                    # Modifying any host-execution / storage / network / agent setting remotely is rejected with 403.
+                    for bad_patch in (
+                        {"llama_server_bin": "/bin/sh"},
+                        {"extra_args": "--exec"},
+                        {"extra_env": "LD_PRELOAD=/tmp/pwn.so"},
+                        {"storage_dir": str(root / "other")},
+                        {"models_dir": str(root / "other-models")},
+                        {"scan_dirs": [str(root)]},
+                        {"custom_models": [str(root / "m.gguf")]},
+                        {"agents": ["opencode"]},
+                        {"enabled_agents": ["opencode"]},
+                        {"api_key": "attacker-new-key-999"},
+                        {"api_host": "127.0.0.1"},
+                        {"api_port": 9001},
+                        {"lan": False},
+                    ):
+                        with self.subTest(bad_patch=bad_patch):
+                            code, err_raw = _req(f"{base}/api/settings", bad_patch, headers=auth)
+                            self.assertEqual(code, 403, err_raw)
+                            self.assertEqual(json.loads(err_raw)["error"], "loopback_required")
+
+                    # Host-mutating admin routes require loopback even with valid Bearer API key.
+                    for ep, payload in (
+                        ("/api/agents/sync", {}),
+                        ("/api/setup/start", {"model": "qwen4-basalt", "storage_dir": str(root / "x")}),
+                        ("/api/library/add", {"path": str(root)}),
+                        ("/api/update/install", {}),
+                        ("/api/quit", {}),
+                    ):
+                        with self.subTest(endpoint=ep):
+                            code, err_raw = _req(f"{base}{ep}", payload, headers=auth)
+                            self.assertEqual(code, 403, err_raw)
+                            self.assertEqual(json.loads(err_raw)["error"], "loopback_required")
+
+                # Verify setup-lan.ps1 uses Domain, Private by default for -ListenAddress and gates Any on -AllowPublic.
+                from pathlib import Path
+
+                lan_ps1 = (Path(__file__).resolve().parent.parent / "ai_station" / "setup-lan.ps1").read_text(encoding="utf-8")
+                self.assertIn("[switch]$AllowPublic", lan_ps1)
+                self.assertIn("-LocalAddress $ListenAddress -Profile Domain, Private", lan_ps1)
+                self.assertIn("$wantedProfile = if ($AllowPublic) { 0 } else { 3 }", lan_ps1)
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+                station.shutdown()
+
+    def test_clickjacking_headers_sec_fetch_dest_and_handler_timeout(self) -> None:
+        with isolated_env():
+            cfg = Config(mock=True, station_port=0, api_port=8003, open_window=False, scan_dirs=[])
+            station = app.Station(cfg)
+            httpd = app.make_http_server(station)
+            self.assertEqual(httpd.RequestHandlerClass.timeout, 30)
+            port = httpd.server_address[1]
+            threading.Thread(target=httpd.serve_forever, daemon=True).start()
+            base = f"http://127.0.0.1:{port}"
+            try:
+                for path in ("/", "/index.html", "/dashboard.css", "/dashboard.js", "/favicon.ico", "/api/ping", "/api/state"):
+                    with self.subTest(path=path), urllib.request.urlopen(f"{base}{path}", timeout=5) as resp:
+                        self.assertEqual(resp.status, 200)
+                        self.assertEqual(resp.headers.get("X-Frame-Options"), "DENY")
+                        csp = resp.headers.get("Content-Security-Policy") or ""
+                        self.assertIn("frame-ancestors 'none'", csp)
+                        self.assertIn("base-uri 'none'", csp)
+                        self.assertIn("default-src 'self'", csp)
+
+                for path in ("/", "/index.html"):
+                    for dest in ("iframe", "frame", "object", "embed", "IFRAME"):
+                        with self.subTest(path=path, dest=dest):
+                            code, _ = _req(f"{base}{path}", headers={"Sec-Fetch-Dest": dest})
+                            self.assertEqual(code, 403)
+                    code_doc, _ = _req(f"{base}{path}", headers={"Sec-Fetch-Dest": "document"})
+                    self.assertEqual(code_doc, 200)
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+                station.shutdown()
+
+    def test_remote_state_redacts_secrets_logs_and_local_host_paths(self) -> None:
+        with isolated_env() as root:
+            secret = "station-secret-12345"
+            cfg = Config(
+                mock=True,
+                lan=True,
+                api_host="0.0.0.0",
+                api_key=secret,
+                station_port=0,
+                api_port=8003,
+                open_window=False,
+                storage_dir=str(root / "storage"),
+                models_dir=str(root / "models"),
+                llama_server_bin=str(root / "bin" / "llama-server"),
+                extra_args="--secret-arg",
+                extra_env="HF_TOKEN=hf_supersecret",
+                scan_dirs=[str(root / "scan-a")],
+                custom_models=[str(root / "custom.gguf")],
+                config_path=str(root / "ai-station.json"),
+            )
+            station = app.Station(cfg)
+            station.config.set_model_overrides(
+                station.active_model_id,
+                {"extra_env": "PER_MODEL_SECRET=1", "extra_args": "--per-model-secret", "slots": 2},
+            )
+            station.config.sync_active_model(station.active_model_id)
+            station.supervisor.log.append("SENSITIVE_ENGINE_LOG_LINE")
+            httpd = app.make_http_server(station)
+            port = httpd.server_address[1]
+            threading.Thread(target=httpd.serve_forever, daemon=True).start()
+            base = f"http://127.0.0.1:{port}"
+            try:
+                # Loopback retains local details.
+                code, local_raw = _req(f"{base}/api/state")
+                self.assertEqual(code, 200)
+                local_st = json.loads(local_raw)
+                self.assertEqual(local_st["settings"]["values"]["extra_env"], "PER_MODEL_SECRET=1")
+                self.assertIn("SENSITIVE_ENGINE_LOG_LINE", local_st["server"]["log"])
+
+                # Non-loopback (even authenticated) redacts secrets, logs, and host paths.
+                with mock.patch.object(app, "_is_loopback_ip", return_value=False):
+                    code, rem_raw = _req(f"{base}/api/state", headers={"Authorization": f"Bearer {secret}"})
+                    self.assertEqual(code, 200)
+                    rem_st = json.loads(rem_raw)
+                    vals = rem_st["settings"]["values"]
+                    self.assertEqual(vals["api_key"], "")
+                    self.assertEqual(vals["extra_env"], "")
+                    self.assertEqual(vals["extra_args"], "")
+                    self.assertEqual(vals["llama_server_bin"], "")
+                    self.assertEqual(vals["storage_dir"], "")
+                    self.assertEqual(vals["models_dir"], "")
+                    self.assertEqual(vals["scan_dirs"], [])
+                    self.assertEqual(vals["custom_models"], [])
+                    ms_entry = rem_st["settings"]["model_settings"].get(station.active_model_id) or {}
+                    self.assertNotIn("extra_env", ms_entry)
+                    self.assertNotIn("extra_args", ms_entry)
+                    self.assertEqual(ms_entry.get("slots"), 2)
+                    self.assertEqual(rem_st["server"]["log"], [])
+                    self.assertEqual(rem_st["setup"]["log"], [])
+                    self.assertEqual(rem_st["setup"]["storage_dir"], "")
+                    self.assertEqual(rem_st["setup"]["models_dir"], "")
+                    self.assertEqual(rem_st["library"]["scan_dirs"], [])
+                    self.assertEqual(rem_st["library"]["custom_models"], [])
+                    self.assertEqual(rem_st["library"]["models_dir"], "")
+                    self.assertEqual(rem_st["lan_script"], "")
+                    self.assertTrue(all(a.get("path", "") == "" for a in rem_st["agents"]))
+                    self.assertNotIn("PER_MODEL_SECRET", rem_raw)
+                    self.assertNotIn("HF_TOKEN", rem_raw)
+                    self.assertNotIn("SENSITIVE_ENGINE_LOG_LINE", rem_raw)
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+                station.shutdown()
+
+    def test_station_config_mutations_synchronize_with_config_lock(self) -> None:
+        with isolated_env() as root:
+            gguf = root / "tiny.gguf"
+            gguf.write_bytes(b"GGUF")
+            cfg = Config(mock=True, station_port=0, open_window=False, scan_dirs=[], config_path=str(root / "ai-station.json"))
+            station = app.Station(cfg)
+            httpd = app.make_http_server(station)
+            port = httpd.server_address[1]
+            threading.Thread(target=httpd.serve_forever, daemon=True).start()
+            base = f"http://127.0.0.1:{port}"
+            try:
+                errors: list[BaseException] = []
+                stop = threading.Event()
+
+                def reader() -> None:
+                    while not stop.is_set():
+                        try:
+                            station.config.for_model(station.active_model_id)
+                            settings_mod.export_settings(station.config, active_model_id=station.active_model_id)
+                        except BaseException as exc:
+                            errors.append(exc)
+                            return
+
+                t = threading.Thread(target=reader, daemon=True)
+                t.start()
+                try:
+                    gpu = station.gpu_preset("gpu_multi")["gpu"]
+                    station.save_preset_tuning("gpu_multi", gpu, {"slots": 2})
+                    station.switch_gpu("6800 XT")
+                    station.switch_gpu("5090")
+                    code, _ = _req(f"{base}/api/library/add", {"path": str(gguf)})
+                    self.assertEqual(code, 200)
+                    code2, _ = _req(f"{base}/api/library/add", {"path": str(root)})
+                    self.assertEqual(code2, 200)
+                finally:
+                    stop.set()
+                    t.join(timeout=5)
+                self.assertEqual(errors, [])
             finally:
                 httpd.shutdown()
                 httpd.server_close()

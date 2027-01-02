@@ -131,7 +131,9 @@ def check(config, card: dict | None, library, key: str, name: str, cancelled=lam
             with store.trying(key, name):
                 new = plan(model)
             title = (catalog.get_model(model, library) or {}).get("short") or model
-            if not new["ok"] or _uses(new, key) != name:
+            if not new["ok"]:
+                return f"{title} cannot run on it: {new.get('error') or 'a required part is missing.'}"
+            if _uses(new, key) != name:
                 if _uses(now, key):
                     return f"{title} cannot run on it: {new.get('error') or 'a required part is missing.'}"
                 continue

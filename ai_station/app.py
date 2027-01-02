@@ -64,10 +64,13 @@ from .config import (
     MAX_SLOTS,
     MIN_FIT_CONTEXT,
     NATIVE_MAX_CONTEXT,
+    PER_MODEL_KEYS,
+    _CONFIG_LOCK,
     Config,
     data_dir,
     is_rx9070_16gb,
     load_config,
+    per_model_defaults,
     resolve_backend,
     resource_path,
     save_settings,
@@ -107,6 +110,56 @@ _REMOTE_UNAUTH_POST_PATHS = frozenset({
     "/api/restart",
     "/api/switch",
 })
+_PLAN_PREVIEW_ALLOWED_KEYS = frozenset({
+    "model", "backend", "gpu_match", "autotune_mode",
+    "context_size", "fit_context", "kv_cache", "slots", "main_first", "subagent_context",
+    "vision", "spec_enabled", "ram_cache_gib", "ctx_checkpoints", "checkpoint_min_step", "second_gpu",
+    "qwen4_profile", "basalt_memory", "basalt_loop", "basalt_kv", "basalt_drafter",
+    "basalt_conversation_cache_gib", "basalt_route_tail_skip", "basalt_route_prior",
+    "glimmer_kv", "strata_kv", "strata_ple", "strata_ple_io", "strata_loop",
+    "strata_drafting", "strata_vram_reserve_mib",
+    "q27_spec", "q27_kv",
+    "tuning_profile", "reasoning_mode", "reasoning_budget", "chat_template_mode",
+    "temp", "top_p", "top_k", "min_p", "repeat_penalty", "presence_penalty", "dry_multiplier",
+    "gemma_spec_mode", "reasoning_effort", "draft_tokens", "draft_sampling",
+    "pool_reserve_mib", "vulkan_flat_vram",
+})
+_LOOPBACK_ONLY_SETTINGS = frozenset({
+    "llama_server_bin", "extra_args", "extra_env",
+    "storage_dir", "models_dir", "scan_dirs", "custom_models",
+    "agents", "enabled_agents", "register_clients", "drafter_override",
+    "api_key", "api_host", "api_port", "station_port", "lan",
+})
+_CSP_HEADER = (
+    "default-src 'self'; "
+    "style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' data:; "
+    "frame-ancestors 'none'; "
+    "base-uri 'none'"
+)
+_BLOCKED_EMBED_DESTS = frozenset({"iframe", "frame", "object", "embed"})
+
+
+def _is_vram_guard_watched(snap: dict | None) -> bool:
+    if not isinstance(snap, dict):
+        return False
+    plan = snap.get("plan") or {}
+    return (
+        snap.get("state") == "running"
+        and snap.get("engine") == "llama_qwen4"
+        and plan.get("runtime_backend") == "vulkan"
+        and not snap.get("external")
+    )
+
+
+def _sync_pool_vram_reserve(pool, model_id: str, extra_mib: int) -> None:
+    if pool is None:
+        return
+    extra = max(0, int(extra_mib or 0))
+    if hasattr(pool, "set_extra_vram_reserve"):
+        pool.set_extra_vram_reserve(model_id, extra)
+    else:
+        setattr(pool, "extra_vram_reserve_mib", extra)
 
 
 def _is_loopback_ip(host: str | None) -> bool:
@@ -219,19 +272,31 @@ class _LocalHttpPool:
 _LOCAL_HTTP_POOL = _LocalHttpPool()
 
 
-def _trusted_host(value: str) -> bool:
+def _trusted_host(value: str, *, loopback: bool = False) -> bool:
     """Accept addresses and local names. A rebound public name must not inherit loopback trust."""
-    try:
-        name = (urllib.parse.urlsplit("//" + value.strip()).hostname or "").rstrip(".")
-    except ValueError:
+    if not value or not value.strip():
         return False
     try:
-        ipaddress.ip_address(name)
+        name = (urllib.parse.urlsplit("//" + value.strip()).hostname or "").rstrip(".").lower()
+    except ValueError:
+        return False
+    if not name:
+        return False
+    extra = {h.strip().lower() for h in os.environ.get("AI_STATION_TRUSTED_HOSTS", "").split(",") if h.strip()}
+    if name in extra:
+        return True
+    try:
+        addr = ipaddress.ip_address(name)
+        if loopback:
+            if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+                return addr.ipv4_mapped.is_loopback
+            return addr.is_loopback
         return True
     except ValueError:
         pass
-    extra = {h.strip().lower() for h in os.environ.get("AI_STATION_TRUSTED_HOSTS", "").split(",") if h.strip()}
-    return bool(name) and ("." not in name or name.endswith(_LOCAL_SUFFIXES) or name in extra)
+    if loopback:
+        return name == "localhost" or name.endswith(".localhost")
+    return "." not in name or name.endswith(_LOCAL_SUFFIXES)
 
 
 def _http_get_text(url: str, api_key: str = "", timeout: float = 1.5, accept: str = "*/*") -> str | None:
@@ -552,16 +617,26 @@ class Station:
 
     def preview_plan(self, overrides: dict | None = None, *, cards: tuple[dict | None, list[dict]] | None = None) -> dict:
         mid = self.active_model_id
+        if overrides is not None and not isinstance(overrides, dict):
+            raise ValueError("Plan payload must be a JSON object")
         if overrides and overrides.get("model"):
-            mid = catalog.resolve_model_id(str(overrides["model"]))
+            if not isinstance(overrides["model"], str):
+                raise ValueError("'model' must be a string")
+            mid = catalog.resolve_model_id(overrides["model"])
         cand = self.config.for_model(mid)
         if overrides:
             # The planner resolves for_model again. Keep the resolved values and
             # avoid reapplying saved overrides on top of the preview patch.
             cand.model_settings.pop(mid, None)
-            patch = settings_mod.coerce_patch(overrides)
+            safe_overrides = {k: v for k, v in overrides.items() if k in _PLAN_PREVIEW_ALLOWED_KEYS}
+            vulkan_flat = safe_overrides.pop("vulkan_flat_vram", None)
+            patch = settings_mod.coerce_patch(safe_overrides)
             for k, v in patch.items():
                 setattr(cand, k, v)
+            if vulkan_flat is not None:
+                if not isinstance(vulkan_flat, bool):
+                    raise ValueError("'vulkan_flat_vram' must be a boolean")
+                cand.vulkan_flat_vram = vulkan_flat
             cand.model = mid
             cand.validate()
         card, rows = cards or self.planning_cards()
@@ -680,13 +755,15 @@ class Station:
             raise ValueError(preview["error"])
         key = f"{gpu}|{preset_id}"
         with self._lock:
-            updated = dict(self.config.preset_tuning)
-            if tuning:
-                updated[key] = dict(tuning)
-            else:
-                updated.pop(key, None)
+            with _CONFIG_LOCK:
+                updated = dict(self.config.preset_tuning)
+                if tuning:
+                    updated[key] = dict(tuning)
+                else:
+                    updated.pop(key, None)
             save_settings({"preset_tuning": updated}, path=self.config.save_path())
-            self.config.preset_tuning = updated
+            with _CONFIG_LOCK:
+                self.config.preset_tuning = updated
         return preview
 
     def gpu_preset(self, preset_id: str = "gpu_auto", *, tuning: dict | None = None) -> dict:
@@ -853,11 +930,16 @@ class Station:
             active_model_id=prof["model_id"],
             persist=persist,
         )
-        self.active_model_id = prof["model_id"]
-        self.config.model = prof["model_id"]
-        self.config.model_explicit = True
-        self.config.sync_active_model(prof["model_id"])
+        with _CONFIG_LOCK:
+            prev_mid = self.active_model_id
+            self.active_model_id = prof["model_id"]
+            self.config.model = prof["model_id"]
+            self.config.model_explicit = True
+            self.config.sync_active_model(prof["model_id"])
         self.vram_guard.clear_event()
+        if prev_mid and prev_mid != prof["model_id"]:
+            _sync_pool_vram_reserve(self.desktop_pool.pool, prev_mid, 0)
+        _sync_pool_vram_reserve(self.desktop_pool.pool, prof["model_id"], 0)
         self.invalidate_catalog()
         loaded = False
         msg = f"Applied {prof['name']} ({prof['model_short']})"
@@ -905,6 +987,7 @@ class Station:
         self.invalidate_catalog()
         if res["needs_restart"]:
             self.vram_guard.clear_event()
+            _sync_pool_vram_reserve(self.desktop_pool.pool, tuned["model_id"], 0)
         restarted = False
         restart_msg = ""
         if restart and (res["needs_restart"] or self.supervisor.state in ("stopped", "error")):
@@ -931,17 +1014,20 @@ class Station:
         return None
 
     def _ensure_transparent_pool(self) -> model_pool.Pool | None:
-        if self.config.mock or self.supervisor.external:
-            return None
-        pool = self.desktop_pool.pool
-        if pool is not None:
-            return pool if pool.automatic else None
-        if not self._has_pool_gpu():
-            return None
-        self.desktop_pool.start_transparent(self.library, self.gpu_monitor.all_gpus)
-        if self.config.register_clients and set(self.config.agents) & {"opencode", "pi", "t3code"}:
-            self.sync_enabled_agents()
-        return self.desktop_pool.pool
+        with self._lifecycle_lock:
+            if self._stop.is_set():
+                return None
+            if self.config.mock or self.supervisor.external:
+                return None
+            pool = self.desktop_pool.pool
+            if pool is not None:
+                return pool if pool.automatic else None
+            if not self._has_pool_gpu():
+                return None
+            self.desktop_pool.start_transparent(self.library, self.gpu_monitor.all_gpus)
+            if self.config.register_clients and set(self.config.agents) & {"opencode", "pi", "t3code"}:
+                self.sync_enabled_agents()
+            return self.desktop_pool.pool
 
     def start_model(
         self,
@@ -950,9 +1036,15 @@ class Station:
         auto_download: bool = False,
         force_reload: bool = False,
         wait: bool = False,
+        select_active: bool = True,
     ) -> tuple[bool, str]:
         with self._lifecycle_lock:
-            result = self._begin_model_start(model_id, auto_download=auto_download, force_reload=force_reload)
+            result = self._begin_model_start(
+                model_id,
+                auto_download=auto_download,
+                force_reload=force_reload,
+                select_active=select_active,
+            )
         return self._start_result(result, wait)
 
     @staticmethod
@@ -969,15 +1061,27 @@ class Station:
         return True, "Started"
 
     def _begin_model_start(
-        self, model_id: str | None, *, auto_download: bool, force_reload: bool = False,
+        self,
+        model_id: str | None,
+        *,
+        auto_download: bool,
+        force_reload: bool = False,
+        select_active: bool = True,
     ) -> tuple[bool, str] | _PoolStart:
         """Initiate under the lifecycle lock. Leave any worker wait to the caller."""
+        if self._stop.is_set():
+            return False, "Station is shutting down"
         pool = self.desktop_pool.pool
         if pool is not None and not pool.automatic:
             return False, "Stop the model pool before starting a single model"
         if not self.config.mock and not self.supervisor.external and self._has_pool_gpu():
-            return self._start_in_pool(model_id, auto_download=auto_download, force_reload=force_reload)
-        return self._start_single(model_id, auto_download=auto_download)
+            return self._start_in_pool(
+                model_id,
+                auto_download=auto_download,
+                force_reload=force_reload,
+                select_active=select_active,
+            )
+        return self._start_single(model_id, auto_download=auto_download, select_active=select_active)
 
     def _start_in_pool(
         self,
@@ -985,6 +1089,7 @@ class Station:
         *,
         auto_download: bool,
         force_reload: bool = False,
+        select_active: bool = True,
     ) -> tuple[bool, str] | _PoolStart:
         mid = catalog.resolve_model_id(model_id or self.active_model_id)
         spec = catalog.get_model(mid, self.library)
@@ -993,11 +1098,15 @@ class Station:
         if spec.get("engine") not in model_pool.SUPPORTED_ENGINES:
             if self.desktop_pool.pool is not None:
                 return False, f"Engine {spec.get('engine')} is unsupported in background mode"
-            return self._start_single(mid, auto_download=auto_download)
+            return self._start_single(mid, auto_download=auto_download, select_active=select_active)
 
         def select() -> None:
-            if self.active_model_id and self.active_model_id != mid:
+            if not select_active:
+                return
+            prev_mid = self.active_model_id
+            if prev_mid and prev_mid != mid:
                 self.vram_guard.clear_event()
+                _sync_pool_vram_reserve(self.desktop_pool.pool, prev_mid, 0)
             self.active_model_id = mid
             self.config.sync_active_model(mid)
 
@@ -1008,7 +1117,8 @@ class Station:
         sec_min = vram.minimum_second_gpu_free_mib(mid)
         sec = hardware.second_card(rows, card, min_free_mib=sec_min) if model_cfg.second_gpu else None
         host_ram = float(host.get("ram_total_gib") or 0.0)
-        extra_reserve = int(getattr(self.vram_guard, "extra_reserve_mib", 0) or 0)
+        switching_active = bool(select_active and self.active_model_id and self.active_model_id != mid)
+        extra_reserve = 0 if switching_active else int(getattr(self.vram_guard, "extra_reserve_mib", 0) or 0)
         plan = vram.plan_fit(
             model_cfg, mid, card, backend=backend,
             host_ram_gib=host_ram,
@@ -1039,30 +1149,40 @@ class Station:
             self.desktop_pool.error = str(exc)
             return False, str(exc)
         if pool is None:
-            return self._start_single(mid, auto_download=auto_download)
+            return self._start_single(mid, auto_download=auto_download, select_active=select_active)
         if mid not in pool.routes:
             pool.refresh_library(self.library)
         if mid not in pool.routes:
             return False, pool.explain_missing(mid)[1]
+        _sync_pool_vram_reserve(pool, mid, extra_reserve)
         preferred = self._preferred_gpus_for(mid)
         try:
             status, done, errors = pool.start_async(mid, preferred_gpus=preferred, force_reload=force_reload)
         except (model_pool.PoolConflictError, ValueError, RuntimeError, OSError) as exc:
             return False, str(exc)
-        select()
-        self._launch_gpu = hardware.gpu_key(card) if card else None
-        self.sync_enabled_agents(mid)
+        if select_active:
+            select()
+            self._launch_gpu = hardware.gpu_key(card) if card else None
+            self.sync_enabled_agents(mid)
         return _PoolStart(mid, status, done, errors)
 
-    def _start_single(self, model_id: str | None, *, auto_download: bool) -> tuple[bool, str]:
+    def _start_single(
+        self,
+        model_id: str | None,
+        *,
+        auto_download: bool,
+        select_active: bool = True,
+    ) -> tuple[bool, str]:
         mid = catalog.resolve_model_id(model_id or self.active_model_id)
         if catalog.get_model(mid, self.library) is None:
             return False, f"Unknown model: {mid}"
-        prev_mid = self.active_model_id
-        self.active_model_id = mid
-        if prev_mid and prev_mid != mid:
-            self.vram_guard.clear_event()
-        self.config.sync_active_model(mid)
+        if select_active:
+            prev_mid = self.active_model_id
+            self.active_model_id = mid
+            if prev_mid and prev_mid != mid:
+                self.vram_guard.clear_event()
+                _sync_pool_vram_reserve(self.desktop_pool.pool, prev_mid, 0)
+            self.config.sync_active_model(mid)
         model_cfg = self.config.for_model(mid)
         card, rows = self.planning_cards()
         backend = self.effective_backend(card, model_id=mid)
@@ -1141,11 +1261,21 @@ class Station:
             time.sleep(min(0.25, remaining))
 
     def _after_setup_done(self, model_id: str) -> None:
+        if self._stop.is_set():
+            return
         self.rescan_library()
         self.invalidate_catalog()
         with self._lifecycle_lock:
+            if self._stop.is_set():
+                return
             snap = self.setup.snapshot()
-            if snap["state"] != "done" or snap["model_id"] != model_id:
+            cancel_ev = getattr(self.setup, "_cancel", None)
+            if (
+                snap["state"] != "done"
+                or snap["model_id"] != model_id
+                or (cancel_ev is not None and cancel_ev.is_set())
+                or self.active_model_id != model_id
+            ):
                 return
             self.start_model(model_id, auto_download=False)
 
@@ -1160,6 +1290,7 @@ class Station:
                 self.vram_guard.stop_preserving_cushion()
             else:
                 self.vram_guard.clear_event()
+                _sync_pool_vram_reserve(self.desktop_pool.pool, "", 0)
             pool = self.desktop_pool.pool
             if pool is not None and pool.automatic:
                 try:
@@ -1245,8 +1376,10 @@ class Station:
         self.active_model_id = mid
         if prev_mid and prev_mid != mid:
             self.vram_guard.clear_event()
-        self.config.sync_active_model(mid)
-        self.config.model_explicit = True
+            _sync_pool_vram_reserve(self.desktop_pool.pool, prev_mid, 0)
+        with _CONFIG_LOCK:
+            self.config.sync_active_model(mid)
+            self.config.model_explicit = True
         if persist:
             try:
                 save_settings({"model": mid}, path=self.config.save_path())
@@ -1306,15 +1439,21 @@ class Station:
         return True, f"Switching to {mid}..."
 
     def switch_gpu(self, match: str) -> dict:
-        self.config.gpu_match = match
+        with _CONFIG_LOCK:
+            prev_match = self.config.gpu_match
+            self.config.gpu_match = match
         sel = self.gpu_monitor.set_match(match)
+        if prev_match != match:
+            self.vram_guard.clear_event()
+            _sync_pool_vram_reserve(self.desktop_pool.pool, "", 0)
         try:
             save_settings({"gpu_match": match}, path=self.config.save_path())
         except OSError:
             pass
-        if not self.config.model_explicit:
-            self.active_model_id = sel["recommended_model"]
-            self.config.sync_active_model(self.active_model_id)
+        with _CONFIG_LOCK:
+            if not self.config.model_explicit:
+                self.active_model_id = sel["recommended_model"]
+                self.config.sync_active_model(self.active_model_id)
         self.invalidate_catalog()
         return sel
 
@@ -1385,10 +1524,13 @@ class Station:
         try:
             self.supervisor.poll_adopted()
             snap = self.supervisor.snapshot()
-            self._vram_guard_tick(snap)
+            pool = getattr(getattr(self, "desktop_pool", None), "pool", None)
+            if pool is None:
+                self._vram_guard_tick(snap)
+            else:
+                self._vram_guard_tick(snap, allow_end_run=False)
             if snap["state"] == "running":
                 self._poll_engine(snap, gpu, host)
-            pool = getattr(getattr(self, "desktop_pool", None), "pool", None)
             if pool:
                 cards = {c["index"]: c for c in self.gpu_monitor.all_gpus if c.get("vendor") in model_pool.GPU_VENDORS}
                 if pool.automatic:
@@ -1415,35 +1557,64 @@ class Station:
                         LOG.exception("Cannot sample pool worker on GPU %s", index)
                     sampled.append((index, slot, slot_gpu, slot_seq, wsnap))
                 deadline = time.monotonic() + _WORKER_POLL_BUDGET_S
+                watched_pool = False
+                other_engine_pool = False
                 for index, slot, slot_gpu, slot_seq, wsnap in sampled:
                     if slot.poll is not None:
                         slot.poll.join(max(0.0, deadline - time.monotonic()))
                     try:
                         if wsnap is not None:
-                            self._vram_guard_tick(wsnap, gpu=slot_gpu)
+                            if _is_vram_guard_watched(wsnap):
+                                watched_pool = True
+                            elif wsnap.get("engine") and wsnap.get("engine") != "llama_qwen4":
+                                other_engine_pool = True
+                            self._vram_guard_tick(
+                                wsnap,
+                                gpu=slot_gpu,
+                                activity=slot.tracker.activity,
+                                model_id=wsnap.get("model_id"),
+                                pool=pool,
+                                allow_end_run=False,
+                            )
                     except Exception:
                         LOG.exception("Cannot check pool worker memory on GPU %s", index)
                     if (slot_gpu or host) and slot.tracker.history_seq == slot_seq:
                         slot.tracker.record_hardware_tick(gpu=slot_gpu, host=host)
+                if not watched_pool and not _is_vram_guard_watched(snap):
+                    guard = getattr(self, "vram_guard", None)
+                    if guard is not None:
+                        guard.end_run()
+                        if other_engine_pool:
+                            guard.event = None
         finally:
             # GPU/host charts must keep moving while the engine loads, answers slowly or returns bad data,
             # and when only the host sample is available (GPU query still warming up or failing).
             if (gpu or host) and self.tracker.history_seq == seq:
                 self.tracker.record_hardware_tick(gpu=gpu, host=host)
 
-    def _vram_guard_tick(self, snap: dict, gpu: dict | None = None) -> None:
+    def _vram_guard_tick(
+        self,
+        snap: dict,
+        gpu: dict | None = None,
+        *,
+        activity: str | None = None,
+        model_id: str | None = None,
+        pool: model_pool.Pool | None = None,
+        allow_end_run: bool = True,
+    ) -> None:
         """Watch the Vulkan engine for genuine WDDM VRAM overflow (excluding --n-cpu-moe host buffers)."""
         guard = self.vram_guard
         plan = snap.get("plan") or {}
-        watched = (
-            snap.get("state") == "running" and snap.get("engine") == "llama_qwen4"
-            and plan.get("runtime_backend") == "vulkan" and not snap.get("external")
-        )
+        watched = _is_vram_guard_watched(snap)
         if not watched:
-            guard.end_run()
-            if snap.get("engine") and snap.get("engine") != "llama_qwen4":
-                guard.event = None
+            if allow_end_run:
+                guard.end_run()
+                if snap.get("engine") and snap.get("engine") != "llama_qwen4":
+                    guard.event = None
             return
+        target_mid = str(model_id or snap.get("model_id") or self.active_model_id or "")
+        eff_activity = activity if activity is not None else getattr(self.tracker, "activity", "idle")
+        eff_pool = pool if pool is not None else getattr(getattr(self, "desktop_pool", None), "pool", None)
         usage = wddm.process_memory(snap.get("pid"))
         card = gpu if isinstance(gpu, dict) else (getattr(self, "gpu_monitor", None).latest if hasattr(self, "gpu_monitor") else None)
         spill_val = vram_guard.real_spill_mib(
@@ -1456,9 +1627,15 @@ class Station:
         )
         if guard.observe(spill_val):
             spill = int(guard.event["spill_mib"])
-            if self.config.vulkan_flat_vram:
+            with _CONFIG_LOCK:
+                flat_already = bool(self.config.vulkan_flat_vram)
+                if not flat_already:
+                    self.config.vulkan_flat_vram = True
+                    self.config.vram_guard_version = 2
+            if flat_already:
                 new_reserve = guard.bump_cushion(spill)
                 if new_reserve is not None:
+                    _sync_pool_vram_reserve(eff_pool, target_mid, guard.extra_reserve_mib)
                     guard.restart_pending = True
                     guard.describe(
                         f"Flat VRAM mode is already on; restarting with +{new_reserve / 1024:.1f} GiB VRAM reserve "
@@ -1472,8 +1649,7 @@ class Station:
                     guard.describe("Flat VRAM mode is already on: lower the context size or close other apps that use the GPU.")
                     LOG.warning("VRAM guard: engine still overflows into shared memory (%s MiB excess) at max VRAM cushion", spill)
             else:
-                self.config.vulkan_flat_vram = True
-                self.config.vram_guard_version = 2
+                _sync_pool_vram_reserve(eff_pool, target_mid, guard.extra_reserve_mib)
                 try:
                     save_settings({"vulkan_flat_vram": True, "vram_guard_version": 2}, path=self.config.save_path())
                 except OSError:
@@ -1484,6 +1660,7 @@ class Station:
         else:
             upgraded = guard.note_higher_spill(spill_val)
             if upgraded is not None:
+                _sync_pool_vram_reserve(eff_pool, target_mid, guard.extra_reserve_mib)
                 guard.describe(
                     f"Flat VRAM mode is already on; restarting with +{upgraded / 1024:.1f} GiB VRAM reserve "
                     "once idle to move a few more MoE layers off VRAM."
@@ -1492,27 +1669,58 @@ class Station:
                     "VRAM guard: spill grew to %s MiB while waiting for idle; widening pending reserve to +%s MiB",
                     int((guard.event or {}).get("spill_mib") or 0), upgraded,
                 )
-        if guard.restart_due(self.tracker.activity == "idle"):
+        if guard.restart_due(eff_activity == "idle"):
             guard.restart_pending = False
+            expected_event = guard.event
             if guard.extra_reserve_mib > 0:
                 guard.describe(f"Restarting the engine with +{guard.extra_reserve_mib / 1024:.1f} GiB VRAM reserve...")
             else:
                 guard.describe("Restarting the engine in flat VRAM mode...")
-            threading.Thread(target=self._vram_guard_restart, name="vram-guard-restart", daemon=True).start()
+            threading.Thread(
+                target=lambda mid=target_mid, ev=expected_event: self._vram_guard_restart(mid, ev),
+                name="vram-guard-restart",
+                daemon=True,
+            ).start()
 
-    def _vram_guard_restart(self) -> None:
+    def _vram_guard_restart(self, target_mid: str | None = None, expected_event: dict | None = None) -> None:
         lock = getattr(self, "_lifecycle_lock", None)
         cm = lock if lock is not None else contextlib.nullcontext()
         try:
             with cm:
-                ok, msg = self.start_model(self.active_model_id)
+                stop_ev = getattr(self, "_stop", None)
+                if stop_ev is not None and stop_ev.is_set():
+                    return
+                if expected_event is not None and self.vram_guard.event is not expected_event:
+                    return
+                mid = str(target_mid or self.active_model_id or "")
+                pool = getattr(getattr(self, "desktop_pool", None), "pool", None)
+                if pool is not None:
+                    with pool.changed:
+                        slot = pool.live.get(mid)
+                        if slot is None:
+                            slot = next(
+                                (s for n, s in pool.live.items()
+                                 if n in pool.routes and pool.routes[n].model == mid),
+                                None,
+                            )
+                        still_running = bool(slot is not None and slot.worker.state == "running")
+                    if not still_running:
+                        return
+                else:
+                    sup = getattr(self, "supervisor", None)
+                    if sup is not None:
+                        sup_mid = getattr(sup, "model_id", "")
+                        if sup.state != "running" or (sup_mid and mid and sup_mid != mid):
+                            return
+                ok, msg = self.start_model(mid, force_reload=True, select_active=False)
             extra_mib = int(getattr(self.vram_guard, "extra_reserve_mib", 0) or 0)
             mode_lbl = f"flat VRAM mode (+{extra_mib / 1024:.1f} GiB reserve)" if extra_mib > 0 else "flat VRAM mode"
-            if ok:
-                self.vram_guard.describe(f"The engine was restarted in {mode_lbl}.")
-            else:
-                self.vram_guard.describe(f"Restart in {mode_lbl} failed: {msg}")
-                LOG.warning("VRAM guard: restart failed: %s", msg)
+            if expected_event is None or self.vram_guard.event is expected_event:
+                if ok:
+                    self.vram_guard.describe(f"The engine was restarted in {mode_lbl}.")
+                else:
+                    self.vram_guard.describe(f"Restart in {mode_lbl} failed: {msg}")
+                    LOG.warning("VRAM guard: restart failed: %s", msg)
         except Exception:
             LOG.exception("VRAM guard: restart failed")
 
@@ -1596,6 +1804,8 @@ class Station:
 
     def configure_pool(self, data: dict, *, start: bool, persist: bool = True) -> None:
         with self._lifecycle_lock:
+            if start and self._stop.is_set():
+                raise RuntimeError("Station is shutting down")
             if start and (self.supervisor.state not in ("stopped", "error") or self._switching_to
                           or self.setup.snapshot()["state"] == "running"):
                 raise RuntimeError("Stop the single model and finish any downloads first")
@@ -1606,12 +1816,15 @@ class Station:
         self._stop.set()
         self.optimizer.cancel.set()
         with self._lifecycle_lock:
+            with self._switch_lock:
+                self._switch_gen += 1
+                self._switching_to = ""
             self.desktop_pool.stop(shutdown=True)
-        self.setup.cancel()
-        if keep_model:
-            self.supervisor.prepare_keep_on_exit()
-        else:
-            self.supervisor.stop()
+            self.setup.cancel()
+            if keep_model:
+                self.supervisor.prepare_keep_on_exit()
+            else:
+                self.supervisor.stop()
         self.gpu_monitor.stop()
 
     def active_requests_count(self) -> int:
@@ -2172,8 +2385,9 @@ class Station:
                     ok, msg = result
                     if not ok:
                         if not persist:
-                            self.active_model_id = prev_active
-                            self.config.model = prev_cfg_model
+                            with _CONFIG_LOCK:
+                                self.active_model_id = prev_active
+                                self.config.model = prev_cfg_model
                         return 400, {"ok": False, "error": "load_refused", "message": msg}
                     if not wait:
                         return 202, {
@@ -2259,13 +2473,15 @@ class Station:
             with pool.changed:
                 if any(m not in pool.routes for m in policy["models"]):
                     raise ValueError("Select installed models only")
-                updated = dict(self.config.routing_profiles)
-                if policy == routing.profile(alias):
-                    updated.pop(alias, None)
-                else:
-                    updated[alias] = policy
+                with _CONFIG_LOCK:
+                    updated = dict(self.config.routing_profiles)
+                    if policy == routing.profile(alias):
+                        updated.pop(alias, None)
+                    else:
+                        updated[alias] = policy
                 save_settings({"routing_profiles": updated}, path=self.config.save_path())
-                self.config.routing_profiles = updated
+                with _CONFIG_LOCK:
+                    self.config.routing_profiles = updated
                 pool.router.sticky.clear()
         self.sync_enabled_agents()
 
@@ -2563,14 +2779,21 @@ def make_http_server(station: Station, on_quit=None) -> ThreadingHTTPServer:
     static_files = gpu_images | {path: (resource_path(name), kind) for path, (name, kind) in _DASHBOARD_FILES.items()}
 
     class Handler(BaseHTTPRequestHandler):
+        timeout = 30
+
         def log_message(self, format: str, *args) -> None:
             del format, args
+
+        def _send_security_headers(self) -> None:
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Content-Security-Policy", _CSP_HEADER)
 
         def _send_json(self, code: int, payload: dict) -> None:
             raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
             self.send_response(code)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Cache-Control", "no-store")
+            self._send_security_headers()
             self.send_header("Content-Length", str(len(raw)))
             self.end_headers()
             self.wfile.write(raw)
@@ -2593,18 +2816,20 @@ def make_http_server(station: Station, on_quit=None) -> ThreadingHTTPServer:
 
         def _same_site(self, method: str) -> bool:
             """Loopback trust is for local apps and this dashboard, not for pages from other sites."""
-            host = self.headers.get("Host")
+            host = (self.headers.get("Host") or "").strip()
             origin = self.headers.get("Origin")
+            client_ip = self.client_address[0] if self.client_address else ""
+            loopback = _is_loopback_ip(client_ip)
             key = station.config.api_key or ""
             token = _bearer_token(self.headers.get("Authorization") or "")
             keyed = bool(key and token and hmac.compare_digest(token, key))
-            allowed = host is None or keyed or _trusted_host(host)
+            allowed = keyed if not host else (keyed or _trusted_host(host, loopback=loopback))
             if allowed and method != "GET" and origin is not None:
                 try:
                     site = urllib.parse.urlsplit(origin).netloc.lower()
                 except ValueError:
                     site = ""
-                allowed = bool(site) and site == (host or "").strip().lower()
+                allowed = bool(site) and bool(host) and site == host.lower()
             if not allowed:
                 self._send_json(403, {
                     "ok": False, "error": "Request blocked. Open the dashboard directly by IP address or local host name.",
@@ -2669,6 +2894,15 @@ def make_http_server(station: Station, on_quit=None) -> ThreadingHTTPServer:
             path = self.path.split("?", 1)[0]
             if not self._same_site("GET") or not self._authorize("GET", path):
                 return
+            if path in ("/", "/index.html"):
+                fetch_dest = (self.headers.get("Sec-Fetch-Dest") or "").strip().lower()
+                if fetch_dest in _BLOCKED_EMBED_DESTS:
+                    self._send_json(403, {
+                        "ok": False,
+                        "error": "forbidden",
+                        "message": "Embedding the AI Station dashboard in a frame is not allowed",
+                    })
+                    return
             if path in _ICON_ROUTES:
                 content_type, producer = _ICON_ROUTES[path]
                 body = producer()
@@ -2676,6 +2910,7 @@ def make_http_server(station: Station, on_quit=None) -> ThreadingHTTPServer:
                 self.send_header("Content-Type", content_type)
                 self.send_header("Cache-Control", "public, max-age=86400")
                 self.send_header("X-Content-Type-Options", "nosniff")
+                self._send_security_headers()
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
@@ -2693,6 +2928,7 @@ def make_http_server(station: Station, on_quit=None) -> ThreadingHTTPServer:
                 # The dashboard changes with every update, so a browser must never mix files of two versions.
                 self.send_header("Cache-Control", "public, max-age=86400" if is_image else "no-store")
                 self.send_header("X-Content-Type-Options", "nosniff")
+                self._send_security_headers()
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
@@ -2723,10 +2959,56 @@ def make_http_server(station: Station, on_quit=None) -> ThreadingHTTPServer:
                 inspect_model = query.get("inspect", [None])[0]
                 payload = station.state_payload(inspect_model=inspect_model)
                 if not loopback:
-                    values = (payload.get("settings") or {}).get("values")
-                    if isinstance(values, dict) and "api_key" in values:
-                        values["api_key"] = ""
+                    payload["lan_script"] = ""
                     payload["github"] = None
+                    settings_obj = payload.get("settings")
+                    if isinstance(settings_obj, dict):
+                        values = settings_obj.get("values")
+                        if isinstance(values, dict):
+                            for secret_key in (
+                                "api_key", "extra_env", "extra_args", "llama_server_bin",
+                                "drafter_override", "storage_dir", "models_dir",
+                            ):
+                                if secret_key in values:
+                                    values[secret_key] = ""
+                            for list_key in ("scan_dirs", "custom_models"):
+                                if list_key in values:
+                                    values[list_key] = []
+                        model_settings = settings_obj.get("model_settings")
+                        if isinstance(model_settings, dict):
+                            redacted_ms: dict = {}
+                            for mid_k, entry in model_settings.items():
+                                if isinstance(entry, dict):
+                                    cleaned = {
+                                        k: v for k, v in entry.items()
+                                        if k not in ("extra_env", "extra_args", "drafter_override")
+                                    }
+                                    if cleaned:
+                                        redacted_ms[mid_k] = cleaned
+                            settings_obj["model_settings"] = redacted_ms
+                    srv = payload.get("server")
+                    if isinstance(srv, dict):
+                        payload["server"] = {**srv, "log": []}
+                    setup_obj = payload.get("setup")
+                    if isinstance(setup_obj, dict):
+                        payload["setup"] = {**setup_obj, "log": [], "storage_dir": "", "models_dir": ""}
+                    lib_obj = payload.get("library")
+                    if isinstance(lib_obj, dict):
+                        redacted_lib = {
+                            **lib_obj,
+                            "scan_dirs": [],
+                            "custom_models": [],
+                            "models_dir": "",
+                        }
+                        if "storage_dir" in redacted_lib:
+                            redacted_lib["storage_dir"] = ""
+                        payload["library"] = redacted_lib
+                    agents_list = payload.get("agents")
+                    if isinstance(agents_list, list):
+                        payload["agents"] = [
+                            {**a, "path": ""} if isinstance(a, dict) else a
+                            for a in agents_list
+                        ]
                 self._send_json(200, payload)
                 return
             if path == "/api/routing":
@@ -2737,7 +3019,18 @@ def make_http_server(station: Station, on_quit=None) -> ThreadingHTTPServer:
                 return
             if path == "/api/pool":
                 query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query, keep_blank_values=True)
-                payload = station.desktop_pool.snapshot(query.get("telemetry", [None])[0])
+                client_ip = self.client_address[0] if self.client_address else ""
+                loopback = _is_loopback_ip(client_ip)
+                has_telemetry = "telemetry" in query
+                if has_telemetry and self._is_unauth_remote():
+                    self._send_json(403, {
+                        "ok": False,
+                        "error": "forbidden",
+                        "message": "Pool telemetry requires authentication or local loopback access",
+                    })
+                    return
+                selected = query.get("telemetry", [None])[0] if has_telemetry else None
+                payload = station.desktop_pool.snapshot(selected, include_logs=loopback)
                 if query.get("options") == ["1"]:
                     payload["options"] = [
                         {"id": m["id"], "title": m["title"], "ready": m["ready"],
@@ -2814,6 +3107,8 @@ def make_http_server(station: Station, on_quit=None) -> ThreadingHTTPServer:
                 self._send_json(400, {"ok": False, "error": str(exc)})
                 return
 
+            client_ip = self.client_address[0] if self.client_address else ""
+            loopback = _is_loopback_ip(client_ip)
             unauth_remote = self._is_unauth_remote()
 
             if path == "/api/routing":
@@ -2926,6 +3221,13 @@ def make_http_server(station: Station, on_quit=None) -> ThreadingHTTPServer:
                 return
 
             if path == "/api/plan":
+                if not loopback and body.get("llama_server_bin") not in (None, ""):
+                    self._send_json(403, {
+                        "ok": False,
+                        "error": "forbidden",
+                        "message": "Overriding llama_server_bin remotely is not allowed",
+                    })
+                    return
                 try:
                     self._send_json(200, station.preview_plan(body))
                 except ValueError as exc:
@@ -3089,12 +3391,72 @@ def make_http_server(station: Station, on_quit=None) -> ThreadingHTTPServer:
                 return
             if path == "/api/settings":
                 target_mid = str(body.get("target_model") or "").strip() or None
+                if target_mid:
+                    target_mid = catalog.resolve_model_id(target_mid)
                 try:
                     reset_flag = _opt_bool(body, "reset_model", False)
                     restart_flag = _opt_bool(body, "restart", False)
                 except ValueError as exc:
                     self._send_json(400, {"ok": False, "error": str(exc)})
                     return
+                if not loopback:
+                    raw_restricted = [k for k in body if k in _LOOPBACK_ONLY_SETTINGS]
+                    if raw_restricted:
+                        try:
+                            coerced_check = settings_mod.coerce_patch(
+                                {k: v for k, v in body.items() if k != "enabled_agents"}
+                            )
+                        except ValueError:
+                            restricted_only = {k: body[k] for k in raw_restricted if k != "enabled_agents"}
+                            try:
+                                settings_mod.coerce_patch(restricted_only)
+                            except ValueError:
+                                self._send_json(403, {
+                                    "ok": False,
+                                    "error": "loopback_required",
+                                    "message": "Changing executable paths, environment overrides, storage paths, or network settings requires local loopback access",
+                                })
+                                return
+                            coerced_check = None
+                        if coerced_check is not None:
+                            eff_active = (
+                                catalog.resolve_model_id(station.active_model_id or station.config.model)
+                                if (station.active_model_id or station.config.model)
+                                else ""
+                            )
+                            eff_target = (
+                                catalog.resolve_model_id(target_mid)
+                                if target_mid
+                                else (
+                                    catalog.resolve_model_id(str(coerced_check["model"]))
+                                    if coerced_check.get("model")
+                                    else eff_active
+                                )
+                            )
+                            cur_cfg = station.config.for_model(eff_target) if eff_target else station.config
+                            pm_defs = per_model_defaults() if reset_flag else None
+                            modifying_restricted = False
+                            for rk in raw_restricted:
+                                if rk == "enabled_agents":
+                                    if body.get(rk) != cur_cfg.agents:
+                                        modifying_restricted = True
+                                        break
+                                elif rk in coerced_check:
+                                    baseline_val = (
+                                        pm_defs[rk]
+                                        if (pm_defs is not None and rk in PER_MODEL_KEYS)
+                                        else getattr(cur_cfg, rk, None)
+                                    )
+                                    if coerced_check[rk] != baseline_val:
+                                        modifying_restricted = True
+                                        break
+                            if modifying_restricted:
+                                self._send_json(403, {
+                                    "ok": False,
+                                    "error": "loopback_required",
+                                    "message": "Changing executable paths, environment overrides, storage paths, or network settings requires local loopback access",
+                                })
+                                return
                 try:
                     with station._lifecycle_lock:
                         res = settings_mod.apply_settings(
@@ -3118,16 +3480,29 @@ def make_http_server(station: Station, on_quit=None) -> ThreadingHTTPServer:
                         reserve_mib=station.config.pool_reserve_mib,
                     )
                 if "model" in res["changed"] and station.config.model:
+                    prev_mid = station.active_model_id
                     station.active_model_id = station.config.model
                     station.config.sync_active_model(station.active_model_id)
+                    if prev_mid and prev_mid != station.active_model_id:
+                        station.vram_guard.clear_event()
+                        _sync_pool_vram_reserve(station.desktop_pool.pool, prev_mid, 0)
                 if "gpu_match" in res["changed"]:
                     station.gpu_monitor.set_match(station.config.gpu_match)
                     station.vram_guard.clear_event()
-                    if station.config.vulkan_vram_cushion_mib:
-                        station.config.vulkan_vram_cushion_mib = 0
+                    _sync_pool_vram_reserve(station.desktop_pool.pool, "", 0)
+                    with _CONFIG_LOCK:
+                        had_cushion = bool(station.config.vulkan_vram_cushion_mib)
+                        if had_cushion:
+                            station.config.vulkan_vram_cushion_mib = 0
+                    if had_cushion:
                         save_settings({"vulkan_vram_cushion_mib": 0}, path=station.config.save_path())
                 if res["needs_restart"]:
                     station.vram_guard.clear_event()
+                    _sync_pool_vram_reserve(
+                        station.desktop_pool.pool,
+                        res.get("target_model") or station.active_model_id,
+                        0,
+                    )
                 if "check_updates" in res["changed"]:
                     station.updates.enabled = bool(station.config.check_updates and not station.config.mock)
                     if station.updates.enabled:
@@ -3147,18 +3522,17 @@ def make_http_server(station: Station, on_quit=None) -> ThreadingHTTPServer:
                     or (not auto_pool and station.supervisor.state in ("stopped", "error"))
                     or (auto_pool and not target_loaded)
                 ):
-                    with station._lifecycle_lock:
-                        if switching_target:
-                            ok, restart_msg = station.switch_model(
-                                restart_target, auto_download=True, persist=True, async_start=False,
-                                force_reload=auto_pool and bool(res["needs_restart"]),
-                            )
-                        elif auto_pool:
-                            ok, restart_msg = station.start_model(
-                                station.active_model_id, auto_download=True, force_reload=True,
-                            )
-                        else:
-                            ok, restart_msg = station.start_model(station.active_model_id, auto_download=True)
+                    if switching_target:
+                        ok, restart_msg = station.switch_model(
+                            restart_target, auto_download=True, persist=True, async_start=False,
+                            force_reload=auto_pool and bool(res["needs_restart"]),
+                        )
+                    elif auto_pool:
+                        ok, restart_msg = station.start_model(
+                            station.active_model_id, auto_download=True, force_reload=True,
+                        )
+                    else:
+                        ok, restart_msg = station.start_model(station.active_model_id, auto_download=True)
                     restarted = ok
                 elif res["needs_restart"] and station.setup.state != "running":
                     card = station.current_card()
@@ -3188,6 +3562,13 @@ def make_http_server(station: Station, on_quit=None) -> ThreadingHTTPServer:
                 self._send_json(200, res)
                 return
             if path == "/api/agents/sync":
+                if not loopback:
+                    self._send_json(403, {
+                        "ok": False,
+                        "error": "loopback_required",
+                        "message": "Syncing local agent configs requires local loopback access",
+                    })
+                    return
                 results = station.sync_enabled_agents()
                 self._send_json(200, {"ok": True, "agents": results})
                 return
@@ -3222,6 +3603,13 @@ def make_http_server(station: Station, on_quit=None) -> ThreadingHTTPServer:
                 self._send_json(200 if ok else 409, {"ok": ok, "message": msg})
                 return
             if path == "/api/setup/start":
+                if not loopback:
+                    self._send_json(403, {
+                        "ok": False,
+                        "error": "loopback_required",
+                        "message": "Starting host setup or changing storage folders requires local loopback access",
+                    })
+                    return
                 mid = str(body.get("model") or station.active_model_id)
                 card = station.current_card()
                 backend = station.effective_backend(card)
@@ -3260,6 +3648,13 @@ def make_http_server(station: Station, on_quit=None) -> ThreadingHTTPServer:
                 self._send_json(200, {"ok": True, "models_count": len(lib.models), "drafters_count": len(lib.drafters)})
                 return
             if path == "/api/library/add":
+                if not loopback:
+                    self._send_json(403, {
+                        "ok": False,
+                        "error": "loopback_required",
+                        "message": "Adding local library paths requires local loopback access",
+                    })
+                    return
                 raw_path = str(body.get("path") or "").strip().strip('"')
                 if not raw_path:
                     self._send_json(400, {"ok": False, "error": "Provide a file or folder path"})
@@ -3267,17 +3662,25 @@ def make_http_server(station: Station, on_quit=None) -> ThreadingHTTPServer:
                 p = Path(raw_path).expanduser()
                 if p.is_file() and p.suffix.lower() == ".gguf":
                     s = str(p.resolve())
-                    if s not in station.config.custom_models:
-                        station.config.custom_models.append(s)
-                        save_settings({"custom_models": station.config.custom_models}, path=station.config.save_path())
+                    with _CONFIG_LOCK:
+                        added = s not in station.config.custom_models
+                        if added:
+                            station.config.custom_models.append(s)
+                        updated_custom = list(station.config.custom_models)
+                    if added:
+                        save_settings({"custom_models": updated_custom}, path=station.config.save_path())
                     lib = station.rescan_library()
                     self._send_json(200, {"ok": True, "kind": "file", "path": s, "models_count": len(lib.models)})
                     return
                 if p.is_dir():
                     s = str(p.resolve())
-                    if s not in station.config.scan_dirs:
-                        station.config.scan_dirs.append(s)
-                        save_settings({"scan_dirs": station.config.scan_dirs}, path=station.config.save_path())
+                    with _CONFIG_LOCK:
+                        added = s not in station.config.scan_dirs
+                        if added:
+                            station.config.scan_dirs.append(s)
+                        updated_scan = list(station.config.scan_dirs)
+                    if added:
+                        save_settings({"scan_dirs": updated_scan}, path=station.config.save_path())
                     lib = station.rescan_library()
                     self._send_json(200, {"ok": True, "kind": "dir", "path": s, "models_count": len(lib.models)})
                     return
@@ -3332,6 +3735,13 @@ def make_http_server(station: Station, on_quit=None) -> ThreadingHTTPServer:
                 self._send_json(200, {"ok": True, "update": station.updates.snapshot()})
                 return
             if path == "/api/update/install":
+                if not loopback:
+                    self._send_json(403, {
+                        "ok": False,
+                        "error": "loopback_required",
+                        "message": "Installing updates requires local loopback access",
+                    })
+                    return
                 def _on_ready(staged: Path) -> None:
                     is_win_frozen = os.name == "nt" and bool(getattr(sys, "frozen", False))
                     portable = Path(sys.executable).resolve() if (is_win_frozen and installer.is_portable()) else None
@@ -3368,6 +3778,13 @@ def make_http_server(station: Station, on_quit=None) -> ThreadingHTTPServer:
                 self._send_json(200 if res.get("ok") else 400, res)
                 return
             if path == "/api/quit":
+                if not loopback:
+                    self._send_json(403, {
+                        "ok": False,
+                        "error": "loopback_required",
+                        "message": "Stopping AI Station requires local loopback access",
+                    })
+                    return
                 try:
                     keep = _opt_bool(body, "keep_model", False)
                 except ValueError as exc:
@@ -3645,7 +4062,11 @@ def main(argv: list[str] | None = None) -> int:
         overrides["close_action"] = "keep"
     if args.mock:
         overrides["mock"] = True
-    if args.lan and not args.api_host:
+    if args.api_host is not None and not args.lan:
+        host = str(args.api_host).strip() or LOCAL_HOST
+        overrides["api_host"] = host
+        overrides["lan"] = host != LOCAL_HOST
+    elif args.lan and not args.api_host:
         overrides["api_host"] = ANY_HOST
 
     cli_only = bool(args.scan or args.check or args.list_models or args.dry_run or args.setup or args.apply_autotune)

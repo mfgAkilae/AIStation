@@ -192,6 +192,8 @@ def _install_worker_main_first(worker_module) -> None:
                 self.cur = None
                 return None
 
+    guarded_attr = "guarded" if hasattr(sched_cls, "guarded") else "_guarded"
+
     def run(self):
         self.send("ready", {"max_tokens": self.engine.max_tokens, "max_seqs": self.engine_seqs, "spec": self.spec,
                             "vision": self.engine.has_vision})
@@ -204,7 +206,7 @@ def _install_worker_main_first(worker_module) -> None:
             self._admit_main_first()
             job = self.pick()
             if job:
-                self.guarded(*job)
+                getattr(self, guarded_attr)(*job)
             self.report(force=not (self.alive or self.waiting))
 
     seq_cls.__init__ = seq_init
@@ -213,7 +215,7 @@ def _install_worker_main_first(worker_module) -> None:
     sched_cls.suspend = suspend
     sched_cls._admit_main_first = admit_main_first
     sched_cls.pick = pick
-    sched_cls._guarded = _guarded
+    setattr(sched_cls, guarded_attr, _guarded)
     sched_cls.run = run
     if orig_stats is not None:
         def stats_with_role(self):

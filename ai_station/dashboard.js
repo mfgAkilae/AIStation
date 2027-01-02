@@ -40,10 +40,29 @@
       item.innerHTML = `<span class="toast-dot"></span><span>${esc(msg)}</span>`;
       stack.appendChild(item);
       while (stack.children.length > 4) stack.removeChild(stack.firstChild);
+      if (typeof stack.showPopover === "function") {
+        try {
+          if (stack.matches(":popover-open")) {
+            if (document.querySelector("dialog[open]")) {
+              stack.hidePopover();
+              stack.showPopover();
+            }
+          } else {
+            stack.showPopover();
+          }
+        } catch (_) {}
+      }
       setTimeout(() => {
         item.style.opacity = "0";
         item.style.transition = "opacity .2s";
-        setTimeout(() => item.remove(), 220);
+        setTimeout(() => {
+          item.remove();
+          if (!stack.children.length && typeof stack.hidePopover === "function") {
+            try {
+              if (stack.matches(":popover-open")) stack.hidePopover();
+            } catch (_) {}
+          }
+        }, 220);
       }, 2800);
     }
 
@@ -60,7 +79,7 @@
     async function api(path, opts) {
       const res = await fetch(path, opts);
       const data = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(data.error || data.message || `HTTP ${res.status}`);
+      if (!res.ok) throw new Error(data.message || data.error || `HTTP ${res.status}`);
       return data;
     }
 
@@ -307,14 +326,13 @@
     }
     function bmSetSuite(suite) {
       const mode=Array.from($("bmModes").querySelectorAll("input")).find(r=>r.value===suite);
-      if (mode) {
-        mode.checked=true;
-        $("bmCyberBox").classList.toggle("hidden", suite !== "cyber");
-        $("bmSizesLabel").textContent = suite === "cyber" ? "Cyber tasks" : suite === "tune" ? "Context search" : "Context tests";
-        $("bmSizes").textContent=suite==="cyber" ? (bmCyberSelected().length ? bmCyberTaskCount()+" tasks" : "Select suites")
-          : suite==="tune" ? "8K – 1M if supported" : suite==="full" ? "4K · 32K · 128K" : "4K";
-        if (bmData) bmControls();
-      }
+      if (!mode || mode.disabled) return;
+      mode.checked=true;
+      $("bmCyberBox").classList.toggle("hidden", suite !== "cyber");
+      $("bmSizesLabel").textContent = suite === "cyber" ? "Cyber tasks" : suite === "tune" ? "Context search" : "Context tests";
+      $("bmSizes").textContent=suite==="cyber" ? (bmCyberSelected().length ? bmCyberTaskCount()+" tasks" : "Select suites")
+        : suite==="tune" ? "8K – 1M if supported" : suite==="full" ? "4K · 32K · 128K" : "4K";
+      if (bmData) bmControls();
     }
     function bmStatus(d) {
       const issues=d.issues || [], n=issues.length, total=d.batch?.length || 0;
@@ -357,6 +375,7 @@
         if (seq !== benchSeq || state.view !== "bench") return;
         const prev = bmData;
         bmData=d;
+        $("bmTuneMode").disabled=!d.tune_enabled;
         if (d.running && !prev?.running && d.batch) {
           if (d.suite === "cyber" && d.cyber_suites?.length) {
             bmCyberSel.clear();
@@ -389,6 +408,7 @@
             JSON.stringify(prev.catalog)!==JSON.stringify(d.catalog)) {
           bmLibrary();bmPresets();bmHistory();
         }
+        bmControls();
         if (d.running || d.tune_enabled) benchTimer=setTimeout(refreshBench,d.running?1500:10000);
       } catch(e) {
         if (seq !== benchSeq || state.view !== "bench") return;
@@ -408,7 +428,10 @@
       const cyberSuites = mode === "cyber" ? bmCyberSelected() : undefined;
       if (mode === "cyber" && !cyberSuites.length) return;
       $("benchRun").disabled=$("bmRetry").disabled=true;
-      benchAction("run",{models,full:mode==="full",quality:mode==="quality",agent:mode==="agent",tune:mode==="tune",cyber:mode==="cyber",...(cyberSuites?{cyber_suites:cyberSuites}:{})}).finally(()=>$("bmRetry").disabled=false);
+      benchAction("run",{models,full:mode==="full",quality:mode==="quality",agent:mode==="agent",tune:mode==="tune",cyber:mode==="cyber",...(cyberSuites?{cyber_suites:cyberSuites}:{})}).finally(()=>{
+        $("bmRetry").disabled=false;
+        if (bmData) bmControls();
+      });
     }
     $("bmModes").onchange=e=>bmSetSuite(e.target.value);
     $("bmCyberProfile").onchange=e=>{
@@ -526,6 +549,7 @@
       }
       if (state.data) {
         if (v === "home") renderHome(state.data);
+        if (v === "studio") syncLoadSelectedButton();
         if (v === "telemetry") updateMonitor();
       }
       window.scrollTo(0,0);
@@ -660,18 +684,36 @@
     // Refresh on hardware, setup or settings changes. A delayed preview for the old GPU must never win.
     let presetKey = "", previewSeq = 0, previewTime = 0, preset = null, applying = false;
     let workload = "gpu_auto";
+    function presetCacheKey(d, p = preset) {
+      return JSON.stringify([
+        d.gpu?.index,
+        d.gpu?.name,
+        workload,
+        d.active_model_id,
+        d.recommendation?.model_id,
+        p?.model_id || "",
+        d.setup?.state,
+        d.server.state,
+        d.settings?.model_settings?.[d.recommendation?.model_id],
+        p?.model_id ? d.settings?.model_settings?.[p.model_id] : null,
+        state.residencySig,
+        d.settings?.values?.pool_reserve_mib,
+        d.settings?.values?.second_gpu,
+        d.settings?.values?.backend,
+      ]);
+    }
     async function refreshPreset(d) {
-      const key = JSON.stringify([d.gpu?.index, d.gpu?.name, workload, d.active_model_id, d.recommendation?.model_id,
-        d.setup?.state, d.server.state, d.settings?.model_settings?.[d.recommendation?.model_id]]);
-      if (key === presetKey && Date.now() - previewTime < (preset?.pending ? 1000 : 10000)) return;
-      if (key !== presetKey) preset = null;
-      presetKey = key;
+      const reqKey = presetCacheKey(d, preset);
+      if (reqKey === presetKey && Date.now() - previewTime < (preset?.pending ? 1000 : 10000)) return;
+      if (reqKey !== presetKey) preset = null;
+      presetKey = reqKey;
       previewTime = Date.now();
       const seq = ++previewSeq;
       try {
         const data = await api("/api/presets?preset=" + encodeURIComponent(workload));
         if (seq !== previewSeq) return;
         preset = data.gpu_preset;
+        if (presetKey === reqKey) presetKey = presetCacheKey(d, preset);
       } catch (e) {
         if (seq !== previewSeq) return;
         preset = {ok: false, error: "Could not check the preset. " + e.message};
@@ -832,8 +874,12 @@
     $("runPreset").onclick = async () => {
       const action = $("runPreset").dataset.action;
       if (action === "monitor") {
-        if (preset?.model_id) state.inspectModel = preset.model_id;
-        return setView("telemetry");
+        if (preset?.model_id) {
+          state.inspectModel = modelResidency(state.data, preset.model_id).loadedEntry?.id || preset.model_id;
+        }
+        setView("telemetry");
+        pollState();
+        return;
       }
       if (action === "models") return setView("studio");
       if (!preset?.ok || applying) return;
@@ -991,23 +1037,38 @@
     };
 
     // ---- Fetch state & catalog ----
-    async function refreshCatalog(force = false) {
-      try {
-        const res = await api("/api/catalog" + (force ? "?refresh=1" : ""));
-        state.catalog = res.items || [];
-        state.lastCatalogFetch = Date.now();
-        if (!state.selectedModel && state.data) {
-          state.selectedModel = state.data.active_model_id || (res.recommendation && res.recommendation.model_id) || "";
+    let catalogSeq = 0, catalogInFlight = null, catalogAbort = null;
+    function refreshCatalog(force = false) {
+      if (catalogInFlight && !force) return catalogInFlight;
+      if (catalogAbort) catalogAbort.abort();
+      const seq = ++catalogSeq;
+      const controller = new AbortController();
+      catalogAbort = controller;
+      const req = (async () => {
+        try {
+          const res = await api("/api/catalog" + (force ? "?refresh=1" : ""), { signal: controller.signal });
+          if (seq !== catalogSeq) return;
+          state.catalog = res.items || [];
+          state.lastCatalogFetch = Date.now();
+          if (!state.selectedModel && state.data) {
+            state.selectedModel = state.data.active_model_id || (res.recommendation && res.recommendation.model_id) || "";
+          }
+          renderStudio();
+          renderFamilyStrip();
+          if (state.data) {
+            renderHero(state.data);
+            renderQwen4Profiles(state.data);
+          }
+        } catch (e) {
+          if (seq !== catalogSeq || e?.name === "AbortError") return;
+          console.error(e);
+        } finally {
+          if (catalogInFlight === req) catalogInFlight = null;
+          if (catalogAbort === controller) catalogAbort = null;
         }
-        renderStudio();
-        renderFamilyStrip();
-        if (state.data) {
-          renderHero(state.data);
-          renderQwen4Profiles(state.data);
-        }
-      } catch (e) {
-        console.error(e);
-      }
+      })();
+      catalogInFlight = req;
+      return req;
     }
 
     let pendingPoll = null;
@@ -1067,6 +1128,7 @@
         state.data = d;
         const parkButton = $("btnParkSelected");
         if (parkButton) parkButton.disabled = Boolean(modelResidency(d, state.selectedModel).loadedEntry?.active);
+        syncLoadSelectedButton();
         if (state.frozen && (state.frozen.server.state !== d.server.state ||
             state.frozen.server.model_id !== d.server.model_id ||
             (d.server.uptime || 0) < (state.frozen.server.uptime || 0))) {
@@ -1092,8 +1154,10 @@
           } else {
             toast(d.setup.error || "Conversion stopped", "bad");
           }
-        } else if (enginesChanged || !state.catalog.length || (prevSetup === "running" && d.setup.state !== "running")) {
+        } else if (enginesChanged || (prevSetup === "running" && d.setup.state !== "running")) {
           refreshCatalog(true);
+        } else if (!state.catalog.length) {
+          refreshCatalog(false);
         } else {
           renderFamilyStrip();
           if (residencyChanged || prevSrvState !== (d.server && d.server.state) || prevActive !== d.active_model_id) {
@@ -1214,16 +1278,26 @@
       const sel = $("gpuSelect");
       const gpus = d.all_gpus || [];
       sel.classList.toggle("hidden", gpus.length <= 1);
-      const key = `${d.gpu_selection?.auto ? "1" : "0"}|` + gpus.map((g) => `${g.index}:${g.name}:${g.selected}`).join("|");
+      const key = `${d.gpu_selection?.auto ? "1" : "0"}|` + gpus.map((g) => `${g.index}:${g.name}:${g.short_name || ""}:${g.selected}`).join("|");
       if (sel.dataset.key !== key) {
         sel.dataset.key = key;
+        const nameCounts = new Map();
+        for (const g of gpus) {
+          const label = g.short_name || g.name || "";
+          nameCounts.set(label, (nameCounts.get(label) || 0) + 1);
+        }
         const opts = ['<option value="">GPU: Auto (Best)</option>'];
         for (const g of gpus) {
           const gib = g.mem_total ? Math.round(g.mem_total / 1024) + "G" : "?";
           const mark = g.selected ? "● " : "";
-          opts.push(`<option value="${esc(g.name)}" ${g.selected && !d.gpu_selection.auto ? "selected" : ""}>${mark}${esc(g.short_name)} (${gib})</option>`);
+          const label = g.short_name || g.name || "";
+          const dup = (nameCounts.get(label) || 0) > 1;
+          const idxStr = String(g.index);
+          opts.push(`<option value="${esc(idxStr)}" ${g.selected && !d.gpu_selection?.auto ? "selected" : ""}>${mark}${dup ? `GPU ${esc(idxStr)}: ` : ""}${esc(label)} (${gib})</option>`);
         }
         sel.innerHTML = opts.join("");
+        const chosen = !d.gpu_selection?.auto ? gpus.find((g) => g.selected) : null;
+        sel.value = chosen != null ? String(chosen.index) : "";
       }
 
       const err = $("errorBanner");
@@ -1595,6 +1669,7 @@
     function inspectRunningModel(mid) {
       state.inspectModel = modelResidency(state.data, mid).loadedEntry?.id || mid;
       setView("telemetry");
+      pollState();
     }
 
     function renderHero(d) {
@@ -1746,6 +1821,13 @@
           body: JSON.stringify({ preset: presetId, load: true, auto_download: true }),
         });
         if (res && res.model_id) state.selectedModel = res.model_id;
+        if (res.loaded === false) {
+          toast(res.message || `Applied ${presetId}, but failed to start model`, "bad");
+          pollState();
+          refreshCatalog(true);
+          return;
+        }
+        if (res && res.model_id) state.inspectModel = res.model_id;
         toast(res.message || `Applied ${presetId}`, "good");
         setView("telemetry");
         pollState();
@@ -1753,7 +1835,7 @@
       } catch (err) {
         toast("Profile apply failed: " + err.message, "bad");
       } finally {
-        if (btn) btn.disabled = false;
+        if (btn && btn.isConnected) btn.disabled = false;
       }
     }
 
@@ -1950,7 +2032,11 @@
       }
       const gpuTot = Number(m.gpu_total_gib) || state.data?.gpu?.mem_total / 1024 || 0;
       const {loadedEntry, parkedEntry, running: activeRunning} = modelResidency(state.data, m.id);
-      const activeLoading = Boolean(loadedEntry && loadedEntry.state === "starting");
+      const activeLoading = Boolean(
+        (loadedEntry && loadedEntry.state === "starting")
+        || (!loadedEntry && !parkedEntry && state.data?.server?.model_id === m.id && state.data?.server?.state === "starting")
+      );
+      const activeSwitching = switchingModels.has(m.id);
       const livePlan = (activeRunning && state.data?.server?.model_id === m.id) ? state.data.server.plan : null;
       const dispVram = Number(
         (livePlan && livePlan.needed_gib != null)
@@ -2011,7 +2097,7 @@
         </div>
 
         <div class="detail-cta-row">
-          <button type="button" class="btn ${activeRunning ? "good" : "primary"}" id="btnLoadSelected" ${(!m.fits_gpu && !activeRunning) || activeLoading ? "disabled" : ""}>
+          <button type="button" class="btn ${activeRunning ? "good" : "primary"}" id="btnLoadSelected" ${activeRunning ? "" : (!m.fits_gpu || activeLoading || activeSwitching ? "disabled" : "")}>
             ${activeLoading ? "Loading…" : (activeRunning ? "View telemetry" : esc(actionLabel))}
           </button>
           ${activeRunning && resEnabled ? `<button type="button" class="btn" id="btnParkSelected" ${loadedEntry?.active ? "disabled" : ""}>Park in RAM</button>` : ""}
@@ -2096,7 +2182,22 @@
       }
     }
 
+    const switchingModels = new Set();
+    function syncLoadSelectedButton() {
+      const btn = $("btnLoadSelected");
+      if (!btn || !state.data) return;
+      const m = state.catalog.find((x) => x.id === state.selectedModel) || state.catalog[0];
+      if (!m) return;
+      const {loadedEntry, parkedEntry, running} = modelResidency(state.data, m.id);
+      const loading = Boolean(
+        (loadedEntry && loadedEntry.state === "starting")
+        || (!loadedEntry && !parkedEntry && state.data?.server?.model_id === m.id && state.data?.server?.state === "starting")
+      );
+      btn.disabled = running ? false : (!m.fits_gpu || loading || switchingModels.has(m.id));
+    }
+
     async function switchAndLoadModel(m, btn) {
+      switchingModels.add(m.id);
       try {
         if (btn) btn.disabled = true;
         const res = await api("/api/switch", {
@@ -2110,7 +2211,20 @@
         pollState();
       } catch (e) {
         toast("Error: " + e.message, "bad");
-        if (btn) btn.disabled = false;
+      } finally {
+        switchingModels.delete(m.id);
+        if (btn && btn.isConnected) {
+          if (btn === $("btnLoadSelected")) {
+            syncLoadSelectedButton();
+          } else {
+            const {loadedEntry, parkedEntry} = modelResidency(state.data, m.id);
+            const starting = Boolean(
+              (loadedEntry && loadedEntry.state === "starting")
+              || (!loadedEntry && !parkedEntry && state.data?.server?.model_id === m.id && state.data?.server?.state === "starting")
+            );
+            btn.disabled = starting;
+          }
+        }
       }
     }
 
@@ -2819,6 +2933,7 @@
           else if (action === "release") toast(`Freed RAM for ${name}`, "good");
           else if (action === "release_all") toast("Freed parked RAM", "good");
         }
+        presetKey = "";
         await pollState();
       } catch (e) {
         toast(e.message, "bad");
@@ -2913,13 +3028,23 @@
 
       const gpus = d?.all_gpus || [];
       if (gpus.length > 1) {
+        const nameCounts = new Map();
+        for (const g of gpus) {
+          const label = g.short_name || g.name || "";
+          nameCounts.set(label, (nameCounts.get(label) || 0) + 1);
+        }
         const gpuActs = [
           { label: "GPU: Auto (Best)", sub: "Let AI Station choose", run: () => switchGpu("") },
-          ...gpus.map((g) => ({
-            label: `GPU: ${g.short_name || g.name}`,
-            sub: `${Math.round((g.mem_total || 0) / 1024)} GiB${g.selected ? " · active" : ""}`,
-            run: () => switchGpu(g.name),
-          })),
+          ...gpus.map((g) => {
+            const label = g.short_name || g.name || "";
+            const dup = (nameCounts.get(label) || 0) > 1;
+            const idxStr = String(g.index);
+            return {
+              label: dup ? `GPU ${idxStr}: ${label}` : `GPU: ${label}`,
+              sub: `${Math.round((g.mem_total || 0) / 1024)} GiB${g.selected ? " · active" : ""}`,
+              run: () => switchGpu(idxStr),
+            };
+          }),
         ].filter((a) => !term || `${a.label} ${a.sub}`.toLowerCase().includes(term));
         if (gpuActs.length) groups.push({ title: "GPUs", items: gpuActs });
       }
@@ -3022,9 +3147,14 @@
           body: JSON.stringify({ match }),
         });
         toast("Switched active GPU & updated recommendation", "good");
+        $("gpuSelect").dataset.key = "";
         await pollState();
         await refreshCatalog(true);
-      } catch (err) { toast("GPU switch failed: " + err.message, "bad"); }
+      } catch (err) {
+        toast("GPU switch failed: " + err.message, "bad");
+        $("gpuSelect").dataset.key = "";
+        if (state.data) renderTopbar(state.data);
+      }
     }
     $("gpuSelect").onchange = (e) => switchGpu(e.target.value);
 
@@ -3083,6 +3213,7 @@
           body: JSON.stringify({ model: mid, auto_download: true }),
         });
         state.selectedModel = mid;
+        state.inspectModel = mid;
         toast(res.message || `Loading recommended model (${mid})…`, "good");
         setView("telemetry");
         pollState();
@@ -3279,7 +3410,9 @@
       describeChoices();
       $("routeStatus").textContent = routeData.automatic ? "Changes apply immediately when saved." : "Automatic pool required.";
     }
+    let routesSeq = 0;
     async function refreshRoutes(action) {
+      const seq = ++routesSeq;
       const alias = $("profileAlias").value;
       const payload = action === "reset" ? {} : {
         models:profileFields.map(field => field.value).filter(Boolean),
@@ -3288,16 +3421,22 @@
       };
       $("saveRoute").disabled = $("resetRoute").disabled = $("profileAlias").disabled = true;
       try {
-        routeData = await api("/api/routing", action ? {method:"POST",
+        const res = await api("/api/routing", action ? {method:"POST",
           headers:{"Content-Type":"application/json"}, body:JSON.stringify({alias,profile:payload})} : undefined);
+        if (!settingsModal.open || seq !== routesSeq) return;
+        routeData = res;
         $("profileAlias").replaceChildren(...Object.keys(routeData.profiles).map(id => new Option(id,id)));
-        if (alias) $("profileAlias").value = alias;
+        if (alias && Object.prototype.hasOwnProperty.call(routeData.profiles, alias)) $("profileAlias").value = alias;
         editRoute();
         if (action) $("routeStatus").textContent = "Profile saved.";
-      } catch (e) { $("routeStatus").textContent = e.message; }
-      finally {
-        $("profileAlias").disabled = false;
-        $("saveRoute").disabled = $("resetRoute").disabled = !routeData?.automatic;
+      } catch (e) {
+        if (!settingsModal.open || seq !== routesSeq) return;
+        $("routeStatus").textContent = e.message;
+      } finally {
+        if (seq === routesSeq || !settingsModal.open) {
+          $("profileAlias").disabled = false;
+          $("saveRoute").disabled = $("resetRoute").disabled = !routeData?.automatic;
+        }
       }
     }
     $("profileAlias").onchange = editRoute;
@@ -3524,7 +3663,13 @@
           updateSettingsPlanPreview();
         }
       } catch (e) {
-        if (settingsModal.open && revision === settingsRevision) $("autotuneReasons").innerHTML = "";
+        if (!settingsModal.open || revision !== settingsRevision) return;
+        if (applyToForm) {
+          $("autotuneReasons").innerHTML = `<li style="color:var(--bad)">${esc("Auto-tune failed: " + e.message)}</li>`;
+          toast("Auto-tune failed: " + e.message, "bad");
+        } else {
+          $("autotuneReasons").innerHTML = "";
+        }
       }
     }
 
@@ -3551,6 +3696,11 @@
 
     function openSettings(tab = "tuning", focusModelId = "") {
       if (!state.data || !state.data.settings) return;
+      clearTimeout(state.planTimer);
+      state.planTimer = null;
+      if (planAbort) { planAbort.abort(); planAbort = null; }
+      routesSeq++;
+      settingsRevision++;
       const targetId = focusModelId || state.data.active_model_id || "";
       state.settingsModelId = targetId;
       const targetModel = state.catalog.find((m) => m.id === targetId) || state.data.active_model || {};
@@ -3640,8 +3790,8 @@
       syncMuseMirrors();
       $("settingsError").textContent = "";
       settingsBaseline = collectSettingsPayload();
-      switchSettingsTab(tab);
       if (!settingsModal.open) settingsModal.showModal();
+      switchSettingsTab(tab);
       refreshAutotunePreview(false);
       updateSettingsPlanPreview();
     }
@@ -3662,6 +3812,15 @@
     $("btnCloseSettings").onclick = () => settingsModal.close();
     $("btnCancelSettings").onclick = () => settingsModal.close();
     settingsModal.addEventListener("click", (e) => { if (e.target === settingsModal) settingsModal.close(); });
+    settingsModal.addEventListener("close", () => {
+      if (settingsModal.open) return;
+      clearTimeout(state.planTimer);
+      state.planTimer = null;
+      planSeq++;
+      if (planAbort) { planAbort.abort(); planAbort = null; }
+      routesSeq++;
+      settingsRevision++;
+    });
 
     $("ctxQuickPills").addEventListener("click", (e) => {
       const b = e.target.closest("[data-ctx]");
@@ -3896,7 +4055,15 @@
       };
     }
 
+    let planSeq = 0, planAbort = null;
     async function updateSettingsPlanPreview() {
+      if (!settingsModal.open) return;
+      clearTimeout(state.planTimer);
+      state.planTimer = null;
+      if (planAbort) planAbort.abort();
+      const seq = ++planSeq;
+      const controller = new AbortController();
+      planAbort = controller;
       try {
         const body = collectSettingsPayload();
         if (state.settingsModelId) body.model = state.settingsModelId;
@@ -3904,17 +4071,23 @@
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(body),
+          signal: controller.signal,
         });
+        if (!settingsModal.open || seq !== planSeq) return;
         const warn = (res.plan && res.plan.warnings && res.plan.warnings.length) ? ` · ⚠ ${res.plan.warnings[0]}` : "";
         $("settingsPlanText").textContent = `${res.model_id}: ${res.summary}${warn}`;
         $("settingsPlanText").style.color = res.ok ? "var(--good)" : "var(--bad)";
       } catch (e) {
+        if (!settingsModal.open || seq !== planSeq || e?.name === "AbortError") return;
         $("settingsPlanText").textContent = "Validation error: " + e.message;
         $("settingsPlanText").style.color = "var(--bad)";
+      } finally {
+        if (planAbort === controller) planAbort = null;
       }
     }
 
     function schedulePlanPreview() {
+      if (!settingsModal.open) return;
       clearTimeout(state.planTimer);
       state.planTimer = setTimeout(updateSettingsPlanPreview, 150);
     }
@@ -3984,6 +4157,7 @@
         const targetModel = state.catalog.find((m) => m.id === state.settingsModelId) || {};
         const modelShort = targetModel.short || state.settingsModelId || "model";
         const res = await persistSettings(restart);
+        presetKey = "";
         if (revision === settingsRevision) settingsModal.close();
         const agRes = res.agent_results || [];
         const agBad = agRes.filter((r) => !r.ok);
@@ -4008,20 +4182,28 @@
       }
     }
     $("btnResetModelSettings").onclick = async () => {
+      const btn = $("btnResetModelSettings");
       const targetId = state.settingsModelId || (state.data && state.data.active_model_id) || "";
-      if (!targetId) return;
+      if (!targetId || btn.disabled) return;
+      const scopeName = $("settingsScopeName").textContent || targetId;
+      const rev = ++settingsRevision;
+      btn.disabled = true;
       try {
         await api("/api/settings", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ target_model: targetId, reset_model: true, restart: false }),
         });
+        presetKey = "";
         await pollState();
-        openSettings("tuning", targetId);
-        toast(`Reset ${$("settingsScopeName").textContent} to Auto defaults`, "good");
+        if (settingsModal.open && rev === settingsRevision) openSettings("tuning", targetId);
+        toast(`Reset ${scopeName} to Auto defaults`, "good");
         refreshCatalog(true);
       } catch (e) {
         toast("Reset failed: " + e.message, "bad");
+      } finally {
+        const currentId = state.settingsModelId || (state.data && state.data.active_model_id) || "";
+        btn.disabled = !Boolean(state.data?.settings?.model_settings?.[currentId]);
       }
     };
     $("btnSaveOnly").onclick = () => saveSettings(false);

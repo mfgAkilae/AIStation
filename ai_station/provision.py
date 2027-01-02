@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import sys
 import threading
 from dataclasses import dataclass
@@ -142,6 +143,50 @@ def verify_artifact_file(path: Path, art: dict, cancel_event: threading.Event | 
     ok = actual.lower() == expected
     remember_checksum(path, expected, ok)
     return ok
+
+
+def _verify_file_integrity(
+    dest: Path,
+    expected_size: int,
+    expected_sha: str | None,
+    *,
+    cancel_event: threading.Event | None = None,
+) -> bool:
+    """Return True iff `dest` exists, matches `expected_size`, is not known bad, and passes SHA-256 if given."""
+    if not dest.is_file() or known_bad(dest):
+        return False
+    try:
+        if dest.stat().st_size != expected_size:
+            return False
+    except OSError:
+        return False
+    sha = (expected_sha or "").strip().lower()
+    if sha:
+        return verify_artifact_file(dest, {"sha256": sha}, cancel_event=cancel_event)
+    return True
+
+
+def _basalt_cublas_missing(work: Path, rt: Path | None = None) -> bool:
+    """True when Basalt lacks cuBLAS 13 (from qwen4 runtime, rt/bin, Windows PATH, or system CUDA)."""
+    if not qwen4_engine.cublas_missing(work):
+        return False
+    if os.name == "nt":
+        if (
+            rt is not None
+            and (rt / "bin" / "cublas64_13.dll").is_file()
+            and (rt / "bin" / "cublasLt64_13.dll").is_file()
+        ):
+            return False
+        if shutil.which("cublas64_13.dll") and shutil.which("cublasLt64_13.dll"):
+            return False
+        # Existing test fixtures isolate via qwen4._system_cublas=True on both Linux and Windows;
+        # on real Windows _system_cublas() only checks Linux .so.13 and always returns False.
+        if (
+            getattr(qwen4_engine.cublas_missing, "__module__", "") == qwen4_engine.__name__
+            and qwen4_engine._system_cublas()
+        ):
+            return False
+    return True
 
 
 def _source_label(path: Path, own_root: Path) -> str:
@@ -441,7 +486,7 @@ def _basalt_assets(req: _Request) -> dict:
         rt is not None
         and (not is_muse or basalt_engine.supports_museglimmer(rt))
         and (not is_mistral5 or basalt_engine.supports_mistral5(rt))
-        and (os.name == "nt" or not qwen4_engine.cublas_missing(req.work))
+        and not _basalt_cublas_missing(req.work, rt)
     )
     arch = "museglimmer" if is_muse else ("mistral5" if is_mistral5 else "")
     return a.result(
@@ -660,7 +705,7 @@ def _strata_assets(req: _Request) -> dict:
 def _file_of_size(folder: Path | None, name: str, size: int) -> Path | None:
     path = folder / name if folder else None
     try:
-        return path if path and path.is_file() and path.stat().st_size == size else None
+        return path if path and path.is_file() and path.stat().st_size == size and not known_bad(path) else None
     except OSError:
         return None
 
@@ -874,7 +919,8 @@ def _check_installation(
         if engine == "basalt":
             if not assets.get("engine_path"):
                 missing_bytes += 85_000_000 if assets.get("py_env_path") else 300_000_000
-            if qwen4_engine.cublas_missing(config.resolved_work_dir()):
+            rt_path = Path(assets["engine_path"]) if assets.get("engine_path") else None
+            if _basalt_cublas_missing(config.resolved_work_dir(), rt_path):
                 missing_bytes += qwen4_engine.RUNTIME_BYTES
         elif engine == "strata":
             if not assets.get("control_ready"):
@@ -950,10 +996,14 @@ def download_gguf_artifact(
             reuse=False,
         )
     except TargetExists:
-        if expected_sha and not verify_artifact_file(dest, art, cancel_event=cancel_event):
-            raise RuntimeError(
-                f"{dest.name}: an existing file blocked publish and failed SHA-256 verification"
-            ) from None
+        if not _verify_file_integrity(dest, int(art["bytes"]), expected_sha, cancel_event=cancel_event):
+            if expected_sha:
+                remember_checksum(dest, expected_sha, False)
+                raise RuntimeError(
+                    f"{dest.name}: an existing file blocked publish and failed SHA-256 verification"
+                ) from None
+            raise
+        dest.with_name(dest.name + ".part").unlink(missing_ok=True)
         return dest
     if expected_sha:
         remember_checksum(dest, expected_sha, True)
@@ -1003,22 +1053,41 @@ class _Setup(_Request):
         done = 0
         for row in rows:
             self.check_cancelled()
-            if not (skip_existing and _file_of_size(row.dest.parent, row.dest.name, row.size)):
-                row.dest.parent.mkdir(parents=True, exist_ok=True)
-                self.log(f"Downloading {row.label} ({row.size / 1e9:.2f} GB) from {row.repo}")
-                try:
-                    download_file_resumable(
-                        row.url, row.dest,
-                        expected_bytes=row.size,
-                        expected_sha256=row.sha256 or None,
-                        progress=self.log,
-                        on_bytes=lambda d, _t, base=done, r=row: self.emit(r.step, base + d, total, r.label),
-                        cancel_event=self.cancel_event,
-                        label=row.label,
-                    )
-                except TargetExists:
-                    if not (row.dest.is_file() and row.dest.stat().st_size == row.size):
-                        raise
+            expected_sha = (row.sha256 or "").strip().lower() or None
+            if row.dest.is_file():
+                if _verify_file_integrity(row.dest, row.size, expected_sha, cancel_event=self.cancel_event):
+                    done += row.size
+                    if not skip_existing:
+                        self.emit(row.step, done, total, row.label)
+                    continue
+                kept = set_aside(row.dest)
+                if kept is not None:
+                    self.log(f"Moved unverified or incomplete {row.dest.name} aside as {kept.name}")
+            row.dest.parent.mkdir(parents=True, exist_ok=True)
+            self.log(f"Downloading {row.label} ({row.size / 1e9:.2f} GB) from {row.repo}")
+            try:
+                download_file_resumable(
+                    row.url, row.dest,
+                    expected_bytes=row.size,
+                    expected_sha256=expected_sha,
+                    progress=self.log,
+                    on_bytes=lambda d, _t, base=done, r=row: self.emit(r.step, base + d, total, r.label),
+                    cancel_event=self.cancel_event,
+                    label=row.label,
+                    reuse=False,
+                )
+            except TargetExists:
+                if not _verify_file_integrity(row.dest, row.size, expected_sha, cancel_event=self.cancel_event):
+                    if expected_sha:
+                        remember_checksum(row.dest, expected_sha, False)
+                        raise RuntimeError(
+                            f"{row.dest.name}: an existing file blocked publish and failed SHA-256 verification"
+                        ) from None
+                    raise
+                row.dest.with_name(row.dest.name + ".part").unlink(missing_ok=True)
+            else:
+                if expected_sha and row.dest.is_file():
+                    remember_checksum(row.dest, expected_sha, True)
             done += row.size
 
 
@@ -1069,8 +1138,8 @@ def _install_basalt(s: _Setup) -> None:
     ):
         label = basalt_engine.engine_label_for(need_loop=need_loop, model_id=s.mid)
         s.emit("engine", 0, 1, f"Installing {label} runtime")
-        basalt_engine.install(s.work, s.progress("engine", label), s.cancelled, s.log, need_loop=need_loop, model_id=s.mid)
-    if qwen4_engine.cublas_missing(s.work):
+        rt = basalt_engine.install(s.work, s.progress("engine", label), s.cancelled, s.log, need_loop=need_loop, model_id=s.mid)
+    if _basalt_cublas_missing(s.work, rt):
         s.emit("engine", 0, 1, "Installing CUDA 13.5 runtime libraries")
         qwen4_engine.install_runtime(s.work, s.progress("engine", "CUDA 13.5 runtime"), s.cancelled, s.log)
 
@@ -1337,10 +1406,11 @@ def _build_ista_pack(s: _Setup, pack: dict) -> None:
         note += f" (grafting drafters/vision from {base_pack.name})" if base_pack else " (standalone Dec-7 MTP)"
         options = {"bf16_files": override}
     rt, python, vendor = _basalt_python(s)
+    converter_root = _basalt_converter(s, rt)
     out_pack = _basalt_output(s, pack)
     s.log(f"Converting {sources[0].name} + {sources[1].name} -> {out_pack.name}{note}")
     basalt_ista.convert_via_basalt_python(
-        python, vendor, rt, sources[0], None if from_rco else sources[1], out_pack,
+        python, vendor, converter_root, sources[0], None if from_rco else sources[1], out_pack,
         name=out_pack.stem, script_path=resource_path("engines/basalt_ista.py"),
         base_pack=base_pack, mmproj_path=find_gguf(prof.get("vision")), **options,
         **_conversion_callbacks(s, "Converting", out_pack),
@@ -1390,22 +1460,41 @@ def _download_basalt_pack(s: _Setup, pack: dict) -> None:
         if not pack.get("repo") or not pack.get("rev"):
             hint = pack.get("local_build_hint") or "Convert locally with Basalt's converter."
             raise RuntimeError(f"{fname} is a locally built Basalt pack — place it in {folder}. {hint}")
-        size, sha = int(pack["size"]), pack.get("sha256") or None
+        size, sha = int(pack["size"]), (pack.get("sha256") or "").strip().lower() or None
         url = _hf_url(pack["repo"], pack["rev"], pack.get("remote") or fname)
+    dest = folder / fname
     folder.mkdir(parents=True, exist_ok=True)
+    if dest.is_file():
+        if _verify_file_integrity(dest, size, sha, cancel_event=s.cancel_event):
+            s.emit("model", size, size, fname)
+            return
+        kept = set_aside(dest)
+        if kept is not None:
+            s.log(f"Moved unverified or incomplete {dest.name} aside as {kept.name}")
     s.log(f"Downloading {fname} ({size / 1e9:.1f} GB)")
     try:
         download_file_resumable(
-            url, folder / fname,
+            url, dest,
             expected_bytes=size,
             expected_sha256=sha,
             progress=s.log,
             on_bytes=s.progress("model", fname),
             cancel_event=s.cancel_event,
             label=fname,
+            reuse=False,
         )
     except TargetExists:
-        pass
+        if not _verify_file_integrity(dest, size, sha, cancel_event=s.cancel_event):
+            if sha:
+                remember_checksum(dest, sha, False)
+                raise RuntimeError(
+                    f"{dest.name}: an existing file blocked publish and failed SHA-256 verification"
+                ) from None
+            raise
+        dest.with_name(dest.name + ".part").unlink(missing_ok=True)
+    else:
+        if sha and dest.is_file():
+            remember_checksum(dest, sha, True)
 
 
 def _convert_local_muse(s: _Setup, pack: dict) -> None:

@@ -490,11 +490,17 @@ function Test-LocalPortOpen([int]$port) {
 function Replace-ExeWithRetry([string]$src, [string]$dst) {
   $dstDir = Split-Path -Parent $dst
   if ($dstDir -and -not (Test-Path -LiteralPath $dstDir)) {
-    New-Item -ItemType Directory -Path $dstDir -Force | Out-Null
+    [void][System.IO.Directory]::CreateDirectory($dstDir)
   }
   $backup = $dst + '.bak'
-  if (Test-Path -LiteralPath $dst) {
-    Copy-Item -LiteralPath $dst -Destination $backup -Force -ErrorAction SilentlyContinue
+  $hasBackup = $false
+  if (Test-Path -LiteralPath $dst -PathType Leaf) {
+    try {
+      Copy-Item -LiteralPath $dst -Destination $backup -Force -ErrorAction Stop
+      $hasBackup = $true
+    } catch {
+      Write-Log "Could not back up $dst to ${backup}: $($_.Exception.Message)"
+    }
   }
   $tmp = $dst + '.tmp'
   $lastErr = ''
@@ -503,11 +509,15 @@ function Replace-ExeWithRetry([string]$src, [string]$dst) {
   } catch {
     Write-Log "Failed to stage $tmp from ${src}: $($_.Exception.Message)"
     Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+    if ($hasBackup -and (Test-Path -LiteralPath $dst -PathType Leaf)) {
+      Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue
+    }
     return $false
   }
   for ($i = 0; $i -lt 60; $i++) {
     try {
       Move-Item -LiteralPath $tmp -Destination $dst -Force -ErrorAction Stop
+      Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue
       Write-Log "Replaced $dst (attempt $($i + 1))"
       return $true
     } catch {
@@ -516,8 +526,56 @@ function Replace-ExeWithRetry([string]$src, [string]$dst) {
     }
   }
   Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+  if (-not (Test-Path -LiteralPath $dst -PathType Leaf) -and (Test-Path -LiteralPath $backup -PathType Leaf)) {
+    try {
+      Move-Item -LiteralPath $backup -Destination $dst -Force -ErrorAction Stop
+      Write-Log "Restored $dst from $backup after failed replace"
+    } catch {
+      try {
+        Copy-Item -LiteralPath $backup -Destination $dst -Force -ErrorAction Stop
+        Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue
+        Write-Log "Restored $dst from $backup after failed replace"
+      } catch {
+        Write-Log "Failed to restore $dst from ${backup}: $($_.Exception.Message)"
+      }
+    }
+  } elseif ($hasBackup) {
+    Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue
+  }
   Write-Log "Failed to replace $dst after 60 attempts: $lastErr"
   return $false
+}
+
+function Restore-InnoBackup([string]$backupDir, [string]$destExe, [string]$internalDir, [bool]$hadExe, [bool]$hadInternal) {
+  $destDir = Split-Path -Parent $destExe
+  if ($destDir -and -not (Test-Path -LiteralPath $destDir)) {
+    [void][System.IO.Directory]::CreateDirectory($destDir)
+  }
+  if ($hadExe) {
+    $backupExe = Join-Path $backupDir (Split-Path -Leaf $destExe)
+    if (Test-Path -LiteralPath $backupExe -PathType Leaf) {
+      try {
+        Move-Item -LiteralPath $backupExe -Destination $destExe -Force -ErrorAction Stop
+      } catch {
+        Copy-Item -LiteralPath $backupExe -Destination $destExe -Force -ErrorAction Stop
+      }
+    }
+  }
+  if ($hadInternal) {
+    $backupInternal = Join-Path $backupDir '_internal'
+    if (Test-Path -LiteralPath $backupInternal -PathType Container) {
+      if (Test-Path -LiteralPath $internalDir) {
+        Remove-Item -LiteralPath $internalDir -Recurse -Force -ErrorAction Stop
+      }
+      try {
+        Move-Item -LiteralPath $backupInternal -Destination $internalDir -Force -ErrorAction Stop
+      } catch {
+        Copy-Item -LiteralPath $backupInternal -Destination $internalDir -Recurse -Force -ErrorAction Stop
+      }
+    }
+  } elseif ($internalDir -and (Test-Path -LiteralPath $internalDir -PathType Container)) {
+    Remove-Item -LiteralPath $internalDir -Recurse -Force -ErrorAction SilentlyContinue
+  }
 }
 
 $setupError = ''
@@ -552,38 +610,145 @@ try {
   if ($installMode -eq 'inno') {
     $destExe = if ($portable) { $portable } elseif ($installTarget) { $installTarget } else { '' }
     $destDir = if ($destExe) { Split-Path -Parent $destExe } else { '' }
-    $setupArgs = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-')
-    if ($destDir) {
-      $setupArgs += ("/DIR=" + $destDir)
-    }
-    if ($portable) {
-      $setupArgs += @('/NOICONS', '/AISPORTABLE=1')
-    }
-    $setupJoined = ($setupArgs | ForEach-Object { Quote-WinArg ([string]$_) }) -join ' '
-    Write-Log "Running Inno Setup installer $newExe ($setupJoined)"
-    try {
-      $setupProc = Start-Process -FilePath $newExe -ArgumentList $setupJoined -Wait -PassThru -ErrorAction Stop
-      $setupCode = if ($null -ne $setupProc) { $setupProc.ExitCode } else { -1 }
-      Write-Log "Inno Setup finished (exit=$setupCode)"
-      if ($setupCode -ne 0) {
-        throw "Inno Setup installer exited with code $setupCode"
+    $internalDir = if ($destDir) { Join-Path $destDir '_internal' } else { '' }
+    $hadExe = [bool]($destExe -and (Test-Path -LiteralPath $destExe -PathType Leaf))
+    $hadInternal = [bool]($internalDir -and (Test-Path -LiteralPath $internalDir -PathType Container))
+    $backupDir = ''
+    $backedUpExe = $false
+    $backedUpInternal = $false
+    if ($destDir -and ($hadExe -or $hadInternal)) {
+      $destParent = Split-Path -Parent $destDir
+      $destLeaf = Split-Path -Leaf $destDir
+      $candidates = @()
+      if ($destParent -and $destLeaf) {
+        $candidates += (Join-Path $destParent ($destLeaf + '.update-bak'))
       }
-    } catch {
-      $setupError = $_.Exception.Message
+      $candidates += (Join-Path $destDir '.update-bak')
+      foreach ($cand in $candidates) {
+        try {
+          if (Test-Path -LiteralPath $cand) {
+            Remove-Item -LiteralPath $cand -Recurse -Force -ErrorAction Stop
+          }
+          [void][System.IO.Directory]::CreateDirectory($cand)
+          $backupDir = $cand
+          break
+        } catch {
+          Write-Log "Could not prepare backup dir ${cand}: $($_.Exception.Message)"
+        }
+      }
+      if (-not $backupDir) {
+        $setupError = "Could not create update backup directory before running Inno Setup"
+        $updatedFrom = ''
+      } else {
+        try {
+          if ($hadExe) {
+            $destExeName = Split-Path -Leaf $destExe
+            Copy-Item -LiteralPath $destExe -Destination (Join-Path $backupDir $destExeName) -Force -ErrorAction Stop
+            $backedUpExe = $true
+          }
+          if ($hadInternal) {
+            Copy-Item -LiteralPath $internalDir -Destination (Join-Path $backupDir '_internal') -Recurse -Force -ErrorAction Stop
+            $backedUpInternal = $true
+          }
+          Write-Log "Backed up existing installation to $backupDir (exe=$backedUpExe, internal=$backedUpInternal)"
+        } catch {
+          $setupError = "Could not back up existing installation before running Inno Setup: $($_.Exception.Message)"
+          $updatedFrom = ''
+          Remove-Item -LiteralPath $backupDir -Recurse -Force -ErrorAction SilentlyContinue
+          $backupDir = ''
+          $backedUpExe = $false
+          $backedUpInternal = $false
+        }
+      }
+    }
+
+    if (-not $setupError) {
+      $setupArgs = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-')
+      if ($destDir) {
+        $setupArgs += ("/DIR=" + $destDir)
+      }
+      if ($portable) {
+        $setupArgs += @('/NOICONS', '/AISPORTABLE=1')
+      }
+      $setupJoined = ($setupArgs | ForEach-Object { Quote-WinArg ([string]$_) }) -join ' '
+      Write-Log "Running Inno Setup installer $newExe ($setupJoined)"
+      try {
+        $setupProc = Start-Process -FilePath $newExe -ArgumentList $setupJoined -Wait -PassThru -ErrorAction Stop
+        $setupCode = if ($null -ne $setupProc) { $setupProc.ExitCode } else { -1 }
+        Write-Log "Inno Setup finished (exit=$setupCode)"
+        if ($setupCode -ne 0) {
+          throw "Inno Setup installer exited with code $setupCode"
+        }
+      } catch {
+        $setupError = $_.Exception.Message
+        $updatedFrom = ''
+      }
+    }
+
+    $missingExe = (-not $destExe) -or (-not (Test-Path -LiteralPath $destExe -PathType Leaf))
+    $missingInternal = $hadInternal -and (-not (Test-Path -LiteralPath $internalDir -PathType Container))
+    if (-not $setupError -and ($missingExe -or $missingInternal)) {
+      if ($missingExe) {
+        $setupError = "AI Station executable not found after Inno Setup: $destExe"
+      } else {
+        $setupError = "AI Station runtime directory (_internal) missing after Inno Setup: $internalDir"
+      }
       $updatedFrom = ''
     }
+
+    if ($setupError) {
+      if ($backupDir -and ($backedUpExe -or $backedUpInternal)) {
+        Write-Log "Inno Setup failed ($setupError); restoring previous installation from $backupDir"
+        try {
+          Restore-InnoBackup $backupDir $destExe $internalDir $backedUpExe $backedUpInternal
+          $restoredExe = (-not $backedUpExe) -or (Test-Path -LiteralPath $destExe -PathType Leaf)
+          $restoredInternal = (-not $backedUpInternal) -or (Test-Path -LiteralPath $internalDir -PathType Container)
+          if ($restoredExe -and $restoredInternal) {
+            Remove-Item -LiteralPath $backupDir -Recurse -Force -ErrorAction SilentlyContinue
+            Write-Log "Restored previous installation from $backupDir"
+          } else {
+            Write-Log "Incomplete rollback; preserving backup at $backupDir"
+          }
+        } catch {
+          Write-Log "Rollback failed (preserving backup at $backupDir): $($_.Exception.Message)"
+        }
+      }
+    } elseif ($backupDir -and (Test-Path -LiteralPath $backupDir)) {
+      Remove-Item -LiteralPath $backupDir -Recurse -Force -ErrorAction SilentlyContinue
+      Write-Log "Removed update backup $backupDir"
+    }
+
     if (-not $destExe -or -not (Test-Path -LiteralPath $destExe -PathType Leaf)) {
       throw "AI Station executable not found after Inno Setup: $destExe"
+    }
+    if ($hadInternal -and -not (Test-Path -LiteralPath $internalDir -PathType Container)) {
+      throw "AI Station runtime directory (_internal) missing after Inno Setup: $internalDir"
     }
     $target = $destExe
   } elseif ($portable) {
     if (Replace-ExeWithRetry $newExe $portable) {
       $target = $portable
       Remove-Item -LiteralPath $newExe -Force -ErrorAction SilentlyContinue
+    } else {
+      $setupError = "Could not replace $portable (file remained locked)"
+      $updatedFrom = ''
+      if (Test-Path -LiteralPath $portable -PathType Leaf) {
+        $target = $portable
+      } else {
+        throw "AI Station executable not found: $portable"
+      }
     }
   } elseif ($installTarget) {
     if (Replace-ExeWithRetry $newExe $installTarget) {
       $target = $installTarget
+    } else {
+      $setupError = "Could not replace $installTarget (file remained locked)"
+      $updatedFrom = ''
+      if (Test-Path -LiteralPath $installTarget -PathType Leaf) {
+        $target = $installTarget
+      } else {
+        throw "AI Station executable not found: $installTarget"
+      }
     }
   }
 

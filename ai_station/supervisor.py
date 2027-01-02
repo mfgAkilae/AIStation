@@ -190,6 +190,7 @@ def _build_launch_spec(
     library: LocalLibrary | None = None,
     extra_vram_reserve_mib: int = 0,
     require_split: bool = False,
+    all_gpus: list[dict] | None = None,
 ) -> dict:
     """Resolve plan + assets + exact subprocess command & env for any model (shared by start & --dry-run)."""
     mid = catalog.resolve_model_id(model_id)
@@ -474,6 +475,39 @@ def _build_launch_spec(
             card=card,
         )
 
+    if (
+        engine == "strata"
+        and plan.get("strata_backend") == "hip"
+        and card
+        and not env.get("HIP_VISIBLE_DEVICES")
+        and not env.get("ROCR_VISIBLE_DEVICES")
+    ):
+        # With one usable Radeon, Strata finds it itself and skips a Ryzen's integrated graphics.
+        # With multiple usable AMD HIP cards, resolve the engine's own HIP ordinal explicitly.
+        hip_cards = card.get("strata_hip_cards")
+        if hip_cards is None:
+            if all_gpus is not None:
+                gpu_rows = all_gpus
+            else:
+                try:
+                    gpu_rows = hardware.pool_gpus()
+                except Exception:
+                    gpu_rows = []
+            hip_cards = sum(
+                1 for r in gpu_rows
+                if r.get("vendor") == "amd" and strata_engine.select_engine_package(r) is not None
+            )
+        if int(hip_cards) > 1:
+            engine_path = assets.get("engine_path")
+            card_name = str(card.get("name") or "").strip()
+            archs = tuple((plan.get("strata_pkg") or {}).get("archs") or ())
+            if engine_path and card_name:
+                try:
+                    hip_idx = strata_engine.find_hip_device(Path(engine_path), card_name, archs, env)
+                except RuntimeError as exc:
+                    return {"ok": False, "error": str(exc), "plan": plan}
+                env["HIP_VISIBLE_DEVICES"] = str(hip_idx)
+
     out = {
         "ok": True,
         "model_id": mid,
@@ -519,12 +553,21 @@ def exiting() -> bool:
     Its launcher exits at once, but the OS can need a minute to tear down 160 GiB of weights.
     """
     with _exits_lock:
+        now = time.monotonic()
         for entry in list(_exits):
             deadline, gone, forget = entry
-            if gone() or time.monotonic() > deadline:
+            if gone() or now > deadline:
                 _exits.remove(entry)
-                forget()
+                try:
+                    forget()
+                except Exception:
+                    pass
         return bool(_exits)
+
+
+def reap_exits() -> bool:
+    """Reap finished entries from `_exits` so OS wait handles do not linger while idle."""
+    return exiting()
 
 
 class _WinJobObject:
@@ -535,8 +578,10 @@ class _WinJobObject:
     """
 
     def __init__(self) -> None:
+        self._lock = threading.Lock()
         self._handle: int | None = None
         self._assigned: bool = False
+        self._tracked: bool = False
         if not IS_WINDOWS:
             return
         try:
@@ -611,39 +656,58 @@ class _WinJobObject:
             self._handle = None
 
     def assign(self, proc: subprocess.Popen) -> bool:
-        if not self._handle or not IS_WINDOWS:
+        if not IS_WINDOWS:
             return False
-        try:
-            proc_handle = getattr(proc, "_handle", None)
-            if not proc_handle:
+        with self._lock:
+            handle = self._handle
+            if not handle:
                 return False
-            ok = bool(self._k32.AssignProcessToJobObject(self._handle, int(proc_handle)))
-            if ok:
-                self._assigned = True
-            return ok
-        except Exception:
-            return False
+            try:
+                proc_handle = getattr(proc, "_handle", None)
+                if not proc_handle:
+                    return False
+                ok = bool(self._k32.AssignProcessToJobObject(handle, int(proc_handle)))
+                if ok:
+                    self._assigned = True
+                return ok
+            except Exception:
+                return False
 
-    def _track_members(self) -> None:
+    def _track_members(self, handle: int | None = None) -> None:
         """Watch every process about to be killed. The job itself reports them gone too early."""
+        if not IS_WINDOWS:
+            return
+        with self._lock:
+            target = self._handle if handle is None else handle
+            if not target:
+                return
+            self._track_members_locked(target)
+
+    def _track_members_locked(self, handle: int) -> None:
+        if self._tracked:
+            return
+        self._tracked = True
+
         class _Pids(ctypes.Structure):
             _fields_ = [("assigned", ctypes.c_ulong), ("count", ctypes.c_ulong), ("ids", ctypes.c_size_t * 64)]
 
         try:
             k32, pids = self._k32, _Pids()
             untracked = []
-            if not k32.QueryInformationJobObject(self._handle, 3, ctypes.byref(pids), ctypes.sizeof(pids), None):
+            if not k32.QueryInformationJobObject(handle, 3, ctypes.byref(pids), ctypes.sizeof(pids), None):
                 untracked.append(f"process list: error {ctypes.get_last_error()}")
             for pid in pids.ids[:min(pids.count, 64)]:
-                process = k32.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE
+                process = k32.OpenProcess(0x00100000, False, int(pid))  # SYNCHRONIZE
                 if not process:
                     error = ctypes.get_last_error()
                     if error != 87:  # ERROR_INVALID_PARAMETER: the process has already ended.
                         untracked.append(f"process {pid}: error {error}")
                 else:
                     # WAIT_TIMEOUT is the only answer that means the process still exists.
-                    _track_exit(lambda p=process: k32.WaitForSingleObject(p, 0) != 258,
-                                lambda p=process: k32.CloseHandle(p))
+                    _track_exit(
+                        lambda p=process, k=k32: k.WaitForSingleObject(p, 0) != 258,
+                        lambda p=process, k=k32: k.CloseHandle(p),
+                    )
             if untracked:
                 _warn("track", "Cannot watch the stopped engine exit (%s). The next model may be planned before its "
                       "memory is free.", ", ".join(untracked))
@@ -652,43 +716,50 @@ class _WinJobObject:
                   "is free.", exc_info=True)
 
     def terminate(self, exit_code: int = 1) -> bool:
-        handle = self._handle
-        if not handle or not self._assigned or not IS_WINDOWS:
+        if not IS_WINDOWS:
             return False
-        self._track_members()
-        try:
-            return bool(self._k32.TerminateJobObject(handle, exit_code))
-        except Exception:
-            return False
+        with self._lock:
+            handle = self._handle
+            if not handle or not self._assigned:
+                return False
+            self._track_members_locked(handle)
+            try:
+                return bool(self._k32.TerminateJobObject(handle, exit_code))
+            except Exception:
+                return False
 
     def release_for_keep(self) -> None:
         """Clear KILL_ON_JOB_CLOSE before closing the handle so the engine survives intentional --keep exit."""
-        handle = self._handle
-        self._handle = None
-        if not handle or not IS_WINDOWS:
+        if not IS_WINDOWS:
             return
-        try:
-            info = self._ext_cls()
-            info.BasicLimitInformation.LimitFlags = 0
-            self._k32.SetInformationJobObject(handle, 9, ctypes.byref(info), ctypes.sizeof(info))
-        except Exception:
-            pass
-        try:
-            self._k32.CloseHandle(handle)
-        except Exception:
-            pass
+        with self._lock:
+            handle, self._handle = self._handle, None
+            if not handle:
+                return
+            try:
+                info = self._ext_cls()
+                info.BasicLimitInformation.LimitFlags = 0
+                self._k32.SetInformationJobObject(handle, 9, ctypes.byref(info), ctypes.sizeof(info))
+            except Exception:
+                pass
+            try:
+                self._k32.CloseHandle(handle)
+            except Exception:
+                pass
 
     def close(self) -> None:
-        handle = self._handle
-        if handle and self._assigned:
-            self._track_members()
-        self._handle = None
-        if not handle or not IS_WINDOWS:
+        if not IS_WINDOWS:
             return
-        try:
-            self._k32.CloseHandle(handle)
-        except Exception:
-            pass
+        with self._lock:
+            handle, self._handle = self._handle, None
+            if not handle:
+                return
+            if self._assigned:
+                self._track_members_locked(handle)
+            try:
+                self._k32.CloseHandle(handle)
+            except Exception:
+                pass
 
 
 def _engine_state_path(config: Config) -> Path:
@@ -785,44 +856,137 @@ def _pid_alive(pid: int) -> bool:
     return True
 
 
+def _listening_pid_windows(port: int) -> int | None:
+    """Query Windows TCP listener tables directly via iphlpapi.GetExtendedTcpTable (locale-independent)."""
+    try:
+        import ctypes.wintypes as wt
+
+        class _MibTcpRowOwnerPid(ctypes.Structure):
+            _fields_ = [
+                ("dwState", wt.DWORD),
+                ("dwLocalAddr", wt.DWORD),
+                ("dwLocalPort", wt.DWORD),
+                ("dwRemoteAddr", wt.DWORD),
+                ("dwRemotePort", wt.DWORD),
+                ("dwOwningPid", wt.DWORD),
+            ]
+
+        class _MibTcp6RowOwnerPid(ctypes.Structure):
+            _fields_ = [
+                ("ucLocalAddr", ctypes.c_ubyte * 16),
+                ("dwLocalScopeId", wt.DWORD),
+                ("dwLocalPort", wt.DWORD),
+                ("ucRemoteAddr", ctypes.c_ubyte * 16),
+                ("dwRemoteScopeId", wt.DWORD),
+                ("dwRemotePort", wt.DWORD),
+                ("dwState", wt.DWORD),
+                ("dwOwningPid", wt.DWORD),
+            ]
+
+        iphlpapi = ctypes.WinDLL("iphlpapi", use_last_error=True)
+        get_table = iphlpapi.GetExtendedTcpTable
+        get_table.restype = wt.DWORD
+        get_table.argtypes = [
+            wt.LPVOID,
+            ctypes.POINTER(wt.DWORD),
+            wt.BOOL,
+            wt.ULONG,
+            ctypes.c_int,
+            wt.ULONG,
+        ]
+
+        tcp_table_owner_pid_listener = 3
+        error_insufficient_buffer = 122
+        hdr_size = ctypes.sizeof(wt.DWORD)
+
+        for af, row_cls in ((2, _MibTcpRowOwnerPid), (23, _MibTcp6RowOwnerPid)):
+            size = wt.DWORD(0)
+            rc = get_table(None, ctypes.byref(size), False, af, tcp_table_owner_pid_listener, 0)
+            for _ in range(4):
+                if rc != error_insufficient_buffer or size.value < hdr_size:
+                    break
+                buf = ctypes.create_string_buffer(size.value)
+                rc = get_table(buf, ctypes.byref(size), False, af, tcp_table_owner_pid_listener, 0)
+                if rc == 0:
+                    num_entries = wt.DWORD.from_buffer(buf, 0).value
+                    row_size = ctypes.sizeof(row_cls)
+                    max_rows = (len(buf) - hdr_size) // row_size
+                    for i in range(min(num_entries, max_rows)):
+                        row = row_cls.from_buffer(buf, hdr_size + i * row_size)
+                        if socket.ntohs(row.dwLocalPort & 0xFFFF) == port and row.dwOwningPid > 0:
+                            return int(row.dwOwningPid)
+                    break
+    except Exception:
+        return None
+    return None
+
+
+def _listening_pid_from_proc(port: int, proc_root: Path = Path("/proc")) -> int | None:
+    """Pure-Python Linux fallback: resolve TCP LISTENING port -> socket inode -> owning PID via /proc."""
+    inodes: set[str] = set()
+    for name in ("tcp", "tcp6"):
+        table_path = proc_root / "net" / name
+        try:
+            lines = table_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            continue
+        for line in lines[1:]:
+            parts = line.split()
+            if len(parts) < 10 or parts[3].upper() != "0A":
+                continue
+            local = parts[1]
+            if ":" not in local:
+                continue
+            try:
+                local_port = int(local.rsplit(":", 1)[1], 16)
+            except ValueError:
+                continue
+            if local_port == port and parts[9] and parts[9] != "0":
+                inodes.add(parts[9])
+    if not inodes:
+        return None
+    targets = {f"socket:[{inode}]" for inode in inodes}
+    try:
+        entries = list(os.scandir(proc_root))
+    except OSError:
+        return None
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        fd_dir = Path(entry.path) / "fd"
+        try:
+            with os.scandir(fd_dir) as fds:
+                for fd in fds:
+                    try:
+                        if os.readlink(fd.path) in targets:
+                            pid = int(entry.name)
+                            if pid > 0:
+                                return pid
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return None
+
+
 def _listening_pid_on_port(port: int) -> int | None:
     """Best-effort lookup of the TCP LISTENING process ID bound to `port`."""
-    if port <= 0:
+    if port <= 0 or port > 65535:
         return None
     if IS_WINDOWS:
-        try:
-            res = subprocess.run(
-                ["netstat", "-ano", "-p", "TCP"],
-                capture_output=True, text=True, timeout=5, creationflags=NO_WINDOW,
-            )
-            if res.returncode != 0:
-                return None
-            suffix = f":{port}"
-            for line in res.stdout.splitlines():
-                parts = line.split()
-                if len(parts) < 5 or parts[0].upper() != "TCP":
-                    continue
-                if parts[3].upper() != "LISTENING":
-                    continue
-                if parts[1].endswith(suffix):
-                    try:
-                        pid = int(parts[4])
-                        if pid > 0:
-                            return pid
-                    except ValueError:
-                        continue
-        except (OSError, subprocess.SubprocessError):
-            return None
-        return None
+        return _listening_pid_windows(port)
     try:
-        res = subprocess.run(["ss", "-lntp", f"sport = :{port}"], capture_output=True, text=True, timeout=5)
+        res = subprocess.run(
+            ["ss", "-lntp", f"sport = :{port}"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5,
+        )
         if res.returncode == 0:
             m = re.search(r"pid=(\d+)", res.stdout)
             if m:
                 return int(m.group(1))
     except (OSError, subprocess.SubprocessError, ValueError):
         pass
-    return None
+    return _listening_pid_from_proc(port)
 
 
 def _process_identity(pid: int) -> str | None:
@@ -860,16 +1024,186 @@ def _group_gone(pgid: int) -> bool:
     try:
         os.killpg(pgid, 0)
         return False
+    except PermissionError:
+        return False
     except OSError:
         return True
 
 
-def _terminate_process_tree(proc: subprocess.Popen) -> bool:
-    """Terminate `proc` and its child process tree; returns True only if the process actually exited."""
-    if proc.poll() is not None:
+def _terminate_pgid(pgid: int, proc: subprocess.Popen | None = None) -> bool:
+    """Terminate an entire POSIX process group, polling `_group_gone` and escalating to SIGKILL."""
+    if _group_gone(pgid):
+        if proc is not None:
+            proc.poll()
+        return True
+    _track_exit(lambda g=pgid: _group_gone(g))
+    try:
+        os.killpg(pgid, signal.SIGTERM)
+    except ProcessLookupError:
+        if proc is not None:
+            proc.poll()
+        return _group_gone(pgid)
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        if proc is not None:
+            proc.poll()
+        if _group_gone(pgid):
+            return True
+        time.sleep(0.05)
+    if proc is not None:
+        proc.poll()
+    if _group_gone(pgid):
         return True
     try:
-        if IS_WINDOWS:
+        os.killpg(pgid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        if proc is not None:
+            proc.poll()
+        if _group_gone(pgid):
+            return True
+        time.sleep(0.05)
+    if proc is not None:
+        proc.poll()
+    return _group_gone(pgid)
+
+
+def _win_process_creation_time(k32, pid: int) -> int | None:
+    import ctypes.wintypes as wt
+
+    handle = k32.OpenProcess(0x1000, False, int(pid))  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not handle:
+        return None
+    try:
+        created, exited, system, user = (wt.FILETIME() for _ in range(4))
+        if k32.GetProcessTimes(
+            handle, ctypes.byref(created), ctypes.byref(exited), ctypes.byref(system), ctypes.byref(user),
+        ):
+            return (created.dwHighDateTime << 32) | created.dwLowDateTime
+    finally:
+        k32.CloseHandle(handle)
+    return None
+
+
+def _win_descendant_pids(root_pid: int) -> list[int]:
+    """Snapshot `root_pid` and its live descendant PIDs on Windows via CreateToolhelp32Snapshot."""
+    if not IS_WINDOWS or root_pid <= 0:
+        return []
+    try:
+        import ctypes.wintypes as wt
+
+        class _ProcessEntry32W(ctypes.Structure):
+            _fields_ = [
+                ("dwSize", wt.DWORD),
+                ("cntUsage", wt.DWORD),
+                ("th32ProcessID", wt.DWORD),
+                ("th32DefaultHeapID", ctypes.c_size_t),
+                ("th32ModuleID", wt.DWORD),
+                ("cntThreads", wt.DWORD),
+                ("th32ParentProcessID", wt.DWORD),
+                ("pcPriClassBase", wt.LONG),
+                ("dwFlags", wt.DWORD),
+                ("szExeFile", wt.WCHAR * 260),
+            ]
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateToolhelp32Snapshot.restype = wt.HANDLE
+        k32.CreateToolhelp32Snapshot.argtypes = [wt.DWORD, wt.DWORD]
+        k32.Process32FirstW.restype = wt.BOOL
+        k32.Process32FirstW.argtypes = [wt.HANDLE, ctypes.POINTER(_ProcessEntry32W)]
+        k32.Process32NextW.restype = wt.BOOL
+        k32.Process32NextW.argtypes = [wt.HANDLE, ctypes.POINTER(_ProcessEntry32W)]
+        k32.OpenProcess.restype = wt.HANDLE
+        k32.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
+        k32.GetProcessTimes.restype = wt.BOOL
+        k32.GetProcessTimes.argtypes = [wt.HANDLE] + [ctypes.POINTER(wt.FILETIME)] * 4
+        k32.CloseHandle.restype = wt.BOOL
+        k32.CloseHandle.argtypes = [wt.HANDLE]
+
+        invalid_handle = ctypes.c_void_p(-1).value
+        snap = k32.CreateToolhelp32Snapshot(0x00000002, 0)  # TH32CS_SNAPPROCESS
+        if not snap or snap == invalid_handle:
+            return [root_pid]
+        children_by_ppid: dict[int, list[int]] = {}
+        try:
+            entry = _ProcessEntry32W()
+            entry.dwSize = ctypes.sizeof(_ProcessEntry32W)
+            if k32.Process32FirstW(snap, ctypes.byref(entry)):
+                while True:
+                    p = int(entry.th32ProcessID)
+                    pp = int(entry.th32ParentProcessID)
+                    if p > 0 and pp > 0 and p != pp:
+                        children_by_ppid.setdefault(pp, []).append(p)
+                    if not k32.Process32NextW(snap, ctypes.byref(entry)):
+                        break
+        finally:
+            k32.CloseHandle(snap)
+
+        root_created = _win_process_creation_time(k32, root_pid)
+        ordered: list[int] = [root_pid]
+        seen: set[int] = {root_pid}
+        queue: deque[tuple[int, int | None]] = deque([(root_pid, root_created)])
+        while queue:
+            cur_pid, cur_created = queue.popleft()
+            for child_pid in children_by_ppid.get(cur_pid, ()):
+                if child_pid in seen:
+                    continue
+                child_created = _win_process_creation_time(k32, child_pid)
+                if cur_created is not None and child_created is not None and child_created < cur_created:
+                    continue
+                seen.add(child_pid)
+                ordered.append(child_pid)
+                queue.append((child_pid, child_created if child_created is not None else cur_created))
+        return ordered
+    except Exception:
+        return [root_pid]
+
+
+def _track_win_pids(pids: list[int]) -> None:
+    """Register SYNCHRONIZE handles for Windows PIDs in `_exits` before termination."""
+    if not IS_WINDOWS or not pids:
+        return
+    try:
+        import ctypes.wintypes as wt
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.OpenProcess.restype = wt.HANDLE
+        k32.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
+        k32.WaitForSingleObject.restype = wt.DWORD
+        k32.WaitForSingleObject.argtypes = [wt.HANDLE, wt.DWORD]
+        k32.CloseHandle.restype = wt.BOOL
+        k32.CloseHandle.argtypes = [wt.HANDLE]
+
+        untracked: list[str] = []
+        for pid in dict.fromkeys(pids):
+            if pid <= 0:
+                continue
+            process = k32.OpenProcess(0x00100000, False, int(pid))  # SYNCHRONIZE
+            if not process:
+                error = ctypes.get_last_error()
+                if error != 87:  # ERROR_INVALID_PARAMETER: the process has already ended.
+                    untracked.append(f"process {pid}: error {error}")
+            else:
+                _track_exit(
+                    lambda p=process, k=k32: k.WaitForSingleObject(p, 0) != 258,
+                    lambda p=process, k=k32: k.CloseHandle(p),
+                )
+        if untracked:
+            _warn("track", "Cannot watch the stopped engine exit (%s). The next model may be planned before its "
+                  "memory is free.", ", ".join(untracked))
+    except Exception:
+        _warn("track", "Cannot watch the stopped engine exit. The next model may be planned before its memory "
+              "is free.", exc_info=True)
+
+
+def _terminate_process_tree(proc: subprocess.Popen, pgid: int | None = None) -> bool:
+    """Terminate `proc` and its child process tree; returns True only once the tree has exited."""
+    if IS_WINDOWS:
+        if proc.poll() is not None:
+            return True
+        try:
             res = subprocess.run(
                 ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
                 capture_output=True, timeout=10, creationflags=NO_WINDOW,
@@ -879,28 +1213,52 @@ def _terminate_process_tree(proc: subprocess.Popen) -> bool:
                     proc.kill()
                 except OSError:
                     pass
-        else:
+        except Exception:
             try:
-                pgid = os.getpgid(proc.pid)
-                if pgid != os.getpgrp():
-                    _track_exit(lambda: _group_gone(pgid))
-                    os.killpg(pgid, signal.SIGTERM)
-                else:
-                    os.kill(proc.pid, signal.SIGTERM)
+                proc.kill()
+            except OSError:
+                pass
+        try:
+            proc.wait(timeout=5.0)
+        except Exception:
+            pass
+        return proc.poll() is not None
+
+    own_pgrp = os.getpgrp()
+    target_pgid: int | None = None
+    if pgid is not None and pgid > 0 and pgid != own_pgrp:
+        target_pgid = pgid
+    elif proc.poll() is None:
+        try:
+            found = os.getpgid(proc.pid)
+            if found != own_pgrp:
+                target_pgid = found
+        except ProcessLookupError:
+            return proc.poll() is not None or not _pid_alive(proc.pid)
+        except OSError:
+            target_pgid = None
+
+    if target_pgid is not None:
+        try:
+            return _terminate_pgid(target_pgid, proc=proc)
+        except Exception:
+            pass
+
+    if proc.poll() is not None:
+        return True
+    try:
+        try:
+            os.kill(proc.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            return proc.poll() is not None or not _pid_alive(proc.pid)
+        try:
+            proc.wait(timeout=5.0)
+            return True
+        except subprocess.TimeoutExpired:
+            try:
+                os.kill(proc.pid, signal.SIGKILL)
             except ProcessLookupError:
-                return proc.poll() is not None or not _pid_alive(proc.pid)
-            try:
-                proc.wait(timeout=5.0)
-                return True
-            except subprocess.TimeoutExpired:
-                try:
-                    pgid = os.getpgid(proc.pid)
-                    if pgid != os.getpgrp():
-                        os.killpg(pgid, signal.SIGKILL)
-                    else:
-                        os.kill(proc.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
+                pass
     except Exception:
         try:
             proc.kill()
@@ -914,49 +1272,74 @@ def _terminate_process_tree(proc: subprocess.Popen) -> bool:
 
 
 def _terminate_pid_tree(pid: int) -> bool:
-    """Terminate an adopted station-owned PID tree; returns True only once the PID is gone."""
+    """Terminate an adopted station-owned PID tree; returns True only once the PID tree is gone."""
     if not isinstance(pid, int) or pid <= 0 or pid == os.getpid():
         return False
-    if not _pid_alive(pid):
-        return True
-    try:
-        if IS_WINDOWS:
+    if IS_WINDOWS:
+        if not _pid_alive(pid):
+            return True
+        try:
+            _track_win_pids(_win_descendant_pids(pid))
             subprocess.run(
                 ["taskkill", "/PID", str(pid), "/T", "/F"],
                 capture_output=True, timeout=10, creationflags=NO_WINDOW,
             )
+        except Exception:
+            pass
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            if not _pid_alive(pid):
+                return True
+            time.sleep(0.1)
+        return not _pid_alive(pid)
+
+    own_pgrp = os.getpgrp()
+    pgid: int | None = None
+    alive = _pid_alive(pid)
+    if alive:
+        try:
+            found = os.getpgid(pid)
+            if found != own_pgrp:
+                pgid = found
+        except ProcessLookupError:
+            alive = False
+        except OSError:
+            pgid = None
+    if not alive:
+        if pid != own_pgrp and not _group_gone(pid):
+            pgid = pid
         else:
+            return True
+
+    if pgid is not None:
+        try:
+            return _terminate_pgid(pgid)
+        except PermissionError:
+            if not alive:
+                return True
+        except Exception:
+            pass
+
+    try:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            return True
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and _pid_alive(pid):
+            time.sleep(0.05)
+        if _pid_alive(pid):
             try:
-                pgid = os.getpgid(pid)
-                if pgid != os.getpgrp():
-                    os.killpg(pgid, signal.SIGTERM)
-                else:
-                    os.kill(pid, signal.SIGTERM)
+                os.kill(pid, signal.SIGKILL)
             except ProcessLookupError:
                 return True
-            except PermissionError:
-                os.kill(pid, signal.SIGTERM)
-            deadline = time.monotonic() + 5.0
-            while time.monotonic() < deadline and _pid_alive(pid):
-                time.sleep(0.1)
-            if _pid_alive(pid):
-                try:
-                    pgid = os.getpgid(pid)
-                    if pgid != os.getpgrp():
-                        os.killpg(pgid, signal.SIGKILL)
-                    else:
-                        os.kill(pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    return True
-                except PermissionError:
-                    os.kill(pid, signal.SIGKILL)
     except Exception:
         pass
     deadline = time.monotonic() + 5.0
     while time.monotonic() < deadline:
         if not _pid_alive(pid):
             return True
-        time.sleep(0.1)
+        time.sleep(0.05)
     return not _pid_alive(pid)
 
 
@@ -970,6 +1353,8 @@ class Supervisor:
         self._start_cancel = threading.Event()
         self._start_wake = threading.Event()
         self._proc: subprocess.Popen | None = None
+        self._pgid: int | None = None
+        self._start_thread: threading.Thread | None = None
         self._adopted_pid: int | None = None
         self._adopted_identity: str | None = None
         self._adoption = object()
@@ -1232,6 +1617,7 @@ class Supervisor:
                 model_cfg, model_id, backend, card,
                 second_card=sec, host_ram_gib=host_ram_gib, avail_ram_gib=avail_ram_gib, library=library,
                 extra_vram_reserve_mib=extra_vram_reserve_mib,
+                all_gpus=all_gpus,
             )
 
         launch = prepared_launch or plan_again()
@@ -1246,30 +1632,14 @@ class Supervisor:
 
         cancel_ev = threading.Event()
         wake_ev = threading.Event()
-        with self._lock:
-            self._start_cancel = cancel_ev
-            self._start_wake = wake_ev
-            self.state = "starting"
-            self.model_id = launch["model_id"]
-            self.api_model_id = launch["api_model_id"]
-            self.engine = launch["engine"]
-            self.engine_label = launch["engine_label"]
-            self.family = launch["family"]
-            self.backend = backend
-            self.plan = launch["plan"]
-            self.error = ""
-            self.hint = ""
-            self.notice = ""
-            self.launch = launch
-            self.external = False
-            self._adopted_pid = None
-            self.started_at = time.time()
-            self.ready_at = 0.0
-            self.free_before = free_snap
-            self.log.clear()
 
         def _stale() -> bool:
             return cancel_ev.is_set() or self._start_cancel is not cancel_ev
+
+        def _guarded_plan_again() -> dict:
+            if _stale():
+                return {"ok": False, "error": "Cancelled"}
+            return plan_again()
 
         def _notify_state() -> None:
             if on_state_change is None:
@@ -1292,8 +1662,8 @@ class Supervisor:
                 return None
             self._append_log(f"[station] {detail}")
             replacement = None
-            if verdict == "failed" and trial and not failed_trial:
-                replacement = engine_trial.spare(launch, trial, plan_again, "\n".join(self._attempt_log()))
+            if verdict == "failed" and trial and not failed_trial and not _stale():
+                replacement = engine_trial.spare(launch, trial, _guarded_plan_again, "\n".join(self._attempt_log()))
             if proc.poll() is None and replacement is None:
                 return None  # A live engine is better than none.
             return detail, replacement
@@ -1301,14 +1671,39 @@ class Supervisor:
         def attempt(launch: dict, failed_trial=None) -> tuple[str, str, dict | None] | None:
             """Run one engine until it ends. Return (error, hint, replacement) if it never became ready."""
             proc: subprocess.Popen | None = None
+            pgid: int | None = None
             job: _WinJobObject | None = None
             t_read: threading.Thread | None = None
+
+            def _cleanup_stale() -> None:
+                if proc is not None:
+                    if proc.poll() is None or (not IS_WINDOWS and pgid is not None and not _group_gone(pgid)):
+                        _terminate_process_tree(proc, pgid=pgid)
+                    if t_read is not None:
+                        t_read.join(timeout=2.0)
+                    if proc.stdout is not None:
+                        try:
+                            proc.stdout.close()
+                        except OSError:
+                            pass
+                    _clear_engine_state(self.config, expected_pid=proc.pid)
+                if job is not None:
+                    job.close()
+                with self._lock:
+                    if self._job is job:
+                        self._job = None
+                    if proc is not None and self._proc is proc:
+                        self._proc = None
+                        self._pgid = None
+
             try:
+                if _stale():
+                    return None
                 write_api_key_file(self.config)
                 self._append_log(f"=== AI Station launching {launch['model_id']} ({launch['engine_label']}) ===")
                 self._append_log("Plan: " + vram.describe_plan(launch["plan"]))
                 if _stale():
-                    return
+                    return None
 
                 popen_kw: dict = {
                     "stdout": subprocess.PIPE,
@@ -1329,9 +1724,11 @@ class Supervisor:
                     self._append_log("Waiting for the previous engine to release its memory.")
                     while exiting() and not cancel_ev.wait(0.1):
                         pass
+                if _stale():
+                    return None
                 _wait_for_basalt_experts(launch["plan"], model_cfg.autotune_mode, card, cancel_ev, self._append_log)
                 if _stale():
-                    return
+                    return None
                 trial = engine_trial.pending(launch)
                 if (trial or failed_trial) and not engine_trial.port_free(
                         self.config.local_host, self.config.api_port, timeout=10.0):
@@ -1339,8 +1736,9 @@ class Supervisor:
                         return f"Port {self.config.api_port} is still occupied.", "", None
                     trial = None
                 if _stale():
-                    return
+                    return None
                 proc = subprocess.Popen(launch["cmd"], **popen_kw)
+                pgid = proc.pid if not IS_WINDOWS else None
                 job = _WinJobObject()
                 job.assign(proc)
                 stale_after_spawn = False
@@ -1349,11 +1747,26 @@ class Supervisor:
                         stale_after_spawn = True
                     else:
                         self._proc = proc
+                        self._pgid = pgid
                         self._job = job
                 if stale_after_spawn:
-                    _terminate_process_tree(proc)
+                    if IS_WINDOWS and job.terminate():
+                        try:
+                            proc.wait(timeout=5.0)
+                        except Exception:
+                            pass
+                    else:
+                        _terminate_process_tree(proc, pgid=pgid)
+                    if proc.stdout is not None:
+                        try:
+                            proc.stdout.close()
+                        except OSError:
+                            pass
                     job.close()
-                    return
+                    return None
+                if _stale():
+                    _cleanup_stale()
+                    return None
 
                 _write_engine_state(self.config, {
                     "pid": proc.pid,
@@ -1391,10 +1804,8 @@ class Supervisor:
                 next_fallback_probe = time.monotonic() + fallback_interval if skip_port_probe else 0.0
                 while time.time() < deadline:
                     if _stale():
-                        _terminate_process_tree(proc)
-                        job.close()
-                        _clear_engine_state(self.config, expected_pid=proc.pid)
-                        return
+                        _cleanup_stale()
+                        return None
                     if proc.poll() is not None:
                         break
                     if ready_ev.is_set():
@@ -1416,28 +1827,39 @@ class Supervisor:
                             wake_ev.wait(wait_s)
 
                 if _stale():
-                    _terminate_process_tree(proc)
-                    job.close()
-                    _clear_engine_state(self.config, expected_pid=proc.pid)
-                    return
+                    _cleanup_stale()
+                    return None
 
                 gave_up = settle(proc, launch, trial, failed_trial) if became_ready and (trial or failed_trial) else None
-                if became_ready and gave_up is None and not _stale():
+                if _stale():
+                    _cleanup_stale()
+                    return None
+                if became_ready and gave_up is None:
                     ctx = int(launch["plan"].get("context") or 131_072)
                     sub_ctx = int(launch["plan"].get("subagent_context") or 0)
+                    if _stale():
+                        _cleanup_stale()
+                        return None
                     agent_res = clients.sync_agents(
                         self.config, launch["model_id"], ctx, library=library, subagent_ctx=sub_ctx,
                     )
+                    stale_after_sync = False
                     with self._lock:
                         if _stale():
-                            return
-                        self.state = "running"
-                        self.ready_at = time.time()
-                        self.agent_results = agent_res
+                            stale_after_sync = True
+                        else:
+                            self.state = "running"
+                            self.ready_at = time.time()
+                            self.agent_results = agent_res
+                    if stale_after_sync:
+                        _cleanup_stale()
+                        return None
                     _notify_state()
                     self._append_log(f"=== Engine ready on http://{self.config.local_host}:{self.config.api_port}/v1 ===")
                     # Monitor until exit
                     rc = proc.wait()
+                    if not IS_WINDOWS and pgid is not None and not _group_gone(pgid):
+                        _terminate_process_tree(proc, pgid=pgid)
                     t_read.join(timeout=2.0)
                     _clear_engine_state(self.config, expected_pid=proc.pid)
                     job.close()
@@ -1447,18 +1869,20 @@ class Supervisor:
                         if _stale() or self.state in ("stopping", "stopped"):
                             if self._proc is proc:
                                 self._proc = None
-                            return
+                                self._pgid = None
+                            return None
                         err, hint = self._diagnose(rc, list(self.log))
                         self.state = "error"
                         self.error = err
                         self.hint = hint
                         if self._proc is proc:
                             self._proc = None
+                            self._pgid = None
                         self.free_before = {}
                 else:
                     rc = proc.poll()
-                    if rc is None:
-                        _terminate_process_tree(proc)
+                    if rc is None or (not IS_WINDOWS and pgid is not None and not _group_gone(pgid)):
+                        _terminate_process_tree(proc, pgid=pgid)
                     t_read.join(timeout=2.0)
                     _clear_engine_state(self.config, expected_pid=proc.pid)
                     job.close()
@@ -1467,19 +1891,23 @@ class Supervisor:
                         if self._job is job:
                             self._job = None
                         if _stale():
-                            return
+                            if self._proc is proc:
+                                self._proc = None
+                                self._pgid = None
+                            return None
                         err, hint = self._diagnose(rc, tail)
                         if rc is None:
                             err = gave_up[0] if gave_up else "Timed out waiting for inference engine to become ready."
                         if self._proc is proc:
                             self._proc = None
+                            self._pgid = None
                     if gave_up:
                         return err, hint, gave_up[1]
                     return err, hint, _replacement(launch, trial, failed_trial, "\n".join(tail))
             except Exception as exc:
                 if proc is not None:
-                    if proc.poll() is None:
-                        _terminate_process_tree(proc)
+                    if proc.poll() is None or (not IS_WINDOWS and pgid is not None and not _group_gone(pgid)):
+                        _terminate_process_tree(proc, pgid=pgid)
                     if t_read is not None:
                         t_read.join(timeout=1.0)
                     if proc.stdout is not None:
@@ -1494,75 +1922,118 @@ class Supervisor:
                     if self._job is job:
                         self._job = None
                     if _stale():
-                        return
+                        if proc is None or self._proc is proc:
+                            self._proc = None
+                            self._pgid = None
+                        return None
                     if proc is None or self._proc is proc:
                         self._proc = None
+                        self._pgid = None
                 return str(exc), "", _replacement(launch, engine_trial.pending(launch), failed_trial, str(exc))
 
         def _replacement(launch, trial, failed_trial, log: str) -> dict | None:
-            return engine_trial.spare(launch, trial, plan_again, log) if trial and not failed_trial else None
+            if _stale():
+                return None
+            return engine_trial.spare(launch, trial, _guarded_plan_again, log) if trial and not failed_trial else None
 
         def worker() -> None:
             try:
-                failed = attempt(launch)
-                if failed is None:
-                    return
-                error, hint, other = failed
-                if other is not None and not _stale():
-                    old, new = other["engine_label"], launch["engine_label"]
-                    self._append_log(f"[station] {new} did not start: {error}")
-                    self._append_log(f"[station] Starting the same model with {old} instead.")
-                    with self._lock:
-                        if _stale():
-                            return
-                        self.launch = other
-                        self.engine_label = old
-                        self.plan = other["plan"]
-                        self.notice = f"Running on {old} because {new} did not start: {error}"
-                    second = attempt(other, engine_trial.install(launch))
-                    if second is None:
+                try:
+                    failed = attempt(launch)
+                    if failed is None:
                         return
-                    error = f"{error.rstrip('.')}. {old} did not start either: {second[0]}"
-            except Exception as exc:
-                LOG.exception("Engine start failed")
-                error, hint = str(exc), ""
-            with self._lock:
-                if _stale():
-                    return
-                self.state = "error"
-                self.error = error
-                self.hint = hint
-                self.notice = ""
-                self.free_before = {}
-            _notify_state()
+                    error, hint, other = failed
+                    if other is not None and not _stale():
+                        old, new = other["engine_label"], launch["engine_label"]
+                        self._append_log(f"[station] {new} did not start: {error}")
+                        self._append_log(f"[station] Starting the same model with {old} instead.")
+                        with self._lock:
+                            if _stale():
+                                return
+                            self.launch = other
+                            self.engine_label = old
+                            self.plan = other["plan"]
+                            self.notice = f"Running on {old} because {new} did not start: {error}"
+                        second = attempt(other, engine_trial.install(launch))
+                        if second is None:
+                            return
+                        error = f"{error.rstrip('.')}. {old} did not start either: {second[0]}"
+                except Exception as exc:
+                    LOG.exception("Engine start failed")
+                    error, hint = str(exc), ""
+                with self._lock:
+                    if _stale():
+                        return
+                    self.state = "error"
+                    self.error = error
+                    self.hint = hint
+                    self.notice = ""
+                    self.free_before = {}
+                _notify_state()
+            finally:
+                with self._lock:
+                    if self._start_thread is threading.current_thread():
+                        self._start_thread = None
 
-        threading.Thread(target=worker, name="supervisor-start", daemon=True).start()
+        t_start = threading.Thread(target=worker, name="supervisor-start", daemon=True)
+        with self._lock:
+            self._start_cancel = cancel_ev
+            self._start_wake = wake_ev
+            self.state = "starting"
+            self.model_id = launch["model_id"]
+            self.api_model_id = launch["api_model_id"]
+            self.engine = launch["engine"]
+            self.engine_label = launch["engine_label"]
+            self.family = launch["family"]
+            self.backend = backend
+            self.plan = launch["plan"]
+            self.error = ""
+            self.hint = ""
+            self.notice = ""
+            self.launch = launch
+            self.external = False
+            self._adopted_pid = None
+            self._pgid = None
+            self.started_at = time.time()
+            self.ready_at = 0.0
+            self.free_before = free_snap
+            self.log.clear()
+            t_start.start()
+            self._start_thread = t_start
         return True, "Starting"
 
     def stop(self) -> tuple[bool, str]:
         with self._lock:
             if self.external:
                 return False, "AI Station adopted an external server and cannot stop it"
-            self._start_cancel.set()
+            cancel_ev = self._start_cancel
+            cancel_ev.set()
             self._start_wake.set()
             proc = self._proc
+            pgid = self._pgid
             adopted_pid = self._adopted_pid
             identity = self._adopted_identity
             job = self._job
+            start_thread = self._start_thread
             if self.state != "stopped":
                 self.state = "stopping"
 
         terminated = True
         if proc is not None:
-            killed = IS_WINDOWS and job is not None and proc.poll() is None and job.terminate()
-            if killed:
-                try:
-                    proc.wait(timeout=5.0)
-                except Exception:
-                    # Nothing stops it faster. exiting() reports when its memory is back.
-                    pass
-            elif proc.poll() is None:
-                terminated = _terminate_process_tree(proc) and terminated
+            if IS_WINDOWS:
+                killed = job is not None and proc.poll() is None and job.terminate()
+                if killed:
+                    try:
+                        proc.wait(timeout=5.0)
+                    except Exception:
+                        # Nothing stops it faster. exiting() reports when its memory is back.
+                        pass
+                elif proc.poll() is None:
+                    terminated = _terminate_process_tree(proc) and terminated
+            else:
+                terminated = _terminate_process_tree(proc, pgid=pgid) and terminated
+        elif not IS_WINDOWS and pgid is not None and pgid != os.getpgrp() and not _group_gone(pgid):
+            terminated = _terminate_pgid(pgid) and terminated
         if adopted_pid is not None:
             # Recheck just before stopping. The recovered engine may have exited
             # since the last poll and the OS may have reassigned its PID.
@@ -1572,6 +2043,7 @@ class Supervisor:
             job.close()
 
         if not terminated:
+            reap_exits()
             err = "Failed to stop inference engine process (process is still running)."
             with self._lock:
                 if self._job is job:
@@ -1579,6 +2051,9 @@ class Supervisor:
                 self.state = "error"
                 self.error = err
             return False, err
+
+        if start_thread is not None and start_thread is not threading.current_thread():
+            start_thread.join(timeout=10.0)
 
         if proc is not None:
             _clear_engine_state(self.config, expected_pid=proc.pid)
@@ -1588,16 +2063,24 @@ class Supervisor:
         with self._lock:
             if self._proc is proc:
                 self._proc = None
+                self._pgid = None
+            elif self._pgid == pgid:
+                self._pgid = None
             if self._adopted_pid == adopted_pid:
                 self._adopted_pid = None
+                self._adopted_identity = None
             if self._job is job:
                 self._job = None
-            self.free_before = {}
-            self.state = "stopped"
-            self.external = False
-            self.error = ""
-            self.hint = ""
-            self.notice = ""
+            if self._start_thread is start_thread and (start_thread is None or not start_thread.is_alive()):
+                self._start_thread = None
+            if self._start_cancel is cancel_ev:
+                self.free_before = {}
+                self.state = "stopped"
+                self.external = False
+                self.error = ""
+                self.hint = ""
+                self.notice = ""
+        reap_exits()
         return True, "Stopped"
 
     def snapshot(self) -> dict:

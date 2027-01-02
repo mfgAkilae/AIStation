@@ -16,9 +16,13 @@ import tempfile
 import urllib.request
 from pathlib import Path
 
-import make_icon
-
 ROOT = Path(__file__).resolve().parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+import make_icon
+from ai_station.engines.q27 import Q27_OCI_LAYERS, Q27_OCI_REPO, Q27_VERSION
+
 TEXT = {".py", ".sh", ".env", ".html", ".css", ".js", ".json", ".jinja", ".ps1"}
 SKIP_NAMES = {"__pycache__"}
 
@@ -41,22 +45,6 @@ PYTHON_DROP = (
     "bin/python*-config",
 )
 
-# Pinned OCI layers (linux/amd64) of ghcr.io/mkyt/qwen3-27b-5090:0.8.1 for native Linux q27 bundling.
-Q27_OCI_REPO = "mkyt/qwen3-27b-5090"
-Q27_OCI_LAYERS = (
-    "sha256:e1a16c1dc0697d94c4f3c9820e6ae0aa4e9637abdfa990c5b419f7ad2c75b951",
-    "sha256:d560ce10b1ab8585913441a32ecb06ca292e3ef2bb82f17bbb063de94805cf66",
-    "sha256:59c7e6022cf91458d624bf205d3202daafb88fc1817a97a594c7341ef87e089c",
-    "sha256:d07b91535d20cd728358109ec38badd53288c948c13125e8eb3b5a76687f0174",
-    "sha256:794573d94ef7fe2c37de4c20d72ddabf5f5ada2e065a648c6337509fdc40cff4",
-    "sha256:6235f73c301e5ac3085190f6b3bdc07993854ae295af5e24517231f0498400da",
-    "sha256:afcc62539e648c5704b68ccfcd0d52f0d5e2821b1eb0041c313cbeeb5fe44356",
-    "sha256:212a7cf1002a5603090ed6527d87eaaaa6f70a93ca596ede476e8663aa8a0ff3",
-    "sha256:cf72c9a0e74fd00f90eb8ec800f1ca0b44b94cdf96334210cd409c7aacf59fe8",
-    "sha256:57356cbc874c14261a6c506646d63ad2af62fe1a0e1197b52b1b4a09ed55df45",
-    "sha256:d93ee218acde0de0f4519ec34e5cb5cb8faa89c821bcf55bc24b423cad1a7e6b",
-    "sha256:ae2e2dfbd152f1d6e495d2cbb1a0e9b5de0c17d616ac2ab6d58795223ac4ae6c",
-)
 SITE_DROP_PREFIXES = ("pip", "setuptools", "wheel", "pkg_resources", "_distutils_hack", "__pycache__")
 
 
@@ -147,7 +135,7 @@ def fetch_q27_layers() -> list[Path]:
 
 
 def install_q27_into(appdir: Path, work: Path) -> None:
-    """Extract libq27.so, libcudart.so.13, q27 frontend, and Python 3.12 packages into AppDir."""
+    """Extract libq27.so, libqjet_common.so, libcudart.so.13, q27 frontend, and Python 3.12 packages into AppDir."""
     layers = fetch_q27_layers()
     stage = work / "q27-oci-stage"
     stage.mkdir(parents=True, exist_ok=True)
@@ -180,18 +168,21 @@ def install_q27_into(appdir: Path, work: Path) -> None:
     src_site = stage / "opt" / "venv" / "lib" / "python3.12" / "site-packages"
     dst_site = appdir / "python" / "lib" / "python3.12" / "site-packages"
     dst_site.mkdir(parents=True, exist_ok=True)
-    for item in sorted(src_site.iterdir()):
-        if any(item.name.startswith(prefix) for prefix in SITE_DROP_PREFIXES):
-            continue
-        dst = dst_site / item.name
-        if dst.exists() or dst.is_symlink():
-            shutil.rmtree(dst) if dst.is_dir() and not dst.is_symlink() else dst.unlink()
-        if item.is_dir() and not item.is_symlink():
-            shutil.copytree(item, dst, symlinks=True, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
-        elif item.is_symlink():
-            dst.symlink_to(os.readlink(item))
-        else:
-            shutil.copy2(item, dst)
+    if src_site.is_dir():
+        for item in sorted(src_site.iterdir()):
+            if any(item.name.startswith(prefix) for prefix in SITE_DROP_PREFIXES):
+                continue
+            dst = dst_site / item.name
+            if dst.exists() or dst.is_symlink():
+                shutil.rmtree(dst) if dst.is_dir() and not dst.is_symlink() else dst.unlink()
+            if item.is_dir() and not item.is_symlink():
+                shutil.copytree(item, dst, symlinks=True, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+            elif item.is_symlink():
+                dst.symlink_to(os.readlink(item))
+            else:
+                shutil.copy2(item, dst)
+
+    (q27_dir / ".engine_version").write_text(f"q27-{Q27_VERSION}\n", encoding="utf-8")
 
 
 def fill(appdir: Path, work: Path, *, include_q27: bool = True) -> None:
@@ -223,11 +214,14 @@ def fill(appdir: Path, work: Path, *, include_q27: bool = True) -> None:
             f"from ai_station import {', '.join(modules)}; "
             "print('APPDIR_VERIFY_OK')"
         )
+        q27_lib = appdir / "q27" / "lib" / "libq27.so"
         env = {
             **os.environ,
             "LD_LIBRARY_PATH": str(appdir / "q27" / "lib"),
-            "Q27_LIB": str(appdir / "q27" / "lib" / "libq27.so"),
+            "Q27_LIB": str(q27_lib),
         }
+        if (appdir / "q27" / "lib" / "libqjet_common.so").is_file() or q27_lib.is_file():
+            env["QJET_LIB"] = str(q27_lib)
         subprocess.run(
             [
                 str(appdir / "python" / "bin" / "python3"), "-I", "-B", "-c", code,

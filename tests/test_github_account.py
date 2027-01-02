@@ -171,6 +171,19 @@ class GitHubAccountTests(unittest.TestCase):
             github_account.write_credential(TOKEN, "octocat")
         self.assertNotIn(TOKEN, " ".join(run.call_args.args[0]))
         self.assertEqual(run.call_args.kwargs["input"], TOKEN)
+        self.assertEqual(run.call_args.kwargs.get("encoding"), "utf-8")
+        self.assertEqual(run.call_args.kwargs.get("errors"), "replace")
+
+    def test_gh_cli_token_uses_utf8_encoding(self) -> None:
+        done = subprocess.CompletedProcess([], 0, stdout=TOKEN + "\n", stderr="")
+        with (
+            mock.patch.object(github_account.shutil, "which", return_value="gh"),
+            mock.patch.object(github_account.subprocess, "run", return_value=done) as run,
+            mock.patch.object(updater, "clean_handoff_env", return_value={}),
+        ):
+            self.assertEqual(github_account.gh_cli_token(), TOKEN)
+        self.assertEqual(run.call_args.kwargs.get("encoding"), "utf-8")
+        self.assertEqual(run.call_args.kwargs.get("errors"), "replace")
 
     def test_http_endpoints_never_return_the_token(self) -> None:
         with isolated_env(), mock.patch.object(updater, "_http_open", side_effect=_fake_github):

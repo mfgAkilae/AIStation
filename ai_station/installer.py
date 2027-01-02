@@ -181,10 +181,15 @@ def _powershell_exe() -> str:
     return cand if os.path.isfile(cand) else "powershell.exe"
 
 
+_PS_UTF8_PRELUDE = "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false);"
+
+
 def _powershell(script: str, **env: str) -> None:
+    full_script = f"{_PS_UTF8_PRELUDE}\n{script}"
     result = subprocess.run(
-        [_powershell_exe(), "-NoProfile", "-NonInteractive", "-Command", script],
-        capture_output=True, text=True, timeout=60, creationflags=NO_WINDOW,
+        [_powershell_exe(), "-NoProfile", "-NonInteractive", "-Command", full_script],
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+        timeout=60, creationflags=NO_WINDOW,
         env={**os.environ, **env},
     )
     if result.returncode != 0:
@@ -346,17 +351,20 @@ def _register_linux_app(paths: dict[str, Path], *, repair: bool = False) -> None
     quoted = "'" + str(start).replace("'", "'\\''") + "'"
     backup = app.with_name(app.name + ".bak") / START_FILE
     quoted_backup = "'" + str(backup).replace("'", "'\\''") + "'"
+    # Unpacked AppRun is a POSIX shell script, so only steam-run can wrap it in an FHS runtime
+    # on NixOS (appimage-run rejects plain shell scripts because it expects an AppImage archive).
     launcher_sh = (
         "#!/bin/sh\n"
         f"start={quoted}\n"
         f"if [ ! -e \"$start\" ] && [ -x {quoted_backup} ]; then start={quoted_backup}; fi\n"
-        "# On NixOS without nix-ld (/lib64/ld-linux-x86-64.so.2), wrap FHS AppRun via steam-run/appimage-run.\n"
+        "# On NixOS without nix-ld (/lib64/ld-linux-x86-64.so.2), wrap unpacked FHS AppRun via steam-run.\n"
         "if [ -f /etc/NIXOS ] && [ ! -e /lib64/ld-linux-x86-64.so.2 ]; then\n"
-        "  for wrap in steam-run appimage-run; do\n"
-        "    if command -v \"$wrap\" >/dev/null 2>&1; then\n"
-        "      exec \"$wrap\" \"$start\" \"$@\"\n"
-        "    fi\n"
-        "  done\n"
+        "  if command -v steam-run >/dev/null 2>&1; then\n"
+        "    exec steam-run \"$start\" \"$@\"\n"
+        "  fi\n"
+        "  printf '%s\\n' "
+        "'AI Station on NixOS requires an FHS runtime: run via `nix run github:mfgAkilae/AIStation`, "
+        "install `steam-run`, or enable `programs.nix-ld`.' >&2\n"
         "fi\n"
         "exec \"$start\" \"$@\"\n"
     )

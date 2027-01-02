@@ -11,6 +11,7 @@ from pathlib import Path
 
 _WATER = re.compile(r"\b(?:water|coolant|liquid|wasser|kühlmittel|kühlwasser)(?:temp(?:eratur[e]?)?|sensor)?\b", re.I)
 _EXCLUDE = re.compile(r"\b(?:CPU|processor|pump|flow|fan|rpm|pumpe|durchfluss)\b", re.I)
+_CPU = re.compile(r"\b(?:CPU|processor)\b", re.I)
 _MODEL = re.compile(r"\b(?:RTX|GTX|RX|ARC)\s*(?:PRO\s*)?[A-Z]?\d{3,4}(?:\s*(?:TI|XTX|XT))?\b", re.I)
 _MOBILE_OR_PASSIVE = re.compile(
     r"\b(?:laptop|mobile|notebook|max.q|tesla|instinct|server edition|[AVHBLP]\d{2,3}[AS]?|MI\d{2,3}[A-Z]*)\b", re.I
@@ -46,7 +47,8 @@ def _hwinfo_sensors(values: dict) -> Sensors:
             continue
         slot = key[5:]
         display = str(values.get("Value" + slot, "")).strip().upper()
-        source = f"{values.get('Sensor' + slot, '')} {label}"
+        sensor = str(values.get("Sensor" + slot, ""))
+        source = f"{sensor} {label}"
         try:
             temp = float(str(values["ValueRaw" + slot]).replace(",", "."))
         except (KeyError, ValueError):
@@ -54,7 +56,7 @@ def _hwinfo_sensors(values: dict) -> Sensors:
         if not display.endswith(("°C", "°F")):
             readings.add_flow(source, display, temp)
             continue
-        if _EXCLUDE.search(source) or not _water_label(str(label)):
+        if _CPU.search(sensor.replace("_", " ")) or not _water_label(str(label)):
             continue
         if display.endswith("°F"):
             temp = (temp - 32) / 1.8

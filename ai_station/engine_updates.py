@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import platform
 import re
+import shutil
 import tempfile
 import threading
 import time
@@ -16,7 +17,7 @@ from . import engine_releases as feeds
 from .config import Config
 from .engines import basalt, llamacpp, q27, qwen4, strata
 from .engines import runtime_store as store
-from .engines.runtime_download import download_verified, extract_archive
+from .engines.runtime_download import download_verified, extract_archive, replace_dir_with_retry
 
 
 def _unpack(archive: Path, dest: Path, complete) -> None:
@@ -27,8 +28,12 @@ def _unpack(archive: Path, dest: Path, complete) -> None:
             raise ValueError(f"Incomplete runtime in {archive.name}")
         inner = children[0]
         temp = dest.with_name(dest.name + "-outer")
-        dest.rename(temp)
-        (temp / inner.name).rename(dest)
+        shutil.rmtree(temp, ignore_errors=True)
+        try:
+            replace_dir_with_retry(dest, temp)
+            replace_dir_with_retry(temp / inner.name, dest)
+        finally:
+            shutil.rmtree(temp, ignore_errors=True)
 
 
 def install(prefix: Path, key: str, release: feeds.Release, progress, cancelled) -> str:
@@ -52,14 +57,26 @@ def install(prefix: Path, key: str, release: feeds.Release, progress, cancelled)
             elif key.startswith("strata-"):
                 if index == 0:
                     _unpack(path, stage / "control", strata._control_complete)
+                    if not feeds.WIN:
+                        py = stage / "control" / "python" / "bin" / "python3"
+                        if py.is_file():
+                            py.chmod(0o755)
                 else:
                     _unpack(path, stage / "shape", strata._engine_complete)
+                    if not feeds.WIN:
+                        for tool in (stage / "shape").iterdir():
+                            if tool.is_file() and tool.name.startswith("strata"):
+                                tool.chmod(0o755)
             elif key == "q27":
                 _unpack(path, stage, lambda p: q27.q27_library_path(p).is_file()
                         and q27.q27_server_path(p).is_file() and (p / "python/python.exe").is_file())
                 (stage / ".engine_version").write_text(f"q27-{release.version}\n", encoding="utf-8")
             else:
                 _unpack(path, stage, basalt._has_core)
+                if not feeds.WIN and (stage / "bin").is_dir():
+                    for tool in (stage / "bin").iterdir():
+                        if tool.is_file():
+                            tool.chmod(0o755)
                 if basalt.find_py_env(prefix, stage) is None:
                     basalt._install_py_env_runtime(prefix, None, cancelled, lambda msg: progress(msg, 0, 0))
         if key.startswith("llama-"):
@@ -82,7 +99,7 @@ def install(prefix: Path, key: str, release: feeds.Release, progress, cancelled)
                 raise ValueError(f"llama-server --version failed or does not match {release.version}")
         if cancelled():
             raise InterruptedError("Update cancelled")
-        stage.rename(folder / name)
+        replace_dir_with_retry(stage, folder / name)
     return name
 
 
@@ -426,7 +443,8 @@ class EngineUpdates:
             state.pop("rejected", None)
             old, before = state.get("active"), state.get("previous")
             # Go back to a version that has answered a model, not to one nobody ever started.
-            if before and before in store.answered(state) and old not in store.answered(state):
+            before_good = ("previous" in state and before is None) or (bool(before) and before in store.answered(state))
+            if before_good and old not in store.answered(state):
                 old = before
             state.update(previous=old, active=name)
 

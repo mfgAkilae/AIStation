@@ -289,7 +289,7 @@ class ManagerTests(Case):
 
     def test_a_rejected_release_is_deleted_and_not_installed_again_by_itself(self):
         self.install(OLD)
-        store.save(self.root, KEY, {"active": OLD, "previous": None, "auto": True})
+        store.save(self.root, KEY, {"active": OLD, "previous": None, "good": {"muse": OLD}, "auto": True})
         with self.assertRaisesRegex(ValueError, "needs --foo"):
             self.activate("Gemma needs --foo, which it no longer has.")
         self.assertFalse(self.folder(NEW).exists())

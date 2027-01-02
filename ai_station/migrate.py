@@ -8,11 +8,13 @@ downloaded models, engines, and legacy JSON configs 100% intact for zero-copy re
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import logging
 import os
 import shutil
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 
@@ -23,6 +25,7 @@ from .config import (
     API_KEY_PATTERN,
     BASALT_LOOP_MODES,
     BASALT_MEMORY_MODES,
+    CONFIG_NAME,
     DRAFT_SAMPLING_MODES,
     KV_CACHE_CHOICES,
     LOCAL_HOST,
@@ -39,6 +42,7 @@ from .config import (
     VALID_BACKENDS,
     VALID_REASONING_EFFORTS,
     Config,
+    app_dir,
     data_dir,
     save_settings,
     settings_path,
@@ -211,6 +215,19 @@ def _safe_str(value) -> str:
     return value.strip() if isinstance(value, str) else ""
 
 
+def _normalize_api_host(value) -> str | None:
+    """Normalize 'localhost' to 127.0.0.1 and validate IPv4 addresses before deriving LAN exposure."""
+    host = _safe_str(value)
+    if not host:
+        return None
+    if host.lower() == "localhost":
+        return LOCAL_HOST
+    try:
+        return str(ipaddress.IPv4Address(host))
+    except ValueError:
+        return None
+
+
 def _add_existing_dir(bucket: list[str], candidate: Path | str | None) -> None:
     if not candidate:
         return
@@ -296,8 +313,8 @@ def translate_qwen_config(raw: dict, config_path: Path | None = None) -> dict:
     global_patch: dict = {}
     if isinstance(raw.get("lan"), bool):
         global_patch["lan"] = raw["lan"]
-    api_host = _safe_str(raw.get("api_host"))
-    if api_host:
+    api_host = _normalize_api_host(raw.get("api_host"))
+    if api_host is not None:
         global_patch["api_host"] = api_host
         global_patch["lan"] = api_host != LOCAL_HOST
     elif global_patch.get("lan"):
@@ -444,11 +461,10 @@ def translate_inkling_config(raw: dict, config_path: Path | None = None) -> dict
     global_patch: dict = {}
     if isinstance(raw.get("lan"), bool):
         global_patch["lan"] = raw["lan"]
-    api_host = _safe_str(raw.get("api_host"))
-    if api_host:
+    api_host = _normalize_api_host(raw.get("api_host"))
+    if api_host is not None:
         global_patch["api_host"] = api_host
-        if api_host != LOCAL_HOST:
-            global_patch["lan"] = True
+        global_patch["lan"] = api_host != LOCAL_HOST
     elif global_patch.get("lan"):
         global_patch["api_host"] = ANY_HOST
 
@@ -609,7 +625,8 @@ def cleanup_legacy_installations(sources: list[str], *, force: bool = False) -> 
                         installer._powershell_exe(),
                         "-NoProfile", "-NonInteractive", "-Command", _WIN_CLEANUP_PS,
                     ],
-                    capture_output=True, text=True, timeout=30, creationflags=NO_WINDOW,
+                    capture_output=True, text=True, encoding="utf-8", errors="replace",
+                    timeout=30, creationflags=NO_WINDOW,
                     env={**os.environ, "AIS_CLEAN_SHORTCUTS": "|".join(shortcut_names)},
                 )
             except Exception:
@@ -654,8 +671,21 @@ def cleanup_legacy_installations(sources: list[str], *, force: bool = False) -> 
         if launcher.exists() or launcher.is_symlink():
             if ai_launcher.is_file():
                 quoted = "'" + str(ai_launcher).replace("'", "'\\''") + "'"
-                launcher.write_text(f'#!/bin/sh\nexec {quoted} "$@"\n', encoding="utf-8", newline="\n")
-                launcher.chmod(0o755)
+                shim_body = f'#!/bin/sh\nexec {quoted} "$@"\n'
+                fd, tmp_name = tempfile.mkstemp(
+                    dir=launcher.parent,
+                    prefix=f".{bin_name}.",
+                    suffix=".tmp",
+                )
+                tmp_path = Path(tmp_name)
+                try:
+                    with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+                        handle.write(shim_body)
+                    tmp_path.chmod(0o755)
+                    os.replace(tmp_path, launcher)
+                except BaseException:
+                    tmp_path.unlink(missing_ok=True)
+                    raise
                 cleaned.append(f"shim:{bin_name}")
             else:
                 launcher.unlink(missing_ok=True)
@@ -681,7 +711,17 @@ def run_migration(
     automatic first-run migration runs at most once per legacy source and never clobbers
     user-edited AI Station configs.
     """
-    cfg_path = target_path or settings_path()
+    portable_path = app_dir() / CONFIG_NAME
+    if target_path is not None:
+        cfg_path = target_path
+        is_portable_cfg = False
+    elif portable_path.is_file():
+        cfg_path = portable_path
+        is_portable_cfg = True
+    else:
+        cfg_path = settings_path()
+        is_portable_cfg = False
+
     existing_json = _read_json(cfg_path) or {}
     already_migrated = {
         normalize_source(s) for s in (existing_json.get("migrated_from") or []) if normalize_source(s)
@@ -691,7 +731,7 @@ def run_migration(
 
     # Automatic discovery only runs on first launch (before ai-station.json exists), unless an
     # explicit handoff source (`AIS_MIGRATE_FROM` / `--migrate-from`) was provided.
-    if has_existing_ai_config and not primary_source:
+    if (has_existing_ai_config or is_portable_cfg) and not primary_source:
         return {"migrated": False, "reason": "already_configured", "sources": []}
 
     discovered = discover_legacy_sources(

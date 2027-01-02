@@ -5,6 +5,7 @@ from contextlib import closing
 import copy
 import hashlib
 import json
+import os
 from pathlib import Path
 import sqlite3
 import statistics
@@ -163,17 +164,72 @@ def stamp(path):
         return None
 
 
+def _engine_stamp(launch):
+    engine = launch.get("engine") or ""
+    assets = launch.get("assets") or {}
+    plan = launch.get("plan") or {}
+    raw = assets.get("engine_path")
+    candidates = []
+    if raw:
+        path = Path(raw)
+        if engine == "basalt":
+            from .engines import basalt
+            candidates.append(basalt.binary(path))
+        elif engine == "strata":
+            from .engines import strata
+            pkg_exe = (plan.get("strata_pkg") or {}).get("exe")
+            route = assets.get("strata_route") or plan.get("strata_route")
+            if pkg_exe:
+                candidates.append(path / pkg_exe)
+            if route == "glimmer":
+                candidates.append(path / ("strata-glimmer.exe" if os.name == "nt" else "strata-glimmer"))
+            elif route == "main":
+                candidates.append(path / strata.main_engine_exe_name())
+                candidates.append(path / strata.engine_exe_name())
+            else:
+                candidates.append(path / strata.engine_exe_name())
+                candidates.append(path / strata.main_engine_exe_name())
+        elif engine == "q27":
+            from .engines import q27
+            candidates.append(q27.q27_library_path(path))
+        if not path.is_dir():
+            candidates.append(path)
+    cmd = launch.get("cmd") or []
+    if cmd:
+        candidates.append(Path(cmd[0]))
+    for cand in candidates:
+        if not cand.is_dir():
+            stamped = stamp(cand)
+            if stamped is not None:
+                return stamped
+    return None
+
+
+def _weight_stamps(launch):
+    from .model_pool import weight_paths
+    assets = launch.get("assets") or {}
+    paths = list(weight_paths(assets, launch.get("plan")))
+    ple = assets.get("ple_path")
+    if ple:
+        ple_path = Path(ple)
+        if ple_path not in paths:
+            paths.append(ple_path)
+    if not paths:
+        return None
+    return [[str(p), stamp(p)] for p in paths]
+
+
 def revision(pool, name):
     cfg = pool.config.for_model(name)
     return digest([cfg.effective_model_values(name), pool.config.model_settings.get(name),
-                   pool.reserve, pool.tuner.probes])
+                   pool.reserve, bool(getattr(pool.config, "vulkan_flat_vram", False)), pool.tuner.probes])
 
 
 def scope(pool, name, card, launch, backend):
     from .routing import gpu_id
     return dict(model=name, device=gpu_id(card), gpu=card["name"], desktop=bool(card.get("display_active")),
                 build=launch["engine_label"], engine=launch["engine"], backend=backend,
-                stamp=stamp(launch["cmd"][0]), weights=stamp(launch["assets"].get("target_path")),
+                stamp=_engine_stamp(launch), weights=_weight_stamps(launch),
                 revision=revision(pool, name))
 
 
@@ -191,17 +247,21 @@ class Store:
             self.probes = samples(config)
             if self.path.is_file():
                 with closing(sqlite3.connect(self.path)) as db:
-                    for key, raw in db.execute("SELECT id, data FROM tuning"):
-                        record = json.loads(raw)
-                        if record.get("method", 1) != METHOD:
-                            continue
-                        scope_key = record["scope"]
-                        required = {"model", "device", "build", "revision", "desktop"}
-                        if (not required.issubset(scope_key) or key != digest(scope_key)
-                                or not isinstance(record["time"], (int, float))
-                                or not isinstance(record["winners"], dict)):
-                            raise ValueError("Invalid tuning record")
-                        self.results[key] = record
+                    has_table = db.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='tuning'"
+                    ).fetchone()
+                    if has_table:
+                        for key, raw in db.execute("SELECT id, data FROM tuning"):
+                            record = json.loads(raw)
+                            if record.get("method", 1) != METHOD:
+                                continue
+                            scope_key = record["scope"]
+                            required = {"model", "device", "build", "revision", "desktop"}
+                            if (not required.issubset(scope_key) or key != digest(scope_key)
+                                    or not isinstance(record["time"], (int, float))
+                                    or not isinstance(record["winners"], dict)):
+                                raise ValueError("Invalid tuning record")
+                            self.results[key] = record
         except (KeyError, TypeError, ValueError, sqlite3.Error, OSError, RecursionError):
             self.results.clear()
             self.error = "Unable to read tuning data. Check the LocalBench probes and tuning database."
@@ -453,6 +513,10 @@ def acceptable(row, baseline):
             and row["quality"] >= baseline.get("quality", 0))
 
 
+def _trial_kwargs(opt):
+    return {"allow_evict": True} if getattr(opt, "idle_run", None) is False else {}
+
+
 def tune(pool, name, device, opt):
     """Screen one axis at a time and validate finalists against the unchanged launch."""
     from . import benchmark as b
@@ -464,7 +528,7 @@ def tune(pool, name, device, opt):
     work = store.partial.get((name, device))
     if work:
         # An earlier run was interrupted. Continue only if the unchanged launch is identical.
-        with pool.tuning_trial(name, device, {}, opt.cancel, work["seen"]) as (slot, key, _):
+        with pool.tuning_trial(name, device, {}, opt.cancel, work["seen"], **_trial_kwargs(opt)) as (slot, key, _):
             if slot or key != work["scope"]:
                 work = None
         store.partial.pop((name, device))
@@ -482,6 +546,7 @@ def compare(pool, name, device, opt, options, work):
     store = pool.tuner
     rows, seen, failed = work["rows"], work["seen"], work["failed"]
     scope_key = work["scope"]
+    trial_kw = _trial_kwargs(opt)
 
     def progress(label):
         if opt.cancel.is_set() or pool.closing.is_set():
@@ -493,7 +558,7 @@ def compare(pool, name, device, opt, options, work):
             continue
         progress(f"Autotune {index+1}/{len(options)} · {patch or 'baseline'}")
         try:
-            with pool.tuning_trial(name, device, patch, opt.cancel, seen) as (slot, key, shape):
+            with pool.tuning_trial(name, device, patch, opt.cancel, seen, **trial_kw) as (slot, key, shape):
                 if slot:
                     if scope_key is None:
                         scope_key = work["scope"] = key
@@ -515,7 +580,7 @@ def compare(pool, name, device, opt, options, work):
             (select(rows, profile, base) or base) is not base for profile in GOALS):
         # The unchanged launch always runs first. Do not let one slow start decide.
         progress("Measuring the unchanged launch again")
-        with pool.tuning_trial(name, device, {}, opt.cancel, expected=base["shape"]) as (slot, key, shape):
+        with pool.tuning_trial(name, device, {}, opt.cancel, expected=base["shape"], **trial_kw) as (slot, key, shape):
             if key != scope_key:
                 raise b.Cancelled
             if shape != base["shape"]:
@@ -535,7 +600,7 @@ def compare(pool, name, device, opt, options, work):
             progress(f"Validating {profile}")
             try:
                 if "validation" not in row or profile == "Long Context":
-                    with pool.tuning_trial(name, device, row["patch"], opt.cancel, expected=row["shape"]) as (slot, key, shape):
+                    with pool.tuning_trial(name, device, row["patch"], opt.cancel, expected=row["shape"], **trial_kw) as (slot, key, shape):
                         if key != scope_key:
                             raise b.Cancelled
                         if row is not base and "launches" not in row:

@@ -11,8 +11,10 @@ Reads only the GGUF metadata header (no tensor data) and caches results by
 from __future__ import annotations
 
 import hashlib
+import math
 import os
 import re
+import stat
 import struct
 import threading
 from dataclasses import dataclass, field, replace
@@ -231,66 +233,107 @@ def detect_quant_from_name(filename: str, file_type: int | None = None) -> str:
     m = _QUANT_RE.search(stem)
     if m:
         return m.group(1).upper().replace("_Q", "-Q")
-    if file_type is not None and file_type in _FILE_TYPE_MAP:
+    if isinstance(file_type, int) and not isinstance(file_type, bool) and file_type in _FILE_TYPE_MAP:
         return _FILE_TYPE_MAP[file_type]
     return "GGUF"
 
 
+def _as_int(val, default: int = 0) -> int:
+    if val is None or isinstance(val, bool):
+        return default
+    if isinstance(val, int):
+        return val
+    if isinstance(val, float):
+        return int(val) if math.isfinite(val) else default
+    if isinstance(val, str):
+        try:
+            return int(val)
+        except ValueError:
+            return default
+    return default
+
+
+def _as_pos_int(val, default: int) -> int:
+    n = _as_int(val, 0)
+    return n if n > 0 else default
+
+
 def _read_exact(handle, n: int) -> bytes:
+    if n < 0:
+        raise ValueError(f"Negative GGUF read length: {n}")
     buf = handle.read(n)
     if len(buf) != n:
         raise EOFError("Truncated GGUF header")
     return buf
 
 
-def _read_gguf_string(handle) -> str:
+def _seek_forward(handle, delta: int, file_size: int) -> None:
+    if delta < 0:
+        raise ValueError(f"Negative GGUF seek offset: {delta}")
+    cur = handle.tell()
+    target = cur + delta
+    if target < cur or target > file_size:
+        raise ValueError(f"GGUF seek past EOF: {target} > {file_size}")
+    handle.seek(target, os.SEEK_SET)
+
+
+def _read_gguf_string(handle, file_size: int | None = None) -> str:
     (length,) = struct.unpack("<Q", _read_exact(handle, 8))
     if length > 4 * 1024 * 1024:
         raise ValueError(f"Suspicious GGUF string length: {length}")
+    if file_size is not None and handle.tell() + length > file_size:
+        raise ValueError(f"GGUF string exceeds file size: {length}")
     return _read_exact(handle, length).decode("utf-8", "replace")
 
 
-def _skip_gguf_value(handle, vtype: int) -> None:
+def _skip_gguf_value(handle, vtype: int, file_size: int) -> None:
     if vtype in _SCALAR_FMT:
-        handle.seek(_SCALAR_FMT[vtype][1], os.SEEK_CUR)
+        _seek_forward(handle, _SCALAR_FMT[vtype][1], file_size)
     elif vtype == 8:
         (length,) = struct.unpack("<Q", _read_exact(handle, 8))
-        handle.seek(length, os.SEEK_CUR)
+        _seek_forward(handle, length, file_size)
     elif vtype == 9:
         et, n = struct.unpack("<IQ", _read_exact(handle, 12))
         if et in _SCALAR_FMT:
-            handle.seek(_SCALAR_FMT[et][1] * n, os.SEEK_CUR)
+            _seek_forward(handle, _SCALAR_FMT[et][1] * n, file_size)
         elif et == 8:
+            if n * 8 > file_size - handle.tell():
+                raise ValueError(f"GGUF string array exceeds file size: {n}")
             for _ in range(n):
                 (length,) = struct.unpack("<Q", _read_exact(handle, 8))
-                handle.seek(length, os.SEEK_CUR)
+                _seek_forward(handle, length, file_size)
+        elif et == 9:
+            raise ValueError("Nested GGUF arrays are not supported")
         else:
-            for _ in range(n):
-                _skip_gguf_value(handle, et)
+            raise ValueError(f"Unknown GGUF array element type: {et}")
     else:
         raise ValueError(f"Unknown GGUF value type: {vtype}")
 
 
-def _read_gguf_value(handle, vtype: int):
+def _read_gguf_value(handle, vtype: int, file_size: int):
     if vtype in _SCALAR_FMT:
         fmt, size = _SCALAR_FMT[vtype]
         return struct.unpack(fmt, _read_exact(handle, size))[0]
     if vtype == 8:
-        return _read_gguf_string(handle)
+        return _read_gguf_string(handle, file_size)
     if vtype == 9:
         et, n = struct.unpack("<IQ", _read_exact(handle, 12))
+        if et == 9:
+            raise ValueError("Nested GGUF arrays are not supported")
+        if et not in _SCALAR_FMT and et != 8:
+            raise ValueError(f"Unknown GGUF array element type: {et}")
+        min_elem = _SCALAR_FMT[et][1] if et in _SCALAR_FMT else 8
+        if n * min_elem > file_size - handle.tell():
+            raise ValueError(f"GGUF array exceeds file size: {n}")
         if n > 2048:
             if et in _SCALAR_FMT:
-                handle.seek(_SCALAR_FMT[et][1] * n, os.SEEK_CUR)
-            elif et == 8:
-                for _ in range(n):
-                    (length,) = struct.unpack("<Q", _read_exact(handle, 8))
-                    handle.seek(length, os.SEEK_CUR)
+                _seek_forward(handle, _SCALAR_FMT[et][1] * n, file_size)
             else:
                 for _ in range(n):
-                    _skip_gguf_value(handle, et)
+                    (length,) = struct.unpack("<Q", _read_exact(handle, 8))
+                    _seek_forward(handle, length, file_size)
             return None
-        return [_read_gguf_value(handle, et) for _ in range(n)]
+        return [_read_gguf_value(handle, et, file_size) for _ in range(n)]
     raise ValueError(f"Unknown GGUF value type: {vtype}")
 
 
@@ -320,13 +363,17 @@ def geometry_from_meta(meta: dict) -> ModelGeometry:
     if arch == "inkling2_loop":
         return KNOWN_GEOMETRIES["inkling2-mini"]
     if arch in ("muse_glimmer", "museglimmer", "muse-glimmer"):
-        block_count = int(meta.get(f"{arch}.block_count") or 52)
-        embd = int(meta.get(f"{arch}.embedding_length") or 6656)
-        ctx_len = int(meta.get(f"{arch}.context_length") or 1_048_576)
-        swa_window = int(meta.get(f"{arch}.attention.sliding_window") or 2048)
-        head_dim = int(meta.get(f"{arch}.attention.key_length") or 128)
+        block_count = _as_pos_int(meta.get(f"{arch}.block_count"), 52)
+        embd = _as_pos_int(meta.get(f"{arch}.embedding_length"), 6656)
+        ctx_len = _as_pos_int(meta.get(f"{arch}.context_length"), 1_048_576)
+        swa_window = _as_pos_int(meta.get(f"{arch}.attention.sliding_window"), 2048)
+        head_dim = _as_pos_int(meta.get(f"{arch}.attention.key_length"), 128)
         kvh = meta.get(f"{arch}.attention.head_count_kv")
-        kv_heads = max(int(x) for x in kvh) if isinstance(kvh, list) and kvh else (int(kvh) if isinstance(kvh, int) and kvh > 0 else 2)
+        if isinstance(kvh, list) and kvh:
+            nonzero = [_as_int(x, 0) for x in kvh[:block_count] if _as_int(x, 0) > 0]
+            kv_heads = max(nonzero) if nonzero else 2
+        else:
+            kv_heads = _as_pos_int(kvh, 2)
         swp = meta.get(f"{arch}.attention.sliding_window_pattern")
         if isinstance(swp, list) and len(swp) >= block_count:
             n_swa = sum(1 for flag in swp[:block_count] if flag)
@@ -340,20 +387,20 @@ def geometry_from_meta(meta: dict) -> ModelGeometry:
             head_dim_full=head_dim, head_dim_swa=head_dim, sliding_window=swa_window,
         )
     if arch == "nemochonk":
-        block_count = int(meta.get("nemochonk.block_count") or 40)
-        embd = int(meta.get("nemochonk.embedding_length") or 3072)
-        ctx_len = int(meta.get("nemochonk.context_length") or 1_048_576)
-        head_dim = int(meta.get("nemochonk.attention.key_length") or 256)
+        block_count = _as_pos_int(meta.get("nemochonk.block_count"), 40)
+        embd = _as_pos_int(meta.get("nemochonk.embedding_length"), 3072)
+        ctx_len = _as_pos_int(meta.get("nemochonk.context_length"), 1_048_576)
+        head_dim = _as_pos_int(meta.get("nemochonk.attention.key_length"), 256)
         kvh = meta.get("nemochonk.attention.head_count_kv")
         if isinstance(kvh, list) and kvh:
-            nonzero = [int(x) for x in kvh[:block_count] if int(x) > 0]
+            nonzero = [_as_int(x, 0) for x in kvh[:block_count] if _as_int(x, 0) > 0]
             n_full = max(1, len(nonzero))
             kv_heads = max(nonzero) if nonzero else 1
         else:
             n_full = 8
-            kv_heads = int(kvh) if isinstance(kvh, int) and kvh > 0 else 1
-        exp_count = int(meta.get("nemochonk.expert_count") or 512)
-        exp_used = int(meta.get("nemochonk.expert_used_count") or 10)
+            kv_heads = _as_pos_int(kvh, 1)
+        exp_count = max(0, _as_int(meta.get("nemochonk.expert_count"), 512))
+        exp_used = max(0, _as_int(meta.get("nemochonk.expert_used_count"), 10))
         return ModelGeometry(
             family="95B-A7B Hybrid MoE", embedding_length=embd, block_count=block_count, context_length=ctx_len,
             n_full_kv_layers=n_full, n_swa_kv_layers=0, full_kv_heads=kv_heads, swa_kv_heads=0,
@@ -368,16 +415,16 @@ def geometry_from_meta(meta: dict) -> ModelGeometry:
         return default if val is None else val
 
     if arch == "gemma4":
-        block_count = int(g("block_count", 60))
-        embd = int(g("embedding_length", 5376))
-        ctx_len = int(g("context_length", 262_144))
-        shared = int(g("attention.shared_kv_layers", 0))
+        block_count = _as_pos_int(g("block_count"), 60)
+        embd = _as_pos_int(g("embedding_length"), 5376)
+        ctx_len = _as_pos_int(g("context_length"), 262_144)
+        shared = max(0, _as_int(g("attention.shared_kv_layers"), 0))
         kv_from_start = max(2, block_count - shared)
-        expert_count = int(g("expert_count", 0))
-        expert_used = int(g("expert_used_count", 0))
-        swa_window = int(g("attention.sliding_window", 1024))
-        head_dim_full = int(g("attention.key_length", 512))
-        head_dim_swa = int(g("attention.key_length_swa", 256))
+        expert_count = max(0, _as_int(g("expert_count"), 0))
+        expert_used = max(0, _as_int(g("expert_used_count"), 0))
+        swa_window = _as_pos_int(g("attention.sliding_window"), 1024)
+        head_dim_full = _as_pos_int(g("attention.key_length"), 512)
+        head_dim_swa = _as_pos_int(g("attention.key_length_swa"), 256)
         swp = g("attention.sliding_window_pattern")
         kvh = g("attention.head_count_kv")
 
@@ -390,16 +437,24 @@ def geometry_from_meta(meta: dict) -> ModelGeometry:
             n_swa = max(0, kv_from_start - n_full)
 
         if isinstance(kvh, list) and isinstance(swp, list) and len(kvh) == len(swp):
-            full_vals = [int(kvh[i]) for i in range(min(kv_from_start, len(swp))) if not swp[i]]
-            swa_vals = [int(kvh[i]) for i in range(min(kv_from_start, len(swp))) if swp[i]]
+            full_vals = [
+                _as_int(kvh[i], 0) for i in range(min(kv_from_start, len(swp)))
+                if not swp[i] and _as_int(kvh[i], 0) > 0
+            ]
+            swa_vals = [
+                _as_int(kvh[i], 0) for i in range(min(kv_from_start, len(swp)))
+                if swp[i] and _as_int(kvh[i], 0) > 0
+            ]
             full_kv_heads = max(full_vals) if full_vals else 4
             swa_kv_heads = max(swa_vals) if swa_vals else 16
-        elif isinstance(kvh, int) and kvh > 0:
-            full_kv_heads = kvh
-            swa_kv_heads = kvh
         else:
-            full_kv_heads = 4
-            swa_kv_heads = 16
+            scalar_kvh = _as_pos_int(kvh, 0)
+            if scalar_kvh > 0:
+                full_kv_heads = scalar_kvh
+                swa_kv_heads = scalar_kvh
+            else:
+                full_kv_heads = 4
+                swa_kv_heads = 16
 
         family = _classify_gemma4_family(block_count, embd, expert_count, str(meta.get("general.size_label") or ""))
         return ModelGeometry(
@@ -410,21 +465,32 @@ def geometry_from_meta(meta: dict) -> ModelGeometry:
             expert_used_count=expert_used,
         )
 
-    # Generic transformer GGUF (Llama, Qwen, DeepSeek, Mistral, Seed, etc.)
-    block_count = int(g("block_count", 32))
-    embd = int(g("embedding_length", 4096))
-    ctx_len = int(g("context_length", 131_072))
-    expert_count = int(g("expert_count", 0))
-    expert_used = int(g("expert_used_count", 0))
-    head_count = int(g("attention.head_count", 32)) or 32
+    # Generic transformer GGUF (Llama, Qwen, DeepSeek, Mistral, Seed, hybrid Mamba/GDN, etc.)
+    block_count = _as_pos_int(g("block_count"), 32)
+    embd = _as_pos_int(g("embedding_length"), 4096)
+    ctx_len = _as_pos_int(g("context_length"), 131_072)
+    expert_count = max(0, _as_int(g("expert_count"), 0))
+    expert_used = max(0, _as_int(g("expert_used_count"), 0))
+    head_count = _as_pos_int(g("attention.head_count"), 32)
     kvh = g("attention.head_count_kv", 8)
-    kv_heads = max(int(x) for x in kvh) if isinstance(kvh, list) and kvh else (int(kvh) if isinstance(kvh, int) and kvh > 0 else 8)
-    head_dim = int(g("attention.key_length", 0)) or max(64, embd // head_count)
+    if isinstance(kvh, list) and kvh:
+        vals = [_as_int(x, 0) for x in kvh[:block_count]]
+        nonzero = [v for v in vals if v > 0]
+        n_full_kv_layers = (
+            max(1, len(nonzero))
+            if (any(v <= 0 for v in vals) or len(vals) >= block_count)
+            else block_count
+        )
+        kv_heads = max(nonzero) if nonzero else 8
+    else:
+        n_full_kv_layers = block_count
+        kv_heads = _as_pos_int(kvh, 8)
+    head_dim = _as_pos_int(g("attention.key_length"), 0) or max(64, embd // head_count)
     size_label = str(meta.get("general.size_label") or "")
     family = f"{size_label} {arch}".strip() if size_label else arch
     return ModelGeometry(
         family=family, embedding_length=embd, block_count=block_count, context_length=min(ctx_len, 262_144),
-        n_full_kv_layers=block_count, n_swa_kv_layers=0, full_kv_heads=kv_heads, swa_kv_heads=0,
+        n_full_kv_layers=n_full_kv_layers, n_swa_kv_layers=0, full_kv_heads=kv_heads, swa_kv_heads=0,
         head_dim_full=head_dim, head_dim_swa=0, sliding_window=0,
         expert_count=expert_count, expert_used_count=expert_used,
     )
@@ -497,23 +563,30 @@ def cpu_only_tensor_bytes(path: Path | str) -> int:
             _version, n_tensors, n_kv = struct.unpack("<IQQ", _read_exact(f, 20))
             if n_kv > 100_000 or n_tensors > 1_000_000:
                 return 0
+            if n_kv * 12 > size - f.tell():
+                return 0
             alignment = 32
             for _ in range(n_kv):
-                key = _read_gguf_string(f)
+                key = _read_gguf_string(f, size)
                 (vtype,) = struct.unpack("<I", _read_exact(f, 4))
                 if key == "general.alignment":
-                    alignment = int(_read_gguf_value(f, vtype) or 32)
+                    raw_align = _read_gguf_value(f, vtype, size)
+                    alignment = _as_int(raw_align, 0) if raw_align is not None else 32
+                    if alignment <= 0:
+                        raise ValueError(f"Invalid GGUF alignment: {raw_align!r}")
                 else:
-                    _skip_gguf_value(f, vtype)
+                    _skip_gguf_value(f, vtype, size)
+            if n_tensors * 24 > size - f.tell():
+                return 0
             tensors: list[tuple[int, str]] = []
             for _ in range(n_tensors):
-                name = _read_gguf_string(f)
+                name = _read_gguf_string(f, size)
                 (n_dims,) = struct.unpack("<I", _read_exact(f, 4))
-                f.seek(8 * n_dims, os.SEEK_CUR)
+                _seek_forward(f, 8 * n_dims, size)
                 _ttype, offset = struct.unpack("<IQ", _read_exact(f, 12))
                 tensors.append((offset, name))
             data_start = (f.tell() + alignment - 1) // alignment * alignment
-    except (OSError, EOFError, ValueError, struct.error):
+    except (OSError, EOFError, ValueError, struct.error, OverflowError, RecursionError, TypeError):
         return 0
     tensors.sort()
     data_len = max(0, size - data_start)
@@ -560,8 +633,9 @@ def inspect_gguf(path: Path | str, *, include_generic: bool = True) -> dict | No
                 return None
             if not include_generic and cached.get("model_family") == "local":
                 return None
-            return dict(cached)
+            return _with_split_size(cached)
 
+    file_size = st.st_size
     result: dict | None = None
     try:
         with p.open("rb") as f:
@@ -570,29 +644,36 @@ def inspect_gguf(path: Path | str, *, include_generic: bool = True) -> dict | No
             version, n_tensors, n_kv = struct.unpack("<IQQ", _read_exact(f, 20))
             if version < 2 or version > 4 or n_kv > 100_000:
                 return None
+            if n_kv * 12 > file_size - f.tell():
+                return None
             kv: dict = {}
             hit_huge_str_array = False
             for _ in range(n_kv):
-                key = _read_gguf_string(f)
+                key = _read_gguf_string(f, file_size)
                 (vtype,) = struct.unpack("<I", _read_exact(f, 4))
                 if _is_wanted_key(key):
-                    kv[key] = _read_gguf_value(f, vtype)
+                    kv[key] = _read_gguf_value(f, vtype, file_size)
                 elif vtype == 9:
                     et, n = struct.unpack("<IQ", _read_exact(f, 12))
                     if et in _SCALAR_FMT:
-                        f.seek(_SCALAR_FMT[et][1] * n, os.SEEK_CUR)
+                        _seek_forward(f, _SCALAR_FMT[et][1] * n, file_size)
                     elif et == 8 and n >= 4096:
+                        if n * 8 > file_size - f.tell():
+                            raise ValueError(f"GGUF string array exceeds file size: {n}")
                         hit_huge_str_array = True
                         break
                     elif et == 8:
+                        if n * 8 > file_size - f.tell():
+                            raise ValueError(f"GGUF string array exceeds file size: {n}")
                         for _ in range(n):
                             (length,) = struct.unpack("<Q", _read_exact(f, 8))
-                            f.seek(length, os.SEEK_CUR)
+                            _seek_forward(f, length, file_size)
+                    elif et == 9:
+                        raise ValueError("Nested GGUF arrays are not supported")
                     else:
-                        for _ in range(n):
-                            _skip_gguf_value(f, et)
+                        raise ValueError(f"Unknown GGUF array element type: {et}")
                 else:
-                    _skip_gguf_value(f, vtype)
+                    _skip_gguf_value(f, vtype, file_size)
             if hit_huge_str_array:
                 _scan_post_vocab_keys(f, kv)
         arch = str(kv.get("general.architecture") or "")
@@ -615,7 +696,7 @@ def inspect_gguf(path: Path | str, *, include_generic: bool = True) -> dict | No
             role = "target"
             model_family = "muse"
         elif arch == "nemochonk":
-            blk_n = int(kv.get("nemochonk.block_count") or 0)
+            blk_n = _as_int(kv.get("nemochonk.block_count"), 0)
             if low_name.startswith("mtp-") or (0 < blk_n <= 2):
                 role = "drafter_mtp"
             else:
@@ -655,11 +736,12 @@ def inspect_gguf(path: Path | str, *, include_generic: bool = True) -> dict | No
             "filename": p.name,
             "folder": str(Path(resolved).parent),
             "bytes": st.st_size,
+            "shard_bytes": st.st_size,
             "gb": round(st.st_size / 1e9, 2),
             "mtime": st.st_mtime,
             "version": version,
             "n_tensors": n_tensors,
-            "split_no": int(kv.get("split.no") or 0),
+            "split_no": max(0, _as_int(kv.get("split.no"), 0)),
             "architecture": arch,
             "model_family": model_family,
             "role": role,
@@ -694,22 +776,23 @@ def inspect_gguf(path: Path | str, *, include_generic: bool = True) -> dict | No
             info["context_length"] = geom.context_length
         elif role == "drafter_mtp":
             if arch == "nemochonk":
-                emb = int(kv.get("nemochonk.embedding_length") or 3072)
+                emb = _as_pos_int(kv.get("nemochonk.embedding_length"), 3072)
                 info["embedding_length_out"] = emb
                 info["embedding_length"] = emb
-                info["nextn_predict_layers"] = int(kv.get("nemochonk.nextn_predict_layers") or 1)
+                info["nextn_predict_layers"] = _as_pos_int(kv.get("nemochonk.nextn_predict_layers"), 1)
                 info["shared_kv_layers"] = 1
                 info["spec_type"] = "draft-mtp"
             else:
-                emb = int(kv.get("gemma4-assistant.embedding_length") or 0)
-                info["embedding_length_out"] = int(kv.get("gemma4-assistant.embedding_length_out") or emb)
+                emb = max(0, _as_int(kv.get("gemma4-assistant.embedding_length"), 0))
+                info["embedding_length_out"] = max(0, _as_int(kv.get("gemma4-assistant.embedding_length_out"), emb)) or emb
                 info["embedding_length"] = emb
-                info["nextn_predict_layers"] = int(kv.get("gemma4-assistant.nextn_predict_layers") or 4)
-                info["shared_kv_layers"] = int(kv.get("gemma4-assistant.attention.shared_kv_layers") or 4)
+                info["nextn_predict_layers"] = _as_pos_int(kv.get("gemma4-assistant.nextn_predict_layers"), 4)
+                info["shared_kv_layers"] = _as_pos_int(kv.get("gemma4-assistant.attention.shared_kv_layers"), 4)
                 info["spec_type"] = "draft-mtp"
         elif role == "drafter_dflash":
-            info["embedding_length_out"] = int(
-                kv.get("dflash.embedding_length_out") or kv.get("dflash.embedding_length") or 0
+            info["embedding_length_out"] = (
+                _as_pos_int(kv.get("dflash.embedding_length_out"), 0)
+                or _as_pos_int(kv.get("dflash.embedding_length"), 0)
             )
             info["spec_type"] = "draft-dflash2" if ("inkling" in low_name or "glimmer" in low_name or "muse" in low_name) else "draft-dflash"
         elif role == "drafter_dspark":
@@ -721,14 +804,14 @@ def inspect_gguf(path: Path | str, *, include_generic: bool = True) -> dict | No
             info["has_audio"] = bool(kv.get("clip.has_audio_encoder", False))
 
         result = info
-    except (OSError, EOFError, ValueError, struct.error):
+    except (OSError, EOFError, ValueError, struct.error, OverflowError, RecursionError, TypeError):
         result = None
 
     with _CACHE_LOCK:
         _META_CACHE[cache_key] = dict(result) if result is not None else None
     if result is not None and not include_generic and result.get("model_family") == "local":
         return None
-    return result
+    return _with_split_size(result) if result is not None else None
 
 
 def local_model_id(path: Path | str) -> str:
@@ -738,7 +821,37 @@ def local_model_id(path: Path | str) -> str:
     return f"local:{slug}-{digest}"
 
 
-_SHARD_RE = re.compile(r"(.+)-(\d{5})-of-(\d{5})\.gguf", re.I)
+_SHARD_RE = re.compile(r"(.+)-(\d{5})-of-(\d{5})(\.gguf)", re.I)
+
+
+def _with_split_size(meta: dict) -> dict:
+    """Sum shard sizes across 1..N for complete split Shard 1 GGUFs, preserving shard_bytes."""
+    out = dict(meta)
+    shard_bytes = int(out.get("shard_bytes", out["bytes"]))
+    out["shard_bytes"] = shard_bytes
+    if out.get("split_no"):
+        return out
+    shard = _SHARD_RE.fullmatch(out["filename"])
+    if not shard:
+        return out
+    stem, number, count, ext = shard.groups()
+    n_count = int(count)
+    if int(number) != 1 or n_count < 2:
+        return out
+    folder = Path(out["folder"])
+    total = shard_bytes
+    for n in range(2, n_count + 1):
+        sib = folder / f"{stem}-{n:05d}-of-{count}{ext}"
+        try:
+            sib_st = sib.stat()
+        except OSError:
+            return out
+        if not stat.S_ISREG(sib_st.st_mode):
+            return out
+        total += sib_st.st_size
+    out["bytes"] = total
+    out["gb"] = round(total / 1e9, 2)
+    return out
 
 
 def standalone(meta: dict) -> bool:
@@ -751,10 +864,11 @@ def standalone(meta: dict) -> bool:
     shard = _SHARD_RE.fullmatch(meta["filename"])
     if not shard:
         return True
-    stem, number, count = shard.groups()
+    stem, number, count, ext = shard.groups()
+    n_count = int(count)
     folder = Path(meta["folder"])
-    return int(number) == 1 and all(
-        (folder / f"{stem}-{n:05d}-of-{count}.gguf").is_file() for n in range(2, int(count) + 1))
+    return int(number) == 1 and n_count >= 1 and all(
+        (folder / f"{stem}-{n:05d}-of-{count}{ext}").is_file() for n in range(2, n_count + 1))
 
 
 def _walk_gguf_files(root: Path, max_depth: int = 4) -> list[Path]:
@@ -819,7 +933,7 @@ class LocalLibrary:
         candidates = self.by_filename.get(local_name.lower(), [])
         if expected_bytes is not None:
             for item in candidates:
-                if item["bytes"] == expected_bytes:
+                if item.get("shard_bytes", item["bytes"]) == expected_bytes:
                     return Path(item["path"])
         if candidates and expected_bytes is None:
             return Path(candidates[0]["path"])

@@ -528,7 +528,7 @@ class MuseGlimmerTests(unittest.TestCase):
 
             # Build a synthetic GitHub source archive with converter files + excluded test/unrelated files
             conv_src = (
-                "import argparse, pathlib, sys\n"
+                "import argparse, pathlib, struct, sys\n"
                 "HERE = pathlib.Path(__file__).resolve().parent\n"
                 "sys.path.insert(0, str(HERE.parent))\n"
                 "import _fake_vendor_dep\n"
@@ -543,7 +543,22 @@ class MuseGlimmerTests(unittest.TestCase):
                 "a = ap.parse_args()\n"
                 "print('writing sections:', _fake_vendor_dep.TAG, model_file.TAG, flush=True)\n"
                 "print('gguf 100%', flush=True)\n"
-                "pathlib.Path(a.out).write_text(f'{a.name}|{_fake_vendor_dep.TAG}|{model_file.TAG}|{bool(a.drafter)}', encoding='utf-8')\n"
+                "tag = f'{a.name}|{_fake_vendor_dep.TAG}|{model_file.TAG}|{bool(a.drafter)}'.encode('utf-8')\n"
+                "secs = {'meta': tag, 'gguf': b'GGUF', 'tokenizer/vocab.json': b'{}', 'experts': b'E'}\n"
+                "hdr_sz = 65536\n"
+                "entries, body = [], bytearray()\n"
+                "for k, v in secs.items():\n"
+                "    pad = -len(body) % 4096\n"
+                "    if pad: body += b'\\x00' * pad\n"
+                "    off = hdr_sz + len(body)\n"
+                "    body += v\n"
+                "    nm = k.encode('utf-8')[:63]\n"
+                "    entries.append(nm + b'\\x00' * (64 - len(nm)) + struct.pack('<QQ', off, len(v)) + b'\\x00' * 48)\n"
+                "total = hdr_sz + len(body)\n"
+                "hdr = bytearray(hdr_sz)\n"
+                "struct.pack_into('<8sIIQ', hdr, 0, b'BASALTMF', 2, len(entries), total)\n"
+                "for i, ent in enumerate(entries): hdr[64 + i * 128 : 64 + (i + 1) * 128] = ent\n"
+                "pathlib.Path(a.out).write_bytes(bytes(hdr) + bytes(body))\n"
                 "print('done: ok', flush=True)\n"
             ).encode("utf-8")
             included = [
@@ -596,30 +611,104 @@ class MuseGlimmerTests(unittest.TestCase):
             out_muse = tmp / "out" / "Muse-Glimmer-1.5-30B-NVFP4.basalt"
             muse_logs: list[str] = []
             # Omit converter_root to also verify automatic discovery relative to managed updates runtime
-            basalt_engine.convert_museglimmer_via_basalt_python(
-                Path(sys.executable),
-                vendor_dir,
-                managed_rt,
-                ckpt_dir,
-                draft_dir,
-                out_muse,
-                name="MuseTest",
-                log_cb=muse_logs.append,
-            )
-            self.assertEqual(out_muse.read_text(encoding="utf-8"), "MuseTest|VENDOR_OK|MODEL_FILE_OK|True")
+            with mock.patch.object(basalt_engine, "MUSE_MIN_PACK_BYTES", 65536), \
+                 mock.patch.object(basalt_engine, "MISTRAL5_MIN_PACK_BYTES", 65536):
+                basalt_engine.convert_museglimmer_via_basalt_python(
+                    Path(sys.executable),
+                    vendor_dir,
+                    managed_rt,
+                    ckpt_dir,
+                    draft_dir,
+                    out_muse,
+                    name="MuseTest",
+                    log_cb=muse_logs.append,
+                )
+                self.assertIn(b"MuseTest|VENDOR_OK|MODEL_FILE_OK|True", out_muse.read_bytes())
 
-            out_m5 = tmp / "out" / "Mistral-5-Nano-Derisked.basalt"
-            basalt_engine.convert_mistral5_via_basalt_python(
-                Path(sys.executable),
-                vendor_dir,
-                managed_rt,
-                ckpt_dir,
-                out_m5,
-                name="M5Test",
-                workers=2,
-                converter_root=installed,
+                out_m5 = tmp / "out" / "Mistral-5-Nano-Derisked.basalt"
+                basalt_engine.convert_mistral5_via_basalt_python(
+                    Path(sys.executable),
+                    vendor_dir,
+                    managed_rt,
+                    ckpt_dir,
+                    out_m5,
+                    name="M5Test",
+                    workers=2,
+                    converter_root=installed,
+                )
+                self.assertIn(b"M5Test|VENDOR_OK|MODEL_FILE_OK|False", out_m5.read_bytes())
+
+                # Non-destructive publish: pre-existing destination must never be overwritten
+                out_muse.write_bytes(b"KEEP_EXISTING_MUSE")
+                with self.assertRaises(FileExistsError):
+                    basalt_engine.convert_museglimmer_via_basalt_python(
+                        Path(sys.executable), vendor_dir, managed_rt, ckpt_dir, draft_dir, out_muse, name="MuseTest",
+                    )
+                self.assertEqual(out_muse.read_bytes(), b"KEEP_EXISTING_MUSE")
+
+                out_m5.write_bytes(b"KEEP_EXISTING_M5")
+                with self.assertRaises(FileExistsError):
+                    basalt_engine.convert_mistral5_via_basalt_python(
+                        Path(sys.executable), vendor_dir, managed_rt, ckpt_dir, out_m5,
+                        name="M5Test", workers=2, converter_root=installed,
+                    )
+                self.assertEqual(out_m5.read_bytes(), b"KEEP_EXISTING_M5")
+
+            # Invalid output pack (failing verify_pack_header) is rejected without publishing
+            bad_out = tmp / "bad_out" / "bad.basalt"
+            bad_conv = tmp / "bad_conv"
+            (bad_conv / "tools" / "convert").mkdir(parents=True)
+            (bad_conv / "tools" / "convert" / "convert.py").write_text(
+                "import argparse, pathlib\n"
+                "ap = argparse.ArgumentParser()\n"
+                "ap.add_argument('--checkpoint'); ap.add_argument('--out'); ap.add_argument('--name')\n"
+                "ap.add_argument('--workers', default='1'); ap.add_argument('--force', action='store_true')\n"
+                "a = ap.parse_args()\n"
+                "pathlib.Path(a.out).write_bytes(b'not-a-basalt-pack')\n",
+                encoding="utf-8",
             )
-            self.assertEqual(out_m5.read_text(encoding="utf-8"), "M5Test|VENDOR_OK|MODEL_FILE_OK|False")
+            with self.assertRaisesRegex(RuntimeError, "incomplete or invalid"):
+                basalt_engine.convert_mistral5_via_basalt_python(
+                    Path(sys.executable), None, managed_rt, ckpt_dir, bad_out,
+                    name="Bad", workers=1, converter_root=bad_conv,
+                )
+            self.assertEqual(list(bad_out.parent.iterdir()), [])
+
+            # Silent cancel on convert_mistral5_via_basalt_python terminates cleanly and reclaims stage
+            hang_conv = tmp / "hang_conv"
+            marker = tmp / "m5_started"
+            (hang_conv / "tools" / "convert").mkdir(parents=True)
+            (hang_conv / "tools" / "convert" / "convert.py").write_text(
+                "import argparse, pathlib, time\n"
+                "ap = argparse.ArgumentParser()\n"
+                "ap.add_argument('--checkpoint'); ap.add_argument('--out'); ap.add_argument('--name')\n"
+                "ap.add_argument('--workers', default='1'); ap.add_argument('--force', action='store_true')\n"
+                "a = ap.parse_args()\n"
+                "pathlib.Path(a.out).write_bytes(b'partial')\n"
+                f"pathlib.Path({str(marker)!r}).touch()\n"
+                "time.sleep(30)\n",
+                encoding="utf-8",
+            )
+            cancel = threading.Event()
+            def _trigger():
+                import time as _t
+                end = _t.monotonic() + 5
+                while not marker.exists() and _t.monotonic() < end:
+                    _t.sleep(0.02)
+                cancel.set()
+            t = threading.Thread(target=_trigger)
+            t.start()
+            hang_out = tmp / "hang_out" / "m5.basalt"
+            try:
+                with self.assertRaises(InterruptedError):
+                    basalt_engine.convert_mistral5_via_basalt_python(
+                        Path(sys.executable), None, managed_rt, ckpt_dir, hang_out,
+                        name="Hang", workers=1, converter_root=hang_conv, cancel_event=cancel,
+                    )
+            finally:
+                t.join(timeout=6)
+            self.assertTrue(marker.exists())
+            self.assertEqual(list(hang_out.parent.iterdir()), [])
 
             # An existing Basalt 0.9.0 runtime does not know Muse Glimmer, so the current one is installed
             work09 = tmp / "work09"

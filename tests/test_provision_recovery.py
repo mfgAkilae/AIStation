@@ -1,6 +1,7 @@
 """Local setup regressions using tiny files and a silent Python stub."""
 
 import errno
+import hashlib
 import json
 from pathlib import Path
 import subprocess
@@ -10,9 +11,10 @@ import time
 import unittest
 from unittest import mock
 
-from ai_station import converted, provision
+from ai_station import config as config_mod, converted, provision, settings as settings_mod, setup as setup_mod
 from ai_station.config import Config
 from ai_station.engines import basalt, basalt_ista, q27, strata
+from ai_station.engines.runtime_download import TargetExists
 from tests.isolation import isolated_env
 
 
@@ -139,13 +141,19 @@ class ProvisionRecoveryTests(unittest.TestCase):
         preferred.write_bytes(b"occupied")
         self.assertEqual(strata._writable_prep_base(preferred), base)
         paths = strata.gguf_prep_paths(base, build)
-        for path in (paths["gguf"], paths["profile"], paths["pack"] / "native_experts.txt",
-                     paths["pack"] / "tokenizer" / "vocab.json"):
+        paths["gguf"].parent.mkdir(parents=True, exist_ok=True)
+        paths["gguf"].write_bytes(b"GGUF\x03\x00\x00\x00")
+        for path in (
+            paths["profile"],
+            paths["pack"] / "native_experts.txt",
+            *(paths["pack"] / "tokenizer" / name for name in strata.COMPILED_TOKENIZER_FILES),
+        ):
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.touch()
+            path.write_bytes(b"x")
         self.assertIsNone(strata.find_gguf_prep_paths(self.setup.models, build, need_mtp=True))
         paths["mtp_rt"].mkdir()
-        (paths["mtp_rt"] / "dense.bin").touch()
+        for name in ("dense.bin", "dense.txt", "experts.txt"):
+            (paths["mtp_rt"] / name).write_bytes(b"x")
         assets = provision._Assets(self.setup.work)
         found, tokenizer = provision._add_strata_gguf_prep(assets, self.setup, build, True)
         self.assertEqual(found, paths)
@@ -241,6 +249,7 @@ class ProvisionRecoveryTests(unittest.TestCase):
         for folder in (broken, healthy):
             folder.mkdir()
             (folder / "config.json").write_text('{"model_type": "qwen3_5"}', encoding="utf-8")
+            (folder / "tokenizer.json").write_text('{"version": "1.0"}', encoding="utf-8")
         _write_shard(healthy / "model.safetensors", ["w"])
         good_shard = healthy / "model.safetensors"
         (broken / "model.safetensors").write_bytes(b"x")
@@ -389,3 +398,494 @@ class ProvisionRecoveryTests(unittest.TestCase):
                     child.wait()
         with basalt_ista.owned_build_stage(root):
             self.assertFalse(stage.parent.exists())
+
+    def test_setup_download_rejects_corrupt_existing_and_target_exists(self):
+        good = b"valid-model-chunk"
+        bad = b"XXXXX-model-chunk"
+        sha = hashlib.sha256(good).hexdigest()
+        dest = self.setup.models / "weights.gguf"
+        dest.write_bytes(bad)
+
+        def fake_dl(_url, target, **kw):
+            self.assertFalse(kw.get("reuse", True))
+            self.assertFalse(target.exists())
+            target.write_bytes(good)
+            return target
+
+        row = provision._Download("weights.gguf", dest, "https://example.invalid/w", len(good), sha, "test/repo")
+        with mock.patch.object(provision, "download_file_resumable", side_effect=fake_dl):
+            self.setup.download([row], skip_existing=True)
+        self.assertEqual(dest.read_bytes(), good)
+        self.assertTrue(dest.with_name("weights.gguf.old").is_file())
+        self.assertEqual(provision.checksum_state(dest, sha), "ok")
+
+        # Racing TargetExists with corrupt file must fail and mark known_bad
+        race_bad = self.setup.models / "race_bad.gguf"
+        part_bad = race_bad.with_name(race_bad.name + ".part")
+
+        def race_corrupt(_url, target, **_kw):
+            part_bad.write_bytes(good)
+            target.write_bytes(bad)
+            raise TargetExists("exists")
+
+        row_bad = provision._Download("race_bad.gguf", race_bad, "https://example.invalid/b", len(good), sha, "test/repo")
+        with mock.patch.object(provision, "download_file_resumable", side_effect=race_corrupt):
+            with self.assertRaises(RuntimeError):
+                self.setup.download([row_bad])
+        self.assertTrue(provision.known_bad(race_bad))
+
+        # Racing TargetExists with valid file must succeed and remove stale .part
+        race_ok = self.setup.models / "race_ok.gguf"
+        part_ok = race_ok.with_name(race_ok.name + ".part")
+
+        def race_valid(_url, target, **_kw):
+            part_ok.write_bytes(good)
+            target.write_bytes(good)
+            raise TargetExists("exists")
+
+        row_ok = provision._Download("race_ok.gguf", race_ok, "https://example.invalid/ok", len(good), sha, "test/repo")
+        with mock.patch.object(provision, "download_file_resumable", side_effect=race_valid):
+            self.setup.download([row_ok])
+        self.assertFalse(part_ok.exists())
+        self.assertEqual(race_ok.read_bytes(), good)
+
+    def test_download_basalt_pack_rejects_corrupt_existing_and_target_exists(self):
+        good = b"valid-basalt-pack"
+        bad = b"XXXXX-basalt-pack"
+        sha = hashlib.sha256(good).hexdigest()
+        pack = {
+            "dir": "BasaltTest", "file": "test.basalt",
+            "repo": "example/test", "rev": "rev1", "size": len(good), "sha256": sha,
+        }
+        dest = self.setup.models / "BasaltTest" / "test.basalt"
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(bad)
+
+        def fake_dl(_url, target, **kw):
+            self.assertFalse(kw.get("reuse", True))
+            self.assertFalse(target.exists())
+            target.write_bytes(good)
+            return target
+
+        with mock.patch.object(provision, "download_file_resumable", side_effect=fake_dl):
+            provision._download_basalt_pack(self.setup, pack)
+        self.assertEqual(dest.read_bytes(), good)
+        self.assertTrue(dest.with_name("test.basalt.old").is_file())
+
+        # Racing TargetExists with corrupt pack raises and marks known_bad
+        dest.unlink()
+        part = dest.with_name(dest.name + ".part")
+
+        def race_corrupt(_url, target, **_kw):
+            part.write_bytes(good)
+            target.write_bytes(bad)
+            raise TargetExists("exists")
+
+        with mock.patch.object(provision, "download_file_resumable", side_effect=race_corrupt):
+            with self.assertRaises(RuntimeError):
+                provision._download_basalt_pack(self.setup, pack)
+        self.assertTrue(provision.known_bad(dest))
+
+        # Racing TargetExists with valid pack succeeds and cleans up .part
+        dest.unlink()
+
+        def race_valid(_url, target, **_kw):
+            part.write_bytes(good)
+            target.write_bytes(good)
+            raise TargetExists("exists")
+
+        with mock.patch.object(provision, "download_file_resumable", side_effect=race_valid):
+            provision._download_basalt_pack(self.setup, pack)
+        self.assertFalse(part.exists())
+
+    def test_setup_manager_disk_zero_free_and_no_pre_mutation_or_failed_persist(self):
+        orig_storage = str(self.root / "orig_work")
+        orig_models = str(self.root / "orig_models")
+        proposed_storage = str(self.root / "new_work")
+        proposed_models = str(self.root / "new_models")
+        cfg = Config(storage_dir=orig_storage, models_dir=orig_models, scan_dirs=[],
+                     config_path=str(self.root / "cfg.json"))
+        mgr = setup_mod.SetupManager(cfg)
+
+        # _disk_free_gb returns None on OSError and 0.0 when free space is 0
+        with mock.patch.object(setup_mod.shutil, "disk_usage", side_effect=OSError("offline")):
+            self.assertIsNone(mgr._disk_free_gb(self.root))
+
+        # 1. 0.0 GB free must fail disk-space check and leave config untouched
+        done_calls: list[str] = []
+        with (
+            mock.patch.object(setup_mod.provision, "check_installation", return_value={"ready": False, "missing_gb": 5.0}),
+            mock.patch.object(mgr, "_disk_free_gb", return_value=0.0),
+            mock.patch.object(setup_mod, "save_settings") as save_mock,
+            mock.patch.object(setup_mod.provision, "provision_model") as prov_mock,
+        ):
+            ok, _ = mgr.start("qwen4-basalt", "cuda", storage_dir=proposed_storage, models_dir=proposed_models,
+                              on_done=done_calls.append)
+            self.assertTrue(ok)
+            mgr._thread.join(5)
+        self.assertEqual(mgr.snapshot()["state"], "failed")
+        self.assertIn("Not enough disk space", mgr.snapshot()["error"])
+        self.assertEqual((cfg.storage_dir, cfg.models_dir), (orig_storage, orig_models))
+        prov_mock.assert_not_called()
+        save_mock.assert_not_called()
+        self.assertEqual(done_calls, [])
+
+        # 2. Failed provisioning (ready=False) must NOT mutate config, persist, or call on_done
+        with (
+            mock.patch.object(setup_mod.provision, "check_installation", return_value={"ready": False, "missing_gb": 1.0}),
+            mock.patch.object(mgr, "_disk_free_gb", return_value=None),
+            mock.patch.object(setup_mod.installer, "install_needed", return_value=False),
+            mock.patch.object(setup_mod.provision, "provision_model", return_value={"ready": False, "missing_gb": 1.0}),
+            mock.patch.object(setup_mod, "save_settings") as save_mock,
+        ):
+            ok, _ = mgr.start("qwen4-basalt", "cuda", storage_dir=proposed_storage, models_dir=proposed_models,
+                              on_done=done_calls.append)
+            self.assertTrue(ok)
+            mgr._thread.join(5)
+        self.assertEqual(mgr.snapshot()["state"], "failed")
+        self.assertEqual((cfg.storage_dir, cfg.models_dir), (orig_storage, orig_models))
+        save_mock.assert_not_called()
+        self.assertEqual(done_calls, [])
+
+        # 3. Cancelled provisioning must NOT mutate config, persist, or call on_done (BH-049)
+        def cancel_during_provision(*_a, cancel_event=None, **_kw):
+            cancel_event.set()
+            return {"ready": True, "missing_gb": 0.0}
+
+        with (
+            mock.patch.object(setup_mod.provision, "check_installation", return_value={"ready": False, "missing_gb": 1.0}),
+            mock.patch.object(mgr, "_disk_free_gb", return_value=100.0),
+            mock.patch.object(setup_mod.installer, "install_needed", return_value=False),
+            mock.patch.object(setup_mod.provision, "provision_model", side_effect=cancel_during_provision),
+            mock.patch.object(setup_mod, "save_settings") as save_mock,
+        ):
+            ok, _ = mgr.start("qwen4-basalt", "cuda", storage_dir=proposed_storage, models_dir=proposed_models,
+                              on_done=done_calls.append)
+            self.assertTrue(ok)
+            mgr._thread.join(5)
+        self.assertEqual(mgr.snapshot()["state"], "needed")
+        self.assertEqual((cfg.storage_dir, cfg.models_dir), (orig_storage, orig_models))
+        save_mock.assert_not_called()
+        self.assertEqual(done_calls, [])
+
+        # 4. Successful provisioning commits storage_dir/models_dir, persists, and invokes on_done
+        with (
+            mock.patch.object(setup_mod.provision, "check_installation", return_value={"ready": False, "missing_gb": 1.0}),
+            mock.patch.object(mgr, "_disk_free_gb", return_value=100.0),
+            mock.patch.object(setup_mod.installer, "install_needed", return_value=False),
+            mock.patch.object(setup_mod.provision, "provision_model", return_value={"ready": True, "missing_gb": 0.0}),
+            mock.patch.object(setup_mod, "save_settings") as save_mock,
+        ):
+            ok, _ = mgr.start("qwen4-basalt", "cuda", storage_dir=proposed_storage, models_dir=proposed_models,
+                              on_done=done_calls.append)
+            self.assertTrue(ok)
+            mgr._thread.join(5)
+        self.assertEqual(mgr.snapshot()["state"], "done")
+        self.assertEqual((cfg.storage_dir, cfg.models_dir), (proposed_storage, proposed_models))
+        save_mock.assert_called_once()
+        self.assertEqual(done_calls, ["qwen4-basalt"])
+
+
+class ConfigAndSettingsRegressionTests(unittest.TestCase):
+    def test_api_host_localhost_clears_lan_exposure(self):
+        # Config(lan=True) retains 0.0.0.0 bind_host for direct construction
+        self.assertEqual(Config(lan=True).bind_host, "0.0.0.0")
+
+        cfg = Config(lan=True, api_host="0.0.0.0", scan_dirs=[])
+        settings_mod.apply_settings(cfg, {"api_host": "127.0.0.1"}, persist=False)
+        self.assertFalse(cfg.lan)
+        self.assertEqual(cfg.api_host, "127.0.0.1")
+        self.assertEqual(cfg.bind_host, "127.0.0.1")
+        self.assertFalse(cfg.shared)
+
+        # Empty api_host without lan=True normalizes to loopback
+        settings_mod.apply_settings(cfg, {"api_host": "10.0.0.5"}, persist=False)
+        self.assertTrue(cfg.lan)
+        self.assertEqual(cfg.bind_host, "10.0.0.5")
+        settings_mod.apply_settings(cfg, {"api_host": ""}, persist=False)
+        self.assertEqual(cfg.api_host, "127.0.0.1")
+        self.assertFalse(cfg.lan)
+        self.assertEqual(cfg.bind_host, "127.0.0.1")
+
+        # Empty api_host with explicit lan=True binds 0.0.0.0
+        settings_mod.apply_settings(cfg, {"api_host": "", "lan": True}, persist=False)
+        self.assertEqual(cfg.api_host, "0.0.0.0")
+        self.assertTrue(cfg.lan)
+        self.assertEqual(cfg.bind_host, "0.0.0.0")
+
+        # CLI --api-host 127.0.0.1 overrides lan=True saved in config file
+        with isolated_env() as root:
+            p = root / "cfg.json"
+            p.write_text(json.dumps({"lan": True, "api_host": "0.0.0.0"}), encoding="utf-8")
+            loaded = config_mod.load_config(str(p), overrides={"api_host": "127.0.0.1"})
+            self.assertFalse(loaded.lan)
+            self.assertEqual(loaded.api_host, "127.0.0.1")
+            self.assertEqual(loaded.bind_host, "127.0.0.1")
+
+    def test_scan_sibling_assets_reads_portable_app_dir_config(self):
+        with isolated_env() as root:
+            portable_app = root / "portable_app"
+            portable_app.mkdir()
+            qwen_dir = root / "migrated_qwen"
+            llama_dir = root / "migrated_llama"
+            qwen_dir.mkdir()
+            llama_dir.mkdir()
+            (portable_app / config_mod.CONFIG_NAME).write_text(json.dumps({
+                "migrated_qwen_prefixes": [str(qwen_dir)],
+                "migrated_llama_bin_roots": [str(llama_dir)],
+            }), encoding="utf-8")
+            with mock.patch.object(config_mod, "app_dir", return_value=portable_app):
+                found = config_mod._scan_sibling_assets()
+            self.assertIn(qwen_dir.resolve(), found["qwen_prefixes"])
+            self.assertIn(llama_dir.resolve(), found["llama_bin_roots"])
+
+    def test_load_config_sanitizes_bad_fields_and_save_coerces_model_settings(self):
+        with isolated_env() as root:
+            cfg_path = config_mod.settings_path()
+            cfg_path.parent.mkdir(parents=True, exist_ok=True)
+            payload = {
+                "model": "qwen4-basalt",
+                "api_port": 8005,
+                "basalt_loop": "t99_beta_only",
+                "idle_unload_minutes": "bad_type",
+                "agents": ["t3code", "future_agent"],
+                "model_settings": {
+                    "qwen4-basalt": {"basalt_kv": "future_kv", "slots": 4},
+                },
+            }
+            cfg_path.write_text(json.dumps(payload), encoding="utf-8")
+            with mock.patch.object(config_mod, "app_dir", return_value=root / "empty_app"):
+                loaded = config_mod.load_config()
+            self.assertEqual(loaded.api_port, 8005)
+            self.assertEqual(loaded.basalt_loop, "off")
+            self.assertEqual(loaded.idle_unload_minutes, 0)
+            self.assertEqual(loaded.agents, ["t3code"])
+            self.assertEqual(loaded.for_model("qwen4-basalt").slots, 4)
+            self.assertEqual(loaded.for_model("qwen4-basalt").basalt_kv, "auto")
+
+            # Explicit --config remains strict
+            with self.assertRaises(ValueError):
+                config_mod.load_config(str(cfg_path))
+
+            # save_settings coerces non-dict model_settings to {}
+            bad_ms = root / "bad_ms.json"
+            bad_ms.write_text(json.dumps({"model": "qwen4-basalt", "model_settings": "corrupt"}), encoding="utf-8")
+            config_mod.save_settings({"slots": 2}, path=bad_ms, model_id="qwen4-basalt")
+            saved = json.loads(bad_ms.read_text(encoding="utf-8"))
+            self.assertEqual(saved["model_settings"], {"qwen4-basalt": {"slots": 2}})
+
+    def test_apply_settings_preserves_concurrent_mutations_and_for_model_thread_safety(self):
+        with isolated_env() as root:
+            cfg = Config(
+                model="a",
+                config_path=str(root / "settings.json"),
+                scan_dirs=[],
+                model_settings={"a": {"extra_args": "--only-a", "slots": 2}, "b": {"extra_args": "--only-b", "slots": 4}},
+            )
+            cfg.sync_active_model("a")
+
+            def mutate_during_save(*_a, **_kw):
+                cfg.vulkan_flat_vram = True
+                cfg.preset_tuning["gpu0"] = {"slots": 2}
+                cfg.custom_models.append("/extra.gguf")
+                cfg.model_settings["other"] = {"slots": 3}
+
+            with mock.patch.object(settings_mod, "save_settings", side_effect=mutate_during_save):
+                settings_mod.apply_settings(cfg, {"idle_unload_minutes": 15}, persist=True)
+            self.assertEqual(cfg.idle_unload_minutes, 15)
+            self.assertTrue(cfg.vulkan_flat_vram)
+            self.assertEqual(cfg.preset_tuning, {"gpu0": {"slots": 2}})
+            self.assertIn("/extra.gguf", cfg.custom_models)
+            self.assertEqual(cfg.model_settings["other"], {"slots": 3})
+
+            # Concurrent sync_active_model + for_model never leaks settings across models
+            errors: list[str] = []
+            stop = threading.Event()
+
+            def flipper():
+                for i in range(150):
+                    cfg.sync_active_model("a" if i % 2 == 0 else "b")
+                stop.set()
+
+            def reader():
+                while not stop.is_set():
+                    ca = cfg.for_model("a")
+                    cb = cfg.for_model("b")
+                    if ca.extra_args != "--only-a" or ca.slots != 2:
+                        errors.append(f"a leaked: {ca.extra_args!r}, {ca.slots}")
+                        return
+                    if cb.extra_args != "--only-b" or cb.slots != 4:
+                        errors.append(f"b leaked: {cb.extra_args!r}, {cb.slots}")
+                        return
+
+            t1 = threading.Thread(target=flipper)
+            t2 = threading.Thread(target=reader)
+            t1.start()
+            t2.start()
+            t1.join(5)
+            t2.join(5)
+            self.assertEqual(errors, [])
+
+    def test_windows_addresses_sets_utf8_encoding(self):
+        done = subprocess.CompletedProcess([], 0, stdout='[{"address":"192.168.1.5","name":"Ethernet"}]', stderr="")
+        with mock.patch.object(settings_mod.subprocess, "run", return_value=done) as run:
+            rows = settings_mod._windows_addresses()
+        self.assertEqual(rows, [{"address": "192.168.1.5", "name": "Ethernet"}])
+        self.assertEqual(run.call_args.kwargs.get("encoding"), "utf-8")
+        self.assertEqual(run.call_args.kwargs.get("errors"), "replace")
+        self.assertIn("[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false);", run.call_args.args[0][-1])
+
+    def test_apply_settings_active_model_mirror_no_leak_reset_and_switch(self):
+        # (a) live.model != active_model_id: updating active_model_id must not leak onto live.model
+        cfg_a = Config(model="a", scan_dirs=[])
+        settings_mod.apply_settings(cfg_a, {"slots": 4, "extra_args": "--only-b"}, active_model_id="b", persist=False)
+        self.assertEqual(cfg_a.model, "b")
+        self.assertEqual((cfg_a.slots, cfg_a.extra_args), (4, "--only-b"))
+        self.assertEqual((cfg_a.for_model("a").slots, cfg_a.for_model("a").extra_args), (1, ""))
+        self.assertEqual((cfg_a.for_model("b").slots, cfg_a.for_model("b").extra_args), (4, "--only-b"))
+
+        # (b) reset_model=True on live.model when active_model_id differs clears live.for_model(live.model)
+        cfg_b = Config(model="a", scan_dirs=[], model_settings={"a": {"slots": 4, "extra_args": "--a"}})
+        cfg_b.sync_active_model("a")
+        settings_mod.apply_settings(cfg_b, {}, model_id="a", active_model_id="b", reset_model=True, persist=False)
+        self.assertNotIn("a", cfg_b.model_settings)
+        self.assertEqual((cfg_b.slots, cfg_b.extra_args), (1, ""))
+        self.assertEqual((cfg_b.for_model("a").slots, cfg_b.for_model("a").extra_args), (1, ""))
+
+        # Clearing the last override back to default on live.model when active_model_id differs also clears mirror
+        cfg_b2 = Config(model="a", scan_dirs=[], model_settings={"a": {"slots": 4}})
+        cfg_b2.sync_active_model("a")
+        settings_mod.apply_settings(cfg_b2, {"slots": 1}, model_id="a", active_model_id="b", persist=False)
+        self.assertEqual(cfg_b2.slots, 1)
+        self.assertEqual(cfg_b2.for_model("a").slots, 1)
+
+        # (c) global model switch while targeting another model updates live's active mirror cleanly
+        cfg_c = Config(
+            model="a", scan_dirs=[],
+            model_settings={"a": {"slots": 2, "extra_args": "--a"}, "b": {"slots": 3, "extra_args": "--b"}},
+        )
+        cfg_c.sync_active_model("a")
+        settings_mod.apply_settings(cfg_c, {"model": "b", "slots": 5}, model_id="c", persist=False)
+        self.assertEqual(cfg_c.model, "b")
+        self.assertEqual((cfg_c.slots, cfg_c.extra_args), (3, "--b"))
+        self.assertEqual(cfg_c.for_model("c").slots, 5)
+        self.assertEqual((cfg_c.for_model("a").slots, cfg_c.for_model("a").extra_args), (2, "--a"))
+
+        # Switching to a model with clean defaults while targeting another model must not carry over old mirror
+        cfg_c2 = Config(model="a", scan_dirs=[], model_settings={"a": {"slots": 2, "extra_args": "--a"}})
+        cfg_c2.sync_active_model("a")
+        settings_mod.apply_settings(cfg_c2, {"model": "b", "slots": 5}, model_id="c", persist=False)
+        self.assertEqual(cfg_c2.model, "b")
+        self.assertEqual((cfg_c2.slots, cfg_c2.extra_args), (1, ""))
+        self.assertEqual((cfg_c2.for_model("b").slots, cfg_c2.for_model("b").extra_args), (1, ""))
+        self.assertEqual(cfg_c2.for_model("c").slots, 5)
+
+        # Modelless Config global fallback still updates top-level attributes cleanly
+        cfg_none = Config(model="", scan_dirs=[])
+        res = settings_mod.apply_settings(cfg_none, {"slots": 3}, persist=False)
+        self.assertEqual(res["changed_model"], ["slots"])
+        self.assertEqual(cfg_none.slots, 3)
+
+    def test_load_config_invalid_lan_model_and_api_host_lan_symmetry(self):
+        with isolated_env() as root:
+            cfg_path = config_mod.settings_path()
+            cfg_path.parent.mkdir(parents=True, exist_ok=True)
+
+            # Invalid "lan": "false" in non-strict load must stay loopback (never bind 0.0.0.0)
+            cfg_path.write_text(json.dumps({"lan": "false"}), encoding="utf-8")
+            with mock.patch.object(config_mod, "app_dir", return_value=root / "empty_app"):
+                loaded = config_mod.load_config()
+            self.assertFalse(loaded.lan)
+            self.assertEqual(loaded.api_host, "127.0.0.1")
+            self.assertEqual(loaded.bind_host, "127.0.0.1")
+            self.assertFalse(loaded.shared)
+
+            # Invalid "model": 123 in non-strict load must keep model_explicit=False and skip bogus model_settings
+            cfg_path.write_text(json.dumps({"model": 123, "slots": 4}), encoding="utf-8")
+            with mock.patch.object(config_mod, "app_dir", return_value=root / "empty_app"):
+                loaded_m = config_mod.load_config()
+            self.assertEqual(loaded_m.model, "")
+            self.assertFalse(loaded_m.model_explicit)
+            self.assertNotIn("123", loaded_m.model_settings)
+
+            # Explicit non-loopback api_host + lan=False normalizes symmetrically across file, CLI overrides, and apply_settings
+            explicit = root / "asym.json"
+            explicit.write_text(json.dumps({"api_host": "192.168.1.50", "lan": False}), encoding="utf-8")
+            loaded_asym = config_mod.load_config(str(explicit))
+            self.assertEqual(loaded_asym.api_host, "192.168.1.50")
+            self.assertTrue(loaded_asym.lan)
+            self.assertEqual(loaded_asym.bind_host, "192.168.1.50")
+            self.assertTrue(loaded_asym.shared)
+
+            loaded_ovr = config_mod.load_config(str(explicit), overrides={"api_host": "192.168.1.60", "lan": False})
+            self.assertEqual(loaded_ovr.api_host, "192.168.1.60")
+            self.assertTrue(loaded_ovr.lan)
+            self.assertEqual(loaded_ovr.bind_host, "192.168.1.60")
+
+            loaded_local = config_mod.load_config(str(explicit), overrides={"api_host": "127.0.0.1", "lan": True})
+            self.assertEqual(loaded_local.api_host, "127.0.0.1")
+            self.assertFalse(loaded_local.lan)
+            self.assertEqual(loaded_local.bind_host, "127.0.0.1")
+
+            cfg_set = Config(scan_dirs=[])
+            settings_mod.apply_settings(cfg_set, {"api_host": "192.168.1.50", "lan": False}, persist=False)
+            self.assertEqual(cfg_set.api_host, "192.168.1.50")
+            self.assertTrue(cfg_set.lan)
+            self.assertTrue(cfg_set.shared)
+            # Turning LAN off via lan=False alone still resets api_host back to loopback
+            settings_mod.apply_settings(cfg_set, {"lan": False}, persist=False)
+            self.assertEqual(cfg_set.api_host, "127.0.0.1")
+            self.assertFalse(cfg_set.lan)
+            self.assertFalse(cfg_set.shared)
+
+    def test_setup_manager_start_uses_config_lock_for_deepcopy_and_commit(self):
+        with isolated_env() as root:
+            cfg = Config(
+                model="a",
+                storage_dir=str(root / "orig_work"),
+                models_dir=str(root / "orig_models"),
+                scan_dirs=[],
+                config_path=str(root / "cfg.json"),
+                model_settings={"a": {"slots": 2}, "b": {"slots": 4}},
+            )
+            mgr = setup_mod.SetupManager(cfg)
+            lock_events: list[str] = []
+
+            class SpyLock:
+                def __enter__(self):
+                    lock_events.append("enter")
+                    config_mod._CONFIG_LOCK.acquire()
+                    return self
+
+                def __exit__(self, *exc):
+                    lock_events.append("exit")
+                    config_mod._CONFIG_LOCK.release()
+                    return False
+
+            real_deepcopy = setup_mod.copy.deepcopy
+            deepcopy_under_lock: list[bool] = []
+
+            def spy_deepcopy(obj, *args, **kwargs):
+                deepcopy_under_lock.append(lock_events.count("enter") > lock_events.count("exit"))
+                return real_deepcopy(obj, *args, **kwargs)
+
+            new_storage = str(root / "new_work")
+            new_models = str(root / "new_models")
+            with (
+                mock.patch.object(setup_mod, "_CONFIG_LOCK", SpyLock()),
+                mock.patch.object(setup_mod.copy, "deepcopy", side_effect=spy_deepcopy),
+                mock.patch.object(setup_mod.provision, "check_installation", return_value={"ready": False, "missing_gb": 1.0}),
+                mock.patch.object(mgr, "_disk_free_gb", return_value=100.0),
+                mock.patch.object(setup_mod.installer, "install_needed", return_value=False),
+                mock.patch.object(setup_mod.provision, "provision_model", return_value={"ready": True, "missing_gb": 0.0}),
+                mock.patch.object(setup_mod, "save_settings"),
+            ):
+                ok, _ = mgr.start("qwen4-basalt", "cuda", storage_dir=new_storage, models_dir=new_models)
+                self.assertTrue(ok)
+                mgr._thread.join(5)
+
+            self.assertEqual(deepcopy_under_lock, [True])
+            # At least two balanced lock acquisitions: one for deepcopy in start(), one for committing storage/models in worker()
+            self.assertGreaterEqual(lock_events.count("enter"), 2)
+            self.assertEqual(lock_events.count("enter"), lock_events.count("exit"))
+            self.assertEqual((cfg.storage_dir, cfg.models_dir), (new_storage, new_models))

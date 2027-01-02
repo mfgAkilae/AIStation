@@ -70,6 +70,8 @@
           xz
           bzip2
           curl
+          iproute2
+          libsecret
           xdg-utils
         ];
         profile = ''

@@ -35,9 +35,11 @@ _DISCRETE_RE = re.compile(
     re.I,
 )
 _AMD_PCI_IDS = {
+    "0x73a5": "AMD Radeon RX 6950 XT",
     "0x73af": "AMD Radeon RX 6900 XT",
     "0x73bf": "AMD Radeon RX 6800 XT",
     "0x73df": "AMD Radeon RX 6700 XT",
+    "0x73ef": "AMD Radeon RX 6650 XT",
     "0x73ff": "AMD Radeon RX 6600 XT",
     "0x7448": "AMD Radeon PRO W7900",
     "0x744c": "AMD Radeon RX 7900 XT/XTX",
@@ -45,10 +47,12 @@ _AMD_PCI_IDS = {
     "0x7480": "AMD Radeon RX 7600",
     "0x7550": "AMD Radeon RX 9070 XT",
     "0x7551": "AMD Radeon AI PRO R9700",
+    "0x7590": "AMD Radeon RX 9060 XT",
     "0x1586": "AMD Radeon 8060S (Strix Halo)",
 }
 
 _WIN_GPU_QUERY = r"""
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false);
 $ErrorActionPreference = 'SilentlyContinue'
 $adapters = @()
 $regBase = 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}'
@@ -120,6 +124,7 @@ $counterRows = foreach ($k in $luids) {
 """
 
 _PROCESS_QUERY = r"""
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false);
 $ErrorActionPreference = 'SilentlyContinue'
 $rows = Get-CimInstance -ClassName Win32_PerfFormattedData_GPUPerformanceCounters_GPUProcessMemory |
   Where-Object { $_.DedicatedUsage -gt 150MB } | Sort-Object DedicatedUsage -Descending | Select-Object -First 8
@@ -512,7 +517,8 @@ def _query_nvidia(timeout: float = 5.0, *, with_uuid: bool = False) -> list[dict
         try:
             result = subprocess.run(
                 [_nvidia_smi_exe(), f"--query-gpu={','.join(fields)}", "--format=csv,noheader,nounits"],
-                capture_output=True, text=True, timeout=timeout, creationflags=NO_WINDOW,
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+                timeout=timeout, creationflags=NO_WINDOW,
             )
         except (OSError, subprocess.TimeoutExpired):
             return []
@@ -683,7 +689,8 @@ def _query_windows(timeout: float = 12.0) -> list[dict]:
 def _query_windows_powershell(timeout: float = 12.0) -> list[dict]:
     result = subprocess.run(
         ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", _WIN_GPU_QUERY],
-        capture_output=True, text=True, timeout=timeout, creationflags=NO_WINDOW,
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+        timeout=timeout, creationflags=NO_WINDOW,
     )
     if result.returncode != 0:
         raise RuntimeError(result.stderr.strip() or f"powershell exit {result.returncode}")
@@ -706,19 +713,29 @@ def query_linux_sysfs(drm_root: Path = Path("/sys/class/drm")) -> list[dict]:
         if "-" in card.name:
             continue
         dev = card / "device"
-        vram_total_s = _read_text(dev / "mem_info_vram_total")
-        vram_used_s = _read_text(dev / "mem_info_vram_used")
-        if vram_total_s is None or vram_used_s is None:
+        vram_total = _number(_read_text(dev / "mem_info_vram_total"))
+        vram_used = _number(_read_text(dev / "mem_info_vram_used"))
+        if vram_total is None or vram_used is None:
             continue
         vendor_id = (_read_text(dev / "vendor") or "").lower()
+        device_id = (_read_text(dev / "device") or "").lower()
+        pci_bus = ""
+        uevent = _read_text(dev / "uevent") or ""
+        for uline in uevent.splitlines():
+            if uline.startswith("PCI_SLOT_NAME="):
+                pci_bus = uline.split("=", 1)[1].strip()
+            elif not device_id and uline.startswith("PCI_ID=") and ":" in uline:
+                _, _, dev_hex = uline.split("=", 1)[1].partition(":")
+                dev_hex = dev_hex.strip().lower()
+                if dev_hex:
+                    device_id = f"0x{dev_hex}"
         product = _read_text(dev / "product_name")
         if not product:
-            device_id = (_read_text(dev / "device") or "").lower()
             product = _AMD_PCI_IDS.get(device_id) or f"AMD GPU ({device_id or card.name})"
             if vendor_id != "0x1002":
                 product = f"GPU {card.name} ({vendor_id}:{device_id})"
-        mem_total = round(int(vram_total_s) / (1024 * 1024), 1)
-        mem_used = round(int(vram_used_s) / (1024 * 1024), 1)
+        mem_total = round(vram_total / (1024 * 1024), 1)
+        mem_used = round(vram_used / (1024 * 1024), 1)
         util = _number(_read_text(dev / "gpu_busy_percent"))
         temp = power = power_limit = fan_rpm = coolant = None
         hwmon_dir = dev / "hwmon"
@@ -729,15 +746,17 @@ def query_linux_sysfs(drm_root: Path = Path("/sys/class/drm")) -> list[dict]:
                     coolant = water[0][1]
                 speeds = [_number(_read_text(path)) for path in hm.glob("fan*_input")]
                 fan_rpm = max((v for v in speeds if v is not None and 0 <= v < 20_000), default=fan_rpm)
-                t_raw = _read_text(hm / "temp1_input")
-                if t_raw and temp is None:
-                    temp = round(int(t_raw) / 1000.0, 1)
-                p_raw = _read_text(hm / "power1_average") or _read_text(hm / "power1_input")
-                if p_raw and power is None:
-                    power = round(int(p_raw) / 1_000_000.0, 1)
-                pl_raw = _read_text(hm / "power1_cap")
-                if pl_raw and power_limit is None:
-                    power_limit = round(int(pl_raw) / 1_000_000.0, 1)
+                t_val = _number(_read_text(hm / "temp1_input"))
+                if t_val is not None and temp is None:
+                    temp = round(t_val / 1000.0, 1)
+                p_val = _number(_read_text(hm / "power1_average"))
+                if p_val is None:
+                    p_val = _number(_read_text(hm / "power1_input"))
+                if p_val is not None and power is None:
+                    power = round(p_val / 1_000_000.0, 1)
+                pl_val = _number(_read_text(hm / "power1_cap"))
+                if pl_val is not None and power_limit is None:
+                    power_limit = round(pl_val / 1_000_000.0, 1)
         idx = int(card.name.replace("card", "")) if card.name.replace("card", "").isdigit() else len(rows)
         connectors = [_read_text(path) for path in drm_root.glob(f"{card.name}-*/enabled")]
         rows.append({
@@ -745,6 +764,8 @@ def query_linux_sysfs(drm_root: Path = Path("/sys/class/drm")) -> list[dict]:
             "name": product,
             "display_active": any(state == "enabled" for state in connectors) if any(connectors) else None,
             "vendor": "amd" if vendor_id == "0x1002" else _guess_vendor(product),
+            "pci_bus": pci_bus,
+            "pci_device_id": device_id,
             "util": util,
             "mem_used": mem_used,
             "mem_total": mem_total,
@@ -964,7 +985,8 @@ def gpu_processes(timeout: float = 15.0, max_mib: float = 0.0) -> list[dict]:
     try:
         result = subprocess.run(
             ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", _PROCESS_QUERY],
-            capture_output=True, text=True, timeout=timeout, creationflags=NO_WINDOW,
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=timeout, creationflags=NO_WINDOW,
         )
         rows = json.loads(result.stdout.strip() or "[]")
     except (OSError, subprocess.TimeoutExpired, ValueError):

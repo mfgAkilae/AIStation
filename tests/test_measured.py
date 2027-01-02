@@ -284,3 +284,122 @@ class MeasuredTests(unittest.TestCase):
             self.cfg.model_settings["demo"] = {"slots": 2}
             self.assertIsNone(replay())
             self.assertEqual(prepare.call_count, 2)
+
+    def test_scope_stamps_engine_binaries_shards_sidecars_and_vulkan_flag(self):
+        from ai_station.engines import basalt, q27, strata
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            py = root / "python"
+            py.write_bytes(b"py")
+
+            # Basalt: stamps bin/basalt(.exe), not python in cmd[0]
+            basalt_dir = root / "basalt"
+            basalt_bin = basalt.binary(basalt_dir)
+            basalt_bin.parent.mkdir(parents=True)
+            basalt_bin.write_bytes(b"v1")
+            w_main = root / "model.basalt"
+            w_main.write_bytes(b"main")
+            w_draft = root / "drafter.gguf"
+            w_draft.write_bytes(b"draft1")
+            launch = dict(
+                engine="basalt",
+                engine_label="Basalt 0.12.0",
+                cmd=[str(py), "runner.py"],
+                assets={"engine_path": str(basalt_dir), "target_path": str(w_main), "drafter_path": str(w_draft)},
+                plan={"context": 8192, "slots": 1},
+            )
+            s1 = m.scope(self.pool, "demo", self.card, launch, "cuda")
+            basalt_bin.write_bytes(b"v2-updated-binary")
+            s2 = m.scope(self.pool, "demo", self.card, launch, "cuda")
+            self.assertNotEqual(s1["stamp"], s2["stamp"])
+            w_draft.write_bytes(b"draft2-updated")
+            s3 = m.scope(self.pool, "demo", self.card, launch, "cuda")
+            self.assertNotEqual(s2["weights"], s3["weights"])
+
+            # Strata: stamps strata engine binary + ple_path even under direct I/O
+            strata_dir = root / "strata"
+            strata_dir.mkdir()
+            strata_bin = strata_dir / strata.main_engine_exe_name()
+            strata_bin.write_bytes(b"s1")
+            w_ple = root / "ple.bin"
+            w_ple.write_bytes(b"ple1")
+            s_launch = dict(
+                engine="strata",
+                engine_label="Strata 0.1.101",
+                cmd=[str(py), "strata_runner.py"],
+                assets={
+                    "engine_path": str(strata_dir),
+                    "target_path": str(w_main),
+                    "ple_path": str(w_ple),
+                    "strata_route": "main",
+                },
+                plan={"context": 8192, "slots": 1, "strata_ple_io": "direct"},
+            )
+            st1 = m.scope(self.pool, "demo", self.card, s_launch, "hip")
+            strata_bin.write_bytes(b"s2-updated")
+            st2 = m.scope(self.pool, "demo", self.card, s_launch, "hip")
+            self.assertNotEqual(st1["stamp"], st2["stamp"])
+            w_ple.write_bytes(b"ple2-updated")
+            st3 = m.scope(self.pool, "demo", self.card, s_launch, "hip")
+            self.assertNotEqual(st2["weights"], st3["weights"])
+
+            # q27: stamps q27 native library + all checkpoint shards
+            q27_dir = root / "q27"
+            q27_lib = q27.q27_library_path(q27_dir)
+            q27_lib.parent.mkdir(parents=True)
+            q27_lib.write_bytes(b"lib1")
+            ckpt = root / "ckpt"
+            ckpt.mkdir()
+            shard1 = ckpt / "model-00001-of-00002.safetensors"
+            shard2 = ckpt / "model-00002-of-00002.safetensors"
+            shard1.write_bytes(b"shard1")
+            shard2.write_bytes(b"shard2")
+            q_launch = dict(
+                engine="q27",
+                engine_label="q27 0.18.1",
+                cmd=[str(py), "server.py"],
+                assets={"engine_path": str(q27_dir), "target_path": str(ckpt)},
+                plan={"context": 8192, "slots": 1},
+            )
+            q1 = m.scope(self.pool, "demo", self.card, q_launch, "cuda")
+            q27_lib.write_bytes(b"lib2-updated")
+            q2 = m.scope(self.pool, "demo", self.card, q_launch, "cuda")
+            self.assertNotEqual(q1["stamp"], q2["stamp"])
+            shard2.write_bytes(b"shard2-updated")
+            q3 = m.scope(self.pool, "demo", self.card, q_launch, "cuda")
+            self.assertNotEqual(q2["weights"], q3["weights"])
+
+            # vulkan_flat_vram flip invalidates revision
+            self.cfg.vulkan_flat_vram = False
+            rev_off = m.revision(self.pool, "demo")
+            self.cfg.vulkan_flat_vram = True
+            rev_on = m.revision(self.pool, "demo")
+            self.assertNotEqual(rev_off, rev_on)
+
+    def test_tableless_and_zero_byte_tuning_db_keeps_tuning_enabled(self):
+        import sqlite3
+
+        db_path = self.cfg.save_path().with_suffix(".tuning.sqlite3")
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        # 0-byte file after crash during first save
+        db_path.write_bytes(b"")
+        store = m.Store(self.cfg)
+        self.assertTrue(store.enabled)
+        self.assertEqual(store.error, "")
+        self.assertEqual(store.results, {})
+
+        # Valid SQLite database without the tuning table
+        with sqlite3.connect(db_path) as conn:
+            conn.execute("CREATE TABLE other(x INTEGER)")
+        store2 = m.Store(self.cfg)
+        self.assertTrue(store2.enabled)
+        self.assertEqual(store2.error, "")
+        self.assertEqual(store2.results, {})
+
+        # Saving afterwards works normally
+        scope = dict(model="demo", device="gpu", build="A", revision="r", desktop=False)
+        store2.save(dict(scope=scope, time=1, winners={}))
+        reloaded = m.Store(self.cfg)
+        self.assertTrue(reloaded.enabled)
+        self.assertEqual(len(reloaded.results), 1)

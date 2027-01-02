@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
+import io
 import json
 import os
+import tarfile
 import threading
 import time
 import unittest
@@ -416,6 +418,116 @@ class MigrationEngineTests(unittest.TestCase):
             self.assertEqual((xdg_data / "qwen-station-q27" / "models" / "weights.gguf").read_bytes(), b"KEEP_ME")
             self.assertEqual((xdg_data / "inkling-station" / "models" / "weights.gguf").read_bytes(), b"KEEP_ME")
 
+    def test_linux_cleanup_replaces_symlink_atomically_without_clobbering_target(self) -> None:
+        with isolated_env() as root:
+            bin_dir = root / ".local" / "bin"
+            bin_dir.mkdir(parents=True, exist_ok=True)
+            ai_launcher = bin_dir / "ai-station"
+            ai_launcher.write_text("#!/bin/sh\necho ai\n", encoding="utf-8")
+
+            sentinel = root / "sentinel-target.txt"
+            sentinel.write_text("SENTINEL_DO_NOT_TOUCH", encoding="utf-8")
+            launcher = bin_dir / "qwen-station-q27"
+            try:
+                launcher.symlink_to(sentinel)
+            except OSError:
+                # Unprivileged Windows lacks SeCreateSymbolicLinkPrivilege; hardlink equally detects direct writes.
+                os.link(sentinel, launcher)
+
+            replace_calls: list[tuple[Path, Path]] = []
+            real_replace = os.replace
+
+            def _track_replace(src, dst):
+                replace_calls.append((Path(src), Path(dst)))
+                return real_replace(src, dst)
+
+            with (
+                mock.patch.object(migrate, "IS_WINDOWS", False),
+                mock.patch.object(Path, "home", return_value=root),
+                mock.patch.object(migrate.os, "replace", side_effect=_track_replace),
+            ):
+                cleaned = migrate.cleanup_legacy_installations(["qwen-station"], force=True)
+
+            self.assertIn("shim:qwen-station-q27", cleaned)
+            self.assertEqual(sentinel.read_text(encoding="utf-8"), "SENTINEL_DO_NOT_TOUCH")
+            self.assertFalse(launcher.is_symlink())
+            self.assertIn("ai-station", launcher.read_text(encoding="utf-8"))
+            self.assertEqual(len(replace_calls), 1)
+            src_tmp, dst_path = replace_calls[0]
+            self.assertEqual(dst_path, launcher)
+            self.assertEqual(src_tmp.parent, bin_dir)
+            self.assertNotEqual(src_tmp, launcher)
+            self.assertEqual(list(bin_dir.glob("*.tmp")), [])
+
+    def test_auto_migration_skips_when_portable_config_exists(self) -> None:
+        for portable_body in ('{"model": "gemma4-12b-q8-16g"}\n', "{}\n"):
+            with self.subTest(portable_body=portable_body.strip()):
+                with isolated_env() as root:
+                    qcfg = _legacy_qwen_cfg_path(root)
+                    qcfg.parent.mkdir(parents=True, exist_ok=True)
+                    qcfg.write_text(json.dumps({"weights": "qwen4-basalt", "api_port": 8088}), encoding="utf-8")
+
+                    portable_dir = root / "portable-app"
+                    portable_dir.mkdir(parents=True, exist_ok=True)
+                    portable_cfg = portable_dir / config_mod.CONFIG_NAME
+                    portable_cfg.write_text(portable_body, encoding="utf-8")
+
+                    with mock.patch.object(migrate, "app_dir", return_value=portable_dir):
+                        res = migrate.run_migration(migrate_agents=False, cleanup_installs=False)
+
+                    self.assertFalse(res["migrated"])
+                    self.assertEqual(res["reason"], "already_configured")
+                    self.assertEqual(portable_cfg.read_text(encoding="utf-8"), portable_body)
+                    self.assertFalse(config_mod.settings_path().exists())
+
+    def test_migration_api_host_localhost_and_invalid_host_do_not_enable_lan(self) -> None:
+        for name, fn in (
+            ("qwen", migrate.translate_qwen_config),
+            ("inkling", migrate.translate_inkling_config),
+        ):
+            with self.subTest(translator=name):
+                tr_local = fn({"api_host": "localhost"})
+                self.assertEqual(tr_local["global_patch"].get("api_host"), "127.0.0.1")
+                self.assertIs(tr_local["global_patch"].get("lan"), False)
+
+                tr_local_clears = fn({"api_host": "LOCALHOST", "lan": True})
+                self.assertEqual(tr_local_clears["global_patch"].get("api_host"), "127.0.0.1")
+                self.assertIs(tr_local_clears["global_patch"].get("lan"), False)
+
+                tr_loopback_clears = fn({"api_host": "127.0.0.1", "lan": True})
+                self.assertEqual(tr_loopback_clears["global_patch"].get("api_host"), "127.0.0.1")
+                self.assertIs(tr_loopback_clears["global_patch"].get("lan"), False)
+
+                for bad_host in ("not-an-ip", "::1", "example.com", "999.0.0.1"):
+                    tr_bad = fn({"api_host": bad_host})
+                    self.assertNotIn("api_host", tr_bad["global_patch"])
+                    self.assertNotIn("lan", tr_bad["global_patch"])
+
+                tr_lan_ip = fn({"api_host": "192.168.1.42"})
+                self.assertEqual(tr_lan_ip["global_patch"].get("api_host"), "192.168.1.42")
+                self.assertIs(tr_lan_ip["global_patch"].get("lan"), True)
+
+        # End-to-end migration with "localhost" and invalid api_host never exposes LAN
+        for source, raw_cfg in (
+            ("qwen", {"weights": "qwen4-basalt", "api_host": "localhost"}),
+            ("qwen", {"weights": "qwen4-basalt", "api_host": "not-an-ip"}),
+            ("inkling", {"preset": "iq3-dflash2", "api_host": "localhost", "lan": True}),
+            ("inkling", {"preset": "iq3-dflash2", "api_host": "127.0.0.1", "lan": True}),
+            ("inkling", {"preset": "iq3-dflash2", "api_host": "invalid-hostname"}),
+        ):
+            with self.subTest(e2e_source=source, raw_cfg=raw_cfg):
+                with isolated_env() as root:
+                    legacy_cfg = _legacy_qwen_cfg_path(root) if source == "qwen" else _legacy_inkling_cfg_path(root)
+                    legacy_cfg.parent.mkdir(parents=True, exist_ok=True)
+                    legacy_cfg.write_text(json.dumps(raw_cfg), encoding="utf-8")
+
+                    res = migrate.run_migration(migrate_agents=False, cleanup_installs=False)
+                    self.assertTrue(res["migrated"])
+                    cfg = config_mod.load_config()
+                    self.assertFalse(cfg.lan)
+                    self.assertEqual(cfg.api_host, "127.0.0.1")
+                    self.assertEqual(cfg.bind_host, "127.0.0.1")
+
     def test_linux_handover_sets_migrate_from_for_bridge_appimage(self) -> None:
         with isolated_env() as root:
             src = root / "mount"
@@ -528,8 +640,88 @@ class FeatureParityTests(unittest.TestCase):
         self.assertTrue(all(isinstance(digest, str) and digest.startswith("sha256:") for digest in q27.Q27_OCI_LAYERS))
         apprun = (REPO_ROOT / "packaging" / "AppRun").read_text(encoding="utf-8")
         self.assertIn("q27/lib", apprun)
-        build_lin = (REPO_ROOT / "build-linux.py").read_text(encoding="utf-8")
-        self.assertIn("Q27_OCI_LAYERS", build_lin)
+
+        build_path = REPO_ROOT / "build-linux.py"
+        spec = importlib.util.spec_from_file_location("test_build_linux", build_path)
+        assert spec and spec.loader
+        build_linux = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(build_linux)
+
+        self.assertEqual(build_linux.Q27_OCI_REPO, q27.Q27_OCI_REPO)
+        self.assertEqual(build_linux.Q27_OCI_LAYERS, q27.Q27_OCI_LAYERS)
+        self.assertEqual(build_linux.Q27_VERSION, q27.Q27_VERSION)
+
+        # Verify install_q27_into extracts libs/frontend/site-packages and writes .engine_version
+        with isolated_env() as root:
+            blob = root / "layer.tar.gz"
+            with tarfile.open(blob, "w:gz") as tf:
+                for rel, payload in (
+                    ("opt/q27/libq27.so", b"ELF_Q27"),
+                    ("opt/q27/libqjet_common.so", b"ELF_QJET_COMMON"),
+                    ("work/frontend/server.py", b"# q27 server\n"),
+                    ("opt/venv/lib/python3.12/site-packages/dummy_pkg.py", b"X = 1\n"),
+                ):
+                    info = tarfile.TarInfo(rel)
+                    info.size = len(payload)
+                    tf.addfile(info, io.BytesIO(payload))
+
+            appdir = root / "AppDir"
+            work = root / "work"
+            appdir.mkdir()
+            work.mkdir()
+            with mock.patch.object(build_linux, "fetch_q27_layers", return_value=[blob]):
+                build_linux.install_q27_into(appdir, work)
+
+            self.assertEqual(
+                (appdir / "q27" / ".engine_version").read_text(encoding="utf-8"),
+                f"q27-{q27.Q27_VERSION}\n",
+            )
+            self.assertEqual((appdir / "q27" / "lib" / "libq27.so").read_bytes(), b"ELF_Q27")
+            self.assertEqual((appdir / "q27" / "lib" / "libqjet_common.so").read_bytes(), b"ELF_QJET_COMMON")
+            self.assertTrue((appdir / "q27" / "app" / "frontend" / "server.py").is_file())
+            self.assertTrue((appdir / "python" / "lib" / "python3.12" / "site-packages" / "dummy_pkg.py").is_file())
+
+            # Verify fill() passes QJET_LIB alongside Q27_LIB in the verification env
+            captured_env: dict = {}
+
+            class _FakeTar:
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args):
+                    return False
+
+                def extractall(self, dest, **kwargs):
+                    (Path(dest) / "python" / "bin").mkdir(parents=True, exist_ok=True)
+
+            def _fake_run(cmd, **kwargs):
+                captured_env.update(kwargs.get("env") or {})
+                return mock.Mock(returncode=0)
+
+            fill_appdir = root / "FillAppDir"
+            fill_appdir.mkdir()
+
+            def _fake_install_q27(target_appdir, _work):
+                lib_dir = target_appdir / "q27" / "lib"
+                lib_dir.mkdir(parents=True, exist_ok=True)
+                (lib_dir / "libq27.so").write_bytes(b"ELF_Q27")
+                (lib_dir / "libqjet_common.so").write_bytes(b"ELF_QJET_COMMON")
+
+            with (
+                mock.patch.object(build_linux, "fetch", return_value=root / "py.tar.gz"),
+                mock.patch.object(build_linux.tarfile, "open", return_value=_FakeTar()),
+                mock.patch.object(build_linux, "install_q27_into", side_effect=_fake_install_q27),
+                mock.patch.object(build_linux, "app_files", return_value=[("station/ai_station/dummy.py", b"", 0o644)]),
+                mock.patch.object(Path, "symlink_to", return_value=None),
+                mock.patch.object(build_linux.subprocess, "run", side_effect=_fake_run),
+            ):
+                build_linux.fill(fill_appdir, work, include_q27=True)
+
+            expected_lib = str(fill_appdir / "q27" / "lib" / "libq27.so")
+            self.assertEqual(captured_env.get("Q27_LIB"), expected_lib)
+            self.assertEqual(captured_env.get("QJET_LIB"), expected_lib)
+
+        build_lin = build_path.read_text(encoding="utf-8")
         self.assertIn("include_q27", build_lin)
         self.assertIn("--no-q27", build_lin)
         lan_ps1 = (REPO_ROOT / "ai_station" / "setup-lan.ps1").read_text(encoding="utf-8")

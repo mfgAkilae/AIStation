@@ -10,7 +10,7 @@ from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 from . import model_pool
-from .config import Config, _atomic_write_json
+from .config import _CONFIG_LOCK, Config, _atomic_write_json
 
 
 def _validate_devices(routes, cards):
@@ -69,18 +69,19 @@ class DesktopPool:
     def _inherit_legacy_limits(self, profile: dict) -> None:
         """Carry over RAM/reserve/idle settings from a pre-v1.4 pool file until saved in ai-station.json."""
         existing = _existing_config_keys(self.config)
-        if "pool_ram_gib" not in existing and isinstance(profile.get("ram_gib"), int) and not isinstance(profile.get("ram_gib"), bool):
-            val = profile["ram_gib"]
-            if 0 <= val <= 2048:
-                self.config.pool_ram_gib = val
-        if "pool_reserve_mib" not in existing and isinstance(profile.get("reserve_mib"), int) and not isinstance(profile.get("reserve_mib"), bool):
-            val = profile["reserve_mib"]
-            if 256 <= val <= 8192:
-                self.config.pool_reserve_mib = val
-        if "idle_unload_minutes" not in existing and isinstance(profile.get("idle_minutes"), int) and not isinstance(profile.get("idle_minutes"), bool):
-            val = profile["idle_minutes"]
-            if 0 <= val <= 1440:
-                self.config.idle_unload_minutes = val
+        with _CONFIG_LOCK:
+            if "pool_ram_gib" not in existing and isinstance(profile.get("ram_gib"), int) and not isinstance(profile.get("ram_gib"), bool):
+                val = profile["ram_gib"]
+                if 0 <= val <= 2048:
+                    self.config.pool_ram_gib = val
+            if "pool_reserve_mib" not in existing and isinstance(profile.get("reserve_mib"), int) and not isinstance(profile.get("reserve_mib"), bool):
+                val = profile["reserve_mib"]
+                if 256 <= val <= 8192:
+                    self.config.pool_reserve_mib = val
+            if "idle_unload_minutes" not in existing and isinstance(profile.get("idle_minutes"), int) and not isinstance(profile.get("idle_minutes"), bool):
+                val = profile["idle_minutes"]
+                if 0 <= val <= 1440:
+                    self.config.idle_unload_minutes = val
 
     def _validate_settings(self, data: dict) -> None:
         if not isinstance(data, dict) or set(data) != {"port", "autostart", "profile"}:
@@ -219,7 +220,7 @@ class DesktopPool:
             self.error = ""
             self.pool = pool
 
-    def snapshot(self, selected: str | None = None) -> dict:
+    def snapshot(self, selected: str | None = None, *, include_logs: bool = True) -> dict:
         pool = self.pool
         if not pool:
             return {
@@ -233,7 +234,10 @@ class DesktopPool:
                 "status": pool.status(),
             }
             if selected is not None:
-                data["telemetry"] = pool.telemetry(selected)
+                telem = dict(pool.telemetry(selected))
+                if not include_logs and isinstance(telem.get("server"), dict):
+                    telem["server"] = {**telem["server"], "log": []}
+                data["telemetry"] = telem
             return data
 
     def tune(self, name: str, row: dict, cards: list[dict]) -> None:
@@ -248,24 +252,47 @@ class DesktopPool:
         routes, _, _ = model_pool.parse_profile(data["profile"], pool.library)
         new = routes[name]
         _validate_devices({name: new}, cards)
+        stopped_slot = None
         with pool.changed:
+            if pool.closing.is_set():
+                raise RuntimeError("Pool is stopping")
             old = pool.routes[name]
-            if pool.starting or pool.waiting[name] or (name in pool.live and pool.live[name].active):
+            if (pool.starting or name in pool._stopping or pool.waiting[name]
+                    or (name in pool.live and pool.live[name].active)):
                 raise RuntimeError("Wait for active requests and loads before changing this slot")
             if new == old:
                 return
             cold = (not pool.dynamic and not new.ram) or old.model != new.model
-            if name in pool.live or cold:
-                pool.unload(name, cold=cold)
-            if not self.config.mock:
-                _atomic_write_json(self.path, data)
-            if old.model != new.model:
-                pool.reset_stats(name)
-                pool.load_times.pop(name, None)
-            pool.warnings.pop(name, None)
-            pool.routes[name] = new
-            self.settings = data
-            pool._event(name, "Slot settings saved")
+            pool.starting = name
+            try:
+                if cold or name in pool.live:
+                    if pool._parking_name == name:
+                        pool._cancel_park(name, wait=True)
+                    pool._cancel_park(name)
+                if name in pool.live:
+                    stopped_slot = pool._stop(name)
+                if pool.closing.is_set():
+                    raise RuntimeError("Pool is stopping")
+                if not self.config.mock:
+                    _atomic_write_json(self.path, data)
+                if old.model != new.model:
+                    pool.reset_stats(name)
+                    pool.load_times.pop(name, None)
+                pool.warnings.pop(name, None)
+                if cold:
+                    if name in pool.cache.entries:
+                        pool._event(name, "Released from RAM")
+                    pool.cache.drop(name)
+                    pool.park_notes.pop(name, None)
+                pool.routes[name] = new
+                self.settings = data
+                pool._event(name, "Slot settings saved")
+            finally:
+                if pool.starting == name:
+                    pool.starting = None
+                pool.changed.notify_all()
+            if stopped_slot is not None and not cold and not pool.closing.is_set() and not pool.waiting[name]:
+                pool._park(name, stopped_slot)
 
     def configure(self, data: dict, library, cards: list[dict], *, start: bool, persist: bool = True) -> None:
         if self.pool:

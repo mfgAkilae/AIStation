@@ -347,8 +347,8 @@ class UpdaterAndPackagingTests(unittest.TestCase):
             self.assertFalse(result["has_old_pid"])
             self.assertEqual(result["argv"], ["--flag", "value with spaces"])
             bak = installed_target.parent / "AI-Station.exe.bak"
-            self.assertTrue(bak.is_file())
-            self.assertEqual(bak.read_bytes(), b"OLD_VERSION_EXE")
+            self.assertFalse(bak.exists())
+            self.assertEqual(installed_target.read_bytes(), py_src.read_bytes())
             self.assertIn("Launched PID=", log_text)
             # Handoff .ps1 script self-cleans in finally block
             self.assertEqual(list(root.glob("update-handoff*.ps1")), [])
@@ -875,6 +875,59 @@ class UpdaterAndPackagingTests(unittest.TestCase):
         self.assertIn("vulkan-loader", flake)
         self.assertIn("/run/opengl-driver/lib", flake)
         self.assertIn("run-station.py", flake)
+        target_pkgs_match = re.search(r"targetPkgs\s*=\s*p:\s*with\s+p;\s*\[(.*?)\];", flake, re.S)
+        self.assertIsNotNone(target_pkgs_match)
+        target_pkgs = target_pkgs_match.group(1)
+        self.assertIn("iproute2", target_pkgs)
+        self.assertIn("libsecret", target_pkgs)
+
+    def test_nixos_linux_launcher_uses_steam_run_only_and_warns_without_fhs(self) -> None:
+        with isolated_env() as root:
+            paths = {
+                "app": root / "app",
+                "launcher": root / "bin" / "ai-station",
+                "desktop": root / "applications" / "ai-station.desktop",
+                "icon": root / "icons" / "ai-station.png",
+            }
+            paths["app"].mkdir(parents=True)
+            (paths["app"] / installer.START_FILE).write_text("#!/bin/sh\n", encoding="utf-8")
+            (paths["app"] / "ai-station.png").write_bytes(b"PNG")
+            installer._register_linux_app(paths)
+            launcher_text = paths["launcher"].read_text(encoding="utf-8")
+            self.assertIn("steam-run", launcher_text)
+            self.assertNotIn("appimage-run", launcher_text)
+            self.assertIn("nix run", launcher_text)
+            self.assertIn("nix-ld", launcher_text)
+            self.assertIn(">&2", launcher_text)
+
+    def test_windows_powershell_helper_uses_utf8_encoding_and_prelude(self) -> None:
+        captured: dict = {}
+
+        def _fake_run(cmd, **kwargs):
+            captured["cmd"] = cmd
+            captured["kwargs"] = kwargs
+            return mock.Mock(returncode=0, stdout="", stderr="")
+
+        with mock.patch.object(installer.subprocess, "run", side_effect=_fake_run):
+            installer._powershell("Write-Output 'ok'", AIS_TEST_VAR="üäö")
+
+        cmd = captured["cmd"]
+        kwargs = captured["kwargs"]
+        self.assertEqual(kwargs.get("encoding"), "utf-8")
+        self.assertEqual(kwargs.get("errors"), "replace")
+        self.assertTrue(kwargs.get("text"))
+        script_arg = cmd[cmd.index("-Command") + 1]
+        self.assertTrue(
+            script_arg.startswith("[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false);"),
+            script_arg,
+        )
+        self.assertIn("Write-Output 'ok'", script_arg)
+        self.assertEqual(kwargs["env"]["AIS_TEST_VAR"], "üäö")
+
+        if os.name == "nt":
+            with self.assertRaises(OSError) as ctx:
+                installer._powershell("Write-Error 'Profil üäö日本語 fehlerhaft'; exit 1")
+            self.assertIn("üäö日本語", str(ctx.exception))
 
     def test_release_files_carry_the_app_version(self) -> None:
         root = Path(__file__).resolve().parents[1]

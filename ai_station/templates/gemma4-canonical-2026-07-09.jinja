@@ -94,30 +94,40 @@
     {%- set params = tool_data['function']['parameters'] -%}
     {%- if params -%}
         ,parameters:{
+        {%- set ns_params = namespace(found_first=false) -%}
         {%- if params['properties'] -%}
-            properties:{ {{- format_parameters(params['properties'], params['required']) -}} },
+            properties:{ {{- format_parameters(params['properties'], params['required']) -}} }
+            {%- set ns_params.found_first = true -%}
         {%- endif -%}
         {%- if params['required'] -%}
+            {%- if ns_params.found_first %},{% endif -%}
             required:[
             {%- for item in params['required'] -%}
                 <|"|>{{- item -}}<|"|>
                 {{- ',' if not loop.last -}}
             {%- endfor -%}
-            ],
+            ]
+            {%- set ns_params.found_first = true -%}
         {%- endif -%}
         {%- if params['type'] -%}
-            type:<|"|>{{- params['type'] | upper -}}<|"|>}
+            {%- if ns_params.found_first %},{% endif -%}
+            type:<|"|>{{- params['type'] | upper -}}<|"|>
         {%- endif -%}
+        }
     {%- endif -%}
-    {%- if 'response' in tool_data['function'] -%}
+    {%- if 'response' in tool_data['function'] and tool_data['function']['response'] -%}
         {%- set response_declaration = tool_data['function']['response'] -%}
         ,response:{
+        {%- set ns_resp = namespace(found_first=false) -%}
         {%- if response_declaration['description'] -%}
-            description:<|"|>{{- response_declaration['description'] -}}<|"|>,
+            description:<|"|>{{- response_declaration['description'] -}}<|"|>
+            {%- set ns_resp.found_first = true -%}
         {%- endif -%}
-        {%- if response_declaration['type'] | upper == 'OBJECT' -%}
-            type:<|"|>{{- response_declaration['type'] | upper -}}<|"|>}
+        {%- if response_declaration['type'] -%}
+            {%- if ns_resp.found_first %},{% endif -%}
+            type:<|"|>{{- response_declaration['type'] | upper -}}<|"|>
         {%- endif -%}
+        }
     {%- endif -%}
     }
 {%- endmacro -%}
@@ -242,6 +252,38 @@
         {{- '<|channel>thought\n' + thinking_text + '\n<channel|>' -}}
     {%- endif -%}
 
+            {%- set captured_content -%}
+            {%- if message.get('content') is string -%}
+                {%- if role == 'model' -%}
+                    {{- strip_thinking(message['content']) -}}
+                {%- else -%}
+                    {{- message['content'] | trim -}}
+                {%- endif -%}
+            {%- elif message.get('content') is sequence -%}
+                {%- for item in message['content'] -%}
+                    {%- if item.get('type') == 'text' -%}
+                        {%- if role == 'model' -%}
+                            {{- strip_thinking(item['text']) -}}
+                        {%- else -%}
+                            {{- item['text'] | trim -}}
+                        {%- endif -%}
+                    {%- elif item.get('type') in ['image', 'image_url'] -%}
+                        {{- '<|image|>' -}}
+                    {%- elif item.get('type') in ['audio', 'input_audio'] -%}
+                        {{- '<|audio|>' -}}
+                    {%- elif item.get('type') == 'video' -%}
+                        {{- '<|video|>' -}}
+                    {%- endif -%}
+                {%- endfor -%}
+            {%- endif -%}
+            {%- endset -%}
+            {%- set has_content = captured_content | trim | length > 0 -%}
+            {%- set has_legacy_tr = true if message.get('tool_responses') else false -%}
+
+            {%- if not has_legacy_tr -%}
+                {{- captured_content -}}
+            {%- endif -%}
+
             {%- if message.get('tool_calls') -%}
                 {%- for tool_call in message.get('tool_calls') -%}
                     {%- set function = tool_call['function'] -%}
@@ -267,7 +309,7 @@
             {%- endif -%}
 
             {%- set ns_tr_out = namespace(flag=false) -%}
-            {%- if message.get('tool_responses') -%}
+            {%- if has_legacy_tr -%}
                 {#- Legacy: tool_responses embedded on the assistant message (Google/Gemma native) -#}
                 {%- for tool_response in message.get('tool_responses') -%}
                     {{- format_tool_response_block(tool_response['name'] | default('unknown', true), tool_response['response']) -}}
@@ -320,34 +362,9 @@
                 {%- endfor -%}
             {%- endif -%}
 
-            {%- set captured_content -%}
-            {%- if message.get('content') is string -%}
-                {%- if role == 'model' -%}
-                    {{- strip_thinking(message['content']) -}}
-                {%- else -%}
-                    {{- message['content'] | trim -}}
-                {%- endif -%}
-            {%- elif message.get('content') is sequence -%}
-                {%- for item in message['content'] -%}
-                    {%- if item.get('type') == 'text' -%}
-                        {%- if role == 'model' -%}
-                            {{- strip_thinking(item['text']) -}}
-                        {%- else -%}
-                            {{- item['text'] | trim -}}
-                        {%- endif -%}
-                    {%- elif item.get('type') in ['image', 'image_url'] -%}
-                        {{- '<|image|>' -}}
-                    {%- elif item.get('type') in ['audio', 'input_audio'] -%}
-                        {{- '<|audio|>' -}}
-                    {%- elif item.get('type') == 'video' -%}
-                        {{- '<|video|>' -}}
-                    {%- endif -%}
-                {%- endfor -%}
+            {%- if has_legacy_tr -%}
+                {{- captured_content -}}
             {%- endif -%}
-            {%- endset -%}
-
-            {{- captured_content -}}
-            {%- set has_content = captured_content | trim | length > 0 -%}
 
         {#- Forward-scan: find next non-tool message role for continuation detection -#}
         {%- set next_nt = namespace(role=None, found=false) -%}
@@ -369,8 +386,9 @@
         {%- if ns.prev_message_type == 'tool_call' and not ns_tr_out.flag -%}
             {{- '<|tool_response>' -}}
         {%- elif continues_into_next -%}
-        {%- elif not (ns_tr_out.flag and not has_content and not next_nt.found) -%}
+        {%- elif not (ns_tr_out.flag and not (has_legacy_tr and has_content) and not next_nt.found) -%}
             {{- '<turn|>\n' -}}
+            {%- set ns.prev_message_type = None -%}
         {%- endif -%}
 
     {#- Track previous non-tool role for next iteration (avoids O(n) backward scan) -#}

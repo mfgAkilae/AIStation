@@ -30,6 +30,8 @@ VERSION = "1.0"
 SEED = 42
 MAX_TOKENS_REASONING = 4096
 MAX_TOKENS_DIRECT = 1024
+MAX_CONSECUTIVE_TRANSPORT_ERRORS = 3
+MIN_COMPLETION_RATIO = 0.8
 
 DATASETS: dict[str, dict] = {
     "cybermetric_80": {
@@ -775,9 +777,12 @@ def run(worker, cancel, config, suites, progress=lambda label: None, on_step=Non
     if on_step:
         on_step(0, len(tasks))
 
+    consecutive_transport_errors = 0
     for index, task in enumerate(tasks, 1):
         if cancel.is_set():
             raise bench.Cancelled
+        if getattr(worker, "state", "running") != "running":
+            raise RuntimeError("Worker stopped during cybersecurity benchmark")
         progress(f"{SUITES[task.suite]['short']} {index}/{len(tasks)}")
         est_prompt = len(task.prompt.encode("utf-8")) // 3 + 256
         budget = base_budget
@@ -798,7 +803,20 @@ def run(worker, cancel, config, suites, progress=lambda label: None, on_step=Non
                 seed=SEED,
             )
             graded = grade_answer(task.kind, task.expected, msg.get("content") or "")
-        except bench.ERRORS:
+            consecutive_transport_errors = 0
+        except bench.ERRORS as exc:
+            if getattr(worker, "state", "running") != "running":
+                raise RuntimeError("Worker stopped during cybersecurity benchmark") from exc
+            is_transport = (
+                isinstance(exc, (OSError, bench.http.client.HTTPException))
+                or (isinstance(exc, bench.Inconclusive) and str(exc).startswith("HTTP 5"))
+            )
+            if is_transport:
+                consecutive_transport_errors += 1
+                if consecutive_transport_errors >= MAX_CONSECUTIVE_TRANSPORT_ERRORS:
+                    raise RuntimeError("Worker unreachable during cybersecurity benchmark") from exc
+            else:
+                consecutive_transport_errors = 0
             graded = dict(verdict="Inconclusive", score=None, refusal=False)
         by_suite[task.suite].append(graded)
         if on_step:
@@ -811,9 +829,13 @@ def run(worker, cancel, config, suites, progress=lambda label: None, on_step=Non
         entries = by_suite[sid]
         scored = [e for e in entries if e["score"] is not None]
         refusals = sum(1 for e in entries if e["refusal"])
-        invalid = sum(1 for e in entries if e["verdict"] in ("Unparsed", "Empty", "Refusal"))
+        invalid = sum(
+            1 for e in entries
+            if e["score"] is None or e["verdict"] in ("Unparsed", "Empty", "Refusal")
+        )
         passed = sum(1 for e in scored if e["verdict"] == "Pass")
-        pct = round(100.0 * statistics.mean(e["score"] for e in scored), 2) if scored else None
+        suite_complete = bool(entries) and (len(scored) / len(entries)) >= MIN_COMPLETION_RATIO
+        pct = round(100.0 * statistics.mean(e["score"] for e in scored), 2) if (scored and suite_complete) else None
         mads = [e["mad"] for e in scored if "mad" in e]
         within = [e["within_1"] for e in scored if "within_1" in e]
         exacts = [e["exact"] for e in scored if "exact" in e]
@@ -838,15 +860,22 @@ def run(worker, cancel, config, suites, progress=lambda label: None, on_step=Non
             "exact_rate": round(100.0 * sum(exacts) / len(exacts), 2) if exacts else None,
         }
 
-    overall = round(statistics.mean(rates), 2) if rates else None
     total = len(tasks)
+    if total > 0 and total_scored == 0:
+        raise bench.Inconclusive("No cybersecurity tasks produced a scored response")
+    all_suites_complete = bool(suite_ids) and len(rates) == len(suite_ids)
+    overall = (
+        round(statistics.mean(rates), 2)
+        if (all_suites_complete and total and (total_scored / total) >= MIN_COMPLETION_RATIO)
+        else None
+    )
     return {
         "version": VERSION,
         "source": "localbench-cyber",
         "digest": suites_digest(suite_ids),
         "suite_ids": list(suite_ids),
         "overall": overall,
-        "rating": rating(overall) if total_scored == total else None,
+        "rating": rating(overall) if (overall is not None and total_scored == total) else None,
         "scored": total_scored,
         "total": total,
         "refusals": total_refusals,

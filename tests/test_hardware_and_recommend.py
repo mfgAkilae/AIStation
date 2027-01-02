@@ -286,6 +286,76 @@ class HardwareRecommendTests(unittest.TestCase):
             mon_auto._poll_once()
             self.assertEqual(mon_auto.latest["name"], "NVIDIA GeForce RTX 5090")
 
+    def test_linux_sysfs_pci_metadata_new_amd_ids_and_safe_numeric_parsing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # 1. Known new AMD PCI IDs + PCI_SLOT_NAME + pci_device_id
+            for idx, (dev_id, _expected_name) in enumerate((
+                ("0x7590", "AMD Radeon RX 9060 XT"),
+                ("0x73a5", "AMD Radeon RX 6950 XT"),
+                ("0x73ef", "AMD Radeon RX 6650 XT"),
+            )):
+                dev = root / f"card{idx}" / "device"
+                dev.mkdir(parents=True)
+                (dev / "mem_info_vram_total").write_text(str(16 * 1024**3), encoding="utf-8")
+                (dev / "mem_info_vram_used").write_text(str(1 * 1024**3), encoding="utf-8")
+                (dev / "vendor").write_text("0x1002", encoding="utf-8")
+                (dev / "device").write_text(dev_id, encoding="utf-8")
+                (dev / "uevent").write_text(f"DRIVER=amdgpu\nPCI_SLOT_NAME=0000:0{idx + 1}:00.0\n", encoding="utf-8")
+
+            # 2. Card with product_name still records pci_bus & pci_device_id, and handles non-numeric hwmon values
+            dev3 = root / "card3" / "device"
+            hm3 = dev3 / "hwmon" / "hwmon0"
+            hm3.mkdir(parents=True)
+            (dev3 / "mem_info_vram_total").write_text(str(16 * 1024**3), encoding="utf-8")
+            (dev3 / "mem_info_vram_used").write_text(str(2 * 1024**3), encoding="utf-8")
+            (dev3 / "vendor").write_text("0x1002", encoding="utf-8")
+            (dev3 / "device").write_text("0x7550", encoding="utf-8")
+            (dev3 / "product_name").write_text("AMD Radeon RX 9070 XT", encoding="utf-8")
+            (dev3 / "uevent").write_text("PCI_SLOT_NAME=0000:0a:00.0\n", encoding="utf-8")
+            (hm3 / "temp1_input").write_text("N/A", encoding="utf-8")
+            (hm3 / "power1_average").write_text("", encoding="utf-8")
+            (hm3 / "power1_input").write_text("150000000", encoding="utf-8")
+            (hm3 / "power1_cap").write_text("bad", encoding="utf-8")
+
+            # 3. Card with empty/non-numeric VRAM is skipped cleanly without ValueError
+            dev4 = root / "card4" / "device"
+            dev4.mkdir(parents=True)
+            (dev4 / "mem_info_vram_total").write_text("", encoding="utf-8")
+            (dev4 / "mem_info_vram_used").write_text("bad", encoding="utf-8")
+
+            rows = hardware.query_linux_sysfs(root)
+            self.assertEqual(len(rows), 4)
+            self.assertEqual(rows[0]["name"], "AMD Radeon RX 9060 XT")
+            self.assertEqual(rows[0]["pci_bus"], "0000:01:00.0")
+            self.assertEqual(rows[0]["pci_device_id"], "0x7590")
+            self.assertEqual(rows[1]["name"], "AMD Radeon RX 6950 XT")
+            self.assertEqual(rows[2]["name"], "AMD Radeon RX 6650 XT")
+            self.assertEqual(rows[3]["pci_bus"], "0000:0a:00.0")
+            self.assertEqual(rows[3]["pci_device_id"], "0x7550")
+            self.assertIsNone(rows[3]["temp"])
+            self.assertEqual(rows[3]["power"], 150.0)
+            self.assertIsNone(rows[3]["power_limit"])
+
+    def test_windows_powershell_queries_use_utf8_encoding(self) -> None:
+        from unittest import mock
+
+        done_gpu = mock.Mock(returncode=0, stdout='{"adapters":[],"counters":[]}', stderr="")
+        with mock.patch.object(hardware.subprocess, "run", return_value=done_gpu) as run:
+            self.assertEqual(hardware._query_windows_powershell(), [])
+        self.assertEqual(run.call_args.kwargs.get("encoding"), "utf-8")
+        self.assertEqual(run.call_args.kwargs.get("errors"), "replace")
+        self.assertIn("[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false);", run.call_args.args[0][-1])
+
+        done_proc = mock.Mock(returncode=0, stdout="[]", stderr="")
+        with (
+            mock.patch.object(hardware.os, "name", "nt"),
+            mock.patch.object(hardware.subprocess, "run", return_value=done_proc) as run_proc,
+        ):
+            self.assertEqual(hardware.gpu_processes(), [])
+        self.assertEqual(run_proc.call_args.kwargs.get("encoding"), "utf-8")
+        self.assertEqual(run_proc.call_args.kwargs.get("errors"), "replace")
+        self.assertIn("[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false);", run_proc.call_args.args[0][-1])
 
 
 if __name__ == "__main__":

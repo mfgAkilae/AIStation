@@ -329,3 +329,222 @@ class UpdateTests(unittest.TestCase):
         self.assertTrue(basalt.is_loop2_v073_runtime(path))
         basalt.binary(stock).unlink()
         self.assertEqual(basalt.find_runtime(self.root), path)
+
+    def test_runtime_store_update_preserves_corrupt_or_unreadable_selection_and_retries(self):
+        sel = store.directory(self.root, self.key) / "selection.json"
+        sel.parent.mkdir(parents=True, exist_ok=True)
+        # Missing file starts cleanly from {}
+        updated = store.update(self.root, self.key, lambda s: s.update(auto=True))
+        self.assertEqual(updated, {"auto": True})
+
+        # Corrupt JSON and non-dict JSON raise without overwriting the file
+        for raw in ("{corrupt", "[1, 2, 3]", '"string"', "null"):
+            with self.subTest(raw=raw):
+                sel.write_text(raw, encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    store.update(self.root, self.key, lambda s: s.update(auto=False))
+                self.assertEqual(sel.read_text(encoding="utf-8"), raw)
+
+        # Transient PermissionError retries and succeeds without wiping state
+        sel.write_text(json.dumps({"active": "b100-123456abcdef", "auto": True}), encoding="utf-8")
+        real_read_text = type(sel).read_text
+        calls = {"n": 0}
+
+        def flaky_read(path_self, *args, **kwargs):
+            if path_self == sel:
+                calls["n"] += 1
+                if calls["n"] <= 2:
+                    raise PermissionError("sharing violation")
+            return real_read_text(path_self, *args, **kwargs)
+
+        with patch.object(type(sel), "read_text", flaky_read), patch.object(store.time, "sleep"):
+            res = store.update(self.root, self.key, lambda s: s.update(extra=1))
+        self.assertEqual(calls["n"], 3)
+        self.assertEqual(res["active"], "b100-123456abcdef")
+        self.assertEqual(res["extra"], 1)
+
+        # Persistent PermissionError raises and leaves file intact
+        before_bytes = sel.read_bytes()
+        def always_locked(path_self, *args, **kwargs):
+            if path_self == sel:
+                raise PermissionError("locked")
+            return real_read_text(path_self, *args, **kwargs)
+
+        with patch.object(type(sel), "read_text", always_locked), patch.object(store.time, "sleep"):
+            with self.assertRaises(PermissionError):
+                store.update(self.root, self.key, lambda s: s.update(extra=2))
+        self.assertEqual(sel.read_bytes(), before_bytes)
+
+    def test_managed_basalt_loop_not_shadowed_by_managed_upstream(self):
+        def make_rt(key, name, *, flags_text=""):
+            rt = store.directory(self.root, key) / name
+            for file in (basalt.binary(rt), rt / "serve/server.py", rt / "vendor/numpy/__init__.py", rt / "python/python.exe"):
+                file.parent.mkdir(parents=True, exist_ok=True)
+                file.touch()
+            if flags_text:
+                (rt / "data").mkdir(parents=True, exist_ok=True)
+                (rt / "data/flags.toml").write_text(flags_text, encoding="utf-8")
+            store.save(self.root, key, {"active": name})
+            return rt
+
+        empty_sibs = {"qwen_prefixes": [], "llama_bin_roots": [], "model_dirs": []}
+        with patch.object(basalt, "discover_sibling_assets", return_value=empty_sibs):
+            upstream = make_rt("basalt", "0.12.0-111111111111")
+            loop = make_rt("basalt-loop", "0.10.0-loop2-222222222222")
+            for mid in basalt.GLM5_KEYS:
+                self.assertEqual(basalt.find_runtime(self.root, model_id=mid), loop, mid)
+            self.assertEqual(basalt.find_runtime(self.root, model_id="qwen4-basalt"), upstream)
+
+            # Older managed upstream (0.8.0) must not hide managed basalt-loop (0.10.0-loop2) for Muse/Mistral 5
+            old_upstream = make_rt("basalt", "0.8.0-333333333333",
+                                   flags_text="[engine]\nkv.flag = { models = ['qwen4exp'] }\n")
+            self.assertEqual(basalt.find_runtime(self.root, model_id="muse-glimmer-basalt"), loop)
+            self.assertEqual(basalt.find_runtime(self.root, model_id="mistral5-nano-basalt"), loop)
+            self.assertEqual(basalt.find_runtime(self.root, model_id="qwen4-basalt"), old_upstream)
+
+    def test_preflight_rejects_broken_update_on_unmanaged_baseline(self):
+        from ai_station import engine_preflight, supervisor
+
+        key, new = "basalt", "0.12.0-" + "b" * 12
+        unmanaged = self.root / "engine" / "basalt-0.11.0"
+        managed_new = store.directory(self.root, key) / new
+        for folder in (unmanaged, managed_new):
+            (folder / "serve").mkdir(parents=True, exist_ok=True)
+            (folder / "serve/service_load.py").write_text("def grammar_spec(): pass\n", encoding="utf-8")
+
+        def plan_broken(config, model, backend, card, **_):
+            if model != "qwen4-basalt":
+                return {"ok": False, "error": "not installed"}
+            sel = store.selected(self.root, key)
+            if sel and sel.name == new:
+                return {"ok": False, "error": "missing dll"}
+            return {"ok": True, "engine": "basalt", "assets": {"engine_path": str(unmanaged)},
+                    "cmd": ["python", "runner.py", "--host", "127.0.0.1"]}
+
+        with patch.object(supervisor, "build_launch_spec", side_effect=plan_broken):
+            reason = engine_preflight.check(self.config, {"mem_total": 32000, "mem_free": 100}, None, key, new)
+        self.assertIn("missing dll", reason)
+
+        # If the model stays ok on a different runtime (e.g. custom path / other channel), do not reject
+        def plan_other_channel(config, model, backend, card, **_):
+            if model != "qwen4-basalt":
+                return {"ok": False, "error": "not installed"}
+            return {"ok": True, "engine": "basalt", "assets": {"engine_path": str(unmanaged)},
+                    "cmd": ["python", "runner.py", "--host", "127.0.0.1"]}
+
+        with patch.object(supervisor, "build_launch_spec", side_effect=plan_other_channel):
+            self.assertEqual(
+                engine_preflight.check(self.config, {"mem_total": 32000, "mem_free": 100}, None, key, new), "",
+            )
+
+    def test_chained_updates_after_unmanaged_baseline_preserve_previous_none(self):
+        old_name = "b150-" + "a" * 12
+        new_name = "b200-" + "b" * 12
+        for name in (old_name, new_name):
+            folder = store.directory(self.root, self.key) / name
+            folder.mkdir(parents=True, exist_ok=True)
+            (folder / self.exe).write_bytes(b"bin")
+        store.save(self.root, self.key, {"active": old_name, "previous": None})
+        m = self.manager
+        m.rows[self.key] = {"id": self.key}
+        m.releases[self.key] = feeds.Release("b200", ())
+        with patch.object(updates, "install", return_value=new_name), \
+                patch.object(updates, "_installed", return_value="b150"), \
+                patch.object(updates.engine_preflight, "check", return_value=""):
+            m._activate(self.key)
+        state = store.read(self.root, self.key)
+        self.assertEqual(state["active"], new_name)
+        self.assertIsNone(state["previous"])
+
+        # Once old_name has answered a model, a subsequent update sets previous=old_name
+        third_name = "b210-" + "c" * 12
+        (store.directory(self.root, self.key) / third_name).mkdir(parents=True, exist_ok=True)
+        store.save(self.root, self.key, {"active": new_name, "previous": None, "good": {"gemma4": new_name}})
+        m.releases[self.key] = feeds.Release("b210", ())
+        with patch.object(updates, "install", return_value=third_name), \
+                patch.object(updates, "_installed", return_value="b200"), \
+                patch.object(updates.engine_preflight, "check", return_value=""):
+            m._activate(self.key)
+        state2 = store.read(self.root, self.key)
+        self.assertEqual((state2["active"], state2["previous"]), (third_name, new_name))
+
+    def test_unpack_removes_outer_dir_retries_rename_and_chmods_linux_binaries(self):
+        # 1. _unpack strips single top-level dir, deletes *-outer, and retries transient PermissionError
+        archive = self.root / "pkg.zip"
+        with zipfile.ZipFile(archive, "w") as zf:
+            zf.writestr("nested/bin/basalt", b"elf")
+            zf.writestr("nested/serve/server.py", b"# srv\n")
+        dest = self.root / "stage" / "control"
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        real_rename = type(dest).rename
+        flaky = {"n": 0}
+
+        def flaky_rename(path_self, target):
+            flaky["n"] += 1
+            if flaky["n"] == 1:
+                raise PermissionError("defender lock")
+            return real_rename(path_self, target)
+
+        with patch.object(type(dest), "rename", flaky_rename), patch("ai_station.engines.runtime_download.time.sleep"):
+            updates._unpack(archive, dest, lambda p: (p / "bin/basalt").is_file() and (p / "serve/server.py").is_file())
+        self.assertTrue((dest / "bin/basalt").is_file())
+        self.assertFalse(dest.with_name(dest.name + "-outer").exists())
+        self.assertGreaterEqual(flaky["n"], 2)
+
+        # 2. Linux install() chmods Basalt bin/* and Strata python3 + strata* binaries and leaves no *-outer dirs
+        def zip_bytes(entries: dict[str, bytes]) -> bytes:
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w") as zf:
+                for rel, data in entries.items():
+                    zf.writestr(rel, data)
+            return buf.getvalue()
+
+        basalt_data = zip_bytes({"basalt-0.12.0/bin/basalt": b"elf", "basalt-0.12.0/serve/server.py": b"# s\n"})
+        b_rel = feeds.Release("0.12.0", (feeds.Asset("https://example.org/b.zip", hashlib.sha256(basalt_data).hexdigest(), len(basalt_data)),))
+        chmod_calls: list[tuple[str, int]] = []
+        orig_chmod = type(dest).chmod
+
+        def track_chmod(path_self, mode):
+            chmod_calls.append((path_self.name, mode))
+            return orig_chmod(path_self, mode)
+
+        with patch.object(feeds, "WIN", False), \
+                patch.object(basalt, "binary", side_effect=lambda r: r / "bin" / "basalt"), \
+                patch.object(basalt, "find_py_env", return_value=self.root), \
+                patch.object(type(dest), "chmod", track_chmod), \
+                patch("urllib.request.urlopen", return_value=io.BytesIO(basalt_data)) as http:
+            http.return_value.headers = {}
+            b_name = updates.install(self.root, "basalt", b_rel, lambda *_: None, lambda: False)
+        self.assertIn(("basalt", 0o755), chmod_calls)
+        self.assertFalse((store.directory(self.root, "basalt") / b_name / "runtime-outer").exists())
+
+        ctrl_data = zip_bytes({
+            "ctrl-0.1.101/serve/server.py": b"# s\n",
+            "ctrl-0.1.101/strata_control/qwen4_family.py": b"# q\n",
+            "ctrl-0.1.101/python/bin/python3": b"elf",
+        })
+        shape_data = zip_bytes({
+            "shape-0.1.101/strata": b"elf",
+            "shape-0.1.101/strata-device": b"elf",
+            "shape-0.1.101/engine-component.json": b'{"version":"0.1.101"}',
+        })
+        s_rel = feeds.Release("0.1.101-0.1.101", (
+            feeds.Asset("https://example.org/ctrl.zip", hashlib.sha256(ctrl_data).hexdigest(), len(ctrl_data)),
+            feeds.Asset("https://example.org/shape.zip", hashlib.sha256(shape_data).hexdigest(), len(shape_data)),
+        ))
+        chmod_calls.clear()
+        payloads = [io.BytesIO(ctrl_data), io.BytesIO(shape_data)]
+        for p in payloads:
+            p.headers = {}
+        with patch.object(feeds, "WIN", False), \
+                patch.object(strata, "control_python", side_effect=lambda r: r / "python" / "bin" / "python3"), \
+                patch.object(strata, "main_engine_exe_name", return_value="strata"), \
+                patch.object(strata, "engine_exe_name", return_value="strata-q4-lite"), \
+                patch.object(type(dest), "chmod", track_chmod), \
+                patch("urllib.request.urlopen", side_effect=payloads):
+            s_name = updates.install(self.root, "strata-hip-rx7900", s_rel, lambda *_: None, lambda: False)
+        installed_strata = store.directory(self.root, "strata-hip-rx7900") / s_name
+        self.assertEqual(sorted(p.name for p in installed_strata.iterdir()), ["control", "shape"])
+        self.assertIn(("python3", 0o755), chmod_calls)
+        self.assertIn(("strata", 0o755), chmod_calls)
+        self.assertIn(("strata-device", 0o755), chmod_calls)

@@ -24,6 +24,7 @@ from .gguf_meta import LocalLibrary, scan_local_library
 
 LOG = logging.getLogger("ai-station")
 _SETTINGS_LOCK = threading.Lock()
+_CONFIG_LOCK = threading.RLock()
 
 APP_TITLE = "AI Station"
 CONFIG_NAME = "ai-station.json"
@@ -340,7 +341,7 @@ def _scan_sibling_assets() -> dict[str, list[Path]]:
             bucket.append(rp)
 
     # Include any custom/portable prefixes recorded during legacy station migration.
-    ai_cfg = _read_json_quiet(settings_path())
+    ai_cfg = _read_json_quiet(active_config_path())
     for qp in ai_cfg.get("migrated_qwen_prefixes") or []:
         add(qwen_prefixes, qp)
         if qp:
@@ -626,34 +627,37 @@ class Config:
 
     def for_model(self, model_id: str | None = None) -> Config:
         """Return an isolated Config resolved for `model_id` (never leaks another model's tuning)."""
-        mid = str(model_id or self.model or "").strip()
         defaults = per_model_defaults()
-        out = copy.copy(self)
-        out.agents = list(self.agents)
-        out.scan_dirs = list(self.scan_dirs)
-        out.custom_models = list(self.custom_models)
-        out.model_settings = {k: dict(v) for k, v in self.model_settings.items() if isinstance(v, dict)}
-        out.extra = dict(self.extra)
+        with _CONFIG_LOCK:
+            mid = str(model_id or self.model or "").strip()
+            out = copy.copy(self)
+            out.agents = list(self.agents)
+            out.scan_dirs = list(self.scan_dirs)
+            out.custom_models = list(self.custom_models)
+            out.preset_tuning = {k: dict(v) for k, v in self.preset_tuning.items() if isinstance(v, dict)}
+            out.routing_profiles = copy.deepcopy(self.routing_profiles)
+            out.model_settings = {k: dict(v) for k, v in self.model_settings.items() if isinstance(v, dict)}
+            out.extra = dict(self.extra)
 
-        overrides = self.model_settings.get(mid) if mid else None
-        if isinstance(overrides, dict):
-            for k, dv in defaults.items():
-                setattr(out, k, dv)
-            for k, val in overrides.items():
-                if k in PER_MODEL_KEYS:
-                    setattr(out, k, val)
-            out.model = mid
+            overrides = self.model_settings.get(mid) if mid else None
+            if isinstance(overrides, dict):
+                for k, dv in defaults.items():
+                    setattr(out, k, dv)
+                for k, val in overrides.items():
+                    if k in PER_MODEL_KEYS:
+                        setattr(out, k, val)
+                out.model = mid
+                return out
+
+            if mid and self.model and mid != self.model:
+                for k, dv in defaults.items():
+                    setattr(out, k, dv)
+                out.model = mid
+                return out
+
+            if mid:
+                out.model = mid
             return out
-
-        if mid and self.model and mid != self.model:
-            for k, dv in defaults.items():
-                setattr(out, k, dv)
-            out.model = mid
-            return out
-
-        if mid:
-            out.model = mid
-        return out
 
     def effective_model_values(self, model_id: str | None = None) -> dict:
         resolved = self.for_model(model_id)
@@ -661,52 +665,55 @@ class Config:
 
     def sync_active_model(self, model_id: str | None = None) -> None:
         """Mirror `model_id`'s resolved per-model settings onto top-level attributes."""
-        mid = str(model_id or self.model or "").strip()
-        resolved = self.for_model(mid)
-        if mid:
-            self.model = mid
-        for k in PER_MODEL_KEYS:
-            setattr(self, k, getattr(resolved, k))
+        with _CONFIG_LOCK:
+            mid = str(model_id or self.model or "").strip()
+            resolved = self.for_model(mid)
+            if mid:
+                self.model = mid
+            for k in PER_MODEL_KEYS:
+                setattr(self, k, getattr(resolved, k))
 
     def set_model_overrides(self, model_id: str, patch: dict) -> list[str]:
         """Merge `patch` (per-model keys only) into `model_settings[model_id]` and return changed keys."""
         mid = str(model_id or "").strip()
         if not mid:
             return []
-        defaults = per_model_defaults()
-        before = self.for_model(mid)
-        candidate = copy.deepcopy(before)
-        filtered = {k: v for k, v in patch.items() if k in PER_MODEL_KEYS}
-        for k, v in filtered.items():
-            setattr(candidate, k, v)
-        candidate.validate()
+        with _CONFIG_LOCK:
+            defaults = per_model_defaults()
+            before = self.for_model(mid)
+            candidate = copy.deepcopy(before)
+            filtered = {k: v for k, v in patch.items() if k in PER_MODEL_KEYS}
+            for k, v in filtered.items():
+                setattr(candidate, k, v)
+            candidate.validate()
 
-        changed = [k for k in filtered if getattr(before, k) != getattr(candidate, k)]
-        entry = {
-            k: getattr(candidate, k)
-            for k in PER_MODEL_KEYS
-            if getattr(candidate, k) != defaults[k]
-        }
-        if entry:
-            self.model_settings[mid] = entry
-        else:
-            # With no entry, for_model would fall back to the old active mirror.
-            self.reset_model_settings(mid)
-        return changed
+            changed = [k for k in filtered if getattr(before, k) != getattr(candidate, k)]
+            entry = {
+                k: getattr(candidate, k)
+                for k in PER_MODEL_KEYS
+                if getattr(candidate, k) != defaults[k]
+            }
+            if entry:
+                self.model_settings[mid] = entry
+            else:
+                # With no entry, for_model would fall back to the old active mirror.
+                self.reset_model_settings(mid)
+            return changed
 
     def reset_model_settings(self, model_id: str) -> list[str]:
         """Clear saved per-model overrides for `model_id` back to clean defaults."""
         mid = str(model_id or "").strip()
         if not mid:
             return []
-        defaults = per_model_defaults()
-        before = self.for_model(mid)
-        self.model_settings.pop(mid, None)
-        changed = [k for k in PER_MODEL_KEYS if getattr(before, k) != defaults[k]]
-        if mid == self.model:
-            for k, dv in defaults.items():
-                setattr(self, k, dv)
-        return changed
+        with _CONFIG_LOCK:
+            defaults = per_model_defaults()
+            before = self.for_model(mid)
+            self.model_settings.pop(mid, None)
+            changed = [k for k in PER_MODEL_KEYS if getattr(before, k) != defaults[k]]
+            if mid == self.model:
+                for k, dv in defaults.items():
+                    setattr(self, k, dv)
+            return changed
 
     def resolve_gemma_tuning(self, default_profile: str = "gemma4-balanced", local_meta: dict | None = None) -> dict:
         prof_id = self.tuning_profile
@@ -982,6 +989,11 @@ def settings_path() -> Path:
     return config_dir() / CONFIG_NAME
 
 
+def active_config_path() -> Path:
+    portable = app_dir() / CONFIG_NAME
+    return portable if portable.is_file() else settings_path()
+
+
 def _backup_corrupt_config(path: Path) -> Path | None:
     try:
         stamp = time.strftime("%Y%m%d-%H%M%S")
@@ -1010,22 +1022,87 @@ def _atomic_write_json(path: Path, payload: dict) -> None:
         Path(tmp).unlink(missing_ok=True)
 
 
-def _scope_legacy_tuning(values: dict, path: Path, first_target: str = "") -> None:
+def _scope_legacy_tuning(values: dict, path: Path, first_target: str = "", *, strict: bool = True) -> None:
     """Move pre-v1.1.5 tuning to the file's original model before changing its selection."""
     from .catalog import resolve_model_id
 
-    mid = resolve_model_id(str(values.get("model") or first_target))
+    raw_model = values.get("model")
+    model_val = raw_model.strip() if isinstance(raw_model, str) else ""
+    fallback = first_target.strip() if isinstance(first_target, str) else ""
+    mid = resolve_model_id(model_val or fallback)
     if not mid:
         return
     legacy = {key: values.pop(key) for key in PER_MODEL_KEYS if key in values}
+    if not strict and "model_settings" in values and not isinstance(values["model_settings"], dict):
+        LOG.warning("Ignoring invalid 'model_settings' in %s (expected JSON object)", path)
+        values.pop("model_settings", None)
     if not legacy or "model_settings" in values:
         # A scoped map (including an empty one after reset) supersedes stale mirrors.
         return
     defaults = per_model_defaults()
-    entry = {key: _coerce_loaded_field(path, key, value) for key, value in legacy.items()}
-    entry = {key: value for key, value in entry.items() if value != defaults[key]}
+    entry: dict = {}
+    for key, value in legacy.items():
+        try:
+            coerced = _coerce_loaded_field(path, key, value)
+        except ValueError as exc:
+            if strict:
+                raise
+            LOG.warning("Ignoring invalid legacy config field '%s' in %s (%s); using default", key, path, exc)
+            continue
+        if coerced != defaults[key]:
+            entry[key] = coerced
     if entry:
         values["model_settings"] = {mid: entry}
+
+
+def _sanitize_loaded_config(config: Config, path: Path) -> None:
+    """Reset only individual invalid fields/overrides on non-explicit config loads (e.g. Beta -> Stable downgrade)."""
+    default_cfg = Config(scan_dirs=[])
+    try:
+        config.validate()
+    except ValueError:
+        for key in _FILE_KEYS:
+            val = getattr(config, key)
+            default_val = getattr(default_cfg, key)
+            if val == default_val:
+                continue
+            if key == "agents" and isinstance(val, list):
+                valid_agents = [a for a in val if isinstance(a, str) and a in AGENT_IDS]
+                if valid_agents != val:
+                    LOG.warning("Dropping unrecognized agents from %s; keeping %r", path, valid_agents)
+                    config.agents = valid_agents
+                continue
+            probe = Config(scan_dirs=[])
+            setattr(probe, key, val)
+            try:
+                probe.validate()
+            except ValueError as exc:
+                LOG.warning("Resetting invalid config field '%s'=%r in %s (%s); using default", key, val, path, exc)
+                setattr(config, key, copy.deepcopy(default_val))
+
+    for mid in list(config.model_settings):
+        try:
+            config.for_model(mid).validate()
+            continue
+        except ValueError:
+            entry = config.model_settings.get(mid)
+            if not isinstance(entry, dict):
+                config.model_settings.pop(mid, None)
+                continue
+            for key in list(entry):
+                val = entry[key]
+                probe = Config(scan_dirs=[])
+                setattr(probe, key, val)
+                try:
+                    probe.validate()
+                except ValueError as exc:
+                    LOG.warning(
+                        "Dropping invalid model override '%s'=%r for '%s' in %s (%s)",
+                        key, val, mid, path, exc,
+                    )
+                    entry.pop(key, None)
+            if not entry:
+                config.model_settings.pop(mid, None)
 
 
 def save_settings(
@@ -1053,13 +1130,16 @@ def save_settings(
             except ValueError as exc:
                 backup = _backup_corrupt_config(path)
                 LOG.warning("Config %s was corrupted (%s); backed up to %s", path, exc, backup)
-        _scope_legacy_tuning(current, path, model_id or values.get("model") or "")
+        _scope_legacy_tuning(current, path, model_id or values.get("model") or "", strict=False)
         current.update(values)
         target = resolve_model_id(model_id or str(current.get("model") or ""))
         tuning_keys = PER_MODEL_KEYS.intersection(values)
         if target and (reset_model or tuning_keys):
             # Merge only explicit edits. The runtime map also contains CLI overrides.
-            scoped = current.setdefault("model_settings", {})
+            scoped = current.get("model_settings")
+            if not isinstance(scoped, dict):
+                scoped = {}
+                current["model_settings"] = scoped
             entry = {}
             # Merge aliases using the same precedence as load_config. Reset must
             # also remove the old alias or it will return on the next launch.
@@ -1086,10 +1166,9 @@ def save_settings(
 def load_config(explicit_path: str | None = None, overrides: dict | None = None) -> Config:
     from .catalog import resolve_model_id
 
+    strict = bool(explicit_path)
     config = Config()
-    path = Path(explicit_path) if explicit_path else app_dir() / CONFIG_NAME
-    if not explicit_path and not path.is_file():
-        path = settings_path()
+    path = Path(explicit_path) if explicit_path else active_config_path()
     file_values: dict = {}
     if path.is_file():
         try:
@@ -1100,25 +1179,31 @@ def load_config(explicit_path: str | None = None, overrides: dict | None = None)
             file_values = loaded
             config.config_path = str(path)
         except ValueError as exc:
-            if explicit_path:
+            if strict:
                 raise
             backup = _backup_corrupt_config(path)
             LOG.warning("Ignoring corrupted config %s (%s); backed up to %s", path, exc, backup)
             config.config_path = str(path)
     elif explicit_path:
         raise FileNotFoundError(explicit_path)
-    _scope_legacy_tuning(file_values, path)
+    _scope_legacy_tuning(file_values, path, strict=strict)
     for key in _FILE_KEYS:
         if key not in file_values:
             continue
-        setattr(config, key, _coerce_loaded_field(path, key, file_values[key]))
+        try:
+            coerced = _coerce_loaded_field(path, key, file_values[key])
+        except ValueError as exc:
+            if strict:
+                raise
+            LOG.warning("Ignoring invalid config field '%s' in %s (%s); using default", key, path, exc)
+            continue
+        setattr(config, key, coerced)
     # v1.1.6-v1.1.8 counted intentional --n-cpu-moe host buffers as WDDM shared-memory spillover,
     # falsely setting vulkan_flat_vram=True (with --no-op-offload) and spiraling vulkan_vram_cushion_mib.
     # Auto-clear those stale guard flags once on upgrade so affected cards recover automatically.
-    if file_values and (
-        int(file_values.get("vram_guard_version") or 0) < 2
-        or int(config.vulkan_vram_cushion_mib or 0) > 0
-    ):
+    raw_vgv = file_values.get("vram_guard_version")
+    vgv = raw_vgv if isinstance(raw_vgv, int) and not isinstance(raw_vgv, bool) else 0
+    if file_values and (vgv < 2 or int(config.vulkan_vram_cushion_mib or 0) > 0):
         had_stale = bool(config.vulkan_flat_vram or config.vulkan_vram_cushion_mib)
         config.vulkan_flat_vram = False
         config.vulkan_vram_cushion_mib = 0
@@ -1135,37 +1220,67 @@ def load_config(explicit_path: str | None = None, overrides: dict | None = None)
         from .routing import profile
         raw_profiles = file_values["routing_profiles"]
         if not isinstance(raw_profiles, dict):
-            raise ValueError("Invalid routing profiles")
-        config.routing_profiles = {key: profile(key, value) for key, value in raw_profiles.items()}
+            if strict:
+                raise ValueError("Invalid routing profiles")
+            LOG.warning("Ignoring invalid 'routing_profiles' in %s (expected JSON object)", path)
+        else:
+            loaded_profiles = {}
+            for key, value in raw_profiles.items():
+                try:
+                    loaded_profiles[key] = profile(key, value)
+                except (ValueError, TypeError) as exc:
+                    if strict:
+                        raise
+                    LOG.warning("Ignoring invalid routing profile '%s' in %s (%s)", key, path, exc)
+            config.routing_profiles = loaded_profiles
     tuning = file_values.get("preset_tuning", {})
     if isinstance(tuning, dict):
         config.preset_tuning = {key: value for key, value in tuning.items() if isinstance(value, dict)}
     if "model_settings" in file_values:
         raw_ms = file_values["model_settings"]
         if not isinstance(raw_ms, dict):
-            raise ValueError(f"{path}: 'model_settings' must be a JSON object")
-        defaults = per_model_defaults()
-        loaded_ms: dict[str, dict] = {}
-        for mid_raw, entry_raw in raw_ms.items():
-            mid = resolve_model_id(str(mid_raw or ""))
-            if not mid or not isinstance(entry_raw, dict):
-                continue
-            cleaned: dict = {}
-            for k, v in entry_raw.items():
-                if k in PER_MODEL_KEYS and k in _FILE_KEYS:
-                    coerced = _coerce_loaded_field(path, k, v)
-                    if coerced != defaults[k]:
-                        cleaned[k] = coerced
-            if cleaned:
-                loaded_ms.setdefault(mid, {}).update(cleaned)
-        config.model_settings = loaded_ms
-    if "api_host" not in file_values and file_values.get("lan"):
+            if strict:
+                raise ValueError(f"{path}: 'model_settings' must be a JSON object")
+            LOG.warning("Ignoring invalid 'model_settings' in %s (expected JSON object)", path)
+        else:
+            defaults = per_model_defaults()
+            loaded_ms: dict[str, dict] = {}
+            for mid_raw, entry_raw in raw_ms.items():
+                mid = resolve_model_id(str(mid_raw or ""))
+                if not mid or not isinstance(entry_raw, dict):
+                    continue
+                cleaned: dict = {}
+                for k, v in entry_raw.items():
+                    if k in PER_MODEL_KEYS and k in _FILE_KEYS:
+                        try:
+                            coerced = _coerce_loaded_field(path, k, v)
+                        except ValueError as exc:
+                            if strict:
+                                raise
+                            LOG.warning("Dropping invalid override '%s' for '%s' in %s (%s)", k, mid, path, exc)
+                            continue
+                        if coerced != defaults[k]:
+                            cleaned[k] = coerced
+                if cleaned:
+                    loaded_ms.setdefault(mid, {}).update(cleaned)
+            config.model_settings = loaded_ms
+    if not strict:
+        _sanitize_loaded_config(config, path)
+    if "api_host" not in file_values and config.lan:
         config.api_host = ANY_HOST
-    if file_values.get("model"):
+    elif "api_host" in file_values:
+        host = str(config.api_host or "").strip()
+        if not host:
+            config.api_host = ANY_HOST if config.lan else LOCAL_HOST
+        else:
+            config.api_host = host
+            config.lan = host != LOCAL_HOST
+    if config.model.strip():
         config.model = resolve_model_id(config.model)
         config.model_explicit = True
-        if config.model in config.model_settings:
-            config.sync_active_model(config.model)
+        config.sync_active_model(config.model)
+    else:
+        config.model = ""
     ovr = overrides or {}
     if ovr.get("model"):
         new_mid = resolve_model_id(str(ovr["model"]))
@@ -1177,6 +1292,19 @@ def load_config(explicit_path: str | None = None, overrides: dict | None = None)
     for key, value in ovr.items():
         if value is not None and key != "model":
             setattr(config, key, value)
+    if ovr.get("api_host") is not None and ovr.get("lan") is None:
+        host = str(config.api_host or "").strip()
+        config.api_host = host or LOCAL_HOST
+        config.lan = config.api_host != LOCAL_HOST
+    elif ovr.get("lan") is not None and ovr.get("api_host") is None:
+        config.api_host = ANY_HOST if config.lan else LOCAL_HOST
+    elif ovr.get("api_host") is not None and ovr.get("lan") is not None:
+        host = str(config.api_host or "").strip()
+        if not host:
+            config.api_host = ANY_HOST if config.lan else LOCAL_HOST
+        else:
+            config.api_host = host
+            config.lan = host != LOCAL_HOST
     if ovr and config.model:
         cli_pm = {k: v for k, v in ovr.items() if v is not None and k in PER_MODEL_KEYS}
         if cli_pm:

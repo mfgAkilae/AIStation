@@ -878,6 +878,548 @@ class EngineCommandTests(unittest.TestCase):
             launcher.stdout.close()
             job.close()
 
+    def test_win_job_object_guards_double_close_and_duplicate_exit_handles(self) -> None:
+        if os.name != "nt":
+            self.skipTest("Windows-only Job Object behavior")
+        self.addCleanup(sup_mod._exits.clear)
+        sup_mod._exits.clear()
+
+        # 1. Mocked Win32 backend: concurrent terminate() + close() + release_for_keep()
+        # must close the job handle at most once and track members at most once.
+        job = sup_mod._WinJobObject()
+        real_close = job.close
+        real_handle = job._handle
+        real_k32 = job._k32
+        self.addCleanup(lambda: real_k32.CloseHandle(real_handle) if real_handle else None)
+
+        fake_k32 = mock.Mock()
+        closed_handles: list[int] = []
+        used_after_close: list[str] = []
+
+        def _query(handle, *_args):
+            if handle in closed_handles:
+                used_after_close.append("QueryInformationJobObject")
+            return 1
+
+        def _terminate(handle, *_args):
+            if handle in closed_handles:
+                used_after_close.append("TerminateJobObject")
+            return 1
+
+        def _close(handle):
+            closed_handles.append(handle)
+            return 1
+
+        fake_k32.QueryInformationJobObject.side_effect = _query
+        fake_k32.TerminateJobObject.side_effect = _terminate
+        fake_k32.SetInformationJobObject.return_value = 1
+        fake_k32.CloseHandle.side_effect = _close
+
+        job._k32 = fake_k32
+        job._assigned = True
+        job._handle = 0x1234
+        barrier = threading.Barrier(6)
+
+        def _worker(action: str) -> None:
+            barrier.wait()
+            if action == "terminate":
+                job.terminate()
+            elif action == "release":
+                job.release_for_keep()
+            else:
+                real_close()
+
+        threads = [
+            threading.Thread(target=_worker, args=(act,))
+            for act in ("terminate", "terminate", "close", "close", "release", "close")
+        ]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join(timeout=5)
+
+        self.assertEqual(closed_handles, [0x1234])
+        self.assertEqual(used_after_close, [])
+        self.assertLessEqual(fake_k32.QueryInformationJobObject.call_count, 1)
+
+        # 2. Real Job Object + subprocess: terminate() followed by close() must NOT open duplicate _exits handles.
+        sup_mod._exits.clear()
+        job2 = sup_mod._WinJobObject()
+        p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+        try:
+            self.assertTrue(job2.assign(p))
+            self.assertTrue(job2.terminate())
+            count_after_terminate = len(sup_mod._exits)
+            self.assertEqual(count_after_terminate, 1)
+            job2.close()
+            job2.close()
+            self.assertEqual(len(sup_mod._exits), count_after_terminate)
+            p.wait(timeout=5)
+            deadline = time.monotonic() + 5.0
+            while sup_mod.reap_exits() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertFalse(sup_mod.exiting())
+        finally:
+            if p.poll() is None:
+                p.kill()
+                p.wait(timeout=5)
+            job2.close()
+
+    def test_supervisor_stop_reaps_completed_exit_handles(self) -> None:
+        self.addCleanup(sup_mod._exits.clear)
+        sup_mod._exits.clear()
+        closed: list[int] = []
+        sup_mod._track_exit(lambda: True, lambda: closed.append(1))
+        self.assertEqual(len(sup_mod._exits), 1)
+        ok, _ = Supervisor(Config()).stop()
+        self.assertTrue(ok)
+        self.assertEqual(closed, [1])
+        self.assertEqual(len(sup_mod._exits), 0)
+
+    def test_supervisor_stop_joins_cancelled_start_during_popen_and_skips_sync_agents(self) -> None:
+        with isolated_env():
+            card = {"index": 0, "name": "NVIDIA GeForce RTX 5090", "vendor": "nvidia", "mem_total": 32607.0, "mem_free": 30000.0}
+            fake_launch = {
+                "ok": True,
+                "model_id": "gemma4-31b-q4xl-32g",
+                "api_model_id": "gemma-4",
+                "engine": "llama_gemma",
+                "engine_label": "llama.cpp b13435",
+                "family": "gemma4",
+                "plan": {"ok": True, "context": 49152, "needed_gib": 20.0},
+                "assets": {},
+                "cmd": [sys.executable, "-c", "import time; print('listening on http://127.0.0.1:18995', flush=True); time.sleep(30)"],
+                "env": dict(os.environ),
+            }
+
+            # Case 1: stop() called while supervisor-start is inside Popen() must wait for cleanup and kill stale child.
+            cfg1 = Config(api_host="127.0.0.1", api_port=18995, register_clients=False, agents=[])
+            sup1 = Supervisor(cfg1)
+            in_popen = threading.Event()
+            release_popen = threading.Event()
+            spawned: list[subprocess.Popen] = []
+            orig_popen = subprocess.Popen
+
+            def _slow_popen(cmd, **kw):
+                in_popen.set()
+                release_popen.wait(timeout=5.0)
+                p = orig_popen(cmd, **kw)
+                spawned.append(p)
+                return p
+
+            with (
+                mock.patch.object(sup_mod.subprocess, "Popen", side_effect=_slow_popen),
+                mock.patch.object(sup_mod.clients, "sync_agents", return_value=[]) as sync_mock,
+            ):
+                ok, _ = sup1.start(
+                    "gemma4-31b-q4xl-32g", "cuda", card,
+                    prepared_launch=fake_launch, skip_port_probe=True,
+                )
+                self.assertTrue(ok)
+                self.assertTrue(in_popen.wait(timeout=5.0))
+                start_thread = sup1._start_thread
+                self.assertIsNotNone(start_thread)
+
+                stop_done = threading.Event()
+                stop_result: list[tuple[bool, str]] = []
+
+                def _do_stop() -> None:
+                    stop_result.append(sup1.stop())
+                    stop_done.set()
+
+                t_stop = threading.Thread(target=_do_stop)
+                t_stop.start()
+                # stop() must block until supervisor-start unwinds Popen() and kills the stale child.
+                self.assertFalse(stop_done.wait(timeout=0.25))
+                release_popen.set()
+                self.assertTrue(stop_done.wait(timeout=10.0))
+                t_stop.join(timeout=5.0)
+
+            self.assertEqual(stop_result, [(True, "Stopped")])
+            assert start_thread is not None
+            self.assertFalse(start_thread.is_alive())
+            self.assertEqual(sup1.state, "stopped")
+            self.assertIsNone(sup1._proc)
+            self.assertEqual(len(spawned), 1)
+            self.assertFalse(sup_mod._pid_alive(spawned[0].pid))
+            sync_mock.assert_not_called()
+
+            # Case 2: stop() called while supervisor-start is inside clients.sync_agents() must join it
+            # and never transition state back to "running".
+            cfg2 = Config(api_host="127.0.0.1", api_port=18996, register_clients=False, agents=[])
+            sup2 = Supervisor(cfg2)
+            in_sync = threading.Event()
+            release_sync = threading.Event()
+
+            def _blocking_sync(*_a, **_kw):
+                in_sync.set()
+                release_sync.wait(timeout=5.0)
+                return [{"agent": "test", "ok": True}]
+
+            with (
+                mock.patch.object(sup_mod, "probe_api", return_value={"ok": True, "models": ["gemma-4"]}),
+                mock.patch.object(sup_mod.clients, "sync_agents", side_effect=_blocking_sync),
+            ):
+                ok2, _ = sup2.start(
+                    "gemma4-31b-q4xl-32g", "cuda", card,
+                    prepared_launch=fake_launch, skip_port_probe=True,
+                )
+                self.assertTrue(ok2)
+                self.assertTrue(in_sync.wait(timeout=5.0))
+                start_thread2 = sup2._start_thread
+                self.assertIsNotNone(start_thread2)
+
+                stop_done2 = threading.Event()
+                t_stop2 = threading.Thread(target=lambda: (sup2.stop(), stop_done2.set()))
+                t_stop2.start()
+                self.assertFalse(stop_done2.wait(timeout=0.25))
+                release_sync.set()
+                self.assertTrue(stop_done2.wait(timeout=10.0))
+                t_stop2.join(timeout=5.0)
+
+            assert start_thread2 is not None
+            self.assertFalse(start_thread2.is_alive())
+            self.assertEqual(sup2.state, "stopped")
+            self.assertIsNone(sup2._proc)
+
+            # Case 3: calling stop() from on_state_change (on supervisor-start thread itself) must not self-join deadlock.
+            cfg3 = Config(api_host="127.0.0.1", api_port=18997, register_clients=False, agents=[])
+            sup3 = Supervisor(cfg3)
+            callback_res: list[tuple[bool, str]] = []
+            callback_done = threading.Event()
+
+            def _stop_in_callback() -> None:
+                callback_res.append(sup3.stop())
+                callback_done.set()
+
+            with (
+                mock.patch.object(sup_mod, "probe_api", return_value={"ok": True, "models": ["gemma-4"]}),
+                mock.patch.object(sup_mod.clients, "sync_agents", return_value=[]),
+            ):
+                ok3, _ = sup3.start(
+                    "gemma4-31b-q4xl-32g", "cuda", card,
+                    prepared_launch=fake_launch, skip_port_probe=True, on_state_change=_stop_in_callback,
+                )
+                self.assertTrue(ok3)
+                self.assertTrue(callback_done.wait(timeout=5.0))
+            self.assertEqual(callback_res, [(True, "Stopped")])
+            self.assertEqual(sup3.state, "stopped")
+
+            # Case 4: cancel set right as probe_api() succeeds must prevent clients.sync_agents() from running.
+            cfg4 = Config(api_host="127.0.0.1", api_port=18998, register_clients=False, agents=[])
+            sup4 = Supervisor(cfg4)
+            probed4 = threading.Event()
+
+            def _probe_then_cancel(*_a, **_kw):
+                sup4._start_cancel.set()
+                probed4.set()
+                return {"ok": True, "models": ["gemma-4"]}
+
+            with (
+                mock.patch.object(sup_mod, "probe_api", side_effect=_probe_then_cancel),
+                mock.patch.object(sup_mod.clients, "sync_agents", return_value=[]) as sync_mock4,
+            ):
+                ok4, _ = sup4.start(
+                    "gemma4-31b-q4xl-32g", "cuda", card,
+                    prepared_launch=fake_launch, skip_port_probe=True,
+                )
+                self.assertTrue(ok4)
+                self.assertTrue(probed4.wait(timeout=5.0))
+                self.assertTrue(sup4.stop()[0])
+            sync_mock4.assert_not_called()
+
+            # Case 5: cancel right before trial replacement invokes plan_again() must prevent plan_again() from running.
+            cfg5 = Config(api_host="127.0.0.1", api_port=18999, register_clients=False, agents=[])
+            sup5 = Supervisor(cfg5)
+            plan_again_mock = mock.Mock(return_value={"ok": True})
+            exited_launch = dict(
+                fake_launch,
+                cmd=[sys.executable, "-c", "import sys; sys.exit(1)"],
+                plan_again=plan_again_mock,
+            )
+            fake_trial = mock.Mock(prefix=Path("."), key="k", name="n", family="gemma4")
+            spare_entered = threading.Event()
+
+            def _spare_cancel_then_call(launch_arg, trial_arg, plan_fn, log_arg):
+                del launch_arg, trial_arg, log_arg
+                sup5._start_cancel.set()
+                spare_entered.set()
+                return plan_fn()
+
+            with (
+                mock.patch.object(sup_mod.engine_trial, "pending", return_value=fake_trial),
+                mock.patch.object(sup_mod.engine_trial, "port_free", return_value=True),
+                mock.patch.object(sup_mod.engine_trial, "spare", side_effect=_spare_cancel_then_call),
+            ):
+                ok5, _ = sup5.start(
+                    "gemma4-31b-q4xl-32g", "cuda", card,
+                    prepared_launch=exited_launch, skip_port_probe=True,
+                )
+                self.assertTrue(ok5)
+                self.assertTrue(spare_entered.wait(timeout=5.0))
+                self.assertTrue(sup5.stop()[0])
+            plan_again_mock.assert_not_called()
+
+    def test_linux_process_group_termination_after_wrapper_exit_and_sigkill_escalation(self) -> None:
+        self.addCleanup(sup_mod._exits.clear)
+        sup_mod._exits.clear()
+
+        # Wrapper already exited (poll() == 1), but orphaned child in pgid=4444 ignores SIGTERM until SIGKILL.
+        signals_sent: list[tuple[int, int]] = []
+        group_alive = [True]
+        fake_now = [0.0]
+        sigkill_val = getattr(sup_mod.signal, "SIGKILL", 9)
+
+        def _fake_killpg(pgid: int, sig: int) -> None:
+            if sig == 0:
+                if not group_alive[0]:
+                    raise ProcessLookupError()
+                return
+            signals_sent.append((pgid, sig))
+            if sig == sigkill_val:
+                group_alive[0] = False
+
+        def _fake_sleep(dt: float) -> None:
+            fake_now[0] += max(dt, 1.0)
+
+        exited_wrapper = mock.Mock(pid=4444)
+        exited_wrapper.poll.return_value = 1
+
+        with (
+            mock.patch.object(sup_mod, "IS_WINDOWS", False),
+            mock.patch.object(sup_mod.os, "getpgrp", return_value=100, create=True),
+            mock.patch.object(sup_mod.os, "getpgid", side_effect=ProcessLookupError(), create=True),
+            mock.patch.object(sup_mod.os, "killpg", side_effect=_fake_killpg, create=True),
+            mock.patch.object(sup_mod.signal, "SIGKILL", sigkill_val, create=True),
+            mock.patch.object(sup_mod.time, "monotonic", side_effect=lambda: fake_now[0]),
+            mock.patch.object(sup_mod.time, "sleep", side_effect=_fake_sleep),
+        ):
+            self.assertTrue(sup_mod._terminate_process_tree(exited_wrapper, pgid=4444))
+            self.assertEqual(signals_sent, [(4444, sup_mod.signal.SIGTERM), (4444, sigkill_val)])
+            self.assertEqual(len(sup_mod._exits), 1)
+            self.assertFalse(sup_mod.exiting())
+
+            # Supervisor.stop() on Linux must also call _terminate_process_tree even when proc.poll() is not None.
+            sup = Supervisor(Config())
+            sup._proc = exited_wrapper
+            sup._pgid = 4444
+            sup.state = "running"
+            with mock.patch.object(sup_mod, "_terminate_process_tree", return_value=True) as term_mock:
+                ok, _ = sup.stop()
+            self.assertTrue(ok)
+            term_mock.assert_called_once_with(exited_wrapper, pgid=4444)
+
+            # _terminate_pid_tree() on Linux must track _group_gone(pgid) and escalate to SIGKILL even after pid exits.
+            sup_mod._exits.clear()
+            signals_sent.clear()
+            group_alive[0] = True
+            fake_now[0] = 0.0
+            with (
+                mock.patch.object(sup_mod, "_pid_alive", side_effect=[True, False, False]),
+                mock.patch.object(sup_mod.os, "getpgid", return_value=5555, create=True),
+            ):
+                self.assertTrue(sup_mod._terminate_pid_tree(5555))
+            self.assertEqual(signals_sent, [(5555, sup_mod.signal.SIGTERM), (5555, sigkill_val)])
+            self.assertEqual(len(sup_mod._exits), 1)
+            self.assertFalse(sup_mod.exiting())
+
+    def test_windows_terminate_pid_tree_tracks_descendant_handles_in_exits(self) -> None:
+        if os.name != "nt":
+            self.skipTest("Windows-only recovered --keep descendant tracking")
+        self.addCleanup(sup_mod._exits.clear)
+        sup_mod._exits.clear()
+        code = (
+            "import subprocess, sys; "
+            "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']); "
+            "print(p.pid, flush=True); p.wait()"
+        )
+        launcher = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, text=True)
+        child_pid = 0
+        try:
+            child_pid = int(launcher.stdout.readline().strip())
+            descendants = sup_mod._win_descendant_pids(launcher.pid)
+            self.assertIn(launcher.pid, descendants)
+            self.assertIn(child_pid, descendants)
+            self.assertTrue(sup_mod._terminate_pid_tree(launcher.pid))
+            self.assertGreaterEqual(len(sup_mod._exits), 2)
+            deadline = time.monotonic() + 10.0
+            while sup_mod.exiting() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertFalse(sup_mod.exiting())
+            self.assertFalse(sup_mod._pid_alive(launcher.pid))
+            self.assertFalse(sup_mod._pid_alive(child_pid))
+        finally:
+            if launcher.poll() is None:
+                launcher.kill()
+                launcher.wait(timeout=5)
+            if launcher.stdout is not None:
+                launcher.stdout.close()
+            if child_pid and sup_mod._pid_alive(child_pid):
+                subprocess.run(["taskkill", "/PID", str(child_pid), "/F"], capture_output=True)
+
+    def test_listening_pid_on_port_windows_get_extended_tcp_table_ipv4_and_ipv6(self) -> None:
+        if os.name != "nt":
+            self.skipTest("Windows-only GetExtendedTcpTable verification")
+        import socket
+
+        self.assertIsNone(sup_mod._listening_pid_on_port(0))
+        self.assertIsNone(sup_mod._listening_pid_on_port(70000))
+
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s4:
+            s4.bind(("127.0.0.1", 0))
+            s4.listen(1)
+            port4 = s4.getsockname()[1]
+            self.assertEqual(sup_mod._listening_pid_on_port(port4), os.getpid())
+
+        try:
+            with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as s6:
+                s6.bind(("::1", 0))
+                s6.listen(1)
+                port6 = s6.getsockname()[1]
+                self.assertEqual(sup_mod._listening_pid_on_port(port6), os.getpid())
+        except OSError:
+            pass
+
+    def test_listening_pid_on_port_linux_proc_fallback_when_ss_missing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            proc_root = Path(tmp)
+            (proc_root / "net").mkdir(parents=True)
+            # 0x1F43 == 8003 (LISTENING, state 0A), 0x1F45 == 8005 (ESTABLISHED, state 01)
+            (proc_root / "net" / "tcp").write_text(
+                "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"
+                "   0: 0100007F:1F43 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 555111 1 0\n"
+                "   1: 0100007F:1F45 0100007F:9999 01 00000000:00000000 00:00000000 00000000  1000        0 555999 1 0\n",
+                encoding="utf-8",
+            )
+            # 0x1F44 == 8004 (IPv6 LISTENING, state 0A)
+            (proc_root / "net" / "tcp6").write_text(
+                "  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"
+                "   0: 00000000000000000000000001000000:1F44 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 666222 1 0\n",
+                encoding="utf-8",
+            )
+            fd4 = proc_root / "4321" / "fd" / "7"
+            fd6 = proc_root / "8765" / "fd" / "9"
+            fd4.parent.mkdir(parents=True)
+            fd6.parent.mkdir(parents=True)
+            fd4.write_text("", encoding="utf-8")
+            fd6.write_text("", encoding="utf-8")
+
+            link_map = {
+                str(fd4): "socket:[555111]",
+                str(fd6): "socket:[666222]",
+            }
+
+            with mock.patch.object(sup_mod.os, "readlink", side_effect=lambda p: link_map[str(p)]):
+                self.assertEqual(sup_mod._listening_pid_from_proc(8003, proc_root), 4321)
+                self.assertEqual(sup_mod._listening_pid_from_proc(8004, proc_root), 8765)
+                self.assertIsNone(sup_mod._listening_pid_from_proc(8005, proc_root))
+                self.assertIsNone(sup_mod._listening_pid_from_proc(9999, proc_root))
+
+            with (
+                mock.patch.object(sup_mod, "IS_WINDOWS", False),
+                mock.patch.object(sup_mod.subprocess, "run", side_effect=FileNotFoundError("ss")),
+                mock.patch.object(sup_mod, "_listening_pid_from_proc", return_value=4321) as proc_fb,
+            ):
+                self.assertEqual(sup_mod._listening_pid_on_port(8003), 4321)
+                proc_fb.assert_called_once_with(8003)
+
+    def test_build_launch_spec_strata_multi_amd_sets_hip_visible_devices_for_qwen4_and_glimmer(self) -> None:
+        igpu = {"index": 0, "name": "AMD Radeon(TM) Graphics", "vendor": "amd", "mem_total": 512.0, "mem_free": 400.0}
+        rx7900 = {"index": 1, "name": "AMD Radeon RX 7900 XTX", "vendor": "amd", "mem_total": 24560.0, "mem_free": 22000.0}
+        rx6800 = {"index": 2, "name": "AMD Radeon RX 6800 XT", "vendor": "amd", "mem_total": 16368.0, "mem_free": 14000.0}
+        pkg = sup_mod.strata_engine.select_engine_package(rx6800)
+        assert pkg is not None
+
+        for mid, family, target_key in (
+            ("qwen4-strata-compact", "qwen4", "strata"),
+            ("muse-glimmer-strata-iq3", "muse", "glimmer"),
+        ):
+            with self.subTest(mid=mid), isolated_env() as root:
+                engine_dir = root / "engine"
+                engine_dir.mkdir(parents=True)
+                fake_plan = {
+                    "ok": True,
+                    "context": 65536,
+                    "slots": 1,
+                    "kv_k": "int8",
+                    "kv_v": "int8",
+                    "strata_backend": "hip",
+                    "strata_pkg": pkg,
+                    "needed_gib": 12.0,
+                }
+                fake_assets = {
+                    "engine_path": str(engine_dir),
+                    "control_path": str(root / "ctrl"),
+                    "comp_dir": str(root / "comp"),
+                    "target_path": str(root / "model.bin"),
+                    "ple_path": str(root / "ple.gguf"),
+                    "tokenizer_dir": str(root / "tok"),
+                    "strata_data_root": str(root / "data"),
+                    "dflash2_path": None,
+                    "vision_path": None,
+                }
+                fake_spec = {"engine": "strata", "family": family, "api_model_id": f"{mid}-api"}
+
+                def _fake_build(*_a, _engine_dir=engine_dir, **_kw):
+                    return (["strata"], {"PATH": str(_engine_dir)}, {"backend": "hip"})
+
+                def _fake_build_override(*_a, _engine_dir=engine_dir, **_kw):
+                    return (["strata"], {"PATH": str(_engine_dir), "HIP_VISIBLE_DEVICES": "0"}, {"backend": "hip"})
+
+                with (
+                    mock.patch.object(sup_mod.catalog, "get_model", return_value=fake_spec),
+                    mock.patch.object(sup_mod.catalog, "model_api_id", return_value=f"{mid}-api"),
+                    mock.patch.object(sup_mod.catalog, "subagent_api_id", return_value=f"{mid}-sub"),
+                    mock.patch.object(sup_mod.vram, "plan_fit", return_value=fake_plan),
+                    mock.patch.object(sup_mod.provision, "check_installation", return_value={"ready": True, "assets": fake_assets}),
+                    mock.patch.object(sup_mod.strata_engine, "build_command", side_effect=_fake_build),
+                    mock.patch.object(sup_mod.glimmer, "build_command", side_effect=_fake_build),
+                    mock.patch.object(sup_mod.strata_engine, "find_hip_device", return_value=2) as find_hip,
+                ):
+                    # 1. Single usable AMD card alongside Ryzen iGPU: must NOT set HIP_VISIBLE_DEVICES.
+                    with mock.patch.object(sup_mod.hardware, "pool_gpus", return_value=[igpu, rx6800]):
+                        single = sup_mod.build_launch_spec(Config(model=mid), mid, "hip", rx6800)
+                    self.assertTrue(single["ok"], single.get("error"))
+                    self.assertNotIn("HIP_VISIBLE_DEVICES", single["env"])
+                    find_hip.assert_not_called()
+
+                    # 2. Multiple usable AMD HIP cards via all_gpus: resolves HIP ordinal via find_hip_device.
+                    multi_all = sup_mod.build_launch_spec(
+                        Config(model=mid), mid, "hip", rx6800, all_gpus=[igpu, rx7900, rx6800],
+                    )
+                    self.assertTrue(multi_all["ok"], multi_all.get("error"))
+                    self.assertEqual(multi_all["env"].get("HIP_VISIBLE_DEVICES"), "2")
+                    self.assertEqual(find_hip.call_count, 1)
+
+                    # 3. Multiple usable AMD HIP cards via hardware.pool_gpus() fallback (standalone --dry-run path).
+                    find_hip.reset_mock()
+                    with mock.patch.object(sup_mod.hardware, "pool_gpus", return_value=[rx7900, rx6800]):
+                        multi_pool = sup_mod.build_launch_spec(Config(model=mid), mid, "hip", rx6800)
+                    self.assertTrue(multi_pool["ok"], multi_pool.get("error"))
+                    self.assertEqual(multi_pool["env"].get("HIP_VISIBLE_DEVICES"), "2")
+                    self.assertEqual(find_hip.call_count, 1)
+
+                    # 4. Explicit HIP_VISIBLE_DEVICES override is preserved without calling find_hip_device.
+                    find_hip.reset_mock()
+                    with (
+                        mock.patch.object(sup_mod.strata_engine, "build_command", side_effect=_fake_build_override),
+                        mock.patch.object(sup_mod.glimmer, "build_command", side_effect=_fake_build_override),
+                    ):
+                        explicit = sup_mod.build_launch_spec(
+                            Config(model=mid), mid, "hip", rx6800, all_gpus=[rx7900, rx6800],
+                        )
+                    self.assertTrue(explicit["ok"], explicit.get("error"))
+                    self.assertEqual(explicit["env"].get("HIP_VISIBLE_DEVICES"), "0")
+                    find_hip.assert_not_called()
+
+                    # 5. Ambiguous/unmatched multi-AMD returns ok=False with clear error.
+                    find_hip.side_effect = RuntimeError("Cannot tell which card is AMD Radeon RX 6800 XT")
+                    failed = sup_mod.build_launch_spec(
+                        Config(model=mid), mid, "hip", rx6800, all_gpus=[rx7900, rx6800],
+                    )
+                    self.assertFalse(failed["ok"])
+                    self.assertIn("Cannot tell which card", failed["error"])
+
 
 if __name__ == "__main__":
     unittest.main()

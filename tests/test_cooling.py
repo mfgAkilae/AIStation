@@ -76,6 +76,37 @@ class CoolingTests(unittest.TestCase):
         self.assertEqual([v for _, v in sensors.temperatures], [35.4, 35])
         self.assertEqual([v for _, v in sensors.flows], [150, 0])
 
+    def test_hwinfo_keeps_aquacomputer_flow_and_pump_devices_while_excluding_cpu_and_rpm(self):
+        rows = [
+            ("Aquacomputer high flow NEXT", "Water temperature", "31,4", "°C"),
+            ("Aquacomputer high flow NEXT", "Flow", "142.5", "l/h"),
+            ("Aquacomputer D5 NEXT Pump", "Water temperature", "32.8", "°C"),
+            ("Aquacomputer D5 NEXT Pump", "Pump speed", "2800", "RPM"),
+            ("Aquacomputer D5 NEXT Pump", "Water Pump Temp", "39.0", "°C"),
+            ("CPU AIO Cooler", "Water temperature", "35.0", "°C"),
+            ("AMD Ryzen Processor Loop", "Coolant", "36.0", "°C"),
+            ("CPU_Loop_Sensor", "Water Temp", "34.5", "°C"),
+            ("Aquacomputer QUADRO Fan Controller", "Coolant Temp", "30.2", "°C"),
+        ]
+        values = {}
+        for i, (sensor, label, raw, unit) in enumerate(rows):
+            values.update({
+                f"Sensor{i}": sensor,
+                f"Label{i}": label,
+                f"ValueRaw{i}": raw,
+                f"Value{i}": f"{raw} {unit}",
+            })
+        sensors = cooling._hwinfo_sensors(values)
+        self.assertEqual(
+            sensors.temperatures,
+            [
+                ("Aquacomputer high flow NEXT Water temperature", 31.4),
+                ("Aquacomputer D5 NEXT Pump Water temperature", 32.8),
+                ("Aquacomputer QUADRO Fan Controller Coolant Temp", 30.2),
+            ],
+        )
+        self.assertEqual(sensors.flows, [("Aquacomputer high flow NEXT Flow", 142.5)])
+
     def test_linux_gpu_and_shared_hwmon(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

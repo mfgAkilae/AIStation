@@ -751,7 +751,7 @@ class VramGuardTests(unittest.TestCase):
             config=config, vram_guard=vram_guard.VramGuard(), active_model_id=IQ3,
             tracker=types.SimpleNamespace(activity=activity), start_model=mock.Mock(return_value=(True, "ok")),
         )
-        station._vram_guard_restart = lambda: app.Station._vram_guard_restart(station)
+        station._vram_guard_restart = lambda *a, **kw: app.Station._vram_guard_restart(station, *a, **kw)
         return station
 
     SNAP = {"state": "running", "engine": "llama_qwen4", "pid": 4120, "external": False, "plan": {"runtime_backend": "vulkan"}}
@@ -788,7 +788,7 @@ class VramGuardTests(unittest.TestCase):
                 self._tick(station, 1400.0, 1)
             thread.assert_called_once()
             thread.call_args.kwargs["target"]()
-        station.start_model.assert_called_once_with(IQ3)
+        station.start_model.assert_called_once_with(IQ3, force_reload=True, select_active=False)
         self.assertIn("flat VRAM mode", station.vram_guard.snapshot()["message"])
 
     def test_quiet_engine_cuda_and_external_engines_are_left_alone(self) -> None:
@@ -864,7 +864,7 @@ class VramGuardTests(unittest.TestCase):
                 self._tick(station, 920.0, 1)
             thread.assert_called_once()
             thread.call_args.kwargs["target"]()
-            station.start_model.assert_called_once_with(IQ3)
+            station.start_model.assert_called_once_with(IQ3, force_reload=True, select_active=False)
 
             # Simulate new engine run (end_run preserves session cushion, clears tripped flag)
             station.vram_guard.end_run()
@@ -1018,6 +1018,251 @@ class VramGuardTests(unittest.TestCase):
         peak = qwen4.ista_vulkan_peak_mib(IQ3, cushioned["context"], cpu_layers=cushioned["cpu_layers"], dflash2=True)
         self.assertLessEqual(peak, 15200.0 - qwen4.ISTA_VK_BUDGET_MARGIN_MIB - 1280.0 + 32.0)
         self.assertTrue(any("VRAM guard cushion" in n for n in cushioned["notes"]))
+
+    def test_vram_guard_works_in_transparent_pool_with_concurrent_worker_and_syncs_reserve(self) -> None:
+        vk_snap = {
+            "state": "running", "engine": "llama_qwen4", "model_id": IQ3,
+            "pid": 4120, "external": False, "plan": {"runtime_backend": "vulkan"},
+        }
+        basalt_snap = {
+            "state": "running", "engine": "basalt", "model_id": "qwen4-basalt",
+            "pid": 5100, "external": False, "plan": {"runtime_backend": "cuda"},
+        }
+        vk_slot = types.SimpleNamespace(
+            worker=types.SimpleNamespace(state="running", snapshot=lambda: dict(vk_snap), config=Config()),
+            tracker=types.SimpleNamespace(activity="generating", history_seq=1, record_hardware_tick=lambda **_kw: None),
+            poll=None,
+        )
+        basalt_slot = types.SimpleNamespace(
+            worker=types.SimpleNamespace(state="running", snapshot=lambda: dict(basalt_snap), config=Config()),
+            tracker=types.SimpleNamespace(activity="idle", history_seq=1, record_hardware_tick=lambda **_kw: None),
+            poll=None,
+        )
+        reserve_calls: list[tuple[str, int]] = []
+        pool = types.SimpleNamespace(
+            automatic=True,
+            changed=threading.Condition(),
+            live={IQ3: vk_slot, "qwen4-basalt": basalt_slot},
+            routes={IQ3: types.SimpleNamespace(model=IQ3), "qwen4-basalt": types.SimpleNamespace(model="qwen4-basalt")},
+            router=types.SimpleNamespace(update_devices=lambda *_a, **_kw: None),
+            poll_targets=lambda: [(1, basalt_slot), (0, vk_slot)],
+            set_extra_vram_reserve=lambda mid, mib: reserve_calls.append((mid, mib)),
+            extra_vram_reserve_mib=0,
+        )
+        gpu_vk = {"index": 0, "vendor": "amd", "name": "AMD Radeon RX 6800 XT", "mem_used": 15600.0, "mem_total": 16368.0}
+        gpu_nv = {"index": 1, "vendor": "nvidia", "name": "NVIDIA RTX 5090", "mem_used": 20000.0, "mem_total": 32768.0}
+
+        station = types.SimpleNamespace(
+            config=types.SimpleNamespace(vulkan_flat_vram=True, save_path=lambda: Path("settings.json")),
+            vram_guard=vram_guard.VramGuard(),
+            active_model_id="qwen4-basalt",  # Different active_model_id; pool worker model_id must be targeted!
+            _stop=threading.Event(),
+            _lifecycle_lock=threading.RLock(),
+            supervisor=types.SimpleNamespace(
+                state="stopped", poll_adopted=lambda: None,
+                snapshot=lambda: {"state": "stopped", "engine": "", "plan": {}},
+            ),
+            desktop_pool=types.SimpleNamespace(pool=pool),
+            gpu_monitor=types.SimpleNamespace(latest=gpu_nv, all_gpus=[gpu_vk, gpu_nv], host={}),
+            optimizer=types.SimpleNamespace(check_idle=lambda _p: None),
+            # Unused single-model tracker is "idle" while Vulkan worker is "generating" (must check worker!).
+            tracker=types.SimpleNamespace(activity="idle", history_seq=1, record_hardware_tick=lambda **_kw: None),
+            start_model=mock.Mock(return_value=(True, "Starting")),
+        )
+        station._poll_engine = lambda *_a, **_kw: None
+        station._vram_guard_tick = lambda *a, **kw: app.Station._vram_guard_tick(station, *a, **kw)
+        station._vram_guard_restart = lambda *a, **kw: app.Station._vram_guard_restart(station, *a, **kw)
+
+        with mock.patch.object(wddm, "process_memory", return_value={"dedicated": 14500.0, "shared": 1330.0}), \
+                mock.patch.object(app.threading, "Thread") as thread_cls, \
+                mock.patch.object(vram_guard.time, "monotonic") as clock, \
+                self.assertLogs("ai-station", level="WARNING"):
+            # Let pool-telemetry threads run normally while intercepting only vram-guard-restart thread.
+            real_thread = threading.Thread
+            restart_targets: list = []
+
+            def thread_factory(*args, **kwargs):
+                if kwargs.get("name") == "vram-guard-restart":
+                    restart_targets.append(kwargs["target"])
+                    return mock.Mock()
+                return real_thread(*args, **kwargs)
+
+            thread_cls.side_effect = thread_factory
+            clock.return_value = 100.0
+            for _ in range(vram_guard.SPILL_SAMPLES):
+                app.Station._poll_metrics_once(station)
+            # Stopped single-model supervisor and Basalt worker must NOT wipe streak!
+            self.assertTrue(station.vram_guard.tripped)
+            self.assertTrue(station.vram_guard.restart_pending)
+            self.assertEqual(station.vram_guard.extra_reserve_mib, 1792)
+            self.assertEqual(pool.extra_vram_reserve_mib, 0)
+            self.assertEqual(reserve_calls[-1], (IQ3, 1792))
+            self.assertEqual(restart_targets, [])
+
+            # Even though single-model tracker is "idle", Vulkan worker is still "generating" -> no restart!
+            clock.return_value = 200.0
+            app.Station._poll_metrics_once(station)
+            self.assertEqual(restart_targets, [])
+
+            # Now Vulkan worker becomes idle while single-model tracker is busy -> restart triggers after idle window!
+            station.tracker.activity = "generating"
+            vk_slot.tracker.activity = "idle"
+            clock.return_value = 300.0
+            app.Station._poll_metrics_once(station)
+            self.assertEqual(restart_targets, [])
+            clock.return_value = 300.0 + vram_guard.RESTART_IDLE_S
+            app.Station._poll_metrics_once(station)
+            self.assertEqual(len(restart_targets), 1)
+            restart_targets[0]()
+            station.start_model.assert_called_once_with(IQ3, force_reload=True, select_active=False)
+
+            # Late restart callback after Stop/Unload clears event or removes live worker must NOT resurrect it.
+            station.start_model.reset_mock()
+            ev = station.vram_guard.event
+            station.vram_guard.clear_event()
+            app.Station._vram_guard_restart(station, IQ3, ev)
+            station.start_model.assert_not_called()
+
+            station.vram_guard.event = ev
+            pool.live.pop(IQ3, None)
+            app.Station._vram_guard_restart(station, IQ3, ev)
+            station.start_model.assert_not_called()
+
+    def test_vram_guard_pool_reserve_scoping_restart_preservation_and_clear_on_switch_or_gpu_change(self) -> None:
+        import json
+        import tempfile
+        import threading
+        import urllib.request
+        from ai_station import model_pool
+
+        with tempfile.TemporaryDirectory() as td:
+            cfg = Config(
+                mock=False,
+                open_window=False,
+                scan_dirs=[],
+                station_port=0,
+                api_port=8003,
+                config_path=str(Path(td) / "ai-station.json"),
+                storage_dir=td,
+            )
+            station = app.Station(cfg)
+            self.addCleanup(station.shutdown)
+            gpu_vk = {
+                "index": 0, "vendor": "amd", "name": "AMD Radeon RX 6800 XT",
+                "mem_total": 16368.0, "mem_used": 1024.0, "mem_free": 15344.0,
+            }
+            gpu_nv = {
+                "index": 1, "vendor": "nvidia", "name": "NVIDIA GeForce RTX 5090",
+                "mem_total": 32768.0, "mem_used": 1024.0, "mem_free": 31744.0,
+            }
+            station.gpu_monitor.all_gpus = [gpu_vk, gpu_nv]
+            station.gpu_monitor.latest = gpu_nv
+
+            routes = {
+                IQ3: model_pool.Route(IQ3, ()),
+                "qwen4-basalt": model_pool.Route("qwen4-basalt", ()),
+                "gemma4-12b-q8-16g": model_pool.Route("gemma4-12b-q8-16g", ()),
+            }
+            with mock.patch.object(model_pool, "pool_cards", return_value={0: gpu_vk, 1: gpu_nv}), \
+                    mock.patch.object(model_pool, "installed_routes", return_value=dict(routes)):
+                pool = model_pool.Pool(cfg, {"automatic": True}, Path(td), allow_empty=True, preserve_extras=True)
+            self.addCleanup(pool.close)
+            station.desktop_pool.pool = pool
+
+            # (a) Vulkan cushion must NOT leak globally to unrelated models in the pool.
+            app._sync_pool_vram_reserve(pool, IQ3, 1792)
+            self.assertEqual(pool.extra_vram_reserve_mib, 0)
+            self.assertEqual(pool._extra_reserve_for(pool.routes[IQ3]), 1792)
+            self.assertEqual(pool._extra_reserve_for(pool.routes["qwen4-basalt"]), 0)
+            self.assertEqual(pool._extra_reserve_for(pool.routes["gemma4-12b-q8-16g"]), 0)
+
+            # (b) _vram_guard_restart when active_model_id != target_mid preserves cushion, event, and active_model_id.
+            station.active_model_id = "qwen4-basalt"
+            ev = {"at": 1.0, "spill_mib": 1330, "action": ""}
+            station.vram_guard.event = ev
+            station.vram_guard.extra_reserve_mib = 1792
+            vk_slot = types.SimpleNamespace(
+                worker=types.SimpleNamespace(state="running", stop=lambda: (True, "")),
+                gpus=(0,),
+            )
+            with pool.changed:
+                pool.live[IQ3] = vk_slot
+
+            observed_at_start: list[tuple[str, int, int, bool]] = []
+            done_ev = threading.Event()
+            done_ev.set()
+
+            def fake_start_async(mid, *, preferred_gpus=None, force_reload=False):
+                del preferred_gpus
+                observed_at_start.append((
+                    mid,
+                    pool._extra_reserve_for(pool.routes[IQ3]),
+                    pool._extra_reserve_for(pool.routes["qwen4-basalt"]),
+                    force_reload,
+                ))
+                return "loading", done_ev, []
+
+            with mock.patch.object(pool, "start_async", side_effect=fake_start_async), \
+                    mock.patch.object(station.setup, "check", return_value={"state": "done"}):
+                station._vram_guard_restart(IQ3, ev)
+
+            self.assertEqual(observed_at_start, [(IQ3, 1792, 0, True)])
+            self.assertEqual(station.active_model_id, "qwen4-basalt")
+            self.assertIs(station.vram_guard.event, ev)
+            self.assertEqual(station.vram_guard.extra_reserve_mib, 1792)
+            # Cushion stays armed in the pool after _vram_guard_restart returns so async pool-load plans with it.
+            self.assertEqual(pool._extra_reserve_for(pool.routes[IQ3]), 1792)
+            self.assertEqual(pool._extra_reserve_for(pool.routes["qwen4-basalt"]), 0)
+
+            # (c1) Switching active model clears the OLD model's cushion and never leaks it onto the new model.
+            station.active_model_id = IQ3
+            observed_at_start.clear()
+            with mock.patch.object(pool, "start_async", side_effect=fake_start_async), \
+                    mock.patch.object(station.setup, "check", return_value={"state": "done"}):
+                ok, msg = station.switch_model("qwen4-basalt", auto_download=False, persist=False, async_start=True)
+            self.assertTrue(ok, msg)
+            self.assertEqual(station.active_model_id, "qwen4-basalt")
+            self.assertEqual(station.vram_guard.extra_reserve_mib, 0)
+            self.assertEqual(pool._extra_reserve_for(pool.routes[IQ3]), 0)
+            self.assertEqual(pool._extra_reserve_for(pool.routes["qwen4-basalt"]), 0)
+            self.assertEqual(observed_at_start[-1][2], 0)
+
+            # _select_switch_model clears prev_mid (not mid).
+            app._sync_pool_vram_reserve(pool, IQ3, 1536)
+            station.active_model_id = IQ3
+            station._select_switch_model("qwen4-basalt", persist=False)
+            self.assertEqual(pool._extra_reserve_for(pool.routes[IQ3]), 0)
+
+            # (c2) Changing gpu_match via /api/settings clears ALL pool cushions (including non-active models).
+            app._sync_pool_vram_reserve(pool, IQ3, 1536)
+            app._sync_pool_vram_reserve(pool, "gemma4-12b-q8-16g", 1024)
+            pool.extra_vram_reserve_mib = 512
+            httpd = app.make_http_server(station)
+            port = httpd.server_address[1]
+            threading.Thread(target=httpd.serve_forever, daemon=True).start()
+            try:
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/settings",
+                    data=json.dumps({"gpu_match": "6800 XT", "restart": False}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    self.assertEqual(resp.status, 200)
+                self.assertEqual(pool._extra_reserve_for(pool.routes[IQ3]), 0)
+                self.assertEqual(pool._extra_reserve_for(pool.routes["gemma4-12b-q8-16g"]), 0)
+                self.assertEqual(pool.extra_vram_reserve_mib, 0)
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+
+            # switch_gpu() also clears all pool cushions.
+            app._sync_pool_vram_reserve(pool, IQ3, 1280)
+            station.switch_gpu("5090")
+            self.assertEqual(pool._extra_reserve_for(pool.routes[IQ3]), 0)
+
+            with pool.changed:
+                pool.live.clear()
 
 
 class DashboardLayoutAndSpecTests(unittest.TestCase):

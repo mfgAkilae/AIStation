@@ -78,10 +78,29 @@ def _guard(prefix: Path, key: str):
                 msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
 
 
+def _load_for_update(prefix: Path, key: str) -> dict:
+    """Read selection.json strictly for an in-place update: only missing files start empty."""
+    path = directory(prefix, key) / "selection.json"
+    for attempt in range(5):
+        try:
+            raw = path.read_text(encoding="utf-8")
+            break
+        except FileNotFoundError:
+            return {}
+        except PermissionError:
+            if attempt == 4:
+                raise
+            time.sleep(0.05)
+    state = json.loads(raw)
+    if not isinstance(state, dict):
+        raise ValueError(f"Corrupt runtime selection state in {path}: expected JSON object")
+    return state
+
+
 def update(prefix: Path, key: str, change) -> dict:
     """Apply change(state) to the current state, so parallel writers cannot undo each other."""
     with _guard(prefix, key):
-        state = read(prefix, key)
+        state = _load_for_update(prefix, key)
         change(state)
         save(prefix, key, state)
         return state

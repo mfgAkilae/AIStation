@@ -337,3 +337,266 @@ class Benchmarks(unittest.TestCase):
             with self.assertRaises(ValueError):
                 station.optimizer.action({"action": "run", "models": ["unknown"]})
             self.assertFalse(station.optimizer.snapshot()["running"])
+
+    def test_abort_interrupts_blocked_non_streaming_request_promptly(self):
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        import time
+
+        received = threading.Event()
+        release = threading.Event()
+
+        class HangingHandler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                if length:
+                    self.rfile.read(length)
+                received.set()
+                release.wait(10)
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), HangingHandler) as server:
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            try:
+                cfg = Config(api_port=server.server_port, api_key="k")
+                worker = SimpleNamespace(config=cfg, api_model_id="demo", plan={})
+                for use_abort in (True, False):
+                    received.clear()
+                    cancel = threading.Event()
+                    outcome = []
+
+                    def worker_call(c=cancel, out=outcome):
+                        try:
+                            b.request(worker, c, [b.user("hi")], stream=False)
+                        except BaseException as exc:
+                            out.append(exc)
+
+                    t = threading.Thread(target=worker_call, daemon=True)
+                    t.start()
+                    self.assertTrue(received.wait(2))
+                    started = time.monotonic()
+                    if use_abort:
+                        b.abort(cancel)
+                    else:
+                        cancel.set()
+                    t.join(2)
+                    elapsed = time.monotonic() - started
+                    self.assertFalse(t.is_alive())
+                    self.assertLess(elapsed, 0.5)
+                    self.assertEqual(len(outcome), 1)
+                    self.assertIsInstance(outcome[0], b.Cancelled)
+            finally:
+                release.set()
+                server.shutdown()
+
+    def test_abort_interrupts_will_close_streaming_and_non_streaming_without_attribute_error(self):
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        import time
+
+        body_started = threading.Event()
+        release = threading.Event()
+        mode = {"stream": True}
+
+        class WillCloseHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                if length:
+                    self.rfile.read(length)
+                self.send_response(200)
+                self.send_header("Connection", "close")
+                if mode["stream"]:
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.end_headers()
+                    self.wfile.write(b'data: {"choices":[{"delta":{"content":"hi"}}]}\n\n')
+                    self.wfile.flush()
+                else:
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", "1024")
+                    self.end_headers()
+                    self.wfile.write(b'{"choices":')
+                    self.wfile.flush()
+                body_started.set()
+                release.wait(10)
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), WillCloseHandler) as server:
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            try:
+                cfg = Config(api_port=server.server_port, api_key="k")
+                worker = SimpleNamespace(config=cfg, api_model_id="demo", plan={})
+                for stream_flag in (True, False):
+                    for use_abort in (True, False):
+                        with self.subTest(stream=stream_flag, use_abort=use_abort):
+                            mode["stream"] = stream_flag
+                            body_started.clear()
+                            release.clear()
+                            cancel = threading.Event()
+                            outcome = []
+
+                            def worker_call(c=cancel, out=outcome, st=stream_flag):
+                                try:
+                                    b.request(worker, c, [b.user("hi")], stream=st)
+                                except BaseException as exc:
+                                    out.append(exc)
+
+                            t = threading.Thread(target=worker_call, daemon=True)
+                            t.start()
+                            self.assertTrue(body_started.wait(2))
+                            time.sleep(0.05)
+                            started = time.monotonic()
+                            if use_abort:
+                                b.abort(cancel)
+                            else:
+                                cancel.set()
+                            t.join(2)
+                            elapsed = time.monotonic() - started
+                            release.set()
+                            self.assertFalse(t.is_alive())
+                            self.assertLess(elapsed, 0.5)
+                            self.assertEqual(len(outcome), 1)
+                            self.assertIsInstance(outcome[0], b.Cancelled)
+            finally:
+                release.set()
+                server.shutdown()
+
+        # Defense in depth: AttributeError raised mid-read while cancelled must become Cancelled,
+        # and _shutdown_entry must never call conn.close() across threads.
+        cancel = threading.Event()
+        fake_conn = SimpleNamespace(
+            sock=None,
+            close=lambda: self.fail("abort must not call conn.close() from another thread"),
+        )
+        fake_entry = b._ActiveRequest(fake_conn)
+        b._shutdown_entry(fake_entry)
+
+        worker = SimpleNamespace(config=Config(), api_model_id="test", plan={})
+        with patch.object(b.http.client, "HTTPConnection") as conn_cls:
+            response = conn_cls.return_value.getresponse.return_value.__enter__.return_value
+            response.status = 200
+
+            def attr_race(_limit):
+                cancel.set()
+                raise AttributeError("'NoneType' object has no attribute 'read'")
+
+            response.read.side_effect = attr_race
+            with self.assertRaises(b.Cancelled):
+                b.request(worker, cancel, [b.user("hi")], stream=False)
+
+    def test_idle_agent_conflict_cancels_and_clears_examined_for_retry(self):
+        from ai_station.model_pool import PoolConflictError
+
+        worker = SimpleNamespace(engine_label="v1", state="running")
+        slot = SimpleNamespace(worker=worker, active=0, last_used=0.0)
+        pool = SimpleNamespace(
+            automatic=True, changed=threading.Condition(),
+            routes={"small": SimpleNamespace(model="small")}, live={"small": slot},
+            starting=None, _queue={}, closing=threading.Event(),
+            lease_resident=lambda name, cancel: (_ for _ in ()).throw(
+                PoolConflictError("active_generations", "Pool is busy")
+            ),
+            tuner=SimpleNamespace(enabled=False, error="", probes=[], summaries=lambda: []),
+        )
+        station = SimpleNamespace(
+            desktop_pool=SimpleNamespace(pool=pool), current_card=lambda: None,
+            config=Config(),
+        )
+        optimizer = b.Optimizer(station)
+        with patch.object(optimizer, "_idle_tune", return_value=False), \
+                patch.object(b, "history", return_value=[]), \
+                patch.object(b.threading, "Thread") as thread_cls:
+            optimizer.next_check = 0
+            optimizer.check_idle(pool)
+            self.assertIn(("small", "v1"), optimizer.examined)
+            thread_cls.call_args.kwargs["target"](*thread_cls.call_args.kwargs["args"])
+            self.assertNotIn(("small", "v1"), optimizer.examined)
+            self.assertEqual(optimizer.issues, [])
+            # Can retry on a later idle cycle once next_check elapses
+            optimizer.next_check = 0
+            optimizer.check_idle(pool)
+            self.assertEqual(thread_cls.call_count, 2)
+
+    def test_manual_benchmarks_and_tuning_disable_restore_prior_resident(self):
+        def run_scenario(scenario):
+            reloaded = []
+            worker_a = SimpleNamespace(engine="basalt", engine_label="v1", state="running", config=Config())
+            slot_a = SimpleNamespace(worker=worker_a, active=0, gpus=(0,), device_ids=("gpu-0",),
+                                     goal=("coding", 16384), plan={"slots": 1, "context": 16384})
+            worker_b = SimpleNamespace(engine="basalt", engine_label="v1", state="running", config=Config())
+            slot_b = SimpleNamespace(worker=worker_b, active=0, gpus=(0,), device_ids=("gpu-0",),
+                                     goal=None, plan={"slots": 1, "context": 16384})
+
+            pool = SimpleNamespace(
+                automatic=True, changed=threading.Condition(),
+                routes={"a": SimpleNamespace(model="a"), "b": SimpleNamespace(model="b")},
+                live={"a": slot_a}, starting=None, _stopping={}, _queue={},
+                closing=threading.Event(),
+                router=SimpleNamespace(devices=lambda: {0: {"index": 0, "display_active": False}}),
+                tuner=SimpleNamespace(enabled=True, error="", probes=[], pending={}, summaries=lambda: []),
+            )
+
+            @contextmanager
+            def fake_lease(name, **kwargs):
+                reloaded.append((name, kwargs))
+                if scenario == "failed_load" and name == "b":
+                    pool.live.clear()
+                    raise RuntimeError("VRAM full")
+                if name == "b":
+                    pool.live.clear()
+                    pool.live["b"] = slot_b
+                    yield worker_b
+                else:
+                    pool.live.clear()
+                    pool.live["a"] = slot_a
+                    yield worker_a
+
+            @contextmanager
+            def fake_trial_slots(name, slots, preferred):
+                pool.live.clear()
+                pool.live[name] = slot_a
+                try:
+                    yield worker_a
+                finally:
+                    pool.live.clear()
+
+            pool.lease = fake_lease
+            pool.trial_slots = fake_trial_slots
+            station = SimpleNamespace(
+                desktop_pool=SimpleNamespace(pool=pool),
+                current_card=lambda: {"index": 0, "uuid": "GPU-0", "name": "GPU"},
+                config=Config(),
+            )
+            opt = b.Optimizer(station)
+
+            def fake_tune(p, name, device, o):
+                p.live.clear()
+                o.action({"action": "tuning", "enabled": False})
+                raise b.Cancelled
+
+            with patch.object(b.threading, "Thread") as thread_cls, \
+                    patch.object(opt, "trial"), \
+                    patch.object(b.measured, "tune", side_effect=fake_tune):
+                if scenario == "quick_evicts":
+                    opt.start(["b"], full=False)
+                elif scenario == "full_unloads":
+                    opt.start(["a"], full=True)
+                elif scenario == "tuning_disabled":
+                    opt.start(["b"], full=False, tune=True, device="gpu-0")
+                elif scenario == "failed_load":
+                    opt.start(["b"], full=False)
+                thread_cls.call_args.kwargs["target"](*thread_cls.call_args.kwargs["args"])
+
+            self.assertIn("a", pool.live)
+            self.assertTrue(any(name == "a" for name, _ in reloaded))
+            if scenario == "tuning_disabled":
+                self.assertTrue(opt.user_cancelled)
+            if scenario == "failed_load":
+                self.assertEqual(opt.progress, "Completed with errors")
+
+        for scenario in ("quick_evicts", "full_unloads", "tuning_disabled", "failed_load"):
+            with self.subTest(scenario=scenario):
+                run_scenario(scenario)

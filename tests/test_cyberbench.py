@@ -346,6 +346,75 @@ class CyberBenchTests(unittest.TestCase):
         self.assertLess(html.index('value="full"'), html.index('value="cyber"'))
         self.assertLess(html.index('value="cyber"'), html.index('id="bmCyberBox"'))
 
+    def test_worker_crash_and_transport_errors_abort_and_do_not_inflate_scores(self):
+        with tempfile.TemporaryDirectory() as root:
+            cfg = Config(config_path=str(Path(root) / "station.json"))
+            cache = Path(root) / "cyber-datasets"
+            datasets, suites = _make_fixtures(cache)
+
+            # 1) Worker death after question 1 aborts immediately instead of looping all tasks
+            worker = SimpleNamespace(
+                config=cfg, api_model_id="cyber-m", engine="basalt",
+                engine_label="Basalt 0.10.0", state="running", plan={"context": 16384, "slots": 1},
+            )
+            calls = []
+
+            def crash_after_first(_w, _c, _m, **_k):
+                calls.append(1)
+                if len(calls) == 1:
+                    worker.state = "error"
+                    return {"content": "ANSWER: A"}
+                raise AssertionError("Should have aborted before sending task 2")
+
+            with patch.object(cb, "DATASETS", datasets), patch.object(cb, "SUITES", suites), \
+                    patch.object(b, "request", side_effect=crash_after_first):
+                with self.assertRaisesRegex(RuntimeError, "Worker stopped"):
+                    cb.run(worker, threading.Event(), cfg, ["cyber_quick"])
+            self.assertEqual(len(calls), 1)
+
+            # 2) Three consecutive transport errors abort instead of looping through remaining tasks
+            worker.state = "running"
+            calls.clear()
+
+            def transport_fail(_w, _c, _m, **_k):
+                calls.append(1)
+                if len(calls) == 1:
+                    return {"content": "ANSWER: A"}
+                raise TimeoutError("timed out")
+
+            with patch.object(cb, "DATASETS", datasets), patch.object(cb, "SUITES", suites), \
+                    patch.object(b, "request", side_effect=transport_fail):
+                with self.assertRaisesRegex(RuntimeError, "unreachable"):
+                    cb.run(worker, threading.Event(), cfg, ["cyber_quick"])
+            self.assertEqual(len(calls), 4)
+
+            # 3) Partial Inconclusive run excludes inconclusive items from valid_rate and omits inflated overall
+            calls.clear()
+
+            def mostly_inconclusive(_w, _c, _m, **_k):
+                calls.append(1)
+                if len(calls) == 1:
+                    return {"content": "ANSWER: A"}
+                raise b.Inconclusive("Incomplete response")
+
+            with patch.object(cb, "DATASETS", datasets), patch.object(cb, "SUITES", suites), \
+                    patch.object(b, "request", side_effect=mostly_inconclusive):
+                result = cb.run(worker, threading.Event(), cfg, ["cyber_quick"])
+            self.assertEqual(result["scored"], 1)
+            self.assertEqual(result["total"], 6)
+            self.assertEqual(result["invalid"], 5)
+            self.assertEqual(result["valid_rate"], round(100.0 * 1 / 6, 2))
+            self.assertIsNone(result["overall"])
+            self.assertIsNone(result["rating"])
+            self.assertIsNone(result["suites"]["cybermetric_80"]["score"])
+            self.assertIsNone(result["suites"]["cti_ate"]["score"])
+
+            # 4) Zero scored tasks raises Inconclusive instead of returning an empty run
+            with patch.object(cb, "DATASETS", datasets), patch.object(cb, "SUITES", suites), \
+                    patch.object(b, "request", side_effect=b.Inconclusive("Incomplete response")):
+                with self.assertRaises(b.Inconclusive):
+                    cb.run(worker, threading.Event(), cfg, ["cyber_quick"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -23,7 +23,7 @@ from . import runtime_store
 from .. import converted
 from ..config import discover_sibling_assets, linux_ld_library_path
 from . import basalt_ista
-from .runtime_download import download_verified, replace_dir_with_retry
+from .runtime_download import _safe_tar_members, download_verified, replace_dir_with_retry
 
 KEY = "qwen4-basalt"
 KEY_NVIDIA_NVFP4 = "qwen4-basalt-nvidia-nvfp4"
@@ -1596,12 +1596,12 @@ def find_runtime(own_prefix: Path, *, need_loop: bool = False, model_id: str | N
     True, requires a loop build.
     """
     roots = [own_prefix, *discover_sibling_assets()["qwen_prefixes"]]
-    managed: Path | None = None
+    managed_list: list[Path] = []
     for key in (("basalt-loop",) if need_loop else ("basalt", "basalt-loop")):
         cand = runtime_store.selected(own_prefix, key)
         if cand and _has_core(cand) and find_py_env(own_prefix, cand):
-            managed = cand
-            break
+            managed_list.append(cand)
+    managed: Path | None = managed_list[0] if managed_list else None
 
     local: Path | None = None
     for build_name in (*LOCAL_PREFERRED_BUILDS, "basalt-0.7.3-loop2"):
@@ -1639,7 +1639,7 @@ def find_runtime(own_prefix: Path, *, need_loop: bool = False, model_id: str | N
 
     if is_glm5(model_id):
         usable = supports_glm5_exl3 if is_glm5_exl3(model_id) else supports_glm5
-        cands = [c for c in (managed, local) if c is not None]
+        cands = [*managed_list, *([local] if local is not None else [])]
         for root in roots:
             if (root / "engine").is_dir():
                 cands.extend(c for c in (root / "engine").glob("basalt-*")
@@ -1650,7 +1650,7 @@ def find_runtime(own_prefix: Path, *, need_loop: bool = False, model_id: str | N
     if is_museglimmer(model_id):
         # Prefer a Basalt 0.10.0+ runtime with native `museglimmer` support whenever installed.
         muse_cands: list[Path] = []
-        for cand in (managed, local):
+        for cand in (*managed_list, local):
             if cand is not None and supports_museglimmer(cand):
                 muse_cands.append(cand)
         for root in roots:
@@ -1666,7 +1666,7 @@ def find_runtime(own_prefix: Path, *, need_loop: bool = False, model_id: str | N
     if is_mistral5(model_id):
         # Prefer a Basalt 0.10.0+ (or 0.9.0+) runtime with native `mistral5` support whenever installed.
         m5_cands: list[Path] = []
-        for cand in (managed, local):
+        for cand in (*managed_list, local):
             if cand is not None and supports_mistral5(cand):
                 m5_cands.append(cand)
         for root in roots:
@@ -1686,8 +1686,6 @@ def find_runtime(own_prefix: Path, *, need_loop: bool = False, model_id: str | N
     m_ver = _runtime_version(managed)
     l_ver = _runtime_version(local)
     if l_ver[:3] > m_ver[:3]:
-        return local
-    if is_glm5(model_id) and l_ver[:3] == m_ver[:3] and l_ver[3] > m_ver[3]:
         return local
     return managed
 
@@ -1771,18 +1769,16 @@ def find_model_file(
                             return pack
                     except OSError:
                         continue
-        muse_req = frozenset({"meta", "gguf", "tokenizer/vocab.json"})
         for folder in dirs:
             pack = folder / pack_name
-            if basalt_ista.verify_pack_header(pack, min_bytes=14 * (1024 ** 3), required_sections=muse_req):
+            if basalt_ista.verify_pack_header(pack, min_bytes=MUSE_MIN_PACK_BYTES, required_sections=MUSE_REQUIRED_SECTIONS):
                 return pack
         return None
     if is_mistral5(model_id):
         if is_mistral5_checkpoint_build(model_id):
-            m5_req = frozenset({"meta", "gguf", "experts"})
             for folder in dirs:
                 pack = folder / pack_name
-                if basalt_ista.verify_pack_header(pack, min_bytes=50 * (1024 ** 3), required_sections=m5_req):
+                if basalt_ista.verify_pack_header(pack, min_bytes=MISTRAL5_MIN_PACK_BYTES, required_sections=MISTRAL5_REQUIRED_SECTIONS):
                     return pack
             return None
         preferred_sizes = (spec["size"], *spec["legacy_sizes"])
@@ -1794,10 +1790,9 @@ def find_model_file(
                         return pack
                 except OSError:
                     continue
-        m5_req = frozenset({"meta", "gguf", "experts"})
         for folder in dirs:
             pack = folder / pack_name
-            if basalt_ista.verify_pack_header(pack, min_bytes=50 * (1024 ** 3), required_sections=m5_req):
+            if basalt_ista.verify_pack_header(pack, min_bytes=MISTRAL5_MIN_PACK_BYTES, required_sections=MISTRAL5_REQUIRED_SECTIONS):
                 return pack
         return None
     preferred_sizes = (spec["size"], *spec["legacy_sizes"])
@@ -2102,6 +2097,12 @@ def _converter_subprocess_spec(
     return cmd, env
 
 
+MUSE_REQUIRED_SECTIONS = frozenset({"meta", "gguf", "tokenizer/vocab.json"})
+MUSE_MIN_PACK_BYTES = 14 * (1024 ** 3)
+MISTRAL5_REQUIRED_SECTIONS = frozenset({"meta", "gguf", "experts"})
+MISTRAL5_MIN_PACK_BYTES = 50 * (1024 ** 3)
+
+
 def _cleanup_tmp_pack(tmp_out: Path) -> None:
     for cand in (tmp_out, tmp_out.with_name(tmp_out.name + ".part"), tmp_out.with_name(tmp_out.name + ".partial")):
         try:
@@ -2169,6 +2170,7 @@ def convert_museglimmer_via_basalt_python(
             text=True,
             encoding="utf-8",
             errors="replace",
+            start_new_session=os.name != "nt",
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         tail: list[str] = []
@@ -2208,7 +2210,11 @@ def convert_museglimmer_via_basalt_python(
             raise RuntimeError(f"Basalt Muse Glimmer conversion failed: {detail}")
         if not tmp_out.is_file():
             raise RuntimeError("Basalt Muse Glimmer conversion finished without producing output pack.")
-        os.replace(tmp_out, out_pack)
+        if not basalt_ista.verify_pack_header(
+            tmp_out, min_bytes=MUSE_MIN_PACK_BYTES, required_sections=MUSE_REQUIRED_SECTIONS,
+        ):
+            raise RuntimeError("Basalt Muse Glimmer conversion produced an incomplete or invalid output pack.")
+        basalt_ista.move_no_replace(tmp_out, out_pack)
     if progress_cb:
         progress_cb(100, 100)
     return out_pack
@@ -2254,79 +2260,72 @@ def convert_mistral5_via_basalt_python(
             f"Basalt Mistral 5 converter not found at {conv}. "
             "Run Setup/Load to install the Basalt 0.10.0 converter tools automatically."
         )
-    out_pack.parent.mkdir(parents=True, exist_ok=True)
-    tmp_out = out_pack.with_suffix(out_pack.suffix + ".tmp")
-    eff_workers = workers if workers > 0 else max(4, min(16, os.cpu_count() or 8))
-    script_args = [
-        "--checkpoint", str(checkpoint_dir.resolve()),
-        "--out", str(tmp_out.resolve()),
-        "--name", name,
-        "--workers", str(eff_workers),
-        "--force",
-    ]
-    cmd, env = _converter_subprocess_spec(py_exe, vendor_dir, tool_root, conv, script_args)
+    stage = (nullcontext(out_pack.parent) if basalt_ista.managed_stage_for(out_pack) is not None
+             else basalt_ista.owned_build_stage(out_pack.parent))
+    with stage as output:
+        tmp_out = output / "model.basalt.tmp"
+        eff_workers = workers if workers > 0 else max(4, min(16, os.cpu_count() or 8))
+        script_args = [
+            "--checkpoint", str(checkpoint_dir.resolve()),
+            "--out", str(tmp_out.resolve()),
+            "--name", name,
+            "--workers", str(eff_workers),
+            "--force",
+        ]
+        guard = Path(basalt_ista.__file__).with_suffix(".py").resolve()
+        args = ["--stage-worker", str(output.parent.resolve()), str(conv.resolve()), *script_args]
+        cmd, env = _converter_subprocess_spec(py_exe, vendor_dir, tool_root, guard, args)
 
-    proc = subprocess.Popen(
-        cmd,
-        cwd=str(tool_root.resolve()),
-        env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-    )
-    tail: list[str] = []
-    pct = 5
-    if progress_cb:
-        progress_cb(pct, 100)
-    assert proc.stdout is not None
-    cancelled_run = False
-    try:
-        for line in proc.stdout:
-            if cancel_event and cancel_event.is_set():
-                cancelled_run = True
-                proc.terminate()
-                raise InterruptedError("Mistral 5 Nano Basalt conversion cancelled")
-            msg = line.strip()
-            if msg:
-                tail.append(msg)
-                if len(tail) > 25:
-                    tail.pop(0)
-                if log_cb:
-                    log_cb(msg)
-                low = msg.lower()
-                if "experts" in low:
-                    pct = max(pct, 35)
-                elif "gguf" in low or "vision" in low:
-                    pct = max(pct, 75)
-                elif "done:" in low or "wrote" in low:
-                    pct = 98
-                if progress_cb:
-                    progress_cb(pct, 100)
-        rc = proc.wait()
-    finally:
-        if proc.poll() is None:
-            proc.terminate()
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait(timeout=5)
-        try:
-            proc.stdout.close()
-        except OSError:
-            pass
-        if cancelled_run:
-            _cleanup_tmp_pack(tmp_out)
-    if rc != 0:
-        _cleanup_tmp_pack(tmp_out)
-        detail = tail[-1] if tail else f"exit code {rc}"
-        raise RuntimeError(f"Basalt Mistral 5 conversion failed: {detail}")
-    if not tmp_out.is_file():
-        raise RuntimeError("Basalt Mistral 5 conversion finished without producing output pack.")
-    os.replace(tmp_out, out_pack)
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(tool_root.resolve()),
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            start_new_session=os.name != "nt",
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        tail: list[str] = []
+        pct = 5
+        with basalt_ista.watch_conversion(proc, cancel_event):
+            if progress_cb:
+                progress_cb(pct, 100)
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                if cancel_event and cancel_event.is_set():
+                    raise InterruptedError("Mistral 5 Nano Basalt conversion cancelled")
+                msg = line.strip()
+                if msg:
+                    tail.append(msg)
+                    if len(tail) > 25:
+                        tail.pop(0)
+                    if log_cb:
+                        log_cb(msg)
+                    low = msg.lower()
+                    if "experts" in low:
+                        pct = max(pct, 35)
+                    elif "gguf" in low or "vision" in low:
+                        pct = max(pct, 75)
+                    elif "done:" in low or "wrote" in low:
+                        pct = 98
+                    if progress_cb:
+                        progress_cb(pct, 100)
+            rc = proc.wait()
+        if cancel_event and cancel_event.is_set():
+            raise InterruptedError("Mistral 5 Nano Basalt conversion cancelled")
+        if rc != 0:
+            detail = tail[-1] if tail else f"exit code {rc}"
+            raise RuntimeError(f"Basalt Mistral 5 conversion failed: {detail}")
+        if not tmp_out.is_file():
+            raise RuntimeError("Basalt Mistral 5 conversion finished without producing output pack.")
+        if not basalt_ista.verify_pack_header(
+            tmp_out, min_bytes=MISTRAL5_MIN_PACK_BYTES, required_sections=MISTRAL5_REQUIRED_SECTIONS,
+        ):
+            raise RuntimeError("Basalt Mistral 5 conversion produced an incomplete or invalid output pack.")
+        basalt_ista.move_no_replace(tmp_out, out_pack)
     if progress_cb:
         progress_cb(100, 100)
     return out_pack
@@ -2428,18 +2427,45 @@ def install_loop_adapter(models_root: Path, mode: str, progress, cancelled, log)
 
 def _extract_archive(archive: Path, stage: Path, cancelled) -> Path:
     """Extract a `.zip` or `.tar.gz` archive into `stage`, flattening a single top-level directory."""
+    stage.mkdir(parents=True, exist_ok=True)
+    root = stage.resolve()
     if archive.name.endswith(".zip"):
         with zipfile.ZipFile(archive) as packed:
-            for entry in packed.infolist():
-                if cancelled():
+            infos = packed.infolist()
+            for entry in infos:
+                name = entry.filename
+                parts = name.replace("\\", "/").split("/")
+                mode = (entry.external_attr >> 16) & 0o170000
+                if (
+                    name.startswith(("/", "\\"))
+                    or re.match(r"^[A-Za-z]:", name)
+                    or ".." in parts
+                    or (mode and stat.S_ISLNK(mode))
+                ):
+                    raise ValueError(f"Unsafe path in archive: {name}")
+                out = (stage / name).resolve()
+                if not out.is_relative_to(root):
+                    raise ValueError(f"Unsafe path in archive: {name}")
+            for entry in infos:
+                if cancelled and cancelled():
                     raise InterruptedError("Cancelled")
                 packed.extract(entry, stage)
     else:
         with tarfile.open(archive, "r:*") as packed:
             for member in packed.getmembers():
-                if cancelled():
+                mname = member.name
+                parts = mname.replace("\\", "/").split("/")
+                if mname.startswith(("/", "\\")) or re.match(r"^[A-Za-z]:", mname) or ".." in parts:
+                    raise ValueError(f"Unsafe path in archive: {mname}")
+            members = _safe_tar_members(packed, stage)
+            use_filter = hasattr(tarfile, "data_filter")
+            for member in members:
+                if cancelled and cancelled():
                     raise InterruptedError("Cancelled")
-                packed.extract(member, stage)
+                if use_filter:
+                    packed.extract(member, stage, filter="data")
+                else:
+                    packed.extract(member, stage)
     children = [p for p in stage.iterdir() if not p.name.startswith(".")]
     if len(children) == 1 and children[0].is_dir() and _has_core(children[0]):
         return children[0]

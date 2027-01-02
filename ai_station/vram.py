@@ -852,6 +852,13 @@ def _plan_basalt_muse(req: _FitRequest) -> dict:
     split_reserve_mib = base_reserve_mib if use_split else 0.0
     reserve_mib = base_reserve_mib + vision_reserve_mib + split_reserve_mib + float(extra_vram_reserve_mib)
     fit_margin_mib = 256.0  # WDDM / cudaMemGetInfo vs nvidia-smi drift headroom
+    # 16 GB Blackwell uses PR #3363 host-RAM layer offload (~12.84 GiB base GPU footprint + 0.5 GiB reserve).
+    eff_fixed_mib = (12.84 * 1024.0) if single_16g_offload else fixed_mib
+    eff_reserve_mib = (
+        (512.0 + vision_reserve_mib + float(extra_vram_reserve_mib))
+        if single_16g_offload
+        else reserve_mib
+    )
 
     kv_bytes_table = {"nvfp4": 3744, "fp8": 6656, "int8": 7072, "fp16": 13312}
     kv_base_table = {"nvfp4": 227.0, "fp8": 148.5, "int8": 153.5, "fp16": 227.0}
@@ -863,12 +870,12 @@ def _plan_basalt_muse(req: _FitRequest) -> dict:
         return base + (ctx_tok * bpt) / (1024.0 ** 2)
 
     def _muse_total_mib(ctx_tok: int, mode_name: str) -> float:
-        return fixed_mib + reserve_mib + _muse_kv_mib(ctx_tok, mode_name)
+        return eff_fixed_mib + eff_reserve_mib + _muse_kv_mib(ctx_tok, mode_name)
 
     def _muse_max_ctx_for(mode_name: str, budget_mib: float, cap_tok: int) -> int:
         bpt = kv_bytes_table.get(mode_name, 7072)
         base = kv_base_table.get(mode_name, 153.5) - drafter_ring_delta
-        avail_kv_mib = budget_mib - fixed_mib - reserve_mib - fit_margin_mib - base
+        avail_kv_mib = budget_mib - eff_fixed_mib - eff_reserve_mib - fit_margin_mib - base
         if avail_kv_mib <= 0:
             return 0
         raw_tok = int((avail_kv_mib * (1024.0 ** 2)) / bpt)
@@ -883,65 +890,60 @@ def _plan_basalt_muse(req: _FitRequest) -> dict:
         return 0
 
     req_ctx = int(config.context_size or 0)
-    target_ctx = max(8192, min(1_048_576, req_ctx)) if req_ctx > 0 else 1_048_576
+    at_mode = str(config.autotune_mode or "balanced").strip().lower()
+    default_ctx = 65_536 if (single_16g_offload and at_mode != "max_context") else 1_048_576
+    target_ctx = max(8192, min(1_048_576, req_ctx)) if req_ctx > 0 else default_ctx
     vram_insufficient = False
     min_needed_mib = _muse_total_mib(8_192, "nvfp4" if raw_kv == "auto" else kv_mode)
 
-    if single_16g_offload:
-        # 16 GB Blackwell uses PR #3363 host-RAM layer offload (64K–128K default).
-        basalt_ctx = target_ctx if req_ctx > 0 else 65_536
-    else:
+    need_target_mib = _muse_total_mib(target_ctx, kv_mode)
+    # When KV is Auto and the preferred mode (int8/fp8) does not fit target_ctx in VRAM,
+    # step down to Basalt 0.10.0's native hybrid NVFP4 KV (3.7 KiB/pos) to keep full context.
+    if (
+        raw_kv == "auto"
+        and kv_mode != "nvfp4"
+        and (config.fit_context or req_ctx == 0)
+        and (need_target_mib + fit_margin_mib) > eff_free_mib
+    ):
+        orig_kv = kv_mode
+        kv_mode = "nvfp4"
+        kv_downgraded = True
+        notes.append(
+            f"Auto-switched Muse KV from {orig_kv.upper()} to NVFP4 (3.7 KiB/pos) "
+            f"to fit {target_ctx:,} context in {eff_free_gib:.1f} GiB free VRAM"
+        )
         need_target_mib = _muse_total_mib(target_ctx, kv_mode)
-        # When KV is Auto and the preferred mode (int8/fp8) does not fit target_ctx in VRAM,
-        # step down to Basalt 0.10.0's native hybrid NVFP4 KV (3.7 KiB/pos) to keep full context.
-        if (
-            raw_kv == "auto"
-            and kv_mode != "nvfp4"
-            and (config.fit_context or req_ctx == 0)
-            and (need_target_mib + fit_margin_mib) > eff_free_mib
-        ):
-            orig_kv = kv_mode
-            kv_mode = "nvfp4"
-            kv_downgraded = True
-            notes.append(
-                f"Auto-switched Muse KV from {orig_kv.upper()} to NVFP4 (3.7 KiB/pos) "
-                f"to fit {target_ctx:,} context in {eff_free_gib:.1f} GiB free VRAM"
-            )
-            need_target_mib = _muse_total_mib(target_ctx, kv_mode)
 
-        if (need_target_mib + fit_margin_mib) <= eff_free_mib:
-            basalt_ctx = target_ctx
-        elif config.fit_context or req_ctx == 0:
-            fitted_ctx = _muse_max_ctx_for(kv_mode, eff_free_mib, target_ctx)
-            if fitted_ctx >= 8_192:
-                basalt_ctx = fitted_ctx
-                kv_hint = (
-                    " (select NVFP4 KV for full 1M context)"
-                    if kv_mode != "nvfp4"
-                    else ""
-                )
-                warnings.append(
-                    f"Fitted Muse context {target_ctx:,} → {fitted_ctx:,} for {kv_mode.upper()} KV "
-                    f"in {eff_free_gib:.1f} GiB free VRAM{kv_hint}."
-                )
-            else:
-                basalt_ctx = 8_192
-                vram_insufficient = True
-        else:
-            basalt_ctx = target_ctx
-            warnings.append(
-                f"Auto-fit context is off; requesting {target_ctx:,} tokens with {kv_mode.upper()} KV "
-                f"(~{need_target_mib / 1024.0:.1f} GiB needed vs {eff_free_gib:.1f} GiB free)."
+    if (need_target_mib + fit_margin_mib) <= eff_free_mib:
+        basalt_ctx = target_ctx
+    elif config.fit_context or req_ctx == 0:
+        fitted_ctx = _muse_max_ctx_for(kv_mode, eff_free_mib, target_ctx)
+        if fitted_ctx >= 8_192:
+            basalt_ctx = fitted_ctx
+            kv_hint = (
+                " (select NVFP4 KV for full 1M context)"
+                if kv_mode != "nvfp4"
+                else ""
             )
-            if eff_free_mib < _muse_total_mib(8_192, kv_mode):
-                vram_insufficient = True
+            warnings.append(
+                f"Fitted Muse context {target_ctx:,} → {fitted_ctx:,} for {kv_mode.upper()} KV "
+                f"in {eff_free_gib:.1f} GiB free VRAM{kv_hint}."
+            )
+        else:
+            basalt_ctx = 8_192
+            vram_insufficient = True
+    else:
+        basalt_ctx = target_ctx
+        warnings.append(
+            f"Auto-fit context is off; requesting {target_ctx:,} tokens with {kv_mode.upper()} KV "
+            f"(~{need_target_mib / 1024.0:.1f} GiB needed vs {eff_free_gib:.1f} GiB free)."
+        )
+        if eff_free_mib < _muse_total_mib(8_192, kv_mode):
+            vram_insufficient = True
 
     kv_gib = round(_muse_kv_mib(basalt_ctx, kv_mode) / 1024.0, 2)
-    fixed_gib = round(fixed_mib / 1024.0, 2)
-    needed_gib = round(
-        (12.84 + kv_gib + 0.5) if single_16g_offload else (_muse_total_mib(basalt_ctx, kv_mode) / 1024.0),
-        1,
-    )
+    fixed_gib = round(eff_fixed_mib / 1024.0, 2)
+    needed_gib = round(_muse_total_mib(basalt_ctx, kv_mode) / 1024.0, 1)
     min_total_req = float(spec_pack.get("min_total_mib", 15_000))
     min_free_req = float(spec_pack.get("min_free_mib", 11_000))
     ok = (not card) or (
@@ -1292,6 +1294,17 @@ def _plan_basalt(req: _FitRequest) -> dict:
             notes.append("EXL3 peer mode requires Basalt 0.9.0-loop2+ (older runtimes fall back to solo GPU 0).")
     est_need = float(spec_pack.get("est_vram_gib", 29.0 if is_mxfp8 else 26.5))
     min_gib_lbl = "12 GB" if min_total_req <= 11_000 else ("16 GB" if min_total_req <= 15_000 else "32 GB")
+    if ok and free_mib > 0:
+        needed_gib = round(min(est_need, max(min_free_req, free_mib) / 1024.0), 2)
+    elif not ok and blackwell and total_mib >= min_total_req:
+        needed_gib = round(min(est_need, min_free_req / 1024.0), 2)
+    else:
+        needed_gib = est_need
+    fixed_gib = (
+        round(min(needed_gib, max(6.0, free_mib / 1024.0 - 0.7)), 1)
+        if (ok and free_mib)
+        else (round(min(est_need, max(8.0, free_mib / 1024.0 - 0.7)), 1) if free_mib else est_need)
+    )
     return {
         "ok": ok,
         "model_id": mid,
@@ -1303,9 +1316,9 @@ def _plan_basalt(req: _FitRequest) -> dict:
         "kv_v": kv_mode,
         "kv_label": kv_note,
         "kv_downgraded": False,
-        "fixed_gib": round(min(est_need, max(8.0, free_mib / 1024.0 - 0.7)), 1) if free_mib else est_need,
+        "fixed_gib": fixed_gib,
         "kv_gib": 0.0,
-        "needed_gib": est_need,
+        "needed_gib": needed_gib,
         "free_gib": round(free_mib / 1024.0, 2),
         "spec_type": basalt_spec,
         "basalt_memory_effective": effective_mem,
@@ -1767,8 +1780,14 @@ def _plan_llama_mistral5(req: _FitRequest) -> dict:
     eff_free_gib = (free_mib / 1024.0 if card else 30.0) + (
         float(second_card.get("mem_free") or 0.0) / 1024.0 if (use_split and second_card) else 0.0
     )
-    headroom_gib = 1.15 if os.name == "nt" else 0.45
-    runtime_gib = 1.25 + 0.21 * slots + 0.25 * max(0, slots - 1)
+    if use_split and second_card:
+        sec_total_gib = float(second_card.get("mem_total") or second_card.get("mem_free") or 0.0) / 1024.0
+        headroom_gib = 2 * SPLIT_FIT_TARGET_MIB / 1024.0 + SPLIT_LAYER_MARGIN_GIB
+        split_overhead_gib = SPLIT_BASE_GIB + GEMMA_RUNTIME_CARD_FRACTION * sec_total_gib
+    else:
+        headroom_gib = 1.15 if os.name == "nt" else 0.45
+        split_overhead_gib = 0.0
+    runtime_gib = 1.25 + 0.21 * slots + 0.25 * max(0, slots - 1) + split_overhead_gib
 
     at_mode = str(config.autotune_mode or "balanced").strip().lower()
     explicit_ctx = int(config.context_size or 0) > 0
@@ -1825,9 +1844,11 @@ def _plan_llama_mistral5(req: _FitRequest) -> dict:
         if not kv_explicit and (kv_k != "q4_0" or kv_v != "q4_0"):
             kv_k, kv_v = "q4_0", "q4_0"
             kv_downgraded = True
-        for step_ctx in (262_144, 131_072, 65_536, 32_768, 16_384, 8_192):
-            if step_ctx > target_ctx:
-                continue
+        step_candidates = (target_ctx,) + tuple(
+            s for s in (1_048_576, 524_288, 262_144, 131_072, 65_536, 32_768, 16_384, 8_192)
+            if s < target_ctx
+        )
+        for step_ctx in step_candidates:
             c_n, f_g, k_g = _cpu_layers_for(step_ctx, kv_k, kv_v, eff_drafter_gib)
             if c_n <= n_moe_layers:
                 target_ctx, cpu_layers, fixed_gib, kv_gib = step_ctx, c_n, f_g, k_g
@@ -1857,7 +1878,7 @@ def _plan_llama_mistral5(req: _FitRequest) -> dict:
             "split": use_split,
             "notes": notes,
             "warnings": warnings,
-            "error": f"Not enough free VRAM for Mistral 5 Nano trunk ({free_mib / 1024:.1f} GiB free, need >= {min_trunk_req:.1f} GiB)",
+            "error": f"Not enough free VRAM for Mistral 5 Nano trunk ({eff_free_gib:.1f} GiB free, need >= {min_trunk_req:.1f} GiB)",
         }
 
     gpu_pct = round(100 * (n_moe_layers - cpu_layers) / n_moe_layers) if n_moe_layers else 100
@@ -1875,11 +1896,17 @@ def _plan_llama_mistral5(req: _FitRequest) -> dict:
             f"2-GPU layer split active (--split-mode layer --fit on): {second_card.get('name', 'GPU 1')} "
             f"(~{float(second_card.get('mem_free') or 0) / 1024.0:.1f} GiB free)"
         )
-    elif cpu_layers > 0:
-        notes.append(
-            f"Dynamic MoE offload: {cpu_layers}/{n_moe_layers} MoE blocks in host RAM (~{offload_gib:.1f} GiB), "
-            f"{n_moe_layers - cpu_layers}/{n_moe_layers} ({gpu_pct}%) + all dense/attn/GDP layers on GPU"
-        )
+    if cpu_layers > 0:
+        if use_split:
+            notes.append(
+                f"2-GPU --fit on overflow: ~{cpu_layers}/{n_moe_layers} MoE blocks in host RAM (~{offload_gib:.1f} GiB), "
+                f"~{n_moe_layers - cpu_layers}/{n_moe_layers} ({gpu_pct}%) + trunk across both GPUs"
+            )
+        else:
+            notes.append(
+                f"Dynamic MoE offload: {cpu_layers}/{n_moe_layers} MoE blocks in host RAM (~{offload_gib:.1f} GiB), "
+                f"{n_moe_layers - cpu_layers}/{n_moe_layers} ({gpu_pct}%) + all dense/attn/GDP layers on GPU"
+            )
         if host_ram_gib > 0 and host_ram_gib < offload_gib + 6.0:
             warnings.append(
                 f"Host RAM ({host_ram_gib:.0f} GiB) is tight for ~{offload_gib:.1f} GiB offloaded MoE layers; "
@@ -1889,7 +1916,7 @@ def _plan_llama_mistral5(req: _FitRequest) -> dict:
             warnings.append(
                 f"Low available host RAM ({avail_ram_gib:.1f} GiB free vs ~{offload_gib:.1f} GiB offloaded MoE blocks)."
             )
-    else:
+    elif not use_split:
         notes.append("100% VRAM resident (all 28/28 MoE layers + dense/attn/GDP layers on GPU, 0 CPU offload)")
 
     if kv_downgraded:
@@ -1919,10 +1946,11 @@ def _plan_llama_mistral5(req: _FitRequest) -> dict:
         "kv_gib": round(kv_gib, 2),
         "needed_gib": needed_gib,
         "free_gib": round(free_mib / 1024.0, 2),
-        "cpu_layers": 0 if use_split else cpu_layers,
-        "gpu_expert_pct": 100 if use_split else gpu_pct,
-        "offload_gib": 0.0 if use_split else offload_gib,
+        "cpu_layers": cpu_layers,
+        "gpu_expert_pct": gpu_pct,
+        "offload_gib": offload_gib,
         "spec_type": eff_spec,
+        "drafter": None if (drafter_dropped or not config.spec_enabled) else drafter_meta,
         "drafter_dropped": drafter_dropped,
         "draft_max": config.draft_tokens or default_draft_n,
         "split": use_split,

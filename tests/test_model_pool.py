@@ -1345,10 +1345,12 @@ class PoolTests(unittest.TestCase):
             worker.stop.assert_not_called()
             pool.live["a"].last_used -= 61
             pool._reclaim_idle()
-            self.assertEqual(pool.status()["models"]["a"]["state"], "ram")
+        self.wait_parked(pool)
+        self.assertEqual(pool.status()["models"]["a"]["state"], "ram")
+        with pool.changed:
             hardware.host_memory_gib.return_value = (64, 7)
             pool._reclaim_idle()
-            self.assertEqual(pool.status()["models"]["a"]["state"], "cold")
+        self.assertEqual(pool.status()["models"]["a"]["state"], "cold")
 
     def test_live_tuning_protects_active_workers_and_keeps_other_devices(self):
         control = pool_control.DesktopPool(Config(mock=True))
@@ -1939,3 +1941,412 @@ class PoolTests(unittest.TestCase):
             finally:
                 api.shutdown()
                 backend.shutdown()
+
+    def test_unload_and_planning_and_stop_release_pool_lock(self):
+        pin_entered = threading.Event()
+        pin_release = threading.Event()
+
+        def blocking_pin(_view, cancel=None):
+            pin_entered.set()
+            while not pin_release.wait(0.01):
+                if cancel is not None and cancel.is_set():
+                    raise weight_cache.PinCancelled()
+
+        self.pin.side_effect = blocking_pin
+        with self.pool.lease("main"), self.pool.lease("helper"):
+            pass
+
+        # 1) Synchronous unload(cold=False) releases Pool.changed during map_and_pin()
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            unload_job = executor.submit(self.pool.unload, "main", False)
+            self.assertTrue(pin_entered.wait(2))
+            self.assertEqual(self.pool.status()["models"]["main"]["state"], "parking")
+            with self.pool.lease("helper", timeout=1) as helper_worker:
+                self.assertEqual(helper_worker.state, "running")
+            pin_release.set()
+            unload_job.result(timeout=3)
+        self.assertEqual(self.pool.status()["models"]["main"]["state"], "ram")
+
+        # 2) Blocking worker.stop() releases Pool.changed so other GPUs & status remain responsive
+        stop_entered = threading.Event()
+        stop_release = threading.Event()
+        with self.pool.lease("main") as main_worker:
+            pass
+
+        def slow_stop():
+            stop_entered.set()
+            stop_release.wait(5)
+            return True, ""
+
+        main_worker.stop.side_effect = slow_stop
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            unload_job = executor.submit(self.pool.unload, "main", True)
+            self.assertTrue(stop_entered.wait(2))
+            self.assertEqual(self.pool.status()["models"]["main"]["state"], "stopping")
+            with self.pool.lease("helper", timeout=1) as helper_worker:
+                self.assertEqual(helper_worker.state, "running")
+            stop_release.set()
+            unload_job.result(timeout=3)
+
+        # 3) Blocking prepare() releases Pool.changed so status & running models on other GPUs respond
+        prep_entered = threading.Event()
+        prep_release = threading.Event()
+
+        def slow_prepare(*args, **kwargs):
+            prep_entered.set()
+            prep_release.wait(5)
+            return {"assets": {"target_path": str(self.file)}}
+
+        with patch.object(mp, "prepare", side_effect=slow_prepare), ThreadPoolExecutor(max_workers=1) as executor:
+            load_job = executor.submit(lambda: self.pool.lease("main").__enter__())
+            self.assertTrue(prep_entered.wait(2))
+            self.assertEqual(self.pool.status()["models"]["main"]["state"], "starting")
+            with self.pool.lease("helper", timeout=1):
+                pass
+            prep_release.set()
+            load_job.result(timeout=3)
+            with self.pool.changed:
+                self.pool.live["main"].active -= 1
+
+    def test_extra_vram_reserve_forwarded_to_build_launch_spec_and_plan_again(self):
+        pool = self.automatic_pool()
+        seen = []
+        captured_launch = []
+
+        def fake_build(cfg, model_id, backend, card, **kwargs):
+            seen.append(kwargs.get("extra_vram_reserve_mib"))
+            return dict(
+                ok=True, assets={"target_path": str(self.file)}, engine="basalt",
+                env={"CUDA_VISIBLE_DEVICES": "0"}, cmd=["basalt"], plan={"needed_gib": 10},
+            )
+
+        def forward_prepare(cfg, route, lib, cards, reserve, extra_vram_reserve_mib=0):
+            cfg.backend = "cuda"
+            out = mp._prepare_backend(cfg, route, lib, cards, reserve, extra_vram_reserve_mib=extra_vram_reserve_mib)
+            captured_launch.append(out)
+            return out
+
+        pool.set_extra_vram_reserve(MAIN, 1280)
+        self.assertEqual(pool._extra_reserve_for(pool.routes[MAIN]), 1280)
+        pool.extra_vram_reserve_mib = 640
+        pool.set_extra_vram_reserve(MAIN, 0)
+        self.assertEqual(pool._extra_reserve_for(pool.routes[MAIN]), 640)
+        pool.set_extra_vram_reserve(MAIN, 1536)
+
+        with patch.object(mp, "prepare", side_effect=forward_prepare), \
+                patch.object(mp.supervisor, "build_launch_spec", side_effect=fake_build):
+            with pool.lease(MAIN):
+                pass
+            self.assertTrue(captured_launch)
+            captured_launch[-1]["plan_again"]()
+        self.assertEqual(seen, [1536, 1536])
+
+    def test_blocked_queued_start_wakes_other_free_gpu_and_park_loop(self):
+        pool = self.dynamic_pool(capacity=1, dual=True)
+        entered_plan = threading.Event()
+        release_plan = threading.Event()
+        real_placement = mp.placement.side_effect
+
+        def controlled_placement(route, reserve, rows):
+            if pool.starting == "b":
+                if route.gpus == (0,) and rows[0]["mem_free"] != rows[0]["mem_total"]:
+                    entered_plan.set()
+                    release_plan.wait(3)
+                    raise RuntimeError("Not enough VRAM")
+                if route.gpus == (1,):
+                    raise RuntimeError("Not enough VRAM")
+            return real_placement(route, reserve, rows)
+
+        with ThreadPoolExecutor(max_workers=2) as ex:
+            with pool.lease("a"):
+                with patch.object(mp, "placement", side_effect=controlled_placement):
+                    pool.routes["b"] = mp.Route(GEMMA, (0,))
+                    pool.routes["helper"] = mp.Route(GEMMA, (1,))
+                    f_blocked = ex.submit(lambda: pool.lease("b", timeout=0.5).__enter__())
+                    self.assertTrue(entered_plan.wait(2))
+                    # While "b" holds pool.starting, queue both a park job for "c" and a waiter for free GPU 1 ("helper")
+                    with pool.changed:
+                        dummy_slot = mp.Resident(self.worker(pool.config), (self.file,))
+                        pool._schedule_park("c", dummy_slot)
+                    f_helper = ex.submit(lambda: pool.lease("helper", timeout=2).__enter__())
+                    with pool.changed:
+                        self.assertTrue(pool.changed.wait_for(lambda: pool.waiting["helper"] == 1, 2))
+                    release_plan.set()
+                    helper_worker = f_helper.result(timeout=2)
+                    self.assertEqual(helper_worker.state, "running")
+                    with pool.changed:
+                        pool.live["helper"].active -= 1
+                    self.wait_parked(pool)
+                    self.assertIn("c", pool.cache.entries)
+                    with self.assertRaises(mp.PoolConflictError):
+                        f_blocked.result(timeout=2)
+
+    def test_blocked_pinned_migration_does_not_starve_idle_resident(self):
+        pool = self.automatic_pool()
+        gpu0 = mp.routing.gpu_id(CARDS[0])
+        gpu1 = mp.routing.gpu_id(CARDS[1])
+
+        def single_slot_fits(cfg, route, lib, cards, reserve):
+            idx = cards[0]["index"]
+            occupied = any(idx in s.gpus for s in pool.live.values())
+            if occupied and cards[0]["mem_free"] < cards[0]["mem_total"] - reserve:
+                raise RuntimeError("Not enough VRAM")
+            return {"assets": {"target_path": str(self.file)}}
+
+        with patch.object(mp, "prepare", side_effect=single_slot_fits), ThreadPoolExecutor(max_workers=1) as ex:
+            # MAIN idle on GPU 0, GEMMA active on GPU 1
+            with pool.lease(MAIN, preferred_gpus=(0,)):
+                self.assertEqual(pool.live[MAIN].device_ids, (gpu0,))
+            with pool.lease(GEMMA, preferred_gpus=(1,)):
+                self.assertEqual(pool.live[GEMMA].device_ids, (gpu1,))
+                migrated = ex.submit(lambda: pool.lease(MAIN, required_gpu=gpu1, timeout=5).__enter__())
+                with pool.changed:
+                    self.assertTrue(pool.changed.wait_for(lambda: bool(pool._blocked_tickets), 2))
+                # Unpinned request for idle resident MAIN on GPU 0 must succeed immediately!
+                started = time.monotonic()
+                with pool.lease(MAIN, timeout=1) as w:
+                    self.assertEqual(pool.live[MAIN].device_ids, (gpu0,))
+                    self.assertEqual(w.state, "running")
+                self.assertLess(time.monotonic() - started, 0.5)
+            # After GEMMA finishes on GPU 1, the blocked migration ticket succeeds
+            moved_worker = migrated.result(timeout=3)
+            self.assertEqual(pool.live[MAIN].device_ids, (gpu1,))
+            self.assertEqual(moved_worker.state, "running")
+            with pool.changed:
+                pool.live[MAIN].active -= 1
+
+    def test_lease_and_close_abort_blocked_idle_benchmark_promptly(self):
+        from ai_station import benchmark
+
+        received = threading.Event()
+        release = threading.Event()
+
+        class HangingBackend(mp.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                if length:
+                    self.rfile.read(length)
+                received.set()
+                release.wait(10)
+
+        with mp.ThreadingHTTPServer(("127.0.0.1", 0), HangingBackend) as backend:
+            threading.Thread(target=backend.serve_forever, daemon=True).start()
+            try:
+                # 1) pool.lease() aborts blocked lease_resident() benchmark probe in <0.5s
+                pool = self.automatic_pool()
+                with pool.lease(MAIN) as w:
+                    w.config.api_port = backend.server_port
+                cancel = threading.Event()
+                outcome = []
+
+                def idle_check():
+                    try:
+                        with pool.lease_resident(MAIN, cancel) as worker:
+                            benchmark.request(worker, cancel, [benchmark.user("hi")], stream=False)
+                    except BaseException as exc:
+                        outcome.append(exc)
+
+                t = threading.Thread(target=idle_check, daemon=True)
+                t.start()
+                self.assertTrue(received.wait(2))
+                started = time.monotonic()
+                with pool.lease(MAIN, timeout=2):
+                    pass
+                t.join(2)
+                self.assertLess(time.monotonic() - started, 0.5)
+                self.assertFalse(t.is_alive())
+                self.assertEqual(len(outcome), 1)
+                self.assertIsInstance(outcome[0], benchmark.Cancelled)
+
+                # 2) pool.close() aborts blocked tuning_trial() probe in <0.5s
+                received.clear()
+                outcome.clear()
+                cancel2 = threading.Event()
+                device = mp.routing.gpu_id(CARDS[0])
+
+                def prepare_trial(cfg, *args):
+                    return dict(
+                        cmd=["server"], engine="basalt", engine_label="v1",
+                        assets={"target_path": str(self.file)},
+                        plan=dict(slots=cfg.slots, context=cfg.context_size or 32768),
+                    )
+
+                def idle_tune():
+                    try:
+                        with pool.tuning_trial(MAIN, device, {}, cancel2) as (slot, _scope, _shape):
+                            slot.worker.config.api_port = backend.server_port
+                            benchmark.request(slot.worker, cancel2, [benchmark.user("hi")], stream=False)
+                    except BaseException as exc:
+                        outcome.append(exc)
+
+                with patch.object(mp, "prepare", side_effect=prepare_trial):
+                    t2 = threading.Thread(target=idle_tune, daemon=True)
+                    t2.start()
+                    self.assertTrue(received.wait(2))
+                    started2 = time.monotonic()
+                    pool.close()
+                    t2.join(2)
+                    self.assertLess(time.monotonic() - started2, 0.5)
+                    self.assertFalse(t2.is_alive())
+                    self.assertEqual(len(outcome), 1)
+                    self.assertIsInstance(outcome[0], benchmark.Cancelled)
+            finally:
+                release.set()
+                backend.shutdown()
+
+    def test_tuning_trial_rejects_occupied_gpu_unless_allow_evict(self):
+        pool = self.automatic_pool()
+        device = mp.routing.gpu_id(CARDS[0])
+        cancel = threading.Event()
+
+        def prepare_trial(cfg, *args):
+            return dict(
+                cmd=["server"], engine="basalt", engine_label="v1",
+                assets={"target_path": str(self.file)},
+                plan=dict(slots=cfg.slots, context=cfg.context_size or 32768),
+            )
+
+        with patch.object(mp, "prepare", side_effect=prepare_trial):
+            with pool.lease(GEMMA, preferred_gpus=(0,)) as gemma_worker:
+                pass
+            # Idle tuning (allow_evict=False) refuses occupied GPU instead of measuring on half-full VRAM
+            with self.assertRaises(mp.PoolConflictError) as ctx:
+                with pool.tuning_trial(MAIN, device, {}, cancel):
+                    self.fail("Should have rejected occupied GPU")
+            self.assertEqual(ctx.exception.code, "device_occupied")
+            self.assertIn(GEMMA, pool.live)
+            gemma_worker.stop.assert_not_called()
+
+            # Manual tuning (allow_evict=True) stops displaced idle resident cleanly before measuring
+            with pool.tuning_trial(MAIN, device, {}, cancel, allow_evict=True) as (slot, _scope, _shape):
+                self.assertIsNotNone(slot)
+                self.assertNotIn(GEMMA, pool.live)
+            gemma_worker.stop.assert_called_once()
+
+    def test_chunked_transfer_trailers_are_capped(self):
+        with mp.ThreadingHTTPServer(("127.0.0.1", 0), mp.handler_for(self.pool)) as api:
+            threading.Thread(target=api.serve_forever, daemon=True).start()
+            try:
+                payload = json.dumps({"model": "main", "messages": []}).encode()
+                head = f"{len(payload):x}\r\n".encode() + payload + b"\r\n0\r\n"
+
+                def send_chunked(trailers: bytes) -> tuple[int, dict]:
+                    conn = http.client.HTTPConnection("127.0.0.1", api.server_port, timeout=5)
+                    try:
+                        conn.request(
+                            "POST", "/pool/unload", head + trailers + b"\r\n",
+                            headers={"Transfer-Encoding": "chunked"},
+                        )
+                        resp = conn.getresponse()
+                        return resp.status, json.loads(resp.read())
+                    finally:
+                        conn.close()
+
+                # Small valid trailers succeed
+                status, _ = send_chunked(b"X-One: 1\r\nX-Two: 2\r\n")
+                self.assertEqual(status, 200)
+
+                # > 64 trailer lines rejected with 400
+                too_many_lines = b"".join(f"X-T{i}: v\r\n".encode() for i in range(65))
+                status, body = send_chunked(too_many_lines)
+                self.assertEqual(status, 400)
+                self.assertIn("Chunked trailers exceed limit", body["error"]["message"])
+
+                # > 32 KiB total trailer bytes rejected with 400
+                too_many_bytes = (b"X-Big: " + b"a" * 5000 + b"\r\n") * 7
+                status, body = send_chunked(too_many_bytes)
+                self.assertEqual(status, 400)
+                self.assertIn("Chunked trailers exceed limit", body["error"]["message"])
+            finally:
+                api.shutdown()
+
+    def test_park_clears_parking_state_on_unexpected_exception_so_close_never_deadlocks(self):
+        with self.pool.lease("main"):
+            pass
+        with patch.object(self.pool.cache, "map_and_pin", side_effect=RuntimeError("unexpected pin crash")):
+            with self.assertRaisesRegex(RuntimeError, "unexpected pin crash"):
+                self.pool.unload("main", False)
+        self.assertIsNone(self.pool._parking_name)
+        self.assertEqual(self.pool._parking_bytes, 0)
+        self.assertIsNone(self.pool._parking_cancel)
+
+        closed = threading.Event()
+
+        def do_close():
+            self.pool.close()
+            closed.set()
+
+        t = threading.Thread(target=do_close, daemon=True)
+        t.start()
+        self.assertTrue(closed.wait(2), "Pool.close() deadlocked after unexpected _park exception")
+
+    def test_tuning_trial_honors_cancel_after_cancel_park_before_stopping_residents(self):
+        from ai_station import benchmark
+
+        pool = self.automatic_pool()
+        device = mp.routing.gpu_id(CARDS[0])
+
+        def prepare_trial(cfg, *args):
+            return dict(
+                cmd=["server"], engine="basalt", engine_label="v1",
+                assets={"target_path": str(self.file)},
+                plan=dict(slots=cfg.slots, context=cfg.context_size or 32768),
+            )
+
+        with patch.object(mp, "prepare", side_effect=prepare_trial):
+            with pool.lease(GEMMA, preferred_gpus=(0,)) as gemma_worker:
+                pass
+
+            # 1) Cancel arrives while waiting for _cancel_park() on initial occupants before _stop_many().
+            cancel1 = threading.Event()
+            park_ev1 = threading.Event()
+            with pool.changed:
+                pool._parking_name = GEMMA
+                pool._parking_cancel = park_ev1
+
+            def finish_park1():
+                if park_ev1.wait(2):
+                    cancel1.set()
+                    with pool.changed:
+                        pool._parking_name = None
+                        pool._parking_cancel = None
+                        pool.changed.notify_all()
+
+            t1 = threading.Thread(target=finish_park1, daemon=True)
+            t1.start()
+            with self.assertRaises(benchmark.Cancelled):
+                with pool.tuning_trial(MAIN, device, {}, cancel1, allow_evict=True):
+                    self.fail("Cancelled trial must not proceed")
+            t1.join(2)
+            self.assertIn(GEMMA, pool.live)
+            gemma_worker.stop.assert_not_called()
+            self.assertIsNone(pool.starting)
+
+            # 2) Cancel arrives while waiting for _cancel_park() on index_occupants before _stop_many().
+            cancel2 = threading.Event()
+            park_ev2 = threading.Event()
+            with pool.changed:
+                pool.live[GEMMA].device_ids = ("stale-device-id",)
+                pool._parking_name = GEMMA
+                pool._parking_cancel = park_ev2
+
+            def finish_park2():
+                if park_ev2.wait(2):
+                    cancel2.set()
+                    with pool.changed:
+                        pool._parking_name = None
+                        pool._parking_cancel = None
+                        pool.changed.notify_all()
+
+            t2 = threading.Thread(target=finish_park2, daemon=True)
+            t2.start()
+            with self.assertRaises(benchmark.Cancelled):
+                with pool.tuning_trial(MAIN, device, {}, cancel2, allow_evict=True):
+                    self.fail("Cancelled trial must not proceed")
+            t2.join(2)
+            self.assertIn(GEMMA, pool.live)
+            gemma_worker.stop.assert_not_called()
+            self.assertIsNone(pool.starting)

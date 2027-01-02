@@ -42,7 +42,7 @@ _CREDENTIAL_KEY = re.compile(
     r"client[_-]?secret|private[_-]?key|authorization|cookies?|set[-_]cookies?",
     re.I,
 )
-_ALL_BUILTIN_LEVELS = frozenset({"off", "none", "minimal", "low", "medium", "high", "xhigh", "max"})
+_ALL_BUILTIN_LEVELS = frozenset({"off", "none", "minimal", "low", "medium", "high", "xhigh", "max", "budget"})
 
 QWEN4_REASONING_MAP: tuple[tuple[str, str], ...] = (
     ("off", "none"),
@@ -486,15 +486,19 @@ def _opencode_model(entry: dict, m: dict, compat: dict) -> None:
 
         existing_variants = entry.get("variants") if isinstance(entry.get("variants"), dict) else {}
         ordered: dict = {}
+        is_strata = m.get("engine") == "strata"
         for label, wire in compat["reasoning_map"]:
             prev = existing_variants.get(label) if isinstance(existing_variants.get(label), dict) else {}
             variant = dict(prev)
             variant["reasoningEffort"] = wire
             variant.pop("disabled", None)
+            if not is_strata:
+                variant.pop("reasoning_budget_tokens", None)
             ordered[label] = variant
-        if m.get("engine") == "strata":
+        if is_strata:
             # OpenCode passes extra variant fields through to the OpenAI-compatible body.
-            ordered["low"].setdefault("reasoning_budget_tokens", 2048)
+            if "low" in ordered:
+                ordered["low"].setdefault("reasoning_budget_tokens", 2048)
             budget = existing_variants.get("budget")
             ordered["budget"] = dict(budget) if isinstance(budget, dict) else {}
             ordered["budget"].setdefault("reasoning_budget_tokens", 4096)
@@ -512,15 +516,20 @@ def _opencode_model(entry: dict, m: dict, compat: dict) -> None:
         entry.pop("variants", None)
 
     limit = _child(entry, "limit")
+    previous = limit.get("context")
+    managed = {4096, OUTPUT_LIMIT}
+    if isinstance(previous, int) and not isinstance(previous, bool):
+        managed.add(previous // 8)
     if m.get("engine") == "strata":
         # Match Strata's OpenCode harness for each slot, including re-syncs after resizing.
-        previous = limit.get("context")
-        managed = {4096, OUTPUT_LIMIT}
-        if isinstance(previous, int):
-            managed.add(previous // 8)
         limit["input"] = max(1024, m["context"] - 4096)
         if not isinstance(limit.get("output"), int) or limit["output"] in managed:
             limit["output"] = max(4096, m["context"] // 8)
+    else:
+        had_input = "input" in limit
+        limit.pop("input", None)
+        if had_input and (not isinstance(limit.get("output"), int) or limit["output"] in managed):
+            limit["output"] = m["output"]
     limit["context"] = m["context"]
     if not isinstance(limit.get("output"), int):
         limit["output"] = m["output"]
@@ -852,13 +861,41 @@ def _indent(line: str) -> int:
     return len(line) - len(line.lstrip(" "))
 
 
+def _strip_yaml_comment(text: str) -> str:
+    in_single = False
+    in_double = False
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if in_double:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+        elif in_single:
+            if ch == "'" and i + 1 < n and text[i + 1] == "'":
+                i += 2
+                continue
+            if ch == "'":
+                in_single = False
+        else:
+            if ch == '"':
+                in_double = True
+            elif ch == "'":
+                in_single = True
+            elif ch == "#" and (i == 0 or text[i - 1] in (" ", "\t")):
+                return text[:i].rstrip()
+        i += 1
+    return text.rstrip()
+
+
 def _key_at(line: str) -> tuple[int, str, str] | None:
     match = _YAML_KEY.match(line)
     if not match:
         return None
-    rest = (match.group("rest") or "").strip()
-    if rest.startswith("#"):
-        rest = ""
+    rest = _strip_yaml_comment((match.group("rest") or "").strip())
     return len(match.group("lead")), match.group("key").strip("'\""), rest
 
 
@@ -893,7 +930,9 @@ def _open_block(lines: list[str], index: int, indent: int, key: str) -> None:
     found = _key_at(lines[index])
     rest = found[2] if found else ""
     if rest in ("{}", "", "null", "~"):
-        lines[index] = " " * indent + f"{key}:"
+        match = _YAML_KEY.match(lines[index])
+        lead = match.group("lead") if match and len(match.group("lead")) == indent else " " * indent
+        lines[index] = f"{lead}{key}:"
         return
     raise ValueError(f"'{key}' is written inline; AI Station only edits block style.")
 

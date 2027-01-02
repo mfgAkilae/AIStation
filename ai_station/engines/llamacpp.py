@@ -208,6 +208,15 @@ def install_nemochonk_llama_cpp(
     if backend == "rocm" and os.name != "nt":
         raise RuntimeError("Mistral 5 Nano needs llama.cpp b13500 or newer, but upstream no longer publishes "
                            "Linux ROCm builds. Choose the Vulkan backend.")
+    if NEMOCHONK_LLAMA_TAG == LLAMA_CPP_TAG:
+        return install_llama_cpp(
+            config,
+            backend=backend,
+            progress=progress,
+            on_bytes=on_bytes,
+            cancel_event=cancel_event,
+            min_build=NEMOCHONK_MIN_BUILD,
+        )
     assets = release_assets(backend, NEMOCHONK_LLAMA_TAG, prefer_nvfp4_kv=False)
     bin_dir = config.resolved_bin_dir()
     target_dir = backend_bin_dir(config, backend, tag=NEMOCHONK_LLAMA_TAG)
@@ -241,6 +250,7 @@ def install_nemochonk_llama_cpp(
             staged_server.chmod(staged_server.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
         relative = staged_server.relative_to(staging)
         kept = replace_dir_with_retry(staging, target_dir)
+        _engine_cache.clear()
         if kept is not None and progress:
             progress(f"--- Moved incomplete {target_dir.name} aside as {kept.name}")
     finally:
@@ -328,7 +338,8 @@ def llama_server_version(server: Path) -> str:
             if os.name != "nt":
                 env["LD_LIBRARY_PATH"] = linux_ld_library_path(env.get("LD_LIBRARY_PATH"), server.parent)
             result = subprocess.run(
-                [str(server), "--version"], capture_output=True, text=True, timeout=15, creationflags=NO_WINDOW, env=env,
+                [str(server), "--version"], capture_output=True, text=True, encoding="utf-8", errors="replace",
+                timeout=15, creationflags=NO_WINDOW, env=env,
             )
             if result.returncode:
                 return ""
@@ -409,7 +420,10 @@ def server_help(server_bin: Path, backend: str = "cuda") -> str:
     elif backend == "vulkan":
         env.setdefault("VK_LOADER_LAYERS_DISABLE", "~implicit~")
     try:
-        res = subprocess.run([str(server_bin), "--help"], capture_output=True, text=True, timeout=8, creationflags=NO_WINDOW, env=env)
+        res = subprocess.run(
+            [str(server_bin), "--help"], capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=8, creationflags=NO_WINDOW, env=env,
+        )
     except (OSError, subprocess.TimeoutExpired):
         return ""
     return (res.stdout or "") + "\n" + (res.stderr or "")
@@ -484,8 +498,8 @@ def sanitize_kv_for_server(server_bin: Path, kv_k: str, kv_v: str, backend: str 
     return out_k, out_v
 
 
-def parse_ggml_devices(output: str) -> list[tuple[str, str]]:
-    devices: list[tuple[str, str]] = []
+def _parse_ggml_device_lines(output: str) -> list[tuple[str, str, str]]:
+    devices: list[tuple[str, str, str]] = []
     for raw in output.splitlines():
         line = _ANSI.sub("", raw).strip()
         if not line or line.lower().startswith("available devices"):
@@ -495,8 +509,71 @@ def parse_ggml_devices(output: str) -> list[tuple[str, str]]:
             continue
         dev_id, desc = match.group(1), match.group(2).strip()
         if any(dev_id.lower().startswith(p) for p in ("vulkan", "cuda", "rocm", "hip", "sycl", "metal")):
-            devices.append((dev_id, desc))
+            devices.append((dev_id, desc, line))
     return devices
+
+
+def parse_ggml_devices(output: str) -> list[tuple[str, str]]:
+    return [(dev_id, desc) for dev_id, desc, _ in _parse_ggml_device_lines(output)]
+
+
+def _gpu_name_variants(name: str) -> set[str]:
+    base = name.casefold().split(" (", 1)[0].strip()
+    if not base:
+        return set()
+    variants = {base}
+    if "/" in base:
+        tokens = base.split()
+        if tokens and "/" in tokens[-1]:
+            head = " ".join(tokens[:-1])
+            for alt in tokens[-1].split("/"):
+                alt = alt.strip()
+                if alt:
+                    variants.add(f"{head} {alt}".strip() if head else alt)
+        else:
+            left, right = base.split("/", 1)
+            left_s, right_s = left.strip(), right.strip()
+            if left_s:
+                variants.add(left_s)
+            if right_s:
+                ltoks = left_s.split()
+                if ltoks:
+                    prefix = " ".join(ltoks[:-1])
+                    variants.add(f"{prefix} {right_s}".strip() if prefix else right_s)
+    if base.endswith(" graphics"):
+        stripped = base.removesuffix(" graphics").strip()
+        if re.search(r"\d", stripped):
+            variants.add(stripped)
+    return variants
+
+
+def _pci_bus_matches(text: str, pci_bus: str) -> bool:
+    bus = pci_bus.strip().casefold()
+    if not bus:
+        return False
+    low = text.casefold()
+    if re.search(rf"(?<![0-9a-f:]){re.escape(bus)}(?![0-9a-f.])", low):
+        return True
+    if bus.startswith("0000:"):
+        short = bus[5:]
+        if short and re.search(rf"(?<![0-9a-f:])(?:0000:)?{re.escape(short)}(?![0-9a-f.])", low):
+            return True
+    return False
+
+
+def _device_vendor(dev_id: str, raw_line: str) -> str:
+    if dev_id.lower().startswith(("rocm", "hip")):
+        return "amd"
+    if dev_id.lower().startswith("cuda"):
+        return "nvidia"
+    low = raw_line.casefold()
+    if any(tok in low for tok in ("nvidia", "geforce", "rtx", "gtx", "quadro", "tesla")):
+        return "nvidia"
+    if any(tok in low for tok in ("amd", "radeon", "radv", "navi", "gfx")):
+        return "amd"
+    if any(tok in low for tok in ("intel", "arc", "anv")):
+        return "intel"
+    return "unknown"
 
 
 def match_ggml_device(devices: list[tuple[str, str]], card_name: str, backend: str) -> str | None:
@@ -506,6 +583,10 @@ def match_ggml_device(devices: list[tuple[str, str]], card_name: str, backend: s
     pool = [(d, desc) for d, desc in devices if not prefixes or d.lower().startswith(prefixes)]
     if not pool:
         return None
+    card_variants = _gpu_name_variants(card_name)
+    for dev_id, desc in pool:
+        if card_variants & _gpu_name_variants(desc):
+            return dev_id
     target = card_name.lower()
     for dev_id, desc in pool:
         if target in desc.lower() or desc.lower() in target:
@@ -529,16 +610,60 @@ def resolve_ggml_device(server_bin: Path, card: dict | None, backend: str) -> st
     elif sys.platform == "win32" and backend == "vulkan":
         env.setdefault("VK_LOADER_LAYERS_DISABLE", "~implicit~")
     try:
-        result = subprocess.run([str(server_bin), "--list-devices"], capture_output=True, text=True, timeout=8, creationflags=NO_WINDOW, env=env)
+        result = subprocess.run(
+            [str(server_bin), "--list-devices"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=8, creationflags=NO_WINDOW, env=env,
+        )
     except (OSError, subprocess.TimeoutExpired):
         return None
-    devices = parse_ggml_devices((result.stdout or "") + "\n" + (result.stderr or ""))
+    raw_output = (result.stdout or "") + "\n" + (result.stderr or "")
+    device_rows = _parse_ggml_device_lines(raw_output)
+    devices = [(dev, desc) for dev, desc, _ in device_rows]
     if card.get("pool_device"):
+        if result.returncode:
+            return None
         # A fuzzy match can assign a worker to the wrong GPU on a mixed host.
         prefixes = ("vulkan",) if backend == "vulkan" else ("rocm", "hip")
-        matches = [dev for dev, desc in devices if dev.lower().startswith(prefixes)
-                   and desc.casefold().split(" (", 1)[0].strip() == card["name"].casefold().strip()]
-        return matches[0] if len(matches) == 1 and not result.returncode else None
+        pool = [(dev, desc, line) for dev, desc, line in device_rows if dev.lower().startswith(prefixes)]
+        pci_bus = str(card.get("pci_bus") or "").strip()
+        if pci_bus:
+            pci_matches = [dev for dev, _desc, line in pool if _pci_bus_matches(line, pci_bus)]
+            if len(pci_matches) == 1:
+                return pci_matches[0]
+            if len(pci_matches) > 1:
+                return None
+        card_name = str(card["name"])
+        card_base = card_name.casefold().split(" (", 1)[0].strip()
+        exact = [dev for dev, desc, _ in pool if desc.casefold().split(" (", 1)[0].strip() == card_base]
+        if len(exact) == 1:
+            return exact[0]
+        if len(exact) > 1:
+            return None
+        card_variants = _gpu_name_variants(card_name)
+        variant_matches = [dev for dev, desc, _ in pool if card_variants & _gpu_name_variants(desc)]
+        if len(variant_matches) == 1:
+            return variant_matches[0]
+        if len(variant_matches) > 1:
+            return None
+        if card_name.startswith(("AMD GPU (", "GPU card")):
+            if int(card.get("strata_hip_cards") or 1) > 1 or int(card.get("vendor_card_count") or 1) > 1:
+                return None
+            vendor = str(card.get("vendor") or "").strip().lower()
+            if not vendor and card_name.startswith("AMD GPU ("):
+                vendor = "amd"
+            if vendor and vendor != "unknown":
+                vendor_matches = [dev for dev, _desc, line in pool if _device_vendor(dev, line) == vendor]
+                return vendor_matches[0] if len(vendor_matches) == 1 else None
+            return pool[0][0] if len(pool) == 1 else None
+        return None
+    pci_bus = str(card.get("pci_bus") or "").strip()
+    if pci_bus:
+        prefixes = ("vulkan",) if backend == "vulkan" else ("rocm", "hip")
+        pci_matches = [dev for dev, _desc, line in device_rows
+                       if dev.lower().startswith(prefixes) and _pci_bus_matches(line, pci_bus)]
+        if len(pci_matches) == 1:
+            return pci_matches[0]
     return match_ggml_device(devices, card["name"], backend)
 
 
@@ -560,9 +685,11 @@ def install_llama_cpp(
     progress: Callable[[str], None] | None = None,
     on_bytes: Callable[[int, int], None] | None = None,
     cancel_event: threading.Event | None = None,
+    *,
+    min_build: int = 0,
 ) -> Path:
     existing = find_llama_server(config, backend=backend)
-    if existing is not None:
+    if existing is not None and (min_build <= 0 or server_build_number(existing) >= min_build):
         if progress:
             progress(f"llama-server ({backend}) already present: {existing}")
         return existing
@@ -613,6 +740,7 @@ def install_llama_cpp(
             staged_server.chmod(staged_server.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
         relative = staged_server.relative_to(staging)
         kept = replace_dir_with_retry(staging, target_dir)
+        _engine_cache.clear()
         if kept is not None and progress:
             progress(f"--- Moved incomplete {target_dir.name} aside as {kept.name}")
     finally:

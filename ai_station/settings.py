@@ -42,6 +42,7 @@ from .config import (
     VALID_BACKENDS,
     VALID_REASONING_EFFORTS,
     VALID_TUNING_PROFILES,
+    _CONFIG_LOCK,
     Config,
     per_model_defaults,
     save_settings,
@@ -129,13 +130,14 @@ def _quick_addresses() -> list[dict]:
 
 def _windows_addresses() -> list[dict]:
     script = (
+        "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); "
         "Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.AddressState -eq 'Preferred' } | "
         "ForEach-Object { [pscustomobject]@{ address = $_.IPAddress; name = $_.InterfaceAlias } } | "
         "ConvertTo-Json -Compress"
     )
     res = subprocess.run(
         ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
-        capture_output=True, text=True, timeout=15, creationflags=NO_WINDOW,
+        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15, creationflags=NO_WINDOW,
     )
     loaded = json.loads(res.stdout) if res.stdout.strip() else []
     return loaded if isinstance(loaded, list) else [loaded]
@@ -145,7 +147,10 @@ def _linux_addresses() -> list[dict]:
     tool = shutil.which("ip")
     if not tool:
         return []
-    res = subprocess.run([tool, "-4", "-o", "addr", "show"], capture_output=True, text=True, timeout=10)
+    res = subprocess.run(
+        [tool, "-4", "-o", "addr", "show"],
+        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10,
+    )
     return [{"address": addr, "name": name} for name, addr in re.findall(r"^\d+:\s+(\S+)\s+inet\s+([\d.]+)/", res.stdout, re.M)]
 
 
@@ -254,6 +259,15 @@ def coerce_patch(raw: dict) -> dict:
             patch[key] = v
     if "lan" in patch and "api_host" not in patch:
         patch["api_host"] = ANY_HOST if patch["lan"] else LOCAL_HOST
+    elif "api_host" in patch and "lan" not in patch:
+        if not patch["api_host"]:
+            patch["api_host"] = LOCAL_HOST
+        patch["lan"] = patch["api_host"] != LOCAL_HOST
+    elif "api_host" in patch and "lan" in patch:
+        if not patch["api_host"]:
+            patch["api_host"] = ANY_HOST if patch["lan"] else LOCAL_HOST
+        else:
+            patch["lan"] = patch["api_host"] != LOCAL_HOST
     return patch
 
 
@@ -295,7 +309,8 @@ def apply_settings(
         target_mid = eff_active
 
     # 1. Validate global patch atomically before any mutation
-    candidate_global = copy.deepcopy(config)
+    with _CONFIG_LOCK:
+        candidate_global = copy.deepcopy(config)
     for k, v in global_patch.items():
         _set_global(candidate_global, k, v)
     candidate_global.validate()
@@ -349,7 +364,6 @@ def apply_settings(
 
     changed = [*changed_global, *(k for k in changed_model if k not in changed_global)]
 
-    updates = {k: v for k, v in vars(config).items() if v != getattr(live, k)}
     rebind = {"lan", "api_host", "api_port"}.intersection(changed_global)
     with prepare_rebind(config) if prepare_rebind and rebind else nullcontext():
         if persist and (changed or (reset_model and target_mid)):
@@ -357,7 +371,26 @@ def apply_settings(
             if changed_model or reset_model:
                 to_save.update(model_patch)
             save_settings(to_save, path=config.save_path(), model_id=target_mid, reset_model=reset_model)
-        vars(live).update(updates)
+        with _CONFIG_LOCK:
+            for k in changed_global:
+                _set_global(live, k, getattr(config, k))
+            if "model" in changed_global and config.model:
+                live.model_explicit = True
+            if target_mid:
+                if reset_model or changed_model:
+                    if target_mid in config.model_settings:
+                        live.model_settings[target_mid] = dict(config.model_settings[target_mid])
+                    else:
+                        live.reset_model_settings(target_mid)
+                if affects_active and ("model" in changed_global or reset_model or changed_model):
+                    live.sync_active_model(target_mid)
+                elif "model" in changed_global and live.model:
+                    live.sync_active_model(live.model)
+                elif live.model and target_mid == live.model and (reset_model or changed_model):
+                    live.sync_active_model(live.model)
+            elif changed_model:
+                for k in changed_model:
+                    setattr(live, k, getattr(config, k))
 
     global_model_keys = MODEL_KEYS - PER_MODEL_KEYS
     needs_restart = any(k in global_model_keys for k in changed_global) or (
@@ -381,14 +414,18 @@ def export_settings(
     model_id: str | None = None,
 ) -> dict:
     """Return UI-safe settings payload (active effective values + per-model map + valid choices)."""
-    focus_raw = str(model_id or active_model_id or config.model or "").strip()
-    focus = catalog.resolve_model_id(focus_raw) if focus_raw else ""
-    resolved = config.for_model(focus) if focus else config
+    with _CONFIG_LOCK:
+        focus_raw = str(model_id or active_model_id or config.model or "").strip()
+        focus = catalog.resolve_model_id(focus_raw) if focus_raw else ""
+        resolved = config.for_model(focus) if focus else copy.copy(config)
+        values = {k: getattr(resolved, k) for k in sorted(ALL_EDITABLE_KEYS)}
+        model_settings = {mid: dict(entry) for mid, entry in config.model_settings.items() if entry}
+        net_url = network_url(resolved)
     return {
-        "values": {k: getattr(resolved, k) for k in sorted(ALL_EDITABLE_KEYS)},
+        "values": values,
         "defaults": per_model_defaults(),
         "per_model_keys": sorted(PER_MODEL_KEYS),
-        "model_settings": {mid: dict(entry) for mid, entry in config.model_settings.items() if entry},
+        "model_settings": model_settings,
         "choices": {
             "backends": list(VALID_BACKENDS),
             "autotune_modes": list(AUTOTUNE_MODES),
@@ -416,5 +453,5 @@ def export_settings(
             "local_ips": local_ipv4_addresses(),
             "local_addresses": local_addresses(),
         },
-        "network_url": network_url(config),
+        "network_url": net_url,
     }

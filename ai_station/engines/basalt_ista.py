@@ -26,6 +26,7 @@ import math
 import os
 import re
 import runpy
+import signal
 import stat
 import struct
 import subprocess
@@ -197,20 +198,59 @@ def run_stage_worker(stage: Path, script: str, args: list[str]) -> None:
 
 @contextmanager
 def watch_conversion(proc: subprocess.Popen, cancelled: threading.Event | None):
-    """Terminate a converter even if its output pipe stays silent."""
+    """Terminate a converter and its child process tree even if its output pipe stays silent."""
     finished = threading.Event()
+    stop_lock = threading.Lock()
     watcher = None
 
     def stop():
-        if proc.poll() is None:
-            with suppress(ProcessLookupError):
-                proc.terminate()
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                with suppress(ProcessLookupError):
-                    proc.kill()
-                proc.wait()
+        with stop_lock:
+            if proc.poll() is not None:
+                return
+            if os.name == "nt":
+                with suppress(OSError, subprocess.SubprocessError):
+                    subprocess.run(
+                        ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                        capture_output=True,
+                        timeout=10,
+                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                    )
+                if proc.poll() is None:
+                    with suppress(ProcessLookupError, OSError):
+                        proc.terminate()
+                    try:
+                        proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        with suppress(ProcessLookupError, OSError):
+                            proc.kill()
+                        with suppress(subprocess.TimeoutExpired):
+                            proc.wait(timeout=5)
+                else:
+                    with suppress(subprocess.TimeoutExpired):
+                        proc.wait(timeout=5)
+            else:
+                pgid = None
+                with suppress(ProcessLookupError, PermissionError, OSError):
+                    cand = os.getpgid(proc.pid)
+                    if cand != os.getpgrp():
+                        pgid = cand
+                if pgid is not None:
+                    with suppress(ProcessLookupError, PermissionError, OSError):
+                        os.killpg(pgid, signal.SIGTERM)
+                else:
+                    with suppress(ProcessLookupError, OSError):
+                        proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    if pgid is not None:
+                        with suppress(ProcessLookupError, PermissionError, OSError):
+                            os.killpg(pgid, signal.SIGKILL)
+                    else:
+                        with suppress(ProcessLookupError, OSError):
+                            proc.kill()
+                    with suppress(subprocess.TimeoutExpired):
+                        proc.wait(timeout=5)
 
     def watch():
         while not finished.wait(0.1):
@@ -1961,6 +2001,7 @@ def _run_basalt_subprocess(
             text=True,
             encoding="utf-8",
             errors="replace",
+            start_new_session=os.name != "nt",
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         last_lines: list[str] = []
@@ -1998,7 +2039,7 @@ def _run_basalt_subprocess(
         if rc != 0 or not verify_pack_header(staged, required_sections=required_sections):
             tail = " | ".join(last_lines[-5:]) if last_lines else f"exit code {rc}"
             raise RuntimeError(f"{err_prefix}: {tail}")
-        os.replace(staged, out_path)
+        move_no_replace(staged, out_path)
         return out_path
 
 

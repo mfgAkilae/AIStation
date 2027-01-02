@@ -2196,6 +2196,150 @@ strata:last_hit_rate{model_name="qwen4-35b-a3b-compact"} 0.945
             self.assertEqual(res.returncode, 0, res.stderr + "\n" + res.stdout)
             self.assertEqual(json.loads(seen_file.read_text(encoding="utf-8"))["reasoning_loop_recovery"], "recover")
 
+    def test_linux_amd_sysfs_fallback_names_match_llamacpp_and_strata(self) -> None:
+        # 1. llamacpp.resolve_ggml_device handles parenthetical names, slash variants, PCI bus, and sysfs fallbacks
+        with mock.patch.object(llamacpp_engine.subprocess, "run") as run:
+            run.return_value = mock.Mock(
+                stdout="Vulkan0: AMD Radeon 8060S (RADV GFX1151) (32768 MiB)\n", stderr="", returncode=0,
+            )
+            halo = {"name": "AMD Radeon 8060S (Strix Halo)", "vendor": "amd", "pool_device": True}
+            self.assertEqual(llamacpp_engine.resolve_ggml_device(Path(__file__), halo, "vulkan"), "Vulkan0")
+
+            run.return_value.stdout = "Vulkan0: AMD Radeon 8060S Graphics (RADV GFX1151) (32768 MiB)\n"
+            self.assertEqual(llamacpp_engine.resolve_ggml_device(Path(__file__), halo, "vulkan"), "Vulkan0")
+
+            slash = {"name": "AMD Radeon RX 7900 XT/XTX", "vendor": "amd", "pool_device": True}
+            run.return_value.stdout = (
+                "Vulkan0: NVIDIA GeForce RTX 5090 (32768 MiB)\n"
+                "Vulkan1: AMD Radeon RX 7900 XTX (RADV NAVI31) (24576 MiB)\n"
+            )
+            self.assertEqual(llamacpp_engine.resolve_ggml_device(Path(__file__), slash, "vulkan"), "Vulkan1")
+
+            # Both XT and XTX present -> ambiguous unless PCI bus disambiguates
+            run.return_value.stdout = (
+                "Vulkan0: AMD Radeon RX 7900 XT (0000:03:00.0) (20480 MiB)\n"
+                "Vulkan1: AMD Radeon RX 7900 XTX (0000:04:00.0) (24576 MiB)\n"
+            )
+            self.assertIsNone(llamacpp_engine.resolve_ggml_device(Path(__file__), slash, "vulkan"))
+            self.assertEqual(
+                llamacpp_engine.resolve_ggml_device(Path(__file__), dict(slash, pci_bus="0000:04:00.0"), "vulkan"),
+                "Vulkan1",
+            )
+
+            # Unlisted sysfs fallback matches unique vendor device, rejects ambiguous multi-AMD hosts
+            unlisted = {"name": "AMD GPU (0x7590)", "vendor": "amd", "pool_device": True}
+            run.return_value.stdout = (
+                "Vulkan0: NVIDIA GeForce RTX 5090 (32768 MiB)\n"
+                "Vulkan1: AMD Radeon RX 9060 XT (RADV GFX1200) (16384 MiB)\n"
+            )
+            self.assertEqual(llamacpp_engine.resolve_ggml_device(Path(__file__), unlisted, "vulkan"), "Vulkan1")
+            self.assertIsNone(
+                llamacpp_engine.resolve_ggml_device(Path(__file__), dict(unlisted, strata_hip_cards=2), "vulkan"),
+            )
+            run.return_value.stdout += "Vulkan2: AMD Radeon Graphics (RADV RAPHAEL) (512 MiB)\n"
+            self.assertIsNone(llamacpp_engine.resolve_ggml_device(Path(__file__), unlisted, "vulkan"))
+
+            # Unlisted generic GPU card fallback for Intel
+            intel = {"name": "GPU card0 (0x8086:0x56a0)", "vendor": "intel", "pool_device": True}
+            run.return_value.stdout = "Vulkan0: Intel(R) Arc(TM) A770 Graphics (16384 MiB)\n"
+            self.assertEqual(llamacpp_engine.resolve_ggml_device(Path(__file__), intel, "vulkan"), "Vulkan0")
+
+        # 2. strata.find_hip_device handles slash variants and parenthetical sysfs names
+        listing = (
+            "device 0: AMD Radeon RX 7900 XTX\n  arch gfx1100, 24.0 GiB, wave32\n"
+            "device 1: AMD Radeon RX 7800 XT\n  arch gfx1101, 16.0 GiB, wave32\n"
+            "device 2: AMD Radeon 8060S Graphics\n  arch gfx1151, 32.0 GiB, wave32\n"
+        )
+        with mock.patch.object(strata_engine.subprocess, "run", return_value=mock.Mock(stdout=listing)):
+            self.assertEqual(
+                strata_engine.find_hip_device(Path("."), "AMD Radeon RX 7900 XT/XTX", ("gfx1100", "gfx1101"), {}),
+                0,
+            )
+            self.assertEqual(
+                strata_engine.find_hip_device(Path("."), "AMD Radeon 8060S (Strix Halo)", ("gfx1100", "gfx1151"), {}),
+                2,
+            )
+
+        # 3. strata.detect_engine_target handles unlisted AMD PCI device IDs and arch metadata
+        for card, plat, expected in (
+            ({"name": "AMD GPU (0x7590)", "vendor": "amd"}, "linux", ("hip", "rx9070")),
+            ({"name": "AMD GPU (0x7590)", "vendor": "amd"}, "windows", ("hip", "rx9070")),
+            ({"name": "AMD GPU (0x744c)", "vendor": "amd"}, "linux", ("hip", "rx7900")),
+            ({"name": "AMD GPU (0x73bf)", "vendor": "amd"}, "linux", ("hip", "rx6000")),
+            ({"name": "AMD GPU (0x1586)", "vendor": "amd"}, "linux", ("hip", "halo")),
+            ({"name": "AMD GPU (0x9999)", "vendor": "amd", "pci_device_id": "0x7590"}, "linux", ("hip", "rx9070")),
+            ({"name": "AMD GPU (0x9999)", "vendor": "amd", "arch": "gfx1200"}, "linux", ("hip", "rx9070")),
+            ({"name": "AMD GPU (0xdead)", "vendor": "amd"}, "linux", None),
+        ):
+            self.assertEqual(strata_engine.detect_engine_target(card, plat), expected, (card, plat))
+
+    def test_gguf_prepared_validation_and_mtp_failure_rejection(self) -> None:
+        build = strata_engine.BUILDS["qwen4-strata-iq3xxs"]
+        with isolated_env() as root:
+            paths = strata_engine.gguf_prep_paths(root, build)
+            # Empty touched files must NOT pass
+            for p in (paths["gguf"], paths["profile"], paths["pack"] / "native_experts.txt",
+                      paths["pack"] / "tokenizer" / "vocab.json", paths["mtp_rt"] / "dense.bin"):
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.touch()
+            self.assertFalse(strata_engine.is_gguf_prepared(paths, need_mtp=False))
+            self.assertFalse(strata_engine.is_gguf_prepared(paths, need_mtp=True))
+
+            # Non-empty files with bad GGUF magic still fail
+            paths["gguf"].write_bytes(b"NOPE\x00\x00")
+            paths["profile"].write_bytes(b"prof")
+            (paths["pack"] / "native_experts.txt").write_text("e\n", encoding="utf-8")
+            for tname in strata_engine.COMPILED_TOKENIZER_FILES:
+                (paths["pack"] / "tokenizer" / tname).write_text("x", encoding="utf-8")
+            self.assertFalse(strata_engine.is_gguf_prepared(paths, need_mtp=False))
+
+            # Valid GGUF magic + complete compiled tokenizer passes when need_mtp=False
+            paths["gguf"].write_bytes(b"GGUF\x03\x00\x00\x00")
+            self.assertTrue(strata_engine.is_gguf_prepared(paths, need_mtp=False))
+
+            # Missing tokenizer file fails
+            (paths["pack"] / "tokenizer" / "merges.txt").unlink()
+            self.assertFalse(strata_engine.is_gguf_prepared(paths, need_mtp=False))
+            (paths["pack"] / "tokenizer" / "merges.txt").write_text("a b\n", encoding="utf-8")
+
+            # need_mtp=True requires non-empty dense.bin, dense.txt, and experts.txt
+            (paths["mtp_rt"] / "dense.bin").write_bytes(b"bin")
+            self.assertFalse(strata_engine.is_gguf_prepared(paths, need_mtp=True))
+            (paths["mtp_rt"] / "dense.txt").write_text("d\n", encoding="utf-8")
+            self.assertFalse(strata_engine.is_gguf_prepared(paths, need_mtp=True))
+            (paths["mtp_rt"] / "experts.txt").write_text("", encoding="utf-8")
+            self.assertFalse(strata_engine.is_gguf_prepared(paths, need_mtp=True))
+            (paths["mtp_rt"] / "experts.txt").write_text("e\n", encoding="utf-8")
+            self.assertTrue(strata_engine.is_gguf_prepared(paths, need_mtp=True))
+
+            # ensure_gguf_prepared rejects mtp_ok=False when prepare_mtp=True
+            (paths["mtp_rt"] / "experts.txt").unlink()
+            with mock.patch.object(
+                strata_engine, "_run_control_script",
+                return_value={"ok": True, "trunk": str(paths["gguf"]), "mtp_ok": False},
+            ):
+                with self.assertRaisesRegex(RuntimeError, "Failed to prepare"):
+                    strata_engine.ensure_gguf_prepared(
+                        root, root / "shard1.gguf", build, prepare_mtp=True, out_base=root,
+                    )
+
+    def test_llamacpp_subprocess_calls_specify_utf8_replace(self) -> None:
+        with isolated_env() as root:
+            fake_bin = root / "llama-server.exe"
+            fake_bin.write_bytes(b"stub")
+            with mock.patch.object(
+                llamacpp_engine.subprocess, "run",
+                return_value=mock.Mock(stdout="version: b13895\n", stderr="", returncode=0),
+            ) as run:
+                llamacpp_engine._version_cache.clear()
+                llamacpp_engine.llama_server_version(fake_bin)
+                llamacpp_engine.server_help(fake_bin, "vulkan")
+                llamacpp_engine.resolve_ggml_device(fake_bin, {"name": "AMD Radeon RX 6800 XT"}, "vulkan")
+            self.assertEqual(run.call_count, 3)
+            for call in run.call_args_list:
+                self.assertEqual(call.kwargs.get("encoding"), "utf-8")
+                self.assertEqual(call.kwargs.get("errors"), "replace")
+
 
 if __name__ == "__main__":
     unittest.main()

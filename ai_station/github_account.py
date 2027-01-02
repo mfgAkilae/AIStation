@@ -71,7 +71,8 @@ def _secret_tool(action: str, *, label: str = "", secret: str | None = None) -> 
     args = [exe, action, *(["--label", label] if label else []), "service", CREDENTIAL_TARGET]
     # The secret goes through stdin so it never shows up in the process list.
     return subprocess.run(
-        args, input=secret or "", capture_output=True, text=True, timeout=60, env=updater.clean_handoff_env(),
+        args, input=secret or "", capture_output=True, text=True,
+        encoding="utf-8", errors="replace", timeout=60, env=updater.clean_handoff_env(),
     )
 
 
@@ -139,7 +140,8 @@ def gh_cli_token() -> str:
     try:
         res = subprocess.run(
             [exe, "auth", "token", "--hostname", "github.com"],
-            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20,
+            stdin=subprocess.DEVNULL, capture_output=True, text=True,
+            encoding="utf-8", errors="replace", timeout=20,
             creationflags=NO_WINDOW, env=updater.clean_handoff_env(),
         )
     except (OSError, subprocess.TimeoutExpired) as exc:

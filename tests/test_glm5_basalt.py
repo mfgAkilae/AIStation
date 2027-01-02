@@ -754,6 +754,364 @@ class Glm5BasaltTest(unittest.TestCase):
                 httpd.shutdown()
                 httpd.server_close()
 
+    def test_find_runtime_uses_managed_basalt_loop_with_managed_upstream(self) -> None:
+        from ai_station.engines import runtime_store
+
+        def _make_rt(path: Path) -> None:
+            for rel in ("bin/" + basalt_engine.binary(path).name, "serve/server.py", "vendor/numpy/__init__.py", "python/python.exe"):
+                f = path / rel
+                f.parent.mkdir(parents=True, exist_ok=True)
+                f.touch()
+
+        with tempfile.TemporaryDirectory() as td:
+            own = Path(td)
+            managed_up = runtime_store.directory(own, "basalt") / "0.12.0-111111111111"
+            managed_loop = runtime_store.directory(own, "basalt-loop") / "0.10.0-loop2-222222222222"
+            _make_rt(managed_up)
+            _make_rt(managed_loop)
+            runtime_store.save(own, "basalt", {"active": managed_up.name})
+            runtime_store.save(own, "basalt-loop", {"active": managed_loop.name})
+
+            empty_sibs = {"qwen_prefixes": [], "llama_bin_roots": [], "model_dirs": []}
+            with mock.patch.object(basalt_engine, "discover_sibling_assets", return_value=empty_sibs):
+                for mid in basalt_engine.GLM5_KEYS:
+                    self.assertEqual(basalt_engine.find_runtime(own, model_id=mid), managed_loop, mid)
+                self.assertEqual(basalt_engine.find_runtime(own, model_id="qwen4-basalt"), managed_up)
+
+    def test_basalt_extract_archive_rejects_traversal_and_link_escapes(self) -> None:
+        import io
+        import tarfile
+        import zipfile
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            stage = root / "stage"
+
+            # Unsafe zip paths & zip symlinks
+            for bad_name in ("../escape.txt", "/abs.txt", "C:evil.txt", "sub/../../escape.txt"):
+                zpath = root / "bad.zip"
+                with zipfile.ZipFile(zpath, "w") as zf:
+                    zf.writestr(bad_name, b"bad")
+                with self.assertRaises(ValueError):
+                    basalt_engine._extract_archive(zpath, stage, lambda: False)
+            zlink = root / "link.zip"
+            with zipfile.ZipFile(zlink, "w") as zf:
+                zi = zipfile.ZipInfo("bin/evil")
+                zi.external_attr = (0o120777 << 16)
+                zf.writestr(zi, "../../outside")
+            with self.assertRaises(ValueError):
+                basalt_engine._extract_archive(zlink, stage, lambda: False)
+
+            # Unsafe tar paths, symlinks, and hardlinks
+            def make_tar(path: Path, builder) -> None:
+                with tarfile.open(path, "w:gz") as tf:
+                    builder(tf)
+
+            def add_file(tf, name: str, data: bytes) -> None:
+                ti = tarfile.TarInfo(name)
+                ti.size = len(data)
+                tf.addfile(ti, io.BytesIO(data))
+
+            for bad_name in ("../escape.txt", "/abs.txt", "sub/../../escape.txt"):
+                tpath = root / "bad.tar.gz"
+                make_tar(tpath, lambda tf, n=bad_name: add_file(tf, n, b"bad"))
+                with self.assertRaises((ValueError, RuntimeError)):
+                    basalt_engine._extract_archive(tpath, stage, lambda: False)
+
+            tsym = root / "sym.tar.gz"
+            def _bad_sym(tf):
+                ti = tarfile.TarInfo("dir/escape")
+                ti.type = tarfile.SYMTYPE
+                ti.linkname = "../../outside.txt"
+                tf.addfile(ti)
+            make_tar(tsym, _bad_sym)
+            with self.assertRaises((ValueError, RuntimeError)):
+                basalt_engine._extract_archive(tsym, stage, lambda: False)
+
+            thard = root / "hard.tar.gz"
+            def _bad_hard(tf):
+                ti = tarfile.TarInfo("dir/escape")
+                ti.type = tarfile.LNKTYPE
+                ti.linkname = "../outside.txt"
+                tf.addfile(ti)
+            make_tar(thard, _bad_hard)
+            with self.assertRaises((ValueError, RuntimeError)):
+                basalt_engine._extract_archive(thard, stage, lambda: False)
+
+            # Safe tar extracts and flattens single top-level dir
+            exe_name = basalt_engine.binary(Path(".")).name
+            tgood = root / "good.tar.gz"
+            make_tar(tgood, lambda tf: (
+                add_file(tf, f"./basalt-0.12.0/bin/{exe_name}", b"bin"),
+                add_file(tf, "./basalt-0.12.0/serve/server.py", b"# ok\n"),
+            ))
+            out = basalt_engine._extract_archive(tgood, root / "good_stage", lambda: False)
+            self.assertEqual(out.name, "basalt-0.12.0")
+            self.assertTrue((out / "bin" / exe_name).is_file())
+
+    def test_q27_traversal_checkpoint_sha_oci_and_bundled_version(self) -> None:
+        import hashlib
+        import io
+        import json
+        import tarfile
+        from ai_station.engines import q27
+
+        # 1. list_repo_files & download_repo reject traversal / backslash / drive / absolute paths
+        for bad in ("../evil.bin", "sub/../../evil.bin", r"sub\evil.bin", "/etc/passwd", "C:evil.bin"):
+            payload = json.dumps([{"type": "file", "path": bad, "size": 4}]).encode("utf-8")
+            with mock.patch("urllib.request.urlopen", return_value=io.BytesIO(payload)):
+                with self.assertRaises(ValueError):
+                    q27.list_repo_files("org/repo", "rev")
+            with tempfile.TemporaryDirectory() as td:
+                with mock.patch.object(q27, "list_repo_files", return_value=[{"path": bad, "size": 4, "sha256": ""}]):
+                    with self.assertRaises(ValueError):
+                        q27.download_repo("org/repo", "rev", Path(td))
+
+        # 2. is_checkpoint_complete requires valid non-empty tokenizer JSON for weights, skips for drafters
+        with tempfile.TemporaryDirectory() as td:
+            ckpt = Path(td) / "Qwen3.8-27B-NVFP4-RTX5090-Gittensor"
+            ckpt.mkdir()
+            (ckpt / "config.json").write_text('{"model_type": "qwen3_5"}', encoding="utf-8")
+            hdr = json.dumps({"w": {"dtype": "BF16", "shape": [1], "data_offsets": [0, 2]}}).encode()
+            (ckpt / "model.safetensors").write_bytes(len(hdr).to_bytes(8, "little") + hdr + b"\0\0")
+            self.assertFalse(q27.is_checkpoint_complete(ckpt))
+            (ckpt / "tokenizer.json").write_text("", encoding="utf-8")
+            self.assertFalse(q27.is_checkpoint_complete(ckpt))
+            (ckpt / "tokenizer.json").write_text("{}", encoding="utf-8")
+            self.assertFalse(q27.is_checkpoint_complete(ckpt))
+            (ckpt / "tokenizer.json").write_text('{"version": "1.0"}', encoding="utf-8")
+            self.assertTrue(q27.is_checkpoint_complete(ckpt))
+            # Corrupt tokenizer_config.json alongside valid tokenizer.json fails completeness
+            (ckpt / "tokenizer_config.json").write_text("{broken", encoding="utf-8")
+            self.assertFalse(q27.is_checkpoint_complete(ckpt))
+            (ckpt / "tokenizer_config.json").write_text('{"eos_token": "</s>"}', encoding="utf-8")
+            self.assertTrue(q27.is_checkpoint_complete(ckpt))
+
+            # Drafter checkpoints (e.g. DSpine) have no tokenizer and still validate cleanly
+            drafter = Path(td) / "Qwen3.8-27B-DSpine-b16"
+            drafter.mkdir()
+            (drafter / "config.json").write_text('{"model_type": "qwen3_5"}', encoding="utf-8")
+            (drafter / "model.safetensors").write_bytes(len(hdr).to_bytes(8, "little") + hdr + b"\0\0")
+            self.assertTrue(q27.is_checkpoint_complete(drafter))
+
+        # 3. download_repo verifies SHA on existing same-size file, moves corrupt aside, and uses publish_no_replace
+        with tempfile.TemporaryDirectory() as td:
+            target = Path(td) / "repo"
+            target.mkdir()
+            good_bytes = b"good-weight-data"
+            good_sha = hashlib.sha256(good_bytes).hexdigest()
+            corrupt_bytes = b"BAD!-weight-data"
+            self.assertEqual(len(good_bytes), len(corrupt_bytes))
+            dest = target / "weights.bin"
+            dest.write_bytes(corrupt_bytes)
+            files = [{"path": "weights.bin", "size": len(good_bytes), "sha256": good_sha}]
+            with mock.patch.object(q27, "list_repo_files", return_value=files), \
+                    mock.patch("urllib.request.urlopen", return_value=io.BytesIO(good_bytes)):
+                q27.download_repo("org/repo", "rev", target)
+            self.assertEqual(dest.read_bytes(), good_bytes)
+            self.assertEqual((target / "weights.bin.old").read_bytes(), corrupt_bytes)
+
+        # 4. _install_linux_q27_from_oci handles pinned absolute container symlinks outside consumed subtrees,
+        # allows safe relative internal symlinks & OCI whiteouts, and still rejects Tar Slip / escaping links.
+        with tempfile.TemporaryDirectory() as td:
+            prefix = Path(td)
+            cache = prefix / "engine" / "q27-oci-cache"
+            cache.mkdir(parents=True)
+
+            def _cache_layer(builder) -> str:
+                tmp_layer = cache / "tmp_layer.tar.gz"
+                with tarfile.open(tmp_layer, "w:gz") as tf:
+                    builder(tf)
+                hex_d = hashlib.sha256(tmp_layer.read_bytes()).hexdigest()
+                final = cache / f"{hex_d}.tar.gz"
+                if final.exists():
+                    tmp_layer.unlink()
+                else:
+                    tmp_layer.rename(final)
+                return f"sha256:{hex_d}"
+
+            def _add_file(tf: tarfile.TarFile, name: str, data: bytes) -> None:
+                ti = tarfile.TarInfo(name)
+                ti.size = len(data)
+                tf.addfile(ti, io.BytesIO(data))
+
+            def _add_sym(tf: tarfile.TarFile, name: str, linkname: str) -> None:
+                ti = tarfile.TarInfo(name)
+                ti.type = tarfile.SYMTYPE
+                ti.linkname = linkname
+                tf.addfile(ti)
+
+            # Valid OCI layers: pinned absolute symlink opt/venv/bin/python -> /opt/python/... plus consumed subtrees
+            def _layer0(tf: tarfile.TarFile) -> None:
+                _add_sym(tf, "opt/venv/bin/python", "/opt/python/cpython-3.12-linux-x86_64-gnu/bin/python3.12")
+                _add_file(tf, "opt/q27/libq27.so.1", b"ELF-q27")
+                _add_sym(tf, "opt/q27/libq27.so", "libq27.so.1")
+                _add_file(tf, "work/frontend/server.py", b"# server\n")
+                _add_file(tf, "work/stale.py", b"# remove-me\n")
+                _add_file(tf, "opt/venv/lib/python3.12/site-packages/demo_pkg/__init__.py", b"OK = 1\n")
+                _add_file(tf, "opt/venv/lib/python3.12/site-packages/pip/ignored.py", b"# drop\n")
+
+            def _layer1(tf: tarfile.TarFile) -> None:
+                _add_file(tf, "work/.wh.stale.py", b"")
+
+            d0, d1 = _cache_layer(_layer0), _cache_layer(_layer1)
+            with mock.patch.object(q27, "Q27_OCI_LAYERS", (d0, d1)):
+                installed = q27._install_linux_q27_from_oci(prefix, None, lambda: False, None)
+            self.assertEqual(installed, prefix / "engine" / "q27")
+            self.assertTrue((installed / "lib" / "libq27.so.1").is_file())
+            self.assertTrue((installed / "lib" / "libq27.so").exists() or (installed / "lib" / "libq27.so").is_symlink())
+            self.assertTrue((installed / "app" / "frontend" / "server.py").is_file())
+            self.assertFalse((installed / "app" / "stale.py").exists())
+            self.assertFalse((installed / "app" / ".wh.stale.py").exists())
+            self.assertTrue((installed / "site-packages" / "demo_pkg" / "__init__.py").is_file())
+            self.assertFalse((installed / "site-packages" / "pip").exists())
+
+            # Tar Slip traversal outside stage must still raise
+            d_slip = _cache_layer(lambda tf: _add_file(tf, "../escape.txt", b"bad"))
+            with mock.patch.object(q27, "Q27_OCI_LAYERS", (d_slip,)):
+                with self.assertRaises((ValueError, RuntimeError, tarfile.TarError)):
+                    q27._install_linux_q27_from_oci(prefix, None, lambda: False, None)
+            self.assertFalse((prefix / "engine" / "escape.txt").exists())
+
+            # Escaping relative symlink, absolute symlink, hardlink escape, and FIFO inside work/ must still raise
+            d_esc_sym = _cache_layer(lambda tf: _add_sym(tf, "work/escape", "../../outside.txt"))
+            d_abs_sym = _cache_layer(lambda tf: _add_sym(tf, "work/abs", "/etc/passwd"))
+
+            def _bad_hard(tf: tarfile.TarFile) -> None:
+                ti = tarfile.TarInfo("work/hard")
+                ti.type = tarfile.LNKTYPE
+                ti.linkname = "../outside.txt"
+                tf.addfile(ti)
+
+            def _bad_fifo(tf: tarfile.TarFile) -> None:
+                ti = tarfile.TarInfo("work/pipe")
+                ti.type = tarfile.FIFOTYPE
+                tf.addfile(ti)
+
+            for bad_digest in (d_esc_sym, d_abs_sym, _cache_layer(_bad_hard), _cache_layer(_bad_fifo)):
+                with mock.patch.object(q27, "Q27_OCI_LAYERS", (bad_digest,)):
+                    with self.assertRaises((ValueError, RuntimeError, tarfile.TarError)):
+                        q27._install_linux_q27_from_oci(prefix, None, lambda: False, None)
+
+        # 5. find_runtime skips bundled q27 when .engine_version is missing or older than Q27_VERSION
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            own = root / "own"
+            bundled_root = root / "bundled"
+            bundled = bundled_root / "q27"
+            q27.q27_library_path(bundled).parent.mkdir(parents=True, exist_ok=True)
+            q27.q27_library_path(bundled).write_bytes(b"lib")
+            q27.q27_server_path(bundled).parent.mkdir(parents=True, exist_ok=True)
+            q27.q27_server_path(bundled).write_text("# srv\n", encoding="utf-8")
+            empty_sibs = {"qwen_prefixes": []}
+            with mock.patch.dict("os.environ", {"AI_STATION_Q27_DIR": "", "QWEN_STATION_Q27_DIR": ""}), \
+                    mock.patch.object(q27.installer, "installed_app_root", return_value=bundled_root), \
+                    mock.patch.object(q27, "discover_sibling_assets", return_value=empty_sibs):
+                self.assertIsNone(q27.find_runtime(own))
+                (bundled / ".engine_version").write_text("q27-0.8.1\n", encoding="utf-8")
+                self.assertIsNone(q27.find_runtime(own))
+                (bundled / ".engine_version").write_text(f"q27-{q27.Q27_VERSION}\n", encoding="utf-8")
+                self.assertEqual(q27.find_runtime(own), bundled)
+
+    def test_q27_runner_patches_and_calls_matching_guarded_attribute(self) -> None:
+        from ai_station.engines import q27_runner
+
+        def _run_case(initial_attr: str | None) -> None:
+            called: list[tuple[str, str]] = []
+
+            class FakeSeq:
+                def __init__(self, rid, req, now):
+                    self.rid = rid
+
+            class FakeScheduler:
+                KvFull = RuntimeError
+                def submit(self, rid, req): ...
+                def can_prefill(self, s): return True
+                def suspend(self, v): ...
+                def send(self, *args): ...
+                def settings(self): return {}
+                def poll(self, block=False): ...
+                def decode_turn(self, s):
+                    called.append(("decode", s.rid))
+                    raise StopIteration("done")
+                def report(self, force=False): ...
+
+            if initial_attr is not None:
+                setattr(FakeScheduler, initial_attr, lambda self, kind, s: called.append(("unpatched", kind)))
+
+            mod = types.SimpleNamespace(
+                Seq=FakeSeq, Scheduler=FakeScheduler, PREFILL="PREFILL", DECODE="DECODE",
+                ImageError=ValueError, log=lambda *_: None,
+            )
+            q27_runner._install_worker_main_first(mod)
+            expected_attr = "guarded" if initial_attr == "guarded" else "_guarded"
+            self.assertTrue(hasattr(FakeScheduler, expected_attr))
+            sched = FakeScheduler()
+            sched.engine = types.SimpleNamespace(max_tokens=1024, has_vision=False, memory_report=lambda: {})
+            sched.engine_seqs = 1
+            sched.spec = "none"
+            sched.batch = False
+            sched.credit = 0.0
+            sched.alive = [types.SimpleNamespace(rid="r1", phase="DECODE", dead=False, started=True, priority=0, last_run=0.0)]
+            sched.waiting = []
+            sched.held_until = (None, 0.0)
+            with self.assertRaises(StopIteration):
+                sched.run()
+            self.assertEqual(called, [("decode", "r1")])
+
+        for initial_attr in ("guarded", "_guarded", None):
+            with self.subTest(initial_attr=initial_attr):
+                _run_case(initial_attr)
+
+    def test_nemochonk_delegates_to_install_llama_cpp_and_qwen4_rocm_uses_pinned_tag(self) -> None:
+        import os as _os
+        from ai_station.engines import llamacpp as llamacpp_engine, qwen4 as qwen4_engine
+
+        with tempfile.TemporaryDirectory() as td:
+            cfg = cfg_mod.Config(storage_dir=td)
+            expected = Path(td) / "bin" / f"{llamacpp_engine.LLAMA_CPP_TAG}-cuda" / "llama-server.exe"
+            with mock.patch.object(llamacpp_engine, "find_nemochonk_llama_server", return_value=None), \
+                    mock.patch.object(llamacpp_engine, "install_llama_cpp", return_value=expected) as inst:
+                got = llamacpp_engine.install_nemochonk_llama_cpp(cfg, backend="cuda")
+            self.assertEqual(got, expected)
+            inst.assert_called_once()
+            self.assertEqual(inst.call_args.kwargs["backend"], "cuda")
+            self.assertEqual(inst.call_args.kwargs["min_build"], llamacpp_engine.NEMOCHONK_MIN_BUILD)
+
+            # Linux ROCm error guard still fires before delegating
+            with mock.patch.object(llamacpp_engine, "find_nemochonk_llama_server", return_value=None), \
+                    mock.patch.object(llamacpp_engine.os, "name", "posix"):
+                with self.assertRaisesRegex(RuntimeError, "Vulkan"):
+                    llamacpp_engine.install_nemochonk_llama_cpp(cfg, backend="rocm")
+                self.assertEqual(llamacpp_engine.pinned_tag("rocm"), llamacpp_engine.LLAMA_CPP_LINUX_ROCM_TAG)
+                self.assertEqual(llamacpp_engine.pinned_tag("vulkan"), llamacpp_engine.LLAMA_CPP_TAG)
+
+            # Qwen4 Linux ROCm uses pinned_tag ("b13468") instead of ISTA_BUILD ("b13895")
+            prefix = Path(td) / "qwen4_linux"
+            exe = "llama-server.exe" if _os.name == "nt" else "llama-server"
+            rocm_tag = llamacpp_engine.LLAMA_CPP_LINUX_ROCM_TAG
+            rocm_exe = prefix / "engine" / f"llama-{rocm_tag}-rocm" / exe
+            with mock.patch.object(llamacpp_engine, "pinned_tag", side_effect=lambda rt: rocm_tag if rt == "rocm" else llamacpp_engine.LLAMA_CPP_TAG):
+                self.assertIn(rocm_tag, qwen4_engine.engine_label_for("qwen4-ista-iq3xxs", "rocm"))
+                rocm_exe.parent.mkdir(parents=True, exist_ok=True)
+                rocm_exe.write_bytes(b"bin")
+                self.assertEqual(
+                    qwen4_engine.find_executable(prefix, key="qwen4-ista-iq3xxs", backend="rocm"),
+                    rocm_exe,
+                )
+                rocm_exe.unlink()
+                def fake_dl(url, archive, expected_sha, progress, cancelled):
+                    self.assertIn(rocm_tag, url)
+                    archive.write_bytes(b"stub")
+                def fake_unpack(archive, stage):
+                    (stage / exe).write_bytes(b"bin")
+                with mock.patch.object(qwen4_engine, "download_verified", side_effect=fake_dl), \
+                        mock.patch.object(qwen4_engine, "_unpack", side_effect=fake_unpack):
+                    installed = qwen4_engine.install_runtime(
+                        prefix, None, lambda: False, lambda _m: None, key="qwen4-ista-iq3xxs", backend="rocm",
+                    )
+                self.assertEqual(installed, rocm_exe)
+
 
 if __name__ == "__main__":
     unittest.main()

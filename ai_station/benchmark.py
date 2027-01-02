@@ -8,6 +8,8 @@ import hashlib
 import http.client
 import json
 import logging
+import os
+import socket
 import sqlite3
 import threading
 import time
@@ -19,6 +21,107 @@ LOG = logging.getLogger(__name__)
 SIZES = (4096, 32768, 131072)
 GRADING = 2
 CORE = ("stream", "answer", "multi_turn", "json", "no_loop")
+_Thread = threading.Thread
+class _ActiveRequest:
+    __slots__ = ("conn", "response")
+
+    def __init__(self, conn: http.client.HTTPConnection) -> None:
+        self.conn = conn
+        self.response: http.client.HTTPResponse | None = None
+
+
+_active_lock = threading.Lock()
+_active_conns: dict[int, tuple[threading.Event, set[_ActiveRequest]]] = {}
+_watchdog_thread: threading.Thread | None = None
+
+
+def _shutdown_sock(sock) -> None:
+    if sock is None:
+        return
+    if isinstance(sock, socket.socket):
+        try:
+            if sock.fileno() == -1:
+                return
+        except OSError:
+            return
+    try:
+        sock.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass
+    if os.name == "nt" and isinstance(sock, socket.socket):
+        try:
+            super(socket.socket, sock).close()
+        except OSError:
+            pass
+
+
+def _shutdown_entry(entry: _ActiveRequest) -> None:
+    with _active_lock:
+        conn = entry.conn
+        resp = entry.response
+    conn_sock = getattr(conn, "sock", None)
+    fp = getattr(resp, "fp", None) if resp is not None else None
+    raw = getattr(fp, "raw", None) if fp is not None else None
+    resp_sock = getattr(raw, "_sock", None) if raw is not None else None
+    _shutdown_sock(conn_sock)
+    if resp_sock is not conn_sock:
+        _shutdown_sock(resp_sock)
+
+
+def _watch_active() -> None:
+    global _watchdog_thread
+    while True:
+        time.sleep(0.05)
+        to_abort = []
+        with _active_lock:
+            if not _active_conns:
+                _watchdog_thread = None
+                return
+            for ev, entries in list(_active_conns.values()):
+                if ev.is_set():
+                    to_abort.extend(entries)
+        for entry in to_abort:
+            _shutdown_entry(entry)
+
+
+def _register_conn(cancelled: threading.Event | None, entry: _ActiveRequest) -> None:
+    global _watchdog_thread
+    if cancelled is None:
+        return
+    key = id(cancelled)
+    with _active_lock:
+        active = _active_conns.get(key)
+        if active is None:
+            _active_conns[key] = (cancelled, {entry})
+        else:
+            active[1].add(entry)
+        if _watchdog_thread is None or not _watchdog_thread.is_alive():
+            _watchdog_thread = _Thread(target=_watch_active, daemon=True, name="benchmark-abort")
+            _watchdog_thread.start()
+
+
+def _unregister_conn(cancelled: threading.Event | None, entry: _ActiveRequest) -> None:
+    if cancelled is None:
+        return
+    key = id(cancelled)
+    with _active_lock:
+        active = _active_conns.get(key)
+        if active is not None:
+            active[1].discard(entry)
+            if not active[1]:
+                _active_conns.pop(key, None)
+
+
+def abort(cancelled: threading.Event | None) -> None:
+    """Set `cancelled` and immediately close in-flight benchmark HTTP connections bound to it."""
+    if cancelled is None:
+        return
+    cancelled.set()
+    with _active_lock:
+        active = _active_conns.get(id(cancelled))
+        entries = list(active[1]) if active else []
+    for entry in entries:
+        _shutdown_entry(entry)
 
 
 class Cancelled(Exception):
@@ -205,51 +308,75 @@ def request(worker, cancelled, messages, **options):
     content = reasoning = ""
     usage = {}
     finished = truncated = False
-    if cancelled.is_set():
+    if cancelled is not None and cancelled.is_set():
         raise Cancelled
     with closing(http.client.HTTPConnection(LOCAL_HOST, cfg.api_port, timeout=180)) as conn:
-        conn.request("POST", "/v1/chat/completions", json.dumps(body).encode(),
-                     {"Authorization": f"Bearer {cfg.api_key}", "Content-Type": "application/json"})
-        with conn.getresponse() as response:
-            if response.status != 200:
-                raise Inconclusive(f"HTTP {response.status}")
-            if not body.get("stream"):
-                choice = json.loads(response.read(1048576))["choices"][0]
-                if choice.get("finish_reason") in ("length", "content_filter", "error"):
-                    raise Inconclusive("Incomplete response")
-                msg = choice["message"]
-                if not isinstance(msg, dict):
-                    raise Inconclusive("Invalid response")
-                if not msg.get("tool_calls") and not (msg.get("content") or "").strip():
-                    raise Inconclusive("No visible answer")
-                return msg
-            for line in response:
-                if cancelled.is_set():
-                    raise Cancelled
-                if not line.startswith(b"data:"):
-                    continue
-                data = line[5:].strip()
-                if data == b"[DONE]":
-                    finished = True
-                    break
-                if not data:
-                    continue
-                event = json.loads(data)
-                if event.get("error"):
-                    raise Inconclusive("Stream error")
-                usage = event.get("usage") or usage
-                for choice in event.get("choices", []):
-                    delta = choice.get("delta") or {}
-                    content += delta.get("content") or ""
-                    reasoning += delta.get("reasoning_content") or delta.get("reasoning") or ""
-                    if not first and (content or reasoning):
-                        first = time.monotonic()
-                    if not visible and content:
-                        visible = time.monotonic()
-                    if choice.get("finish_reason") in ("error", "content_filter"):
-                        raise Inconclusive("Stream interrupted")
-                    truncated |= choice.get("finish_reason") == "length"
-                    finished |= bool(choice.get("finish_reason"))
+        req_entry = _ActiveRequest(conn)
+        _register_conn(cancelled, req_entry)
+        try:
+            if cancelled is not None and cancelled.is_set():
+                raise Cancelled
+            conn.request("POST", "/v1/chat/completions", json.dumps(body).encode(),
+                         {"Authorization": f"Bearer {cfg.api_key}", "Content-Type": "application/json"})
+            with conn.getresponse() as response:
+                with _active_lock:
+                    req_entry.response = response
+                try:
+                    if cancelled is not None and cancelled.is_set():
+                        raise Cancelled
+                    if response.status != 200:
+                        raise Inconclusive(f"HTTP {response.status}")
+                    if not body.get("stream"):
+                        raw = response.read(1048576)
+                        if cancelled is not None and cancelled.is_set():
+                            raise Cancelled
+                        choice = json.loads(raw)["choices"][0]
+                        if choice.get("finish_reason") in ("length", "content_filter", "error"):
+                            raise Inconclusive("Incomplete response")
+                        msg = choice["message"]
+                        if not isinstance(msg, dict):
+                            raise Inconclusive("Invalid response")
+                        if not msg.get("tool_calls") and not (msg.get("content") or "").strip():
+                            raise Inconclusive("No visible answer")
+                        return msg
+                    for line in response:
+                        if cancelled is not None and cancelled.is_set():
+                            raise Cancelled
+                        if not line.startswith(b"data:"):
+                            continue
+                        data = line[5:].strip()
+                        if data == b"[DONE]":
+                            finished = True
+                            break
+                        if not data:
+                            continue
+                        event = json.loads(data)
+                        if event.get("error"):
+                            raise Inconclusive("Stream error")
+                        usage = event.get("usage") or usage
+                        for choice in event.get("choices", []):
+                            delta = choice.get("delta") or {}
+                            content += delta.get("content") or ""
+                            reasoning += delta.get("reasoning_content") or delta.get("reasoning") or ""
+                            if not first and (content or reasoning):
+                                first = time.monotonic()
+                            if not visible and content:
+                                visible = time.monotonic()
+                            if choice.get("finish_reason") in ("error", "content_filter"):
+                                raise Inconclusive("Stream interrupted")
+                            truncated |= choice.get("finish_reason") == "length"
+                            finished |= bool(choice.get("finish_reason"))
+                    if cancelled is not None and cancelled.is_set():
+                        raise Cancelled
+                finally:
+                    with _active_lock:
+                        req_entry.response = None
+        except (OSError, http.client.HTTPException, ValueError, AttributeError) as exc:
+            if cancelled is not None and cancelled.is_set():
+                raise Cancelled from exc
+            raise
+        finally:
+            _unregister_conn(cancelled, req_entry)
     end = time.monotonic()
     n = usage.get("completion_tokens") or 0
     inputs = usage.get("prompt_tokens") or 0
@@ -440,6 +567,7 @@ class Optimizer:
         self.recheck = False
         self.qualify = True
         self.idle_run = False
+        self.user_cancelled = False
         self.examined = set()
         self.tune_checked = set()
         self.next_tune = time.monotonic() + 180
@@ -560,7 +688,7 @@ class Optimizer:
         if action == "qualify" and type(body.get("enabled")) is bool:
             self.qualify = body["enabled"]
             if not self.qualify and self.idle_run and self.suite == "agent":
-                self.cancel.set()
+                abort(self.cancel)
             return
         if action == "tuning" and type(body.get("enabled")) is bool:
             pool = self.station.desktop_pool.pool
@@ -568,11 +696,12 @@ class Optimizer:
                 raise ValueError("Check tuning storage and restart the automatic pool.")
             pool.tuner.enabled = body["enabled"]
             if not pool.tuner.enabled and self.suite == "tune":
-                self.cancel.set()
+                self.user_cancelled = True
+                abort(self.cancel)
             return
         if action == "cancel":
             self.user_cancelled = True
-            self.cancel.set()
+            abort(self.cancel)
             return
         if action in ("fast", "multi"):
             data = self.snapshot()
@@ -697,8 +826,14 @@ class Optimizer:
                         card = devices.get(card["index"])
                 if not card or (card.get("util") or 0) > 20:
                     continue
+                target_device = routing.gpu_id(card)
+                if any(
+                    other != name and target_device in getattr(other_slot, "device_ids", ())
+                    for other, other_slot in pool.live.items()
+                ):
+                    continue
                 try:
-                    self.start([name], False, tune=True, idle=True, device=routing.gpu_id(card))
+                    self.start([name], False, tune=True, idle=True, device=target_device)
                 except ValueError:
                     return False
                 return True
@@ -709,10 +844,12 @@ class Optimizer:
             return
         if self.qualify and pool.automatic and not self.running and time.monotonic() >= self.next_check:
             self.next_check = time.monotonic() + 30
+            with self.lock:
+                examined = set(self.examined)
             with pool.changed:
                 ready = [(n, s.worker.engine_label) for n, s in pool.live.items()
                          if s.worker.state == "running" and time.perf_counter()-s.last_used >= 120
-                         and (n, s.worker.engine_label) not in self.examined]
+                         and (n, s.worker.engine_label) not in examined]
                 if pool.starting or pool._queue or any(s.active for s in pool.live.values()):
                     return
             if ready:
@@ -721,9 +858,11 @@ class Optimizer:
                     for name, build in ready:
                         if not any(r.get("agent") and r["model"] == name and r["build"] == build for r in rows):
                             self.start([name], False, agent=True, idle=True)
-                            self.examined.add((name, build))
+                            with self.lock:
+                                self.examined.add((name, build))
                             return
-                        self.examined.add((name, build))
+                        with self.lock:
+                            self.examined.add((name, build))
                 except (sqlite3.Error, OSError, ValueError):
                     return
         if not self.pending or self.running or not pool.automatic:
@@ -761,23 +900,54 @@ class Optimizer:
             self.failures.append(f"{name} · {stage} · {detail}")
 
     def reload(self, pool, name, resident):
-        """Return the model a tuning run unloaded. A waiting request decides for itself."""
-        if not resident or pool.closing.is_set() or self.cancel.is_set() and not self.user_cancelled:
+        """Return the model a benchmark or tuning run unloaded. A waiting request decides for itself."""
+        if not resident or pool.closing.is_set() or (self.cancel.is_set() and not self.user_cancelled):
             return
         self.progress = f"Reloading {name}"
-        role, context = resident.goal or ("", 0)
+        role, context = getattr(resident, "goal", None) or ("", 0)
+        gpus = getattr(resident, "gpus", None)
         try:
-            with pool.lease(name, timeout=10, preferred_gpus=resident.gpus, priority="background",
+            with pool.lease(name, timeout=10, preferred_gpus=gpus, priority="background",
                             demand_context=context, role=role):
                 pass
         except (RuntimeError,) + ERRORS as exc:
-            LOG.warning("Cannot reload %s after tuning: %s", name, exc)
+            LOG.warning("Cannot reload %s after benchmark: %s", name, exc)
+
+    def _restore_originals(self, pool, originals):
+        """Restore previously resident models after a manual benchmark completes, fails, or is cancelled."""
+        if not originals or pool.closing.is_set() or (self.cancel.is_set() and not self.user_cancelled):
+            return
+        saved_progress = self.progress
+        try:
+            for orig_name, resident in originals:
+                if pool.closing.is_set() or (self.cancel.is_set() and not self.user_cancelled):
+                    return
+                with pool.changed:
+                    if (pool.starting or getattr(pool, "_stopping", None)
+                            or getattr(pool, "_queue", None)
+                            or any(s.active for s in pool.live.values())):
+                        return
+                    if orig_name not in pool.routes:
+                        continue
+                    cur = pool.live.get(orig_name)
+                    if cur is not None and getattr(cur.worker, "state", None) == "running":
+                        continue
+                self.reload(pool, orig_name, resident)
+        finally:
+            self.progress = saved_progress
 
     def run(self, pool, names, full, extended=False):
         from .model_pool import PoolConflictError
 
         state = "failed"
         recheck_run = self.idle_run and self.suite == "quick"
+        originals = []
+        if not self.idle_run:
+            with pool.changed:
+                originals = [
+                    (rname, slot) for rname, slot in pool.live.items()
+                    if getattr(slot.worker, "state", None) == "running"
+                ]
         try:
             for i, name in enumerate(names, 1):
                 if self.cancel.is_set() or pool.closing.is_set():
@@ -790,16 +960,18 @@ class Optimizer:
                     if self.suite == "tune":
                         stage = "Autotune"
                         with pool.changed:
-                            original = pool.live.get(name)
-                            if original and original.device_ids == (self.tune_device,):
-                                card = pool.router.devices().get(original.gpus[0], {})
-                                self.tune_checked.add((name, self.tune_device, original.worker.engine_label,
+                            original = pool.live.get(name) if self.idle_run else None
+                            live_slot = pool.live.get(name)
+                            if live_slot and live_slot.device_ids == (self.tune_device,):
+                                card = pool.router.devices().get(live_slot.gpus[0], {})
+                                self.tune_checked.add((name, self.tune_device, live_slot.worker.engine_label,
                                                        measured.revision(pool, name), bool(card.get("display_active"))))
                             pool.tuner.pending.pop(name, None)
                         try:
                             measured.tune(pool, name, self.tune_device, self)
                         finally:
-                            self.reload(pool, name, original)
+                            if self.idle_run:
+                                self.reload(pool, name, original)
                         self.finished = i
                         self.store_batch("running")
                         continue
@@ -816,8 +988,10 @@ class Optimizer:
                             try:
                                 self.trial(pool, name, slot, worker, size, extended)
                             except (RuntimeError,) + ERRORS as exc:
+                                if self.idle_run and self.cancel.is_set():
+                                    raise Cancelled from exc
                                 self.record_issue(name, f"{size//1024}K test", exc)
-                    if recheck_run and self.cancel.is_set():
+                    if self.idle_run and self.cancel.is_set():
                         raise Cancelled
                     if full and not self.cancel.is_set():
                         from .model_pool import slot_limit
@@ -828,7 +1002,7 @@ class Optimizer:
                             with pool.trial_slots(name, other, preferred) as alternate:
                                 self.trial(pool, name, pool.live[name], alternate, SIZES[0], extended)
                 except (RuntimeError,) + ERRORS as exc:
-                    if recheck_run and isinstance(exc, PoolConflictError) and exc.code == "active_generations":
+                    if self.idle_run and isinstance(exc, PoolConflictError) and exc.code in ("active_generations", "device_occupied"):
                         raise Cancelled from exc
                     self.record_issue(name, stage, exc)
                 self.finished = i
@@ -846,7 +1020,8 @@ class Optimizer:
                     pool.tuner.pending[name] = self.tune_device
                 self.next_tune = time.monotonic() + 180
             if self.idle_run and self.suite == "agent":
-                self.examined = {key for key in self.examined if key[0] not in names}
+                with self.lock:
+                    self.examined = {key for key in self.examined if key[0] not in names}
                 self.next_check = time.monotonic() + 120
             self.progress = "Cancelled"
         except Exception:
@@ -854,6 +1029,8 @@ class Optimizer:
             self.progress = "Failed. Check the station log."
         finally:
             self.store_batch(state)
+            if not self.idle_run:
+                self._restore_originals(pool, originals)
             with self.lock:
                 self.running = False
                 self.step_done = 0

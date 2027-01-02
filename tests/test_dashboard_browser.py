@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import threading
 import time
 import unittest
@@ -411,6 +412,406 @@ class DashboardBrowserTests(unittest.TestCase):
         self.page.wait("document.getElementById('errorBanner').textContent.includes('<img src=x')")
         self.assertIsNone(self.page.run("document.getElementById('injected')"))
         self.assertNotEqual(self.page.run("document.title"), "owned")
+
+    def test_benchmark_run_button_recovers_after_failed_start_and_disabled_suite(self) -> None:
+        self.page.run("""const original = fetch;
+            window.bmPosts = [];
+            const snap = {
+                running: false, tune_enabled: false, suite: 'tune', progress: 'Ready',
+                models: ['m1', 'm2'], batch: [], finished: 0, recheck: false, qualify: true,
+                gpu: '0|Mock GPU', history: [], runs: 0, speeds: {}, tuning: [],
+                issues: [{model: 'm1', stage: 'load', message: 'OOM'}],
+                errors: ['OOM'], skipped: [],
+                catalog: {m1: {title: 'Model 1', engine: 'llama'}, m2: {title: 'Model 2', engine: 'llama'}},
+            };
+            window.fetch = (url, opts) => {
+                if (url === '/api/benchmark' && opts?.method === 'POST') {
+                    window.bmPosts.push(JSON.parse(opts.body));
+                    return Promise.resolve(new Response(
+                        JSON.stringify({ok: false, error: 'busy', message: 'Benchmark already queued'}),
+                        {status: 409, headers: {'Content-Type': 'application/json'}}));
+                }
+                if (url === '/api/benchmark') {
+                    return Promise.resolve(new Response(JSON.stringify(snap),
+                        {status: 200, headers: {'Content-Type': 'application/json'}}));
+                }
+                return original(url, opts);
+            };
+            tabBench.click()""")
+        self.page.wait("document.querySelectorAll('#benchModels input[type=checkbox]').length === 2")
+        self.assertTrue(self.page.run("bmTuneMode.disabled"))
+        self.page.run("""const cb = document.querySelector('#benchModels input[type=checkbox]');
+            cb.checked = true; cb.dispatchEvent(new Event('change', {bubbles: true}));
+            benchRun.click()""")
+        self.page.wait("toastStack.textContent.includes('Benchmark already queued')")
+        self.page.wait("!benchRun.disabled")
+        self.assertFalse(self.page.run("benchRun.disabled"))
+        self.assertFalse(self.page.run("bmRetry.disabled"))
+        # Retrying a prior autotune failure while tune_enabled is false must not check disabled #bmTuneMode.
+        self.page.run("bmRetry.click()")
+        self.page.wait("window.bmPosts.length === 2 && !bmRetry.disabled")
+        self.assertFalse(self.page.run("bmTuneMode.checked"))
+        self.assertFalse(self.page.run("window.bmPosts[1].tune"))
+
+    def test_identical_multi_gpu_selection_uses_index_and_reverts_on_failure(self) -> None:
+        snapshot = self.station.state_payload()
+        gpus = [
+            {"index": 0, "name": "NVIDIA GeForce RTX 5090", "short_name": "RTX 5090", "mem_total": 32768, "selected": True},
+            {"index": 1, "name": "NVIDIA GeForce RTX 5090", "short_name": "RTX 5090", "mem_total": 32768, "selected": False},
+        ]
+        snapshot.update(all_gpus=gpus, gpu=gpus[0], gpu_selection={"auto": False, "backend": "cuda"})
+        with mock.patch.object(self.station, "state_payload", return_value=snapshot):
+            self.poll()
+            self.page.wait("!gpuSelect.classList.contains('hidden') && gpuSelect.options.length === 3 && gpuSelect.value === '0'")
+            self.assertEqual(self.page.run("[...gpuSelect.options].map(o => o.value)"), ["", "0", "1"])
+            labels = self.page.run("[...gpuSelect.options].map(o => o.textContent)")
+            self.assertIn("GPU 0: RTX 5090", labels[1])
+            self.assertIn("GPU 1: RTX 5090", labels[2])
+            self.assertEqual(self.page.run("gpuSelect.value"), "0")
+            # Command Palette disambiguates identical GPUs and sends index string.
+            self.page.run("""const original = fetch;
+                window.gpuPosts = [];
+                window.failGpu = false;
+                window.fetch = (url, opts) => {
+                    if (url === '/api/gpu' && opts?.method === 'POST') {
+                        window.gpuPosts.push(JSON.parse(opts.body));
+                        if (window.failGpu) {
+                            return Promise.resolve(new Response(
+                                JSON.stringify({ok: false, error: 'gpu_busy', message: 'GPU 1 is busy'}),
+                                {status: 500, headers: {'Content-Type': 'application/json'}}));
+                        }
+                        return Promise.resolve(new Response(JSON.stringify({ok: true}),
+                            {status: 200, headers: {'Content-Type': 'application/json'}}));
+                    }
+                    return original(url, opts);
+                }""")
+            self.click("statusPill")
+            self.page.wait("cmdDialog.open")
+            self.page.run("""const item = [...cmdList.querySelectorAll('.cmd-item')].find(el => el.textContent.includes('GPU 1: RTX 5090'));
+                item.click()""")
+            self.page.wait("window.gpuPosts.length === 1")
+            self.assertEqual(self.page.run("window.gpuPosts[0]"), {"match": "1"})
+            # Failed GPU switch must revert #gpuSelect back to the active GPU.
+            self.page.run("""window.failGpu = true;
+                gpuSelect.value = '1';
+                gpuSelect.dispatchEvent(new Event('change'))""")
+            self.page.wait("toastStack.textContent.includes('GPU 1 is busy')")
+            self.assertEqual(self.page.run("gpuSelect.value"), "0")
+
+    def test_catalog_refresh_deduplicates_and_discards_stale_responses(self) -> None:
+        self.click("tabStudio")
+        self.page.run("""const original = fetch;
+            window.catCalls = [];
+            window.catResolvers = [];
+            window.holdCatalog = false;
+            window.fetch = (url, opts) => {
+                if (url === '/api/library/scan') {
+                    return Promise.resolve(new Response(JSON.stringify({models_count: 0}),
+                        {status: 200, headers: {'Content-Type': 'application/json'}}));
+                }
+                if (url.startsWith('/api/catalog')) {
+                    window.catCalls.push(url);
+                    if (window.holdCatalog) {
+                        return new Promise(resolve => window.catResolvers.push(items => resolve(
+                            new Response(JSON.stringify({items}),
+                                {status: 200, headers: {'Content-Type': 'application/json'}}))));
+                    }
+                    return Promise.resolve(new Response(JSON.stringify({items: []}),
+                        {status: 200, headers: {'Content-Type': 'application/json'}}));
+                }
+                return original(url, opts);
+            };
+            btnRescan.click()""")
+        # Empty the catalog first so subsequent polls hit the !state.catalog.length path.
+        self.page.wait("window.catCalls.length === 1 && modelCountText.textContent === '0 models'")
+        self.page.run("window.catCalls = []; window.holdCatalog = true")
+        self.poll()
+        self.page.wait("window.catCalls.length === 1")
+        # Initial empty-catalog fetch uses warm cache (no ?refresh=1) and coalesces duplicate polls.
+        self.assertEqual(self.page.run("window.catCalls"), ["/api/catalog"])
+        self.poll()
+        self.page.run("new Promise(r => setTimeout(r, 150))")
+        self.assertEqual(self.page.run("window.catCalls"), ["/api/catalog"])
+        # A forced refresh supersedes the in-flight warm fetch.
+        self.page.run("btnRescan.click()")
+        self.page.wait("window.catCalls.length === 2")
+        self.assertEqual(self.page.run("window.catCalls[1]"), "/api/catalog?refresh=1")
+        def make_item(mid: str, title: str) -> dict:
+            return {
+                "id": mid, "title": title, "short": title, "family": "qwen4", "family_label": "Qwen4",
+                "category": "standard", "category_label": "Standard", "engine": "llama_cuda", "engine_label": "llama.cpp",
+                "quant_badge": "Q4", "tagline": "", "why_choose": "", "best_for": "", "tradeoff": "",
+                "fits_gpu": True, "ready": True, "installed": True, "vram_gib": 8.0, "kv_gib": 1.0,
+                "context_fit_gpu": 32768, "total_gb": 8.0, "missing_gb": 0, "reused_gb": 0, "files": [],
+            }
+        # Resolve newer forced fetch first, then older stale fetch; newer data must win.
+        self.page.run(f"window.catResolvers[1]({json.dumps([make_item('newer-m', 'Newer Model')])})")
+        self.page.wait("modelList.textContent.includes('Newer Model')")
+        self.page.run(f"window.catResolvers[0]({json.dumps([make_item('stale-m', 'Stale Model')])})")
+        self.page.run("new Promise(r => setTimeout(r, 100))")
+        self.assertTrue(self.page.run("modelList.textContent.includes('Newer Model')"))
+        self.assertFalse(self.page.run("modelList.textContent.includes('Stale Model')"))
+
+    def test_settings_plan_and_routes_discard_stale_and_cancel_on_close(self) -> None:
+        self.page.run("""const original = fetch;
+            window.planResolvers = [];
+            window.routeResolvers = [];
+            window.fetch = (url, opts) => {
+                if (url === '/api/plan') {
+                    return new Promise(resolve => window.planResolvers.push(data => resolve(
+                        new Response(JSON.stringify(data),
+                            {status: 200, headers: {'Content-Type': 'application/json'}}))));
+                }
+                if (url === '/api/routing') {
+                    return new Promise(resolve => window.routeResolvers.push(data => resolve(
+                        new Response(JSON.stringify(data),
+                            {status: 200, headers: {'Content-Type': 'application/json'}}))));
+                }
+                return original(url, opts);
+            };
+            btnSettings.click()""")
+        self.page.wait("window.planResolvers.length === 1")
+        # Trigger a second plan request, resolve #2 first, then resolve stale #1.
+        self.page.run("btnCancelSettings.click(); btnSettings.click()")
+        self.page.wait("window.planResolvers.length === 2")
+        self.page.run("window.planResolvers[1]({ok: true, model_id: 'm', summary: 'NEW PLAN'})")
+        self.page.wait("settingsPlanText.textContent.includes('NEW PLAN')")
+        self.page.run("window.planResolvers[0]({ok: true, model_id: 'm', summary: 'STALE PLAN'})")
+        self.page.run("new Promise(r => setTimeout(r, 100))")
+        self.assertIn("NEW PLAN", self.page.run("settingsPlanText.textContent"))
+        # Closing the modal cancels a pending debounced planTimer.
+        self.page.run("""s_slots.value = '3';
+            s_slots.dispatchEvent(new Event('change', {bubbles: true}));
+            btnCancelSettings.click()""")
+        self.page.run("new Promise(r => setTimeout(r, 300))")
+        self.assertEqual(self.page.run("window.planResolvers.length"), 2)
+        # Stale /api/routing responses must not overwrite newer routing state or run after close.
+        self.page.run("btnAgentsSettings.click()")
+        self.page.wait("window.routeResolvers.length === 1")
+        self.page.run("btnCancelSettings.click(); btnAgentsSettings.click()")
+        self.page.wait("window.routeResolvers.length === 2")
+        self.page.run("""const mk = id => ({
+                automatic: true,
+                profiles: {'station/auto': {models: [id], priority: 'normal', fallback: true, gpu: 'auto'}},
+                models: [{id, context: 8192, slots: 1}], gpus: []
+            });
+            window.routeResolvers[1](mk('fresh-route'))""")
+        self.page.wait("routeFirst.value === 'fresh-route'")
+        self.page.run("""window.routeResolvers[0]({
+                automatic: true,
+                profiles: {'station/auto': {models: ['stale-route'], priority: 'normal', fallback: true, gpu: 'auto'}},
+                models: [{id: 'stale-route', context: 8192, slots: 1}], gpus: []
+            })""")
+        self.page.run("new Promise(r => setTimeout(r, 100))")
+        self.assertEqual(self.page.run("routeFirst.value"), "fresh-route")
+        self.assertFalse(self.page.run("profileAlias.disabled"))
+
+    def test_toasts_stack_above_settings_modal_and_autotune_errors_show(self) -> None:
+        self.click("btnSettings")
+        self.page.wait("settingsModal.open")
+        self.page.run("""const original = fetch;
+            window.fetch = (url, opts) => {
+                if (url === '/api/autotune') {
+                    return Promise.resolve(new Response(
+                        JSON.stringify({ok: false, error: 'forbidden', message: 'Remote autotune requires an API key'}),
+                        {status: 403, headers: {'Content-Type': 'application/json'}}));
+                }
+                return original(url, opts);
+            };
+            btnApplyAutotune.click()""")
+        self.page.wait("autotuneReasons.textContent.includes('Remote autotune requires an API key')")
+        self.page.wait("toastStack.textContent.includes('Remote autotune requires an API key')")
+        self.assertEqual(self.page.run("toastStack.getAttribute('popover')"), "manual")
+        self.assertTrue(self.page.run("toastStack.matches(':popover-open')"))
+        # Popover clears default UA chrome and sits pinned bottom-right in the top layer above <dialog>.
+        style = self.page.run("""(() => {
+            const st = getComputedStyle(toastStack);
+            const r = toastStack.querySelector('.toast-item').getBoundingClientRect();
+            return {
+                position: st.position, right: st.right, bottom: st.bottom,
+                background: st.backgroundColor, border: st.borderTopWidth,
+                padding: st.paddingTop, margin: st.marginTop,
+                visible: r.width > 0 && r.height > 0 && r.right <= innerWidth && r.bottom <= innerHeight,
+            };
+        })()""")
+        self.assertEqual(style, {
+            "position": "fixed", "right": "18px", "bottom": "18px",
+            "background": "rgba(0, 0, 0, 0)", "border": "0px",
+            "padding": "0px", "margin": "0px", "visible": True,
+        })
+        # Once the toast expires, the manual popover closes cleanly.
+        self.page.wait("!toastStack.matches(':popover-open')", 10)
+
+    def test_reset_model_settings_guards_against_close_and_disables_in_flight(self) -> None:
+        selected = self.page.run("document.querySelector('.m-row').dataset.mid")
+        snapshot = self.station.state_payload()
+        snapshot["active_model_id"] = selected
+        snapshot["settings"]["model_settings"][selected] = {"context_size": 65536}
+        with mock.patch.object(self.station, "state_payload", return_value=snapshot):
+            self.poll()
+            self.click("btnSettings")
+            self.page.wait("settingsModal.open && !btnResetModelSettings.disabled")
+            self.page.run("""const original = fetch;
+                window.finishReset = null;
+                window.fetch = (url, opts) => {
+                    if (url === '/api/settings' && opts?.method === 'POST') {
+                        return new Promise(resolve => {
+                            window.finishReset = () => resolve(new Response(JSON.stringify({ok: true}),
+                                {status: 200, headers: {'Content-Type': 'application/json'}}));
+                        });
+                    }
+                    return original(url, opts);
+                };
+                btnResetModelSettings.click()""")
+            self.assertTrue(self.page.run("btnResetModelSettings.disabled"))
+            self.click("btnCancelSettings")
+            self.assertFalse(self.page.run("settingsModal.open"))
+            snapshot["settings"]["model_settings"].pop(selected, None)
+            self.page.run("window.finishReset()")
+            self.page.wait("toastStack.textContent.includes('to Auto defaults')")
+            self.assertFalse(self.page.run("settingsModal.open"))
+
+    def test_profile_apply_loaded_false_and_inspect_model_updates(self) -> None:
+        self.click("tabStudio")
+        selected = self.page.run("document.querySelector('.m-row:not(.too-large)').dataset.mid")
+        snapshot = self.station.state_payload()
+        snapshot.update(
+            active_model_id=selected,
+            recommendation={"model_id": selected, "model_short": "Sel"},
+            qwen4_profiles=[{"id": "p_test", "model_id": selected, "name": "Test Prof", "active": False, "ok": True, "ready": True}],
+        )
+        with mock.patch.object(self.station, "state_payload", return_value=snapshot):
+            self.poll()
+            self.page.wait("!!document.querySelector('[data-q4-apply=\"p_test\"]')")
+            self.page.run("""const original = fetch;
+                window.presetLoaded = false;
+                window.stateUrls = [];
+                window.fetch = (url, opts) => {
+                    if (url.startsWith('/api/state')) window.stateUrls.push(url);
+                    if (url === '/api/preset') {
+                        return Promise.resolve(new Response(JSON.stringify({
+                            ok: true, model_id: """ + json.dumps(selected) + """, loaded: window.presetLoaded,
+                            message: window.presetLoaded ? 'Loaded OK' : 'Engine refused to start'
+                        }), {status: 200, headers: {'Content-Type': 'application/json'}}));
+                    }
+                    if (url.startsWith('/api/presets')) {
+                        return Promise.resolve(new Response(JSON.stringify({
+                            ok: true,
+                            gpu_preset: {
+                                ok: true, gpu: '0|Mock', model_id: """ + json.dumps(selected) + """,
+                                model_short: 'Sel', configured: true, ready: true,
+                                plan: {context: 32768, slots: 1, needed_gib: 10}
+                            }
+                        }), {status: 200, headers: {'Content-Type': 'application/json'}}));
+                    }
+                    if (url === '/api/switch') {
+                        return Promise.resolve(new Response(JSON.stringify({ok: true, message: 'Switching'}),
+                            {status: 200, headers: {'Content-Type': 'application/json'}}));
+                    }
+                    return original(url, opts);
+                };
+                document.querySelector('[data-q4-apply="p_test"]').click()""")
+            self.page.wait("!!toastStack.querySelector('.toast-item.bad')")
+            self.assertIn("Engine refused to start", self.page.run("toastStack.textContent"))
+            self.assertEqual(self.page.run(VISIBLE_VIEWS), ["viewStudio"])
+            self.assertFalse(self.page.run("document.querySelector('[data-q4-apply=\"p_test\"]').disabled"))
+            # Successful profile load sets state.inspectModel and jumps to Telemetry.
+            self.page.run("window.stateUrls = []; window.presetLoaded = true; document.querySelector('[data-q4-apply=\"p_test\"]').click()")
+            self.page.wait("document.getElementById('viewTelemetry').offsetParent !== null")
+            self.page.wait(f"window.stateUrls.some(u => u.includes('inspect={selected}'))")
+            # btnLoadIdeal /api/switch path also sets state.inspectModel.
+            self.click("tabStudio")
+            self.page.run("window.stateUrls = []; btnLoadIdeal.click()")
+            self.page.wait("document.getElementById('viewTelemetry').offsetParent !== null")
+            self.page.wait(f"window.stateUrls.some(u => u.includes('inspect={selected}'))")
+            # inspectRunningModel and Overview runPreset('monitor') both trigger pollState with inspect=.
+            snapshot["qwen4_profiles"][0]["active"] = True
+            snapshot["residency"] = {
+                "enabled": True,
+                "loaded": [{"id": "worker-x", "model": selected, "state": "running", "context": 32768, "slots": 1}],
+                "parked": [],
+            }
+            self.click("tabStudio")
+            self.poll()
+            self.page.wait("document.querySelector('[data-q4-apply=\"p_test\"]').textContent === 'Telemetry'")
+            self.page.run("window.stateUrls = []; document.querySelector('[data-q4-apply=\"p_test\"]').click()")
+            self.page.wait("document.getElementById('viewTelemetry').offsetParent !== null")
+            self.page.wait("window.stateUrls.some(u => u.includes('inspect=worker-x'))")
+            self.click("tabHome")
+            self.page.wait("runPreset.dataset.action === 'monitor'")
+            self.page.run("window.stateUrls = []; runPreset.click()")
+            self.page.wait("document.getElementById('viewTelemetry').offsetParent !== null")
+            self.page.wait("window.stateUrls.some(u => u.includes('inspect=worker-x'))")
+
+    def test_load_selected_button_recovers_after_failed_retry(self) -> None:
+        self.click("tabStudio")
+        selected = self.page.run("document.querySelector('.m-row:not(.too-large)').dataset.mid")
+        self.page.run(f"""document.querySelector('.m-row[data-mid="{selected}"]').click()""")
+        snapshot = self.station.state_payload()
+        snapshot.update(active_model_id=selected, server={"state": "error", "model_id": selected, "error": "Crashed"}, residency={})
+        with mock.patch.object(self.station, "state_payload", return_value=snapshot):
+            self.poll()
+            self.page.wait("!btnLoadSelected.disabled")
+            self.page.run("""const original = fetch;
+                window.fetch = (url, opts) => {
+                    if (url === '/api/switch') {
+                        return Promise.resolve(new Response(JSON.stringify({ok: true, message: 'Retrying'}),
+                            {status: 200, headers: {'Content-Type': 'application/json'}}));
+                    }
+                    return original(url, opts);
+                };
+                btnLoadSelected.click()""")
+            self.page.wait("document.getElementById('viewTelemetry').offsetParent !== null")
+            self.click("tabStudio")
+            self.assertFalse(self.page.run("btnLoadSelected.disabled"))
+
+    def test_overview_preset_refreshes_on_model_settings_pool_and_residency_changes(self) -> None:
+        snapshot = self.station.state_payload()
+        snapshot["settings"]["model_settings"] = {}
+        snapshot["settings"]["values"]["pool_reserve_mib"] = 512
+        snapshot["residency"] = {"enabled": True, "loaded": [], "parked": [{"id": "parked-1", "model": "custom-model", "state": "parked", "locked_bytes": 1024}]}
+        with mock.patch.object(self.station, "state_payload", return_value=snapshot):
+            self.page.run("""const original = fetch;
+                window.presetRequests = 0;
+                window.fetch = (url, opts) => {
+                    if (url.startsWith('/api/presets')) {
+                        window.presetRequests += 1;
+                        return Promise.resolve(new Response(JSON.stringify({
+                            ok: true,
+                            gpu_preset: {
+                                ok: true, gpu: '0|Mock', model_id: 'custom-model', model_short: 'Custom',
+                                configured: true, ready: true, plan: {context: 32768, slots: 1, needed_gib: 10}
+                            }
+                        }), {status: 200, headers: {'Content-Type': 'application/json'}}));
+                    }
+                    if (url === '/api/pool') {
+                        return Promise.resolve(new Response(JSON.stringify({ok: true}),
+                            {status: 200, headers: {'Content-Type': 'application/json'}}));
+                    }
+                    return original(url, opts);
+                }""")
+            self.poll()
+            self.page.wait("window.presetRequests === 1 && autoPlan.textContent.includes('Custom')")
+            # Unchanged poll must NOT double-fetch even after preset.model_id is populated.
+            self.poll()
+            self.page.run("new Promise(r => setTimeout(r, 100))")
+            self.assertEqual(self.page.run("window.presetRequests"), 1)
+            # Non-recommended preset model setting change invalidates cache.
+            snapshot["settings"]["model_settings"]["custom-model"] = {"context_size": 65536}
+            self.poll()
+            self.page.wait("window.presetRequests === 2")
+            # Global pool_reserve_mib change invalidates cache.
+            snapshot["settings"]["values"]["pool_reserve_mib"] = 1024
+            self.poll()
+            self.page.wait("window.presetRequests === 3")
+            # Pool residency change invalidates cache.
+            snapshot["residency"]["loaded"] = [{"id": "w1", "model": "custom-model", "state": "running"}]
+            self.poll()
+            self.page.wait("window.presetRequests === 4")
+            # memoryAction explicitly invalidates presetKey even if snapshot stays identical.
+            self.page.wait("!btnFreeAllRam.classList.contains('hidden')")
+            self.click("btnFreeAllRam")
+            self.page.wait("window.presetRequests === 5")
 
 
 if __name__ == "__main__":

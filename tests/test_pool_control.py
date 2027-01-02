@@ -371,9 +371,28 @@ class DesktopPoolTests(unittest.TestCase):
             self.assertEqual(len(st["pool"]["gpus"]), 2)
 
             # Remote unauthenticated GET /api/pool allowed (same as /api/lifecycle/status), POST /api/pool blocked.
+            # Remote unauthenticated GET /api/pool?telemetry= is blocked with 403; authenticated remote strips raw logs.
             with patch.object(app, "_is_loopback_ip", return_value=False):
                 self.assertEqual(_req(f"{base}/api/pool")[0], 200)
+                self.assertEqual(_req(f"{base}/api/pool?telemetry=")[0], 403)
+                self.assertEqual(_req(f"{base}/api/pool?telemetry=main")[0], 403)
                 self.assertEqual(_req(f"{base}/api/pool", {"action": "stop"})[0], 403)
+
+            main_res.worker.snapshot = lambda: {"state": "running", "log": ["SENSITIVE_WORKER_LOG"]}
+            code_loc, raw_loc = _req(f"{base}/api/pool?telemetry=main")
+            self.assertEqual(code_loc, 200)
+            self.assertEqual(json.loads(raw_loc)["telemetry"]["server"]["log"], ["SENSITIVE_WORKER_LOG"])
+            station.config.api_key = "pool-secret-12345"
+            try:
+                with patch.object(app, "_is_loopback_ip", return_value=False):
+                    code_rem, raw_rem = _req(
+                        f"{base}/api/pool?telemetry=main",
+                        headers={"Authorization": "Bearer pool-secret-12345"},
+                    )
+                    self.assertEqual(code_rem, 200)
+                    self.assertEqual(json.loads(raw_rem)["telemetry"]["server"]["log"], [])
+            finally:
+                station.config.api_key = ""
 
             # Already-loaded pool slot returns already_loaded.
             code, l_raw = _req(f"{base}/api/lifecycle/load", {"model": "main"})
@@ -642,3 +661,112 @@ class DesktopPoolTests(unittest.TestCase):
                     [m["id"] for m in json.loads(resp.read())["data"]],
                     ["qwen4-basalt", "gemma4-e4b-q8-12g", *routing.ALIASES],
                 )
+
+    def test_tune_blocks_concurrent_lease_until_new_route_is_committed(self):
+        mp = pool_control.model_pool
+        weight_file = self.root / "w.gguf"
+        weight_file.write_bytes(b"weights")
+        cards = [
+            {"vendor": "nvidia", "index": 0, "uuid": "GPU-0", "name": "RTX 5090", "mem_total": 32768, "mem_free": 30000},
+        ]
+        control = pool_control.DesktopPool(self.cfg)
+        self.addCleanup(control.stop, shutdown=True)
+        initial = {
+            "port": self.cfg.api_port,
+            "autostart": False,
+            "profile": {
+                "ram_gib": 16,
+                "reserve_mib": 512,
+                "models": {
+                    "main": {
+                        "model": "qwen4-basalt", "gpus": [0], "ram": True,
+                        "tuning": {"context_size": 16384},
+                    },
+                },
+            },
+        }
+        stop_entered = threading.Event()
+        stop_release = threading.Event()
+        launched_contexts: list[int] = []
+
+        class FakeWorker:
+            def __init__(self, cfg, on_log_line=None):
+                del on_log_line
+                self.config = cfg
+                self.state = "stopped"
+                self.error = ""
+                self.hint = ""
+                self.launch = None
+                self.notice = ""
+                self.api_model_id = "backend-id"
+
+            def start(self, *_a, **_kw):
+                launched_contexts.append(self.config.context_size)
+                self.state = "running"
+                return True, ""
+
+            def snapshot(self):
+                return {"state": self.state, "log": []}
+
+            def stop(self):
+                if self.config.context_size == 16384:
+                    stop_entered.set()
+                    stop_release.wait(5)
+                self.state = "stopped"
+                return True, ""
+
+        with patch.object(mp.hardware, "pool_gpus", return_value=cards), \
+                patch.object(mp.hardware, "host_memory_gib", return_value=(64, 32)), \
+                patch.object(weight_cache, "_pin"), \
+                patch.object(mp, "prepare", return_value={"assets": {"target_path": str(weight_file)}}), \
+                patch.object(mp.supervisor, "Supervisor", FakeWorker):
+            control.configure(initial, None, cards, start=True)
+            pool = control.pool
+            with pool.lease("main") as first:
+                self.assertEqual(first.config.context_size, 16384)
+
+            updated_row = dict(initial["profile"]["models"]["main"], tuning={"context_size": 32768})
+            tune_err: list[BaseException] = []
+            lease_ctx: list[int] = []
+            lease_err: list[BaseException] = []
+
+            def run_tune():
+                try:
+                    control.tune("main", updated_row, cards)
+                except BaseException as exc:
+                    tune_err.append(exc)
+
+            def run_lease():
+                try:
+                    with pool.lease("main", timeout=5) as worker:
+                        lease_ctx.append(worker.config.context_size)
+                except BaseException as exc:
+                    lease_err.append(exc)
+
+            t_tune = threading.Thread(target=run_tune, daemon=True)
+            t_tune.start()
+            self.assertTrue(stop_entered.wait(2))
+            self.assertEqual(pool.starting, "main")
+
+            t_lease = threading.Thread(target=run_lease, daemon=True)
+            t_lease.start()
+            with pool.changed:
+                self.assertTrue(pool.changed.wait_for(lambda: pool.waiting["main"] == 1, 2))
+            # While tune() is stopping the old worker, lease() must NOT launch the stale route.
+            self.assertEqual(launched_contexts, [16384])
+
+            stop_release.set()
+            t_tune.join(5)
+            t_lease.join(5)
+            self.assertFalse(t_tune.is_alive())
+            self.assertFalse(t_lease.is_alive())
+            self.assertEqual(tune_err, [])
+            self.assertEqual(lease_err, [])
+            self.assertEqual(lease_ctx, [32768])
+            self.assertEqual(launched_contexts, [16384, 32768])
+            self.assertIsNone(pool.starting)
+            self.assertEqual(pool.routes["main"].context_size, 32768)
+            self.assertEqual(
+                json.loads(control.path.read_text(encoding="utf-8"))["profile"]["models"]["main"]["tuning"]["context_size"],
+                32768,
+            )

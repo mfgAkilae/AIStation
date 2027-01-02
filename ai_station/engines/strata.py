@@ -595,6 +595,20 @@ _RDNA3_RE = re.compile(r"\b(?:rx\s*7[6789]\d0|pro\s*w7[6789]\d0|w7[6789]\d0|gfx1
 _RDNA2_RE = re.compile(r"\b(?:rx\s*6[6789]\d0|pro\s*w6[68]\d0|w6[68]\d0|gfx103[012])\b", re.I)
 _AMD_UNSUPPORTED_RE = re.compile(r"\b(?:780m|760m|890m|880m|8050s|8040s|rx\s*5[567]\d0|vega|gfx1103|gfx115[02]|gfx101\d|gfx90\d)\b", re.I)
 _CUDA12_RE = re.compile(r"\b(?:gtx\s*10\d0|p100|p40|v100|titan\s*(?:xp|v)|quadro\s*p\d000)\b", re.I)
+_AMD_PCI_TO_FAMILY: dict[str, str] = {
+    # RDNA 4 (gfx1200 / gfx1201)
+    "0x7550": "rdna4", "0x7551": "rdna4", "0x7590": "rdna4", "0x7591": "rdna4",
+    # Strix Halo (gfx1151)
+    "0x1586": "halo",
+    # RDNA 3 (gfx1100 / gfx1101 / gfx1102)
+    "0x7448": "rdna3", "0x7449": "rdna3", "0x744a": "rdna3", "0x744c": "rdna3", "0x745e": "rdna3",
+    "0x7470": "rdna3", "0x7479": "rdna3", "0x747e": "rdna3",
+    "0x7480": "rdna3", "0x7483": "rdna3", "0x7489": "rdna3",
+    # RDNA 2 (gfx1030 / gfx1031 / gfx1032)
+    "0x73a5": "rdna2", "0x73ab": "rdna2", "0x73ae": "rdna2", "0x73af": "rdna2", "0x73bf": "rdna2",
+    "0x73d5": "rdna2", "0x73da": "rdna2", "0x73db": "rdna2", "0x73df": "rdna2",
+    "0x73e3": "rdna2", "0x73ef": "rdna2", "0x73ff": "rdna2",
+}
 
 
 def current_platform() -> str:
@@ -615,18 +629,35 @@ def detect_engine_target(card: dict | None, plat: str | None = None) -> tuple[st
         return ("cuda", variant) if (p, "cuda", variant) in ENGINE_PACKAGES else None
 
     if vendor == "amd" or "radeon" in low or "amd" in low:
-        if _AMD_UNSUPPORTED_RE.search(name):
+        probe = f"{name} {card.get('arch') or ''}".strip()
+        if _AMD_UNSUPPORTED_RE.search(probe):
             return None
-        if _RDNA4_RE.search(name):
+        if _RDNA4_RE.search(probe):
             variant = "rx9070"
-        elif _STRIX_HALO_RE.search(name):
+        elif _STRIX_HALO_RE.search(probe):
             variant = "rdna3" if p == "windows" else "halo"
-        elif _RDNA3_RE.search(name):
+        elif _RDNA3_RE.search(probe):
             variant = "rdna3" if p == "windows" else "rx7900"
-        elif _RDNA2_RE.search(name):
+        elif _RDNA2_RE.search(probe):
             variant = "rdna2" if p == "windows" else "rx6000"
         else:
-            return None
+            pci_raw = str(card.get("pci_device_id") or "").strip().lower()
+            if not pci_raw:
+                m = re.search(r"\b(0x[0-9a-f]{4})\b", low)
+                pci_raw = m.group(1) if m else ""
+            elif not pci_raw.startswith("0x") and re.fullmatch(r"[0-9a-f]{4}", pci_raw):
+                pci_raw = "0x" + pci_raw
+            fam = _AMD_PCI_TO_FAMILY.get(pci_raw)
+            if fam == "rdna4":
+                variant = "rx9070"
+            elif fam == "halo":
+                variant = "rdna3" if p == "windows" else "halo"
+            elif fam == "rdna3":
+                variant = "rdna3" if p == "windows" else "rx7900"
+            elif fam == "rdna2":
+                variant = "rdna2" if p == "windows" else "rx6000"
+            else:
+                return None
         return ("hip", variant) if (p, "hip", variant) in ENGINE_PACKAGES else None
 
     return None
@@ -739,11 +770,46 @@ def hip_devices(engine_dir: Path, env: dict[str, str]) -> list[dict]:
     return found
 
 
+def _hip_name_variants(name: str) -> set[str]:
+    base = name.casefold().split(" (", 1)[0].strip()
+    if not base:
+        return set()
+    variants = {base}
+    if "/" in base:
+        tokens = base.split()
+        if tokens and "/" in tokens[-1]:
+            head = " ".join(tokens[:-1])
+            for alt in tokens[-1].split("/"):
+                alt = alt.strip()
+                if alt:
+                    variants.add(f"{head} {alt}".strip() if head else alt)
+        else:
+            left, right = base.split("/", 1)
+            left_s, right_s = left.strip(), right.strip()
+            if left_s:
+                variants.add(left_s)
+            if right_s:
+                ltoks = left_s.split()
+                if ltoks:
+                    prefix = " ".join(ltoks[:-1])
+                    variants.add(f"{prefix} {right_s}".strip() if prefix else right_s)
+    if base.endswith(" graphics"):
+        stripped = base.removesuffix(" graphics").strip()
+        if re.search(r"\d", stripped):
+            variants.add(stripped)
+    return variants
+
+
 def find_hip_device(engine_dir: Path, name: str, archs: tuple[str, ...], env: dict[str, str]) -> int:
     """The engine's number for the card called `name`. Dashboard numbers say nothing about it."""
     devices = hip_devices(engine_dir, env)
-    matches = ([d for d in devices if d["name"].casefold() == name.strip().casefold()]
-               or [d for d in devices if d["arch"] in archs])
+    target = name.strip().casefold()
+    matches = [d for d in devices if d["name"].casefold() == target]
+    if not matches:
+        want = _hip_name_variants(name)
+        matches = [d for d in devices if want & _hip_name_variants(d["name"])]
+    if not matches:
+        matches = [d for d in devices if d["arch"] in archs]
     if len(matches) != 1:
         seen = ", ".join(f"{d['name']} ({d['arch']})" for d in devices) or "none"
         raise RuntimeError(f"Cannot tell which card is {name} for Strata. Cards it can use: {seen}")
@@ -1228,16 +1294,27 @@ def gguf_prep_paths(base_dir: Path, build: dict) -> dict[str, Path]:
     }
 
 
+def _nonempty_file(path: Path) -> bool:
+    return path.is_file() and path.stat().st_size > 0
+
+
+def _has_gguf_magic(path: Path) -> bool:
+    if not path.is_file() or path.stat().st_size < 4:
+        return False
+    with path.open("rb") as fh:
+        return fh.read(4) == b"GGUF"
+
+
 def is_gguf_prepared(paths: dict[str, Path], *, need_mtp: bool = False) -> bool:
     try:
         if not (
-            paths["gguf"].is_file()
-            and (paths["pack"] / "native_experts.txt").is_file()
-            and (paths["pack"] / "tokenizer" / "vocab.json").is_file()
-            and paths["profile"].is_file()
+            _has_gguf_magic(paths["gguf"])
+            and _nonempty_file(paths["pack"] / "native_experts.txt")
+            and is_compiled_tokenizer_dir(paths["pack"] / "tokenizer")
+            and _nonempty_file(paths["profile"])
         ):
             return False
-        if need_mtp and not (paths["mtp_rt"] / "dense.bin").is_file():
+        if need_mtp and not all(_nonempty_file(paths["mtp_rt"] / f) for f in ("dense.bin", "dense.txt", "experts.txt")):
             return False
         return True
     except OSError:
@@ -1400,19 +1477,29 @@ sys.path.insert(0, str(ctrl / 'tools'))
 sys.path.insert(0, str(ctrl))
 from strata_control import qwen4_family as qf
 import setup
+def _nonempty(p):
+    return p.is_file() and p.stat().st_size > 0
+def _has_gguf(p):
+    if not p.is_file() or p.stat().st_size < 4:
+        return False
+    with p.open('rb') as fh:
+        return fh.read(4) == b'GGUF'
+def _tok_ok(d):
+    return d.is_dir() and all(_nonempty(d / f) for f in ('vocab.json', 'merges.txt', 'token_type.json', 'chat_template.jinja'))
 prep_dir.mkdir(parents=True, exist_ok=True)
 pack = prep_dir / 'pack'
 trunk = setup.qwen4_gguf_prepare(prep_dir, shard1, pack, build_name)
 tokdir = pack / 'tokenizer'
-if not (tokdir / 'vocab.json').is_file():
+if not _tok_ok(tokdir):
     setup.qwen4_tokenizer_dir(trunk, tokdir, None, shard1.parent)
 profile = prep_dir / qf.GGUF_PROFILE_FILE
 qf.ensure_gguf_profile(profile, backend=backend)
 mtp_rt = setup.qwen4_gguf_file_mtp_rt(prep_dir, build_name, shard1) if want_mtp else None
+mtp_ok = bool(mtp_rt and all(_nonempty(Path(mtp_rt) / f) for f in ('dense.bin', 'dense.txt', 'experts.txt')))
 print("AI_STATION_JSON:" + json.dumps({
-    "ok": bool(trunk and Path(trunk).is_file() and (pack / 'native_experts.txt').is_file() and profile.is_file()),
+    "ok": bool(trunk and _has_gguf(Path(trunk)) and _nonempty(pack / 'native_experts.txt') and _tok_ok(tokdir) and _nonempty(profile)),
     "trunk": str(trunk),
-    "mtp_ok": bool(mtp_rt and (Path(mtp_rt) / 'dense.bin').is_file()),
+    "mtp_ok": mtp_ok,
 }))
 """
     res = _run_control_script(
@@ -1432,8 +1519,10 @@ print("AI_STATION_JSON:" + json.dumps({
     if res.get("trunk"):
         paths["gguf"] = Path(str(res["trunk"]))
     res["paths"] = paths
-    if not res.get("ok"):
+    if not res.get("ok") or (prepare_mtp and not res.get("mtp_ok")):
         raise RuntimeError(f"Failed to prepare {build['build']} for Strata main engine")
+    if not is_gguf_prepared(paths, need_mtp=prepare_mtp):
+        raise RuntimeError(f"Prepared {build['build']} artifacts for Strata main engine are incomplete")
     return res
 
 

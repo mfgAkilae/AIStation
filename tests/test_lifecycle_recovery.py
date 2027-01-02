@@ -117,6 +117,124 @@ class LifecycleLoadTests(unittest.TestCase):
                     self.assertEqual(body["state"], "starting")
                 station.supervisor.start.assert_not_called()
 
+    def test_settings_restart_switch_releases_lifecycle_lock_while_waiting(self):
+        station = self.station
+        station.gpu_monitor.all_gpus = [{"index": 0, "vendor": "nvidia"}]
+        other = "gemma4-12b-q8-16g"
+        done = threading.Event()
+        entered = threading.Event()
+
+        def fake_start_async(mid, **_kw):
+            entered.set()
+            return "loading", done, []
+
+        pool = Mock(
+            automatic=True,
+            routes={MODEL: object(), other: object()},
+            live={},
+            gpu_free_before=Mock(return_value={}),
+        )
+        pool.start_async.side_effect = fake_start_async
+        station.desktop_pool.pool = pool
+
+        httpd = app.make_http_server(station)
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        url = f"http://127.0.0.1:{httpd.server_port}/api/settings"
+
+        import urllib.request
+
+        def post_settings():
+            req = urllib.request.Request(
+                url,
+                data=json.dumps({"target_model": other, "slots": 2, "restart": True}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                return resp.status, json.loads(resp.read().decode("utf-8"))
+
+        with ThreadPoolExecutor(1) as executor:
+            fut = executor.submit(post_settings)
+            try:
+                self.assertTrue(entered.wait(2), "settings switch never started")
+                time.sleep(0.05)
+                acquired = station._lifecycle_lock.acquire(timeout=1.0)
+                self.assertTrue(acquired, "POST /api/settings held _lifecycle_lock across switch_model wait")
+                station._lifecycle_lock.release()
+            finally:
+                done.set()
+            status, body = fut.result(timeout=5)
+        self.assertEqual(status, 200)
+        self.assertTrue(body["restarted"])
+
+    def test_shutdown_holds_lifecycle_lock_and_blocks_late_starts_and_callbacks(self):
+        station = self.station
+        station.gpu_monitor.all_gpus = [{"index": 0, "vendor": "nvidia"}]
+        held_during: dict[str, bool] = {}
+
+        def check_locked(label: str):
+            probe: list[bool] = []
+
+            def _try():
+                got = station._lifecycle_lock.acquire(blocking=False)
+                if got:
+                    station._lifecycle_lock.release()
+                probe.append(not got)
+
+            th = threading.Thread(target=_try)
+            th.start()
+            th.join(timeout=2)
+            held_during[label] = bool(probe and probe[0])
+
+        with patch.object(station.desktop_pool, "stop", side_effect=lambda **_kw: check_locked("pool")), \
+                patch.object(station.setup, "cancel", side_effect=lambda: check_locked("setup")), \
+                patch.object(station.supervisor, "stop", side_effect=lambda: (check_locked("supervisor"), (True, "ok"))[1]):
+            station.shutdown()
+
+        self.assertEqual(held_during, {"pool": True, "setup": True, "supervisor": True})
+
+        with patch.object(station.desktop_pool, "start_transparent") as start_pool:
+            self.assertIsNone(station._ensure_transparent_pool())
+            ok, msg = station.start_model(MODEL)
+            self.assertFalse(ok)
+            self.assertIn("shutting down", msg.lower())
+            start_pool.assert_not_called()
+        station.supervisor.start.assert_not_called()
+
+        # Late _after_setup_done and _vram_guard_restart callbacks must not resurrect engines after shutdown.
+        station.setup.state = "done"
+        station.setup.model_id = MODEL
+        with patch.object(station, "start_model") as start_spy:
+            station._after_setup_done(MODEL)
+            ev = {"at": 1.0, "spill_mib": 1400, "action": ""}
+            station.vram_guard.event = ev
+            station.supervisor.state = "running"
+            station._vram_guard_restart(MODEL, ev)
+            start_spy.assert_not_called()
+
+    def test_after_setup_done_skips_when_cancelled_or_model_switched(self):
+        station = self.station
+        station.setup.state = "done"
+        station.setup.model_id = MODEL
+        with patch.object(station, "start_model") as start_spy:
+            # Cancelled setup must not launch even if state reached "done" before cancel raced in.
+            station.setup.cancel()
+            station._after_setup_done(MODEL)
+            start_spy.assert_not_called()
+
+            # Reset cancel event, switch active model away -> stale setup callback must not hijack active model.
+            station.setup._cancel = threading.Event()
+            station.active_model_id = "gemma4-12b-q8-16g"
+            station._after_setup_done(MODEL)
+            start_spy.assert_not_called()
+
+            # Matching active model + done + uncancelled launches normally.
+            station.active_model_id = MODEL
+            station._after_setup_done(MODEL)
+            start_spy.assert_called_once_with(MODEL, auto_download=False)
+
 
 class AdoptedServerTests(unittest.TestCase):
     def setUp(self):

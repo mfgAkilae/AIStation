@@ -2,7 +2,8 @@
 # (and optionally the control/dashboard port).
 #
 #   .\setup-lan.ps1                              allow 0.0.0.0 on Private + Domain networks (ports 8003, 8013)
-#   .\setup-lan.ps1 -ListenAddress 192.168.1.20  allow one specific interface IP
+#   .\setup-lan.ps1 -ListenAddress 192.168.1.20  allow one specific interface IP on Private + Domain networks
+#   .\setup-lan.ps1 -AllowPublic                 also allow the Public network profile (opt-in)
 #   .\setup-lan.ps1 -Port 8003 -ApiOnly          open only the OpenAI API port
 #   .\setup-lan.ps1 -Check                       exit 0 if managed rules match, else 2
 #   .\setup-lan.ps1 -Remove                      remove managed AI Station firewall rules
@@ -11,6 +12,7 @@ param(
     [ValidateRange(1, 65535)][int]$StationPort = 8013,
     [string]$ListenAddress = '0.0.0.0',
     [switch]$ApiOnly,
+    [switch]$AllowPublic,
     [switch]$Check,
     [switch]$Remove
 )
@@ -63,7 +65,7 @@ function Test-ManagedRule($Rule, [int]$ExpectedPort, [string]$Address) {
     $local = @($af.LocalAddress)[0]
     $actualAddr = if (-not $local -or $local -eq 'Any') { $AnyAddress } else { "$local" }
     if ($actualAddr -ne $Address) { return $false }
-    $wantedProfile = if ($Address -eq $AnyAddress) { 3 } else { 0 }
+    $wantedProfile = if ($AllowPublic) { 0 } else { 3 }
     return ([int]$Rule.Profile) -eq $wantedProfile
 }
 
@@ -112,9 +114,17 @@ try {
             Enabled = 'True'
         }
         if ($ListenAddress -eq $AnyAddress) {
-            New-NetFirewallRule @common -Profile Domain, Private | Out-Null
+            if ($AllowPublic) {
+                New-NetFirewallRule @common -Profile Any | Out-Null
+            } else {
+                New-NetFirewallRule @common -Profile Domain, Private | Out-Null
+            }
         } else {
-            New-NetFirewallRule @common -LocalAddress $ListenAddress -Profile Any | Out-Null
+            if ($AllowPublic) {
+                New-NetFirewallRule @common -LocalAddress $ListenAddress -Profile Any | Out-Null
+            } else {
+                New-NetFirewallRule @common -LocalAddress $ListenAddress -Profile Domain, Private | Out-Null
+            }
         }
         Write-Host "Opened Windows firewall rule '$($entry.Display)' for $($ListenAddress):$($entry.Port)."
     }

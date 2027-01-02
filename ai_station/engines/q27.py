@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shlex
 import shutil
 import sys
@@ -22,7 +23,7 @@ from . import runtime_store
 
 from .. import __version__, installer
 from ..config import discover_sibling_assets, linux_ld_library_path, resource_path
-from .runtime_download import replace_dir_with_retry
+from .runtime_download import publish_no_replace, replace_dir_with_retry, set_aside
 
 Q27_VERSION = "0.18.1"
 ENGINE_LABEL = f"q27 {Q27_VERSION}"
@@ -53,6 +54,12 @@ Q27_OCI_LAYERS: tuple[str, ...] = (
     "sha256:f1ac2b482df6afcda5900387b2ee569146a76d71eccdc38e6b72dcb7b0c9718e",
 )
 _SITE_DROP_PREFIXES = ("pip", "setuptools", "wheel", "pkg_resources", "_distutils_hack", "__pycache__")
+_OCI_CONSUMED_SUBTREES: tuple[tuple[str, ...], ...] = (
+    ("opt", "q27"),
+    ("work",),
+    ("opt", "venv", "lib", "python3.12", "site-packages"),
+)
+_TAR_FULLY_TRUSTED = hasattr(tarfile, "fully_trusted_filter")
 
 WEIGHT_PROFILES: dict[str, dict] = {
     "qwen38-gittensor": {
@@ -225,6 +232,25 @@ def q27_python_path(runtime: Path, fallback_python: str) -> Path:
     return Path(fallback_python)
 
 
+_SPEC_DIR_NAMES = frozenset(p["dir"] for p in SPEC_PROFILES.values() if p.get("dir"))
+
+
+def _parse_version(text: str) -> tuple[int, ...] | None:
+    cleaned = text.strip().removeprefix("q27-").removeprefix("v")
+    parts = cleaned.split(".")
+    if not parts or not all(p.isdigit() for p in parts):
+        return None
+    return tuple(int(p) for p in parts)
+
+
+def _runtime_engine_version(base: Path) -> tuple[int, ...] | None:
+    try:
+        raw = (base / ".engine_version").read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    return _parse_version(raw)
+
+
 def find_runtime(own_prefix: Path) -> Path | None:
     """Locate unpacked q27 runtime across AI Station, bundled Linux root, and sibling QwenStation installs."""
     candidates: list[Path] = []
@@ -237,7 +263,11 @@ def find_runtime(own_prefix: Path) -> Path | None:
     candidates.append(own_prefix / "engine" / "q27")
     bundled_root = installer.installed_app_root()
     if bundled_root is not None:
-        candidates.append(bundled_root / "q27")
+        bundled = bundled_root / "q27"
+        min_ver = _parse_version(Q27_VERSION)
+        bundled_ver = _runtime_engine_version(bundled)
+        if bundled_ver is not None and (min_ver is None or bundled_ver >= min_ver):
+            candidates.append(bundled)
     for sib in discover_sibling_assets()["qwen_prefixes"]:
         candidates.append(sib / "engine" / "q27")
     for base in candidates:
@@ -246,7 +276,7 @@ def find_runtime(own_prefix: Path) -> Path | None:
     return None
 
 
-def is_checkpoint_complete(folder: Path) -> bool:
+def is_checkpoint_complete(folder: Path, *, require_tokenizer: bool | None = None) -> bool:
     from .basalt_ista import safetensors_header
 
     try:
@@ -256,6 +286,28 @@ def is_checkpoint_complete(folder: Path) -> bool:
         config = json.loads(config_path.read_text(encoding="utf-8"))
         if not isinstance(config, dict) or not config:
             return False
+        if require_tokenizer is None:
+            model_type = str(config.get("model_type") or "").lower()
+            is_drafter = (
+                folder.name in _SPEC_DIR_NAMES
+                or "dflash_config" in config
+                or any(tag in model_type for tag in ("dflash", "dspine", "draft"))
+            )
+            require_tokenizer = not is_drafter
+        if require_tokenizer:
+            tok_found = False
+            for tname in ("tokenizer.json", "tokenizer_config.json"):
+                tpath = folder / tname
+                if not os.path.lexists(tpath):
+                    continue
+                if not tpath.is_file() or not (0 < tpath.stat().st_size <= 128 << 20):
+                    return False
+                tdata = json.loads(tpath.read_text(encoding="utf-8"))
+                if not isinstance(tdata, dict) or not tdata:
+                    return False
+                tok_found = True
+            if not tok_found:
+                return False
         index = folder / "model.safetensors.index.json"
         if not os.path.lexists(index):
             safetensors_header(folder / "model.safetensors")
@@ -338,6 +390,157 @@ def _extract_windows_q27(archive: Path, dest: Path, cancelled=None) -> None:
     replace_dir_with_retry(staging, dest)
 
 
+def _oci_in_consumed_subtree(parts: list[str]) -> bool:
+    return any(
+        len(parts) >= len(prefix) and tuple(parts[:len(prefix)]) == prefix
+        for prefix in _OCI_CONSUMED_SUBTREES
+    )
+
+
+def _oci_affects_consumed_subtree(parts: list[str]) -> bool:
+    return any(
+        tuple(parts[:min(len(parts), len(prefix))]) == prefix[:min(len(parts), len(prefix))]
+        for prefix in _OCI_CONSUMED_SUBTREES
+    )
+
+
+def _validate_oci_member_parts(raw_name: str, is_dir: bool) -> list[str]:
+    if (
+        not raw_name
+        or "\x00" in raw_name
+        or "\\" in raw_name
+        or raw_name.startswith("/")
+        or re.match(r"^[A-Za-z]:", raw_name)
+        or os.path.isabs(raw_name)
+    ):
+        raise ValueError(f"Unsafe OCI archive entry path: {raw_name!r}")
+    raw_parts = raw_name.split("/")
+    if ".." in raw_parts:
+        raise ValueError(f"Unsafe OCI archive entry path: {raw_name!r}")
+    clean = [p for p in raw_parts if p not in ("", ".")]
+    if not clean and not is_dir:
+        raise ValueError(f"Unsafe OCI archive entry path: {raw_name!r}")
+    return clean
+
+
+def _remove_path(path: Path) -> None:
+    if path.is_symlink() or path.is_file():
+        path.unlink()
+    elif path.is_dir():
+        shutil.rmtree(path)
+
+
+def _extract_oci_layer(blob: Path, stage: Path, cancelled=None) -> None:
+    """Safely extract only the consumed Linux q27 subtrees from an OCI tar layer."""
+    stage.mkdir(parents=True, exist_ok=True)
+    stage_root = stage.resolve()
+    extract_kwargs: dict = {"set_attrs": False}
+    if _TAR_FULLY_TRUSTED:
+        extract_kwargs["filter"] = "fully_trusted"
+
+    with tarfile.open(blob, "r:*") as tf:
+        for member in tf.getmembers():
+            if cancelled and cancelled():
+                raise InterruptedError("Cancelled")
+
+            clean_parts = _validate_oci_member_parts(member.name, member.isdir())
+            if not clean_parts:
+                continue
+
+            dest = stage_root.joinpath(*clean_parts)
+            parent_resolved = dest.parent.resolve()
+            if not parent_resolved.is_relative_to(stage_root):
+                raise ValueError(f"Unsafe OCI archive entry path: {member.name!r}")
+            final_dest = parent_resolved / clean_parts[-1]
+            if not final_dest.is_relative_to(stage_root) or final_dest == stage_root:
+                raise ValueError(f"Unsafe OCI archive entry path: {member.name!r}")
+
+            leaf = clean_parts[-1]
+            if leaf.startswith(".wh."):
+                if leaf == ".wh..wh..opq":
+                    parent_parts = clean_parts[:-1]
+                    if (
+                        _oci_affects_consumed_subtree(parent_parts)
+                        and parent_resolved.is_dir()
+                        and not parent_resolved.is_symlink()
+                    ):
+                        for child in list(parent_resolved.iterdir()):
+                            _remove_path(child)
+                elif not leaf.startswith(".wh..wh."):
+                    target_name = leaf[4:]
+                    if target_name in ("", ".", "..") or "/" in target_name or "\\" in target_name:
+                        raise ValueError(f"Unsafe OCI whiteout entry: {member.name!r}")
+                    target_parts = [*clean_parts[:-1], target_name]
+                    if _oci_affects_consumed_subtree(target_parts):
+                        victim = parent_resolved / target_name
+                        if victim.is_relative_to(stage_root) and victim != stage_root and (victim.exists() or victim.is_symlink()):
+                            _remove_path(victim)
+                continue
+
+            if not _oci_in_consumed_subtree(clean_parts):
+                continue
+
+            if member.isdev() or member.isfifo() or not (
+                member.isfile() or member.isdir() or member.issym() or member.islnk()
+            ):
+                raise ValueError(f"Unsupported OCI archive entry type: {member.name!r}")
+
+            hardlink_target: Path | None = None
+            if member.issym() or member.islnk():
+                linkname = member.linkname
+                if (
+                    not linkname
+                    or "\x00" in linkname
+                    or "\\" in linkname
+                    or linkname.startswith("/")
+                    or re.match(r"^[A-Za-z]:", linkname)
+                    or os.path.isabs(linkname)
+                ):
+                    raise ValueError(f"Unsafe OCI link target for {member.name!r}: {linkname!r}")
+                if member.islnk():
+                    link_parts_raw = linkname.split("/")
+                    if ".." in link_parts_raw:
+                        raise ValueError(f"Unsafe OCI hardlink target for {member.name!r}: {linkname!r}")
+                    link_parts = [p for p in link_parts_raw if p not in ("", ".")]
+                    if not link_parts or not _oci_in_consumed_subtree(link_parts):
+                        raise ValueError(f"Unsafe OCI hardlink target for {member.name!r}: {linkname!r}")
+                    resolved_target = stage_root.joinpath(*link_parts).resolve()
+                    if (
+                        not resolved_target.is_relative_to(stage_root)
+                        or resolved_target == stage_root
+                        or not resolved_target.is_file()
+                        or resolved_target.is_symlink()
+                    ):
+                        raise ValueError(f"Unsafe OCI hardlink target for {member.name!r}: {linkname!r}")
+                    hardlink_target = resolved_target
+                else:
+                    resolved_target = (parent_resolved / linkname).resolve()
+                    if not resolved_target.is_relative_to(stage_root) or resolved_target == stage_root:
+                        raise ValueError(f"Unsafe OCI symlink target for {member.name!r}: {linkname!r}")
+
+            if member.isdir():
+                if final_dest.is_symlink() or final_dest.is_file():
+                    final_dest.unlink()
+                final_dest.mkdir(parents=True, exist_ok=True)
+                continue
+
+            parent_resolved.mkdir(parents=True, exist_ok=True)
+            if final_dest.exists() or final_dest.is_symlink():
+                _remove_path(final_dest)
+            if hardlink_target is not None:
+                try:
+                    os.link(hardlink_target, final_dest)
+                except OSError:
+                    shutil.copy2(hardlink_target, final_dest)
+            else:
+                tf.extract(member, stage_root, **extract_kwargs)
+            if member.isfile() and os.name != "nt" and (member.mode & 0o111):
+                try:
+                    os.chmod(final_dest, 0o755)
+                except OSError:
+                    pass
+
+
 def _install_linux_q27_from_oci(prefix: Path, progress, cancelled, log) -> Path:
     """Download and extract the pinned native Linux q27 OCI layers (zero Docker required)."""
     engine_dir = prefix / "engine"
@@ -393,11 +596,7 @@ def _install_linux_q27_from_oci(prefix: Path, progress, cancelled, log) -> Path:
         for blob in blobs:
             if cancelled and cancelled():
                 raise InterruptedError("Cancelled")
-            with tarfile.open(blob, "r:*") as tf:
-                if hasattr(tarfile, "tar_filter"):
-                    tf.extractall(stage, filter="tar")
-                else:
-                    tf.extractall(stage)
+            _extract_oci_layer(blob, stage, cancelled=cancelled)
 
         lib_dst = staging / "lib"
         app_dst = staging / "app"
@@ -483,6 +682,22 @@ def _hf_headers() -> dict[str, str]:
     return headers
 
 
+def _validate_repo_relpath(rel: str) -> str:
+    if (
+        not rel
+        or "\x00" in rel
+        or "\\" in rel
+        or rel.startswith("/")
+        or re.match(r"^[A-Za-z]:", rel)
+        or Path(rel).is_absolute()
+    ):
+        raise ValueError(f"Unsafe repository file path: {rel!r}")
+    parts = rel.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        raise ValueError(f"Unsafe repository file path: {rel!r}")
+    return rel
+
+
 def list_repo_files(repo: str, rev: str) -> list[dict]:
     url = f"https://huggingface.co/api/models/{repo}/tree/{rev}?recursive=true"
     req = urllib.request.Request(url, headers=_hf_headers())
@@ -493,7 +708,10 @@ def list_repo_files(repo: str, rev: str) -> list[dict]:
         if entry.get("type") != "file":
             continue
         rel = str(entry.get("path", ""))
-        if not rel or rel.startswith(".") or "/." in rel:
+        if not rel:
+            continue
+        _validate_repo_relpath(rel)
+        if rel.startswith(".") or "/." in rel:
             continue
         name = Path(rel).name
         if name not in _KEEP_NAMES and rel.lower().endswith(_SKIP_EXTENSIONS):
@@ -528,12 +746,20 @@ def download_repo(
     if not files:
         raise RuntimeError(f"No downloadable files found in {repo}@{rev}")
     target.mkdir(parents=True, exist_ok=True)
+    target_root = target.resolve()
+    resolved_paths: dict[str, Path] = {}
+    for item in files:
+        rel = _validate_repo_relpath(str(item.get("path") or ""))
+        dest = (target / rel).resolve()
+        if not dest.is_relative_to(target_root) or dest == target_root:
+            raise ValueError(f"Repository file escapes target directory: {rel!r}")
+        resolved_paths[rel] = dest
     total_bytes = sum(item["size"] for item in files)
 
     def current_done() -> int:
         acc = 0
         for item in files:
-            dest = target / item["path"]
+            dest = resolved_paths[item["path"]]
             part = dest.with_name(dest.name + ".part")
             if dest.is_file() and dest.stat().st_size == item["size"]:
                 acc += item["size"]
@@ -548,10 +774,21 @@ def download_repo(
         if cancelled and cancelled():
             raise InterruptedError("Download cancelled")
         rel, expected_size, expected_sha = item["path"], item["size"], item["sha256"]
-        dest = target / rel
+        dest = resolved_paths[rel]
         dest.parent.mkdir(parents=True, exist_ok=True)
         if dest.is_file() and dest.stat().st_size == expected_size:
-            continue
+            if expected_sha and len(expected_sha) == 64:
+                if _sha256_file(dest).lower() == expected_sha.lower():
+                    continue
+                kept = set_aside(dest)
+                if log and kept is not None:
+                    log(f"Moved corrupt {rel} aside as {kept.name}; re-downloading")
+            else:
+                continue
+        elif dest.exists() or dest.is_symlink():
+            kept = set_aside(dest)
+            if log and kept is not None:
+                log(f"Moved incomplete {rel} aside as {kept.name}; re-downloading")
         part = dest.with_name(dest.name + ".part")
         url = f"https://huggingface.co/{repo}/resolve/{rev}/{urllib.parse.quote(rel)}"
         if log:
@@ -561,9 +798,9 @@ def download_repo(
             if cancelled and cancelled():
                 raise InterruptedError("Download cancelled")
             existing = part.stat().st_size if part.is_file() else 0
-            if existing == expected_size and expected_sha and existing:
-                if _sha256_file(part) == expected_sha:
-                    os.replace(part, dest)
+            if existing == expected_size and expected_sha and len(expected_sha) == 64 and existing:
+                if _sha256_file(part).lower() == expected_sha.lower():
+                    publish_no_replace(part, dest)
                     if progress:
                         progress(current_done(), total_bytes)
                     break
@@ -600,10 +837,10 @@ def download_repo(
                     raise OSError(f"Incomplete download of {rel}: got {part.stat().st_size} of {expected_size} bytes")
                 if expected_sha and len(expected_sha) == 64:
                     actual_sha = _sha256_file(part)
-                    if actual_sha != expected_sha:
+                    if actual_sha.lower() != expected_sha.lower():
                         part.unlink(missing_ok=True)
                         raise OSError(f"SHA-256 mismatch for {rel}: expected {expected_sha[:12]}, got {actual_sha[:12]}")
-                os.replace(part, dest)
+                publish_no_replace(part, dest)
                 if progress:
                     progress(current_done(), total_bytes)
                 break

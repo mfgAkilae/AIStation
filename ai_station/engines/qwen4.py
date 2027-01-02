@@ -419,8 +419,9 @@ def effective_runtime_backend(key: str | None, backend: str = "cuda", card: dict
 def engine_label_for(key: str | None, backend: str = "cuda", card: dict | None = None) -> str:
     if is_ista_profile(key):
         rt = effective_runtime_backend(key, backend, card)
+        tag = llamacpp_engine.pinned_tag(rt)
         lbl = {"cuda": "CUDA 13.5", "rocm": f"ROCm {llamacpp_engine.LLAMA_CPP_ROCM_VERSION}"}.get(rt, "Vulkan")
-        return f"llama.cpp {ISTA_BUILD} ({lbl})"
+        return f"llama.cpp {tag} ({lbl})"
     return ENGINE
 
 
@@ -432,7 +433,8 @@ def find_executable(own_prefix: Path, *, key: str | None = None, backend: str = 
         managed = runtime_store.llama_server(own_prefix, rt)
         if managed:
             return managed
-        folders = [own_prefix / "engine" / f"llama-{ISTA_BUILD}-{rt}",
+        tag = llamacpp_engine.pinned_tag(rt)
+        folders = [own_prefix / "engine" / f"llama-{tag}-{rt}",
                    *llamacpp_engine.earlier_builds(own_prefix / "engine", f"-{rt}")]
         return next((f / exe for f in folders if (f / exe).is_file()), None)
     managed = runtime_store.llama_server(own_prefix, "nvfp4")
@@ -1320,9 +1322,9 @@ def install_runtime(
     plat = "windows" if os.name == "nt" else "linux"
     if is_ista_profile(key):
         rt = backend if backend in ("cuda", "rocm") else "vulkan"
-        server = prefix / "engine" / f"llama-{ISTA_BUILD}-{rt}" / exe
-        asset_map = ISTA_ASSETS[(plat, rt)]
         tag = llamacpp_engine.pinned_tag(rt)
+        server = prefix / "engine" / f"llama-{tag}-{rt}" / exe
+        asset_map = ISTA_ASSETS[(plat, rt)]
         release_for = lambda _name: ISTA_RELEASE.replace(ISTA_BUILD, tag)
     else:
         server = prefix / "engine" / f"llama-{RUNTIME}" / exe
