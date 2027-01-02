@@ -965,7 +965,7 @@ def _plan_basalt_muse(req: _FitRequest) -> dict:
     kv_note = f"{kv_mode.upper()} elastic" + (" batched" if slots > 1 else "")
     notes.insert(
         0,
-        f"Basalt 0.10.0 Muse Glimmer 1.5 NVFP4 · 30B dense · {slots} slot(s) · {kv_note} KV"
+        f"Basalt Muse Glimmer 1.5 NVFP4 · 30B dense · {slots} slot(s) · {kv_note} KV"
         + (" · DFlash-2 (--spec 16)" if basalt_spec == "dflash2" else " · plain decode"),
     )
     conv_gib = basalt_engine.conversation_cache_gib(config, host_ram_gib, "ram", model_id=mid)
@@ -1035,7 +1035,7 @@ def _plan_basalt_mistral5(req: _FitRequest) -> dict:
     kv_mode = basalt_engine.effective_kv(config, slots, model_id=mid, is_v073=True)
     raw_kv = str(config.basalt_kv or "").strip().lower()
     if raw_kv in ("nvfp4", "fp16"):
-        notes.append(f"Mistral 5 Nano uses FP8/INT8 KV on Basalt 0.10.0 (mapped {raw_kv} -> {kv_mode})")
+        notes.append(f"Mistral 5 Nano uses FP8/INT8 KV on Basalt (mapped {raw_kv} -> {kv_mode})")
     use_peer = bool(
         config.second_gpu
         and second_card
@@ -1057,7 +1057,7 @@ def _plan_basalt_mistral5(req: _FitRequest) -> dict:
         warnings.append(
             f"Only {avail_ram_gib:.0f} GiB host RAM currently free (~48 GiB ideal for all 46.2 GiB routed experts in RAM)."
         )
-    # Basalt 0.10.0 mistral5: ~5.9 GiB projections/head + 0.3 GiB MTP non-expert + 0.201 GiB DeltaProduct state/slot.
+    # Basalt mistral5: ~5.9 GiB projections/head + 0.3 GiB MTP non-expert + 0.201 GiB DeltaProduct state/slot.
     proj_gib = 5.9 + (0.3 if config.spec_enabled else 0.0)
     state_gib = 0.201 * slots
     fixed_gib = proj_gib + state_gib
@@ -1098,7 +1098,7 @@ def _plan_basalt_mistral5(req: _FitRequest) -> dict:
     kv_note = f"{kv_mode.upper()} elastic" + (" batched" if slots > 1 else "")
     notes.insert(
         0,
-        f"Basalt 0.10.0 Mistral 5 Nano MXFP4 · 95B-A7B MoE · ~{experts_per_layer}/512 hot experts/layer in VRAM · "
+        f"Basalt Mistral 5 Nano MXFP4 · 95B-A7B MoE · ~{experts_per_layer}/512 hot experts/layer in VRAM · "
         f"{slots} slot(s) · {kv_note} KV"
         + (" · MTP (--spec 4)" if basalt_spec == "mtp" else " · plain decode"),
     )
@@ -1375,7 +1375,7 @@ def _plan_llama_qwen4(req: _FitRequest) -> dict:
     blackwell_ok = (not spec.get("blackwell_required")) or (card is None) or is_blackwell(card)
     ok = is_nvidia and blackwell_ok and ((not card) or free_mib >= min_free_mib)
     if not is_nvidia:
-        warnings.append("Qwen4 llama.cpp b13588-nvfp4kv requires an NVIDIA CUDA GPU.")
+        warnings.append("Qwen4 llama.cpp b13895-nvfp4kv requires an NVIDIA CUDA GPU.")
     if not blackwell_ok:
         warnings.append("Qwen4 NVFP4 GGUF requires an RTX 50-series Blackwell GPU; use Qwen4 Q4_K_M on non-Blackwell CUDA.")
     if host_ram_gib > 0 and cpu_layers > 0:
@@ -1443,7 +1443,7 @@ def _plan_q27(req: _FitRequest) -> dict:
             f"Auto-fit context is off; requesting full {target_ctx:,} tokens (~{fit['needed_gib']:.1f} GiB needed vs {free_mib / 1024:.1f} GiB free)."
         )
     if not blackwell:
-        warnings.append("q27 0.13.1 native NVFP4 requires an RTX 50-series Blackwell GPU (sm_120, 32 GB).")
+        warnings.append("q27 0.18.1 native NVFP4 requires an RTX 50-series Blackwell GPU (sm_120, 32 GB).")
     slots = max(1, min(8, int(config.slots)))
     if fit is None:
         return {

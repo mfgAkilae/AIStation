@@ -969,17 +969,17 @@
             </div>
 
             <div class="s-section" data-fam-group="mistral5">
-              <div class="s-section-head"><h3>Mistral 5 Nano · Basalt 0.10.0 &amp; llama.cpp b13525+ Tuning</h3></div>
+              <div class="s-section-head"><h3>Mistral 5 Nano · Basalt &amp; llama.cpp b13525+ Tuning</h3></div>
               <div class="s-card">
                 <div class="form-grid">
                   <div class="field">
-                    <label for="s_mistral5_basalt_kv">Basalt 0.10.0 KV Cache</label>
+                    <label for="s_mistral5_basalt_kv">Basalt KV Cache</label>
                     <select id="s_mistral5_basalt_kv">
                       <option value="auto">Auto (INT8 balanced · FP8 in Max Speed)</option>
                       <option value="int8">INT8 (6.4 KiB/pos · 1M in 6.4 GiB)</option>
                       <option value="fp8">FP8 (6.4 KiB/pos · Basalt default)</option>
                     </select>
-                    <span class="help">Applies to Basalt 0.10.0 MXFP4 packs (95B-A7B MoE + built-in MTP --spec 4 + dynamic Pixtral Vision + up to 6-GPU peer mode).</span>
+                    <span class="help">Applies to Basalt MXFP4 packs (95B-A7B MoE + built-in MTP --spec 4 + dynamic Pixtral Vision + up to 6-GPU peer mode).</span>
                   </div>
                   <div class="field">
                     <label for="s_mistral5_reasoning_effort">Reasoning Effort</label>
@@ -999,7 +999,7 @@
               <div class="s-card">
                 <div class="form-grid">
                   <div class="field">
-                    <label for="s_muse_basalt_kv">Basalt 0.10.0 KV Cache</label>
+                    <label for="s_muse_basalt_kv">Basalt KV Cache</label>
                     <select id="s_muse_basalt_kv">
                       <option value="auto">Auto (INT8 balanced · NVFP4 auto-fit · FP8 Max Speed)</option>
                       <option value="nvfp4">NVFP4 (Meta hybrid 3.7 KiB/pos · 1M in 3.9 GiB · min VRAM)</option>
@@ -1007,7 +1007,7 @@
                       <option value="fp8">FP8 (Compact · 6.5 KiB/pos · max speed)</option>
                       <option value="fp16">FP16 (Exact · 13 KiB/pos)</option>
                     </select>
-                    <span class="help">Applies to Basalt 0.10.0 NVFP4 packs (30B dense + DFlash-2 --spec 16 + host-staged dynamic Vision &amp; Video).</span>
+                    <span class="help">Applies to Basalt NVFP4 packs (30B dense + DFlash-2 --spec 16 + host-staged dynamic Vision &amp; Video).</span>
                   </div>
                   <div class="field">
                     <label for="s_glimmer_kv">Strata Glimmer KV Cache</label>

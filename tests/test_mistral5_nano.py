@@ -135,7 +135,7 @@ class Mistral5NanoTests(unittest.TestCase):
             self.assertGreater(int(fsize), 0, fname)
             if fname.endswith(".safetensors") or fname == "tekken.json":
                 self.assertRegex(fsha, _SHA256_RE, fname)
-        for plat, digest in basalt_engine.V0100_ARCHIVE_HASHES.items():
+        for plat, digest in (*basalt_engine.ARCHIVE_HASHES.items(), *basalt_engine.LOOP_ARCHIVE_HASHES.items()):
             self.assertRegex(digest, _SHA256_RE, plat)
 
         # Aliases

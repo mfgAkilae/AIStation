@@ -450,7 +450,7 @@ def _basalt_assets(req: _Request) -> dict:
         engine_path=str(rt) if rt else "",
         py_env_path=str(py_env) if py_env else "",
         engine_reused_from=rt_src,
-        engine_label=_basalt_label(rt, engine_ready, arch, need_loop),
+        engine_label=_basalt_label(rt, engine_ready, arch, need_loop or basalt_engine.is_glm5(mid)),
         cuda_lib_dir=str(cuda_dir.parent) if cuda_dir else "",
         model_dir=str(pack_path.parent) if pack_path is not None else "",
         target_path=str(pack_path) if pack_path else "",
@@ -1060,25 +1060,16 @@ def _hf_url(repo: str, rev: str, remote: str) -> str:
 # ---- Basalt ----
 
 def _install_basalt(s: _Setup) -> None:
-    is_muse = basalt_engine.is_museglimmer(s.mid)
-    is_mistral5 = basalt_engine.is_mistral5(s.mid)
-    if is_muse or is_mistral5:
-        rt = basalt_engine.find_runtime(s.work, need_loop=False, model_id=s.mid)
-        if (
-            rt is None
-            or (is_muse and not basalt_engine.supports_museglimmer(rt))
-            or (is_mistral5 and not basalt_engine.supports_mistral5(rt))
-        ):
-            label = basalt_engine.V0100_ENGINE
-            s.emit("engine", 0, 1, f"Installing {label} runtime")
-            basalt_engine.install_v0100(s.work, s.progress("engine", label), s.cancelled, s.log)
-    else:
-        need_loop = basalt_engine.needs_loop_build(s.config, s.mid)
-        if basalt_engine.find_runtime(s.work, need_loop=need_loop, model_id=s.mid) is None:
-            label = basalt_engine.engine_label_for(need_loop=need_loop)
-            s.emit("engine", 0, 1, f"Installing {label} runtime")
-            basalt_engine.install(s.work, s.progress("engine", label), s.cancelled, s.log,
-                                  need_loop=need_loop, model_id=s.mid)
+    need_loop = basalt_engine.needs_loop_build(s.config, s.mid)
+    rt = basalt_engine.find_runtime(s.work, need_loop=need_loop, model_id=s.mid)
+    if (
+        rt is None
+        or (basalt_engine.is_museglimmer(s.mid) and not basalt_engine.supports_museglimmer(rt))
+        or (basalt_engine.is_mistral5(s.mid) and not basalt_engine.supports_mistral5(rt))
+    ):
+        label = basalt_engine.engine_label_for(need_loop=need_loop, model_id=s.mid)
+        s.emit("engine", 0, 1, f"Installing {label} runtime")
+        basalt_engine.install(s.work, s.progress("engine", label), s.cancelled, s.log, need_loop=need_loop, model_id=s.mid)
     if qwen4_engine.cublas_missing(s.work):
         s.emit("engine", 0, 1, "Installing CUDA 13.5 runtime libraries")
         qwen4_engine.install_runtime(s.work, s.progress("engine", "CUDA 13.5 runtime"), s.cancelled, s.log)

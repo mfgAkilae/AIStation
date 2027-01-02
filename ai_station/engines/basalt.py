@@ -1,4 +1,4 @@
-"""Station-managed Basalt 0.8.0–0.10.0 runtime (Qwen4 NVFP4/MXFP8/ISTA, Mistral 5 Nano, Muse Glimmer 1.5, GLM5-Next, and Looped-Qwen4)."""
+"""Station-managed Basalt runtime (Qwen4 NVFP4/MXFP8/ISTA, Mistral 5 Nano, Muse Glimmer 1.5, GLM5-Next, and Looped-Qwen4)."""
 
 from __future__ import annotations
 
@@ -95,48 +95,49 @@ KEYS = (
     *MISTRAL5_KEYS,
 )
 
-ENGINE = "Basalt 0.10.0"
-BUILD = "basalt-0.10.0-loop2"
-V0100_ENGINE = "Basalt 0.10.0"
-V0100_BUILD = "basalt-0.10.0"
-V0100_RELEASE = "https://github.com/jesdga95/basalt/releases/download/v0.10.0"
-V0100_ARCHIVE_NAMES = {
-    "windows": "basalt-v0.10.0-windows-x64.zip",
-    "linux": "basalt-v0.10.0-linux-x64.tar.gz",
+# Upstream runs every model except Looped-Qwen4 and GLM-5, which use our patched build. Upstream cannot load EXL3 packs.
+ENGINE = "Basalt 0.12.0"
+BUILD = "basalt-0.12.0"
+RELEASE = "https://github.com/jesdga95/basalt/releases/download/v0.12.0"
+ARCHIVE_NAMES = {
+    "windows": "basalt-v0.12.0-windows-x64.zip",
+    "linux": "basalt-v0.12.0-linux-x64.tar.gz",
 }
-V0100_ARCHIVE_HASHES = {
-    "windows": "4b73a23ae413702caa71bf60c27fcbc089a5cdb1756b135b4dc9d1ab848a19b6",
-    "linux": "9770620da927d1cb6e6d3e0a5235f04f3cd12d49457ae837060ded0833251392",
+ARCHIVE_HASHES = {
+    "windows": "80cb6ca543be672c2c8e9bbd63cfaf6680dfaf6cd9686bf8a2d43c2adaf626a8",
+    "linux": "c8366c300cf896b3bf5221b9a15a52dae27735c1429af51ae7b4712e5f948244",
+}
+LOOP_ENGINE = "Basalt 0.10.0-loop2"
+LOOP_BUILD = "basalt-0.10.0-loop2"
+LOOP_RELEASE = f"https://github.com/mfgAkilae/AIStation/releases/download/runtime-{LOOP_BUILD}"
+LOOP_ARCHIVE_NAMES = {
+    "windows": f"{LOOP_BUILD}-windows-x64.zip",
+    "linux": f"{LOOP_BUILD}-linux-x64.tar.gz",
+}
+LOOP_ARCHIVE_HASHES = {
+    "windows": "0fa193474e89b946cf936c4e4c14aabd427775acd29002d58a72c8e8670361e3",
+    "linux": "57cd11f6564247fcc56dda169bcd459a5ddc10f78ddeecfe21154de9f8086514",
 }
 # Upstream Basalt release archives (`tools/package_release.py`) ship only `tools/model_file.py`,
 # `tools/tokenizer.py`, and `tools/migrations/config_v1_to_v2.py` — never `tools/convert/`.
-# Pin the official v0.10.0 release tag commit and verify the extracted converter tree by SHA-256
+# The pack format has not changed since 0.10.0. Pin that release tag commit and verify the extracted converter tree by SHA-256
 # so local checkpoint conversions work even when Basalt came from upstream releases or Engine Updates.
+V0100_ENGINE = "Basalt 0.10.0"
 V0100_CONVERTER_BUILD = "basalt-convert-0.10.0"
 V0100_SOURCE_REV = "a4cfc94f798402d9895a55a68fdd3fafcc6ec429"
 V0100_SOURCE_URL = f"https://github.com/jesdga95/basalt/archive/{V0100_SOURCE_REV}.zip"
 V0100_CONVERTER_TREE_SHA256 = "8545679d85ebed289ea6bdd173315f59b38eadad10e05f667f40d64ca7f27bf4"
 LOCAL_PREFERRED_BUILDS: tuple[str, ...] = (
     BUILD,
+    LOOP_BUILD,
     "basalt-0.10.0-loop1",
     "basalt-0.10.0",
     "basalt-0.9.0-loop2",
     "basalt-0.9.0-loop1",
 )
-RELEASE = f"https://github.com/mfgAkilae/AIStation/releases/download/runtime-{BUILD}"
-ARCHIVE_NAMES = {
-    "windows": f"{BUILD}-windows-x64.zip",
-    "linux": f"{BUILD}-linux-x64.tar.gz",
-}
-ARCHIVE_HASHES = {
-    "windows": "0fa193474e89b946cf936c4e4c14aabd427775acd29002d58a72c8e8670361e3",
-    "linux": "57cd11f6564247fcc56dda169bcd459a5ddc10f78ddeecfe21154de9f8086514",
-}
 
 # Pinned Basalt 0.6.2 sidecar: supplies the self-contained Windows Python 3.14 + pinned vendor/ dependencies
-# shared zero-copy by the default build (identical pinned versions to Basalt 0.10.0 pyproject.toml).
-LOOP_ENGINE = f"{ENGINE} (Looped-Qwen4)"
-LOOP_BUILD = BUILD
+# shared zero-copy by the default build (Basalt 0.12.0 starts with the same versions).
 PY_ENV_BUILD = "basalt-0.6.2-21e0661f-station3"
 PY_ENV_RELEASE = "https://github.com/mfgAkilae/QwenStation/releases/download/runtime-basalt-0.6.2-station3"
 PY_ENV_ARCHIVE_HASHES = {
@@ -848,7 +849,7 @@ PACKS: dict[str, dict] = {
         "min_free_mib": 11_000,
         "est_vram_gib": 18.0,
         "ram_thresh_gib": 16.0,
-        "local_build_hint": "Converts automatically via Basalt 0.10.0 tools/convert/convert.py --checkpoint DIR --drafter DIR.",
+        "local_build_hint": "Converts automatically via Basalt's tools/convert/convert.py --checkpoint DIR --drafter DIR.",
     },
     KEY_MUSE_UNCENSORED: {
         "file": MUSE_UNCENSORED_PACK,
@@ -877,7 +878,7 @@ PACKS: dict[str, dict] = {
         "min_free_mib": 11_000,
         "est_vram_gib": 18.0,
         "ram_thresh_gib": 16.0,
-        "local_build_hint": "Converts automatically via Basalt 0.10.0 tools/convert/convert.py --checkpoint DIR --drafter DIR.",
+        "local_build_hint": "Converts automatically via Basalt's tools/convert/convert.py --checkpoint DIR --drafter DIR.",
     },
     KEY_MUSE_OPENUNCENSORED: {
         "file": MUSE_OPENUNCENSORED_PACK,
@@ -906,7 +907,7 @@ PACKS: dict[str, dict] = {
         "min_free_mib": 11_000,
         "est_vram_gib": 18.0,
         "ram_thresh_gib": 16.0,
-        "local_build_hint": "Converts automatically via Basalt 0.10.0 tools/convert/convert.py --checkpoint DIR --drafter DIR.",
+        "local_build_hint": "Converts automatically via Basalt's tools/convert/convert.py --checkpoint DIR --drafter DIR.",
     },
     KEY_MUSE_ABLITERATED: {
         "file": MUSE_ABLITERATED_PACK,
@@ -935,7 +936,7 @@ PACKS: dict[str, dict] = {
         "min_free_mib": 11_000,
         "est_vram_gib": 18.0,
         "ram_thresh_gib": 16.0,
-        "local_build_hint": "Converts automatically via Basalt 0.10.0 tools/convert/convert.py (shares 4/5 shards with Official NVFP4).",
+        "local_build_hint": "Converts automatically via Basalt's tools/convert/convert.py (shares 4/5 shards with Official NVFP4).",
     },
     KEY_MISTRAL5_OFFICIAL: {
         "file": MISTRAL5_OFFICIAL_PACK,
@@ -1023,7 +1024,7 @@ PACKS: dict[str, dict] = {
         "min_free_mib": 8_500,
         "est_vram_gib": 28.0,
         "ram_thresh_gib": 56.0,
-        "local_build_hint": "Converts automatically via Basalt 0.10.0 tools/convert/convert.py --checkpoint DIR --out PACK.",
+        "local_build_hint": "Converts automatically via Basalt's tools/convert/convert.py --checkpoint DIR --out PACK.",
     },
 }
 
@@ -1248,7 +1249,7 @@ def supports_glm5(root: Path | None) -> bool:
 
 
 def supports_glm5_exl3(root: Path | None) -> bool:
-    """EXL3 experts need our loop2 patches. Upstream Basalt, including 0.10.0, cannot load these packs."""
+    """EXL3 experts need our loop2 patches. Upstream Basalt, including 0.12.0, cannot load these packs."""
     return root is not None and _runtime_version(root)[:3] >= (0, 9, 0) and _runtime_version(root)[3] >= 2
 
 
@@ -1523,7 +1524,7 @@ def conversation_cache_slots(gib: int) -> int:
 
 
 def needs_loop_build(config, model_id: str | None = None) -> bool:
-    """Return True when the loop-capable Basalt 0.8.0-loop1 runtime is required."""
+    """Return True when our loop-capable Basalt build is required."""
     mid = model_id or getattr(config, "model", "")
     if is_glm5(mid) or is_museglimmer(mid) or is_mistral5(mid):
         return False
@@ -1535,8 +1536,8 @@ def needs_pinned_build(config, model_id: str | None = None) -> bool:
     return needs_loop_build(config, model_id=model_id)
 
 
-def engine_label_for(*, need_loop: bool = False) -> str:
-    return LOOP_ENGINE if need_loop else ENGINE
+def engine_label_for(*, need_loop: bool = False, model_id: str | None = None) -> str:
+    return LOOP_ENGINE if need_loop or is_glm5(model_id) else ENGINE
 
 
 def binary(root: Path) -> Path:
@@ -1603,7 +1604,9 @@ def find_runtime(own_prefix: Path, *, need_loop: bool = False, model_id: str | N
             break
 
     local: Path | None = None
-    for build_name in (*LOCAL_PREFERRED_BUILDS, BUILD, "basalt-0.7.3-loop2"):
+    for build_name in (*LOCAL_PREFERRED_BUILDS, "basalt-0.7.3-loop2"):
+        if need_loop and "loop" not in build_name:
+            continue
         for root in roots:
             cand = root / "engine" / build_name
             if _has_core(cand) and find_py_env(own_prefix, cand) is not None:
@@ -1641,7 +1644,8 @@ def find_runtime(own_prefix: Path, *, need_loop: bool = False, model_id: str | N
             if (root / "engine").is_dir():
                 cands.extend(c for c in (root / "engine").glob("basalt-*")
                              if _has_core(c) and find_py_env(own_prefix, c) is not None)
-        return max((c for c in cands if usable(c)), key=_runtime_version, default=None)
+        # Only our builds have the route flags, CUDA decode graphs and small VRAM reserve for GLM-5.
+        return max((c for c in cands if usable(c)), key=lambda c: (supports_glm5_exl3(c), _runtime_version(c)), default=None)
 
     if is_museglimmer(model_id):
         # Prefer a Basalt 0.10.0+ runtime with native `museglimmer` support whenever installed.
@@ -2471,7 +2475,9 @@ def _install_py_env_runtime(prefix: Path, progress, cancelled, log) -> Path:
 
 def install(prefix: Path, progress, cancelled, log, *, need_loop: bool = False, model_id: str | None = None) -> Path:
     found = find_runtime(prefix, need_loop=need_loop, model_id=model_id)
-    if found is not None:
+    # An older Basalt can be installed that does not know the Mistral 5 or Muse Glimmer architecture yet.
+    usable = supports_museglimmer if is_museglimmer(model_id) else supports_mistral5 if is_mistral5(model_id) else None
+    if found is not None and (usable is None or usable(found)):
         return found
 
     # Ensure bundled Python + pinned vendor/ deps exist (zero-copy reused if already present).
@@ -2480,56 +2486,23 @@ def install(prefix: Path, progress, cancelled, log, *, need_loop: bool = False, 
         if cancelled():
             raise InterruptedError("Cancelled")
 
-    target = prefix / "engine" / BUILD
+    patched = need_loop or is_glm5(model_id)
+    build, release = (LOOP_BUILD, LOOP_RELEASE) if patched else (BUILD, RELEASE)
+    names, hashes = (LOOP_ARCHIVE_NAMES, LOOP_ARCHIVE_HASHES) if patched else (ARCHIVE_NAMES, ARCHIVE_HASHES)
+    target = prefix / "engine" / build
     target.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=target.parent) as temp:
         stage = Path(temp) / "runtime"
         stage.mkdir()
         plat = "windows" if os.name == "nt" else "linux"
-        archive_name = ARCHIVE_NAMES[plat]
-        archive = Path(temp) / archive_name
-        label = engine_label_for(need_loop=need_loop)
+        archive = Path(temp) / names[plat]
+        label = engine_label_for(need_loop=need_loop, model_id=model_id)
         log(f"Downloading Basalt runtime for {plat} ({label})")
-        download_verified(f"{RELEASE}/{archive_name}", archive, ARCHIVE_HASHES[plat], progress, cancelled)
+        download_verified(f"{release}/{names[plat]}", archive, hashes[plat], progress, cancelled)
         log(f"Installing verified {label} runtime")
         inner = _extract_archive(archive, stage, cancelled)
         if not _has_core(inner):
             raise RuntimeError(f"The {label} runtime archive is incomplete.")
-        if os.name != "nt":
-            for tool in (inner / "bin").iterdir():
-                if tool.is_file():
-                    tool.chmod(0o755)
-        if cancelled():
-            raise InterruptedError("Cancelled")
-        replace_dir_with_retry(inner, target, is_complete=_has_core)
-    return target
-
-
-def install_v0100(prefix: Path, progress, cancelled, log) -> Path:
-    """Install verified upstream Basalt 0.10.0 (native `mistral5` & `museglimmer` support)."""
-    found = find_runtime(prefix, need_loop=False, model_id=KEY_MUSE_OFFICIAL)
-    if found is not None and supports_museglimmer(found) and supports_mistral5(found):
-        return found
-
-    if find_py_env(prefix) is None:
-        _install_py_env_runtime(prefix, progress, cancelled, log)
-        if cancelled():
-            raise InterruptedError("Cancelled")
-
-    target = prefix / "engine" / V0100_BUILD
-    target.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=target.parent) as temp:
-        stage = Path(temp) / "runtime"
-        stage.mkdir()
-        plat = "windows" if os.name == "nt" else "linux"
-        archive_name = V0100_ARCHIVE_NAMES[plat]
-        archive = Path(temp) / archive_name
-        log(f"Downloading {V0100_ENGINE} runtime for {plat}")
-        download_verified(f"{V0100_RELEASE}/{archive_name}", archive, V0100_ARCHIVE_HASHES[plat], progress, cancelled)
-        log(f"Installing verified {V0100_ENGINE} runtime")
-        inner = _extract_archive(archive, stage, cancelled)
-        if not _has_core(inner):
-            raise RuntimeError(f"The {V0100_ENGINE} runtime archive is incomplete.")
         if os.name != "nt":
             for tool in (inner / "bin").iterdir():
                 if tool.is_file():

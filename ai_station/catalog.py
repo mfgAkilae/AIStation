@@ -16,7 +16,7 @@ FAMILIES: dict[str, dict] = {
         "id": "qwen4",
         "label": "Qwen4 35B A3B",
         "short": "Qwen4",
-        "engine_label": "Basalt 0.10.0 / Strata 0.2.37 / llama.cpp b13588",
+        "engine_label": "Basalt / Strata 0.2.49 / llama.cpp b13895",
         "tagline": "1M context hybrid MoE (35B / 3B active) on Basalt, Strata (AMD/NVIDIA), or llama.cpp (ISTA GSQ-RCO & Q4–Q8).",
         "tone": "accent",
     },
@@ -24,7 +24,7 @@ FAMILIES: dict[str, dict] = {
         "id": "mistral5",
         "label": "Mistral 5 Nano",
         "short": "Mistral 5",
-        "engine_label": "Basalt 0.10.0 (Blackwell MXFP4 + MTP) / llama.cpp b13525+",
+        "engine_label": "Basalt (Blackwell MXFP4 + MTP) / llama.cpp b13525+",
         "tagline": "Mistral + NVIDIA Nemotron Coalition 95B-A7B hybrid MoE (1M ctx, Pixtral vision, MTP): Official, Fast, Concise, Uncensored & Cybersecurity.",
         "tone": "accent",
     },
@@ -32,7 +32,7 @@ FAMILIES: dict[str, dict] = {
         "id": "muse",
         "label": "Muse Glimmer 1.5",
         "short": "Muse 1.5",
-        "engine_label": "Basalt 0.10.0 (Blackwell NVFP4 + DFlash-2) / Strata Glimmer / llama.cpp",
+        "engine_label": "Basalt (Blackwell NVFP4 + DFlash-2) / Strata Glimmer / llama.cpp",
         "tagline": "Meta's 30B dense multimodal coder & agent (1M ctx, vision + video, DFlash-2): Official, Fast, Uncensored, Coder & Security.",
         "tone": "accent",
     },
@@ -40,7 +40,7 @@ FAMILIES: dict[str, dict] = {
         "id": "glm5",
         "label": "GLM-5.3 Flash / Steam 320B",
         "short": "GLM-5",
-        "engine_label": "Basalt 0.10.0 (Blackwell NVFP4 + RAM Expert Tier)",
+        "engine_label": "Basalt (Blackwell NVFP4 + RAM Expert Tier)",
         "tagline": "320B MoE (18B active, KDA + Sparse MLA + mHC) running on RTX 5090 + 192+ GB RAM via native Basalt.",
         "tone": "good",
     },
@@ -56,7 +56,7 @@ FAMILIES: dict[str, dict] = {
         "id": "gemma4",
         "label": "Gemma 4",
         "short": "Gemma 4",
-        "engine_label": "llama.cpp b13588 (CUDA / Vulkan / ROCm)",
+        "engine_label": "llama.cpp b13895 (CUDA / Vulkan / ROCm)",
         "tagline": "Chat & prose specialist (31B, 26B-A4B, 12B, E4B — official, Artemis v1.2, Sprinkle Vanilla & Heretic + MTP).",
         "tone": "sub",
     },
@@ -64,7 +64,7 @@ FAMILIES: dict[str, dict] = {
         "id": "inkling",
         "label": "Inkling 2 Mini",
         "short": "Inkling 2",
-        "engine_label": "llama.cpp b13588 (CUDA / Vulkan / ROCm)",
+        "engine_label": "llama.cpp b13895 (CUDA / Vulkan / ROCm)",
         "tagline": "26.4B Looped MoE (5.4B eff.) with DFlash2 / DSpark up to 1M ctx — Standard, Cyber & Unbound.",
         "tone": "warn",
     },
@@ -72,7 +72,7 @@ FAMILIES: dict[str, dict] = {
         "id": "local",
         "label": "Local GGUFs",
         "short": "Local",
-        "engine_label": "llama.cpp b13588 (CUDA / Vulkan / ROCm)",
+        "engine_label": "llama.cpp b13895 (CUDA / Vulkan / ROCm)",
         "tagline": "Any GGUF file on disk with automatic header inspection, drafter & vision pairing.",
         "tone": "accent",
     },
@@ -1234,49 +1234,49 @@ def _qwen4_models() -> dict[str, dict]:
     q4_meta = {
         "qwen4-ista-iq3xxs": (
             "Qwen4 ISTA IQ3_XXS", "Qwen4 35B A3B · ISTA GSQ-RCO IQ3_XXS", "ISTA 3.25-BIT", "14 GB GPU · 100% Avg",
-            "ISTA-DASLab non-uniform 3.25-bit GSQ-RCO GGUF (14.0 GB on GPU) + Q8_0 lazy PLE, embedded Dec 7 MTP (CUDA) & DFlash-2 parallel drafter (Vulkan) on llama.cpp b13588.",
+            "ISTA-DASLab non-uniform 3.25-bit GSQ-RCO GGUF (14.0 GB on GPU) + Q8_0 lazy PLE, embedded Dec 7 MTP (CUDA) & DFlash-2 parallel drafter (Vulkan) on llama.cpp b13895.",
             "Allocates per-tensor precision via gradient search (Q4_K–Q6_K attention, IQ2–IQ3_S experts) to match BF16 benchmark average at 14 GB GPU — fits 100% on-GPU with 1M context on RTX 5090 / R9700 / 24 GB cards and runs down to 8–16 GB GPUs via dynamic --n-cpu-moe.",
             "8–16 GB NVIDIA GPUs (RTX 5070 Ti / 4070 Ti / 3080 Ti / 3060), AMD Radeon Vulkan alternative to Strata, or RTX 5090 / 24–32 GB GPUs wanting 100% VRAM-resident 1M Qwen4 with zero expert streaming.",
             "38.2 GB total disk (15.5 GB weights + 21.8 GB Q8_0 n-gram table + 0.9 GB vision; table uses 0 GiB VRAM via SSD mmap).",
         ),
         "qwen4-ista-iq2s": (
             "Qwen4 ISTA IQ2_S", "Qwen4 35B A3B · ISTA GSQ-RCO IQ2_S", "ISTA 2.75-BIT", "11.9 GB GPU · Compact",
-            "ISTA-DASLab compact 2.75-bit GSQ-RCO GGUF (11.9 GB on GPU, 95.3% BF16 recovery) + shared Q8_0 lazy PLE & DFlash-2 parallel drafter (Vulkan) on llama.cpp b13588.",
+            "ISTA-DASLab compact 2.75-bit GSQ-RCO GGUF (11.9 GB on GPU, 95.3% BF16 recovery) + shared Q8_0 lazy PLE & DFlash-2 parallel drafter (Vulkan) on llama.cpp b13895.",
             "Smallest high-accuracy Qwen4 GGUF: calibrated CUDA/Vulkan placement keeps ~60–72% of experts in VRAM on 12 GB cards (RTX 4070 Ti / 3080 Ti / 4070 / 5070) and 85–100% on 16 GB cards, with smooth 128K–256K context down to 8 GB GPUs.",
             "8–12 GB NVIDIA & AMD Radeon GPUs or tight 16 GB desktop-VRAM systems wanting fast Qwen4 GGUF decode with minimal CPU MoE offload.",
             "Trades ~4.7% task average vs IQ3_XXS for 2.1 GB less VRAM; shares the same 21.8 GB Q8_0 n-gram table on disk.",
         ),
         "qwen4-ista-cyber-sergiogmn": (
             "sergiogmn Cyber ISTA", "Qwen4 35B A3B · sergiogmn Cyber ISTA IQ3_XXS", "CYBER ISTA 3.25-BIT", "14 GB GPU · CUDA/Vulkan",
-            "sergiogmn's official Qwen4-35B-A3B-Cyber ISTA GSQ-RCO 3.25-bit GGUF (14.0 GB on GPU) + shared Q8_0 lazy PLE & Dec-7 MTP on llama.cpp b13588.",
+            "sergiogmn's official Qwen4-35B-A3B-Cyber ISTA GSQ-RCO 3.25-bit GGUF (14.0 GB on GPU) + shared Q8_0 lazy PLE & Dec-7 MTP on llama.cpp b13895.",
             "Runs sergiogmn's official ISTA GSQ-RCO Cybersecurity GGUF across non-Blackwell NVIDIA CUDA and AMD Vulkan GPUs while sharing the exact same 21.8 GB Q8_0 PLE table zero-copy.",
             "Non-Blackwell NVIDIA (RTX 4090 / 3090 / 4070 Ti) & AMD Radeon Vulkan GPUs wanting Qwen4 Cybersecurity research in 14 GB GPU.",
             "15.5 GB download if Q8_0 PLE is already on disk; on RTX 50-series Blackwell prefer qwen4-basalt-ista-cyber-sergiogmn (>2× faster).",
         ),
         "qwen4-nvfp4": (
             "NVFP4 GGUF", "Qwen4 35B A3B · NVFP4 GGUF", "QWEN4 NVFP4", "1M · llama.cpp",
-            "Qwen4 35B A3B in NVFP4 GGUF + separate PLE on llama.cpp b13588-nvfp4kv (1M context, auto CPU/GPU MoE).",
+            "Qwen4 35B A3B in NVFP4 GGUF + separate PLE on llama.cpp b13895-nvfp4kv (1M context, auto CPU/GPU MoE).",
             "Splits routed MoE experts dynamically between GPU VRAM and host RAM to preserve full 1M NVFP4 KV context.",
             "RTX 5090 / 24-32 GB NVIDIA GPUs wanting llama.cpp's 4 tuning profiles (coding, coding-ram, coding-agents, throughput).",
             "Needs ~43.5 GB disk (NVFP4 + PLE) and >= 28 GB free VRAM in coding mode (~16-24 GB with CPU expert offload).",
         ),
         "qwen4-q4": (
             "Qwen4 Q4_K_M", "Qwen4 35B A3B · Q4_K_M GGUF", "QWEN4 Q4", "1M · Universal",
-            "Official ggml-org Qwen4 35B A3B Q4_K_M + MTP drafter on llama.cpp b13588-nvfp4kv.",
+            "Official ggml-org Qwen4 35B A3B Q4_K_M + MTP drafter on llama.cpp b13895-nvfp4kv.",
             "Dynamic --n-cpu-moe placement adjusts expert layers automatically as free VRAM shifts, supporting 1M context.",
             "High-accuracy 1M-context Qwen4 coding via llama.cpp on 24–32 GB NVIDIA GPUs with 48+ GB RAM.",
             "38.2 GB download; CPU-offloaded expert layers depend on host DDR5 memory bandwidth.",
         ),
         "qwen4-q6": (
             "Qwen4 Q6_K", "Qwen4 35B A3B · Q6_K GGUF", "QWEN4 Q6", "High Precision",
-            "High-precision 6-bit Qwen4 35B A3B + Q8_0 MTP drafter on llama.cpp b13588-nvfp4kv.",
+            "High-precision 6-bit Qwen4 35B A3B + Q8_0 MTP drafter on llama.cpp b13895-nvfp4kv.",
             "Near-lossless 6-bit weights for maximum Qwen4 reasoning fidelity with 1M NVFP4 KV cache.",
             "Deep architecture refactors on 32 GB NVIDIA GPUs with 64+ GB host RAM.",
             "53.9 GB download and more CPU-offloaded expert layers than Q4_K_M.",
         ),
         "qwen4-q8": (
             "Qwen4 Q8_0", "Qwen4 35B A3B · Q8_0 GGUF", "QWEN4 Q8", "Reference 8-Bit",
-            "Reference 8-bit Qwen4 35B A3B + Q8_0 MTP drafter on llama.cpp b13588-nvfp4kv.",
+            "Reference 8-bit Qwen4 35B A3B + Q8_0 MTP drafter on llama.cpp b13895-nvfp4kv.",
             "Full 8-bit weight fidelity across all 35B parameters with 1M context via hybrid GPU+RAM MoE placement.",
             "Workstations with 32 GB NVIDIA GPU and 96+ GB host RAM demanding maximum weight fidelity.",
             "62.3 GB download and 31/40 expert layers offloaded to CPU in 1M coding mode.",
@@ -2103,9 +2103,9 @@ def _muse_models() -> dict[str, dict]:
             "bytes": basalt_engine.MUSE_PACK_EST_SIZE,
             "vram_gib": 18.0,
             "variant": "Meta Official Muse Glimmer 1.5 30B NVFP4 + DFlash-2",
-            "quality_label": "Bit-exact Meta QAD NVFP4 (KLD 0.0493 · 93.1% Top-1) + DFlash-2 · Basalt 0.10.0",
+            "quality_label": "Bit-exact Meta QAD NVFP4 (KLD 0.0493 · 93.1% Top-1) + DFlash-2 · Basalt",
             "tagline": (
-                "Meta's official Muse Glimmer 1.5 30B NVFP4 + DFlash-2 on native Basalt 0.10.0: 52-layer dense "
+                "Meta's official Muse Glimmer 1.5 30B NVFP4 + DFlash-2 on native Basalt: 52-layer dense "
                 "coder & agent (~18.5 GiB text + DFlash-2 on GPU, 1.7 GiB vision/video staged in host RAM), "
                 "1M context with NVFP4/INT8/FP8/FP16 KV, and up to 292–999 tok/s on RTX 5090."
             ),
@@ -2137,7 +2137,7 @@ def _muse_models() -> dict[str, dict]:
             "bytes": basalt_engine.MUSE_PACK_EST_SIZE,
             "vram_gib": 18.0,
             "variant": "Bzzimmy Surgical NVFP4 Uncensored + Meta DFlash-2",
-            "quality_label": "Surgical 104-layer NVFP4 abliteration (KLD 0.087 · MMLU 90.0%) · Basalt 0.10.0",
+            "quality_label": "Surgical 104-layer NVFP4 abliteration (KLD 0.087 · MMLU 90.0%) · Basalt",
             "tagline": (
                 "Surgical NVFP4 abliteration of Meta's official Muse Glimmer 1.5 30B NVFP4: edits only the 104 "
                 "attn/MLP output matrices (all other 2,466 tensors + vision tower untouched), dropping JailbreakBench "
@@ -2147,7 +2147,7 @@ def _muse_models() -> dict[str, dict]:
                 "Native Blackwell NVFP4 + DFlash-2 speed (267–918 tok/s) with minimal benign drift (KLD 0.087), "
                 "full vision/video & 1M context — ideal for unrestricted research, creative work, and authorized red-team auditing."
             ),
-            "best_for": "RTX 50-series Blackwell GPUs wanting fast, low-drift uncensored Muse Glimmer 1.5 on native Basalt 0.10.0.",
+            "best_for": "RTX 50-series Blackwell GPUs wanting fast, low-drift uncensored Muse Glimmer 1.5 on native Basalt.",
             "tradeoff": "Requires Basalt 0.10.0+ and Blackwell GPU; shares shard 5, tokenizer & DFlash-2 zero-copy with Official.",
         },
         basalt_engine.KEY_MUSE_OPENUNCENSORED: {
@@ -2170,15 +2170,15 @@ def _muse_models() -> dict[str, dict]:
             "bytes": basalt_engine.MUSE_PACK_EST_SIZE,
             "vram_gib": 18.0,
             "variant": "OpenUncensored NVFP4 (melkorvp constrained rounding) + Meta DFlash-2",
-            "quality_label": "OpenUncensored 1.5 + v-constrained NVFP4 rounding + DFlash-2 · Basalt 0.10.0",
+            "quality_label": "OpenUncensored 1.5 + v-constrained NVFP4 rounding + DFlash-2 · Basalt",
             "tagline": (
                 "ModelOpt NVFP4 build of OpenUncensored/Muse-Glimmer-1.5-30B-Uncensored (melkorvp) with "
                 "v-projection-constrained coordinate-descent rounding on the 104 edited matrices so 4-bit rounding "
-                "never re-introduces refusal directions, plus full Meta DFlash-2 and vision/video on Basalt 0.10.0."
+                "never re-introduces refusal directions, plus full Meta DFlash-2 and vision/video on Basalt."
             ),
             "why_choose": (
                 "Brings the #1 community OpenUncensored 1.5 directional-ablation edit (99% -> 5% refusals, identical MMLU) "
-                "directly to native Basalt 0.10.0 NVFP4 with full 1M context for deep security/code auditing & unrestricted agents."
+                "directly to native Basalt NVFP4 with full 1M context for deep security/code auditing & unrestricted agents."
             ),
             "best_for": "RTX 50-series Blackwell GPUs for authorized security research, CTF/red-team code auditing & uncensored agents.",
             "tradeoff": "Requires Basalt 0.10.0+ and Blackwell GPU; shares tokenizer & Meta DFlash-2 zero-copy with Official.",
@@ -2203,14 +2203,14 @@ def _muse_models() -> dict[str, dict]:
             "bytes": basalt_engine.MUSE_PACK_EST_SIZE,
             "vram_gib": 18.0,
             "variant": "Satellitedown Oblique-Ablated NVFP4 + Meta DFlash-2",
-            "quality_label": "Oblique NVFP4 ablation (shards 2–5 byte-identical to Meta Official) · Basalt 0.10.0",
+            "quality_label": "Oblique NVFP4 ablation (shards 2–5 byte-identical to Meta Official) · Basalt",
             "tagline": (
                 "Lightweight oblique-ablation NVFP4 checkpoint (satellitedown) modifying only shard 1 while keeping "
                 "shards 2–5, vision tower, and Meta's DFlash-2 drafter 100% byte-identical to Official Meta NVFP4."
             ),
             "why_choose": (
                 "Zero-copy reuses 4 of 5 shards + tokenizer + DFlash-2 if Official Meta NVFP4 is already downloaded "
-                "(only ~4.45 GB extra download to build a native Basalt 0.10.0 abliterated pack)."
+                "(only ~4.45 GB extra download to build a native Basalt abliterated pack)."
             ),
             "best_for": "Blackwell users who already have Official NVFP4 and want a fast-download abliterated Basalt variant.",
             "tradeoff": "Requires Basalt 0.10.0+ and Blackwell GPU; edits fewer layers than Bzzimmy/OpenUncensored.",
@@ -2254,7 +2254,7 @@ def _muse_models() -> dict[str, dict]:
         "api_model_id": "amuse-glummer-30b-v1-basalt",
         "bytes": basalt_engine.MUSE_AMUSE_GLUMMER_SIZE,
         "variant": "TheDrummer Amuse Glummer 30B v1 (waldie ModelOpt NVFP4 + Meta DFlash-2)",
-        "quality_label": "Calibrated ModelOpt NVFP4 from BF16 + Meta DFlash-2 & Vision · Basalt 0.10.0",
+        "quality_label": "Calibrated ModelOpt NVFP4 from BF16 + Meta DFlash-2 & Vision · Basalt",
         "tagline": (
             "TheDrummer's creative-writing fine-tune of Muse Glimmer 1.5 30B (formerly Betta 30B v1e) as a "
             "ready-made 19.3 GB Basalt NVFP4 pack with Meta DFlash-2, Vision/Video, and medium-effort chat template."
@@ -2286,7 +2286,7 @@ def _muse_models() -> dict[str, dict]:
             "tagline": "Meta's official QAD-trained INT4-Q4_K GGUF with official DFlash-2 drafter & INT4 vision projector on llama.cpp.",
             "why_choose": "Official Meta quantization runs on any 24–32 GB NVIDIA CUDA or AMD Vulkan/ROCm GPU with tiny 13 KiB/pos FP16 KV and full DFlash-2 acceleration.",
             "best_for": "Non-Blackwell 24–32 GB GPUs (RTX 4090 / 3090 / RX 7900 XTX / R9700) or running Muse Glimmer 1.5 right away via llama.cpp.",
-            "tradeoff": "On RTX 50-series Blackwell, Basalt 0.10.0 NVFP4 is faster with native W4A4 prefill.",
+            "tradeoff": "On RTX 50-series Blackwell, Basalt NVFP4 is faster with native W4A4 prefill.",
         },
         "muse-glimmer-q6xl": {
             "category": "standard", "tone": "good", "short": "Muse 1.5 Q6_K_XL",
@@ -2444,7 +2444,7 @@ def _muse_models() -> dict[str, dict]:
             "tagline": "Most popular community uncensored Muse Glimmer 1.5 GGUF (AtomicChat Q4_K_M) with baked-in directional ablation, Meta DFlash-2, and vision.",
             "why_choose": "Removes default refusals cleanly for unrestricted research, red-team analysis & creative tasks across any 24–32 GB CUDA / Vulkan / ROCm GPU.",
             "best_for": "Non-Blackwell 24–32 GB GPUs wanting unrestricted Muse Glimmer 1.5 with DFlash-2 speed.",
-            "tradeoff": "On Blackwell GPUs prefer Muse 1.5 Bzzimmy/OpenUncensored on Basalt 0.10.0 NVFP4.",
+            "tradeoff": "On Blackwell GPUs prefer Muse 1.5 Bzzimmy/OpenUncensored on Basalt NVFP4.",
         },
         "muse-glimmer-uncensored-q6k": {
             "category": "uncensored", "tone": "sub", "short": "Muse 1.5 Uncensored Q6",
@@ -2546,7 +2546,7 @@ def _muse_models() -> dict[str, dict]:
             "tagline": (
                 "Cybersecurity-tuned abliterated Muse Glimmer 1.0 (34-layer Bonsai-pruned GGUF). Note: no dedicated "
                 "Muse Glimmer 1.5 Cybersecurity SFT exists on Hugging Face yet — for 1.5 security & red-team tasks on "
-                "Blackwell, pair OpenUncensored/Bzzimmy 1.5 NVFP4 on Basalt 0.10.0."
+                "Blackwell, pair OpenUncensored/Bzzimmy 1.5 NVFP4 on Basalt."
             ),
             "why_choose": "Dedicated CyberDefend security-focused Muse Glimmer checkpoint with zero-refusal defensive/offensive security fluency.",
             "best_for": "Dedicated CyberDefend workflows on 24–32 GB GPUs while Muse Glimmer 1.5 Cyber fine-tunes mature.",
@@ -2584,10 +2584,10 @@ def _mistral5_models() -> dict[str, dict]:
             "bytes": basalt_engine.MISTRAL5_OFFICIAL_SIZE,
             "vram_gib": 28.0,
             "variant": "Official Mistral 5 Nano MXFP4 + MXFP8 + MTP + Pixtral Vision (jesdga)",
-            "quality_label": "Bit-exact Mistral MXFP4 experts + MXFP8 dense + MTP · Basalt 0.10.0",
+            "quality_label": "Bit-exact Mistral MXFP4 experts + MXFP8 dense + MTP · Basalt",
             "tagline": (
                 "Official Mistral + NVIDIA Nemotron Coalition 95B-A7B hybrid MoE (32 DeltaProduct + 8 sparse attn + "
-                "28 MoE layers) on native Basalt 0.10.0: 283 conv / 447 struct tok/s & 11.6K pp16k on RTX 5090, "
+                "28 MoE layers) on native Basalt: 283 conv / 447 struct tok/s & 11.6K pp16k on RTX 5090, "
                 "1M context in 6.4 GiB FP8/INT8 KV, built-in depth-3 MTP (--spec 4), and dynamic Pixtral vision."
             ),
             "why_choose": (
@@ -2618,7 +2618,7 @@ def _mistral5_models() -> dict[str, dict]:
             "bytes": basalt_engine.MISTRAL5_UNCENSORED_SIZE,
             "vram_gib": 28.0,
             "variant": "OpenUncensored Directional Ablation MXFP4 + MTP (samurai-hps)",
-            "quality_label": "OpenUncensored directional ablation · Bit-exact MXFP4 + MTP · Basalt 0.10.0",
+            "quality_label": "OpenUncensored directional ablation · Bit-exact MXFP4 + MTP · Basalt",
             "tagline": (
                 "Pre-built native Basalt MXFP4 pack of OpenUncensored/NemoChonk-Nano-95B-A7B-Uncensored: directional "
                 "refusal ablation preserving Mistral's MXFP4 experts, built-in depth-3 MTP (--spec 4), Pixtral vision, "
@@ -2628,7 +2628,7 @@ def _mistral5_models() -> dict[str, dict]:
                 "Instant 1-file Basalt download (no local conversion step) delivering full Blackwell MXFP4 speed "
                 "(283–447 tok/s on RTX 5090) without default refusals."
             ),
-            "best_for": "Blackwell GPUs (>=64 GB RAM) wanting immediate, unrestricted Mistral 5 Nano on native Basalt 0.10.0.",
+            "best_for": "Blackwell GPUs (>=64 GB RAM) wanting immediate, unrestricted Mistral 5 Nano on native Basalt.",
             "tradeoff": "59.2 GB standalone pack; needs >=64 GB RAM for full RAM expert caching.",
         },
         basalt_engine.KEY_MISTRAL5_HERETIC: {
@@ -2651,16 +2651,16 @@ def _mistral5_models() -> dict[str, dict]:
             "bytes": basalt_engine.MISTRAL5_HERETIC_SIZE,
             "vram_gib": 28.0,
             "variant": "synthetic0x Heretic Abliterated MXFP4 + MTP + Vision (L3Digital)",
-            "quality_label": "Heretic abliterated (GPQA Diamond 90.4%) · Bit-exact MXFP4 · Basalt 0.10.0",
+            "quality_label": "Heretic abliterated (GPQA Diamond 90.4%) · Bit-exact MXFP4 · Basalt",
             "tagline": (
-                "Pre-built native Basalt 0.10.0 MXFP4 pack of synthetic0x/NemoChonk-Nano-95B-A7B-Heretic: refusal-ablated "
+                "Pre-built native Basalt MXFP4 pack of synthetic0x/NemoChonk-Nano-95B-A7B-Heretic: refusal-ablated "
                 "Mistral 5 Nano verified at 90.4% on GPQA Diamond with full built-in MTP (--spec 4), Pixtral vision & 1M context."
             ),
             "why_choose": (
-                "Tested directly on Basalt 0.10.0 across 16/24/32/96 GB cards with 1-file verified download, high reasoning "
+                "Tested directly on Basalt across 16/24/32/96 GB cards with 1-file verified download, high reasoning "
                 "retention (90.4% GPQA Diamond), and zero refusal friction for research & creative work."
             ),
-            "best_for": "Blackwell GPUs (>=64 GB RAM) wanting benchmark-verified Heretic abliteration on native Basalt 0.10.0.",
+            "best_for": "Blackwell GPUs (>=64 GB RAM) wanting benchmark-verified Heretic abliteration on native Basalt.",
             "tradeoff": "59.2 GB standalone pack; needs >=64 GB RAM to keep experts off SSD.",
         },
         basalt_engine.KEY_MISTRAL5_DERISKED: {
@@ -2686,16 +2686,16 @@ def _mistral5_models() -> dict[str, dict]:
             "quality_label": "Cyber-10 10/10 (0 REF) · SecEval-150 94.67% · STEM-922 93.30% (+1.08 pp)",
             "tagline": (
                 "Blackfrost Research Surgical Domain Weight Modification (DWM) of Mistral 5 Nano converted locally to a "
-                "native Basalt 0.10.0 MXFP4 pack: edits only 68 weights while keeping all 57,344 MXFP4 experts, L40 MTP, "
+                "native Basalt MXFP4 pack: edits only 68 weights while keeping all 57,344 MXFP4 experts, L40 MTP, "
                 "and Pixtral vision 100% byte-identical."
             ),
             "why_choose": (
                 "Eliminates cybersecurity & red-team refusals completely (Cyber-10 10/10 vs 6/10 stock, R1-443 -68.2 pp) "
                 "while actually improving STEM-922 macro accuracy to 93.30% (+1.08 pp, GPQA 90.4%, SecEval-150 94.67%, "
-                "HumanEval 97.56%) at full Basalt 0.10.0 Blackwell speed."
+                "HumanEval 97.56%) at full Basalt Blackwell speed."
             ),
             "best_for": "Authorized cybersecurity auditing, red-team/blue-team analysis, AppSec & exploit-remediation on Blackwell GPUs.",
-            "tradeoff": "Downloads 63.3 GB safetensors and converts locally via Basalt 0.10.0 (~3–5 min); for instant GGUF download pick Cyber Derisked IQ3/IQ2.",
+            "tradeoff": "Downloads 63.3 GB safetensors and converts locally via Basalt (~3–5 min); for instant GGUF download pick Cyber Derisked IQ3/IQ2.",
         },
     }
 
@@ -2716,7 +2716,7 @@ def _mistral5_models() -> dict[str, dict]:
             "tagline": "Official ggml-org single-file MXFP4 conversion keeping Mistral's native MXFP4 routed experts + Q8_0 dense trunk on llama.cpp b13525+.",
             "why_choose": "Zero expert re-quantization loss; runs across NVIDIA CUDA, AMD Vulkan/ROCm, and Intel Vulkan with automatic MoE CPU offload, Q8_0 Pixtral vision, and L40 MTP.",
             "best_for": "Non-Blackwell GPUs (RTX 4090 / 3090 / RX 7900 XTX / R9700 / 48–96 GB workstation cards) wanting official reference fidelity.",
-            "tradeoff": "53.4 GB weights spill MoE layers to RAM on <=32 GB GPUs; on RTX 50-series Blackwell prefer Basalt 0.10.0 MXFP4.",
+            "tradeoff": "53.4 GB weights spill MoE layers to RAM on <=32 GB GPUs; on RTX 50-series Blackwell prefer Basalt MXFP4.",
         },
         "mistral5-nano-fast-gsq-iq3": {
             "category": "standard", "tone": "good", "short": "Mistral 5 GSQ-RCO IQ3",
@@ -2806,7 +2806,7 @@ def _mistral5_models() -> dict[str, dict]:
             "tagline": "Most popular uncensored Mistral 5 Nano GGUF (AtomicChat Q3_K_M, 47.6 GB) with directional refusal ablation across all NVIDIA CUDA and AMD Vulkan/ROCm GPUs.",
             "why_choose": "High-precision 3-bit K-quant balancing fidelity and zero-refusal behavior across coding, research, and creative writing on non-Blackwell rigs.",
             "best_for": "Non-Blackwell 24–48 GB GPUs (>=64 GB RAM) wanting high-precision uncensored Mistral 5 Nano.",
-            "tradeoff": "On RTX 50-series Blackwell prefer Basalt 0.10.0 Uncensored/Heretic MXFP4; on 32 GB RAM pick Uncensored IQ2_XXS.",
+            "tradeoff": "On RTX 50-series Blackwell prefer Basalt Uncensored/Heretic MXFP4; on 32 GB RAM pick Uncensored IQ2_XXS.",
         },
         "mistral5-nano-uncensored-iq2": {
             "category": "uncensored", "tone": "sub", "short": "Mistral 5 Uncensored IQ2",
@@ -2842,7 +2842,7 @@ def _mistral5_models() -> dict[str, dict]:
             "tagline": "Importance-matrix calibrated IQ3_XXS GGUF of synthetic0x's Heretic-abliterated Mistral 5 Nano (38.8 GB) — high reasoning retention with zero refusals.",
             "why_choose": "9 GB smaller than Q3_K_M thanks to imatrix IQ3_XXS while preserving Heretic's strong reasoning and coding accuracy on 24–32 GB cards.",
             "best_for": "24–32 GB non-Blackwell GPUs (>=48 GB RAM) wanting imatrix Heretic abliteration.",
-            "tradeoff": "On RTX 50-series Blackwell prefer Basalt 0.10.0 Heretic MXFP4.",
+            "tradeoff": "On RTX 50-series Blackwell prefer Basalt Heretic MXFP4.",
         },
         "mistral5-nano-cyber-derisked-iq3": {
             "category": "cybersecurity", "tone": "warn", "short": "Mistral 5 Cyber IQ3",

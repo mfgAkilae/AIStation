@@ -17,24 +17,24 @@ AI Station includes **119 curated models** across **7 model families** plus auto
 | `qwen4-basalt-ista-cyber-rezraf` | Basalt | ISTA GSQ-RCO IQ3_XXS (3.25 bpw, AtomicChat 1.8 RCO experts) + rezraf Q8_0 dense + Q8_0 PLE + Dec-7 MTP & DFlash-2 | **Cybersecurity · rezraf Cyber v3 in 14 GB GPU** on 16–32 GB Blackwell (1M ctx, native Basalt IQ kernels) |
 | `qwen4-basalt-ista-cyber-sergiogmn` | Basalt | Official ISTA GSQ-RCO IQ3_XXS (3.25 bpw, `sergiogmn/Qwen4-35B-A3B-Cyber-GGUF`) + shared Q8_0 PLE + Dec-7 MTP & DFlash-2 | **Cybersecurity · Official sergiogmn ISTA IQ3_XXS** on 16–32 GB Blackwell (>2× llama.cpp CUDA, 14 GB GPU, 1M ctx) |
 | `qwen4-basalt-ista-cyber-rumiii` | Basalt | ISTA GSQ-RCO IQ3_XXS (3.25 bpw) + Rumiii Q8_0 BF16 attention splice + Q8_0 PLE + Dec-7 MTP & DFlash-2 | **Cybersecurity · Rumiii CyberDefence in 14 GB GPU** on 16–32 GB Blackwell (1M ctx, bit-identical ISTA experts) |
-| `qwen4-strata-compact` | Strata 0.2.37 (engine 0.1.89) | Compact pack (11.5 GB) + PLE Q8_0 (0 VRAM) + MTP (opt-in DFlash-2) | **12–16 GB AMD Radeon (RX 6800 XT / 9070 / 9070 XT)** — main `strata` engine, also with several slots and with Loop T=2 (RDNA4 `--ple-io mmap` in RAM page cache when RAM permits + 1280 MiB Windows / 1024 MiB Linux reserve) |
-| `qwen4-strata-balanced` | Strata 0.2.37 (engine 0.1.89) | Balanced pack (22.6 GB) + PLE Q8_0 (0 VRAM) + MTP (opt-in DFlash-2) | **24 GB GPUs (RX 7900 XTX / RTX 4090) & 16 GB hybrid (>= 32–48 GB RAM)** — 96.8% BF16 top-1 match |
-| `qwen4-strata-ultra` | Strata 0.2.37 (engine 0.1.89) | Ultra pack (28.1 GB) + PLE Q8_0 (0 VRAM) + MTP (opt-in DFlash-2) | **32 GB AMD (R9700) & non-Blackwell CUDA** — 97.6% BF16 top-1 match (KL 0.013) |
-| `qwen4-strata-iq2s` | Strata 0.2.37 (engine 0.1.89) | ISTA GSQ-RCO IQ2_S GGUF (13.4 GB, 2.75 bpw, 95.3% BF16 recovery) + shared Q8_0 PLE + embedded MTP (opt-in DFlash-2) | **16 GB AMD RX 9070 / 9070 XT Allrounder** — native HIP/CUDA main engine with `STRATA_SPEC_COST=1`; reuses `Qwen4-35B-A3B-ISTA-GSQ-RCO` shard 1 + PLE (one-time local pack prep, 0 GB extra download) |
-| `qwen4-strata-iq3xxs` | Strata 0.2.37 (engine 0.1.89) | ISTA GSQ-RCO IQ3_XXS GGUF (15.5 GB, 3.25 bpw, near-BF16 avg) + shared Q8_0 PLE + embedded MTP (opt-in DFlash-2) | **16–32 GB AMD RX 9070 / 9070 XT Max Precision** — native HIP/CUDA main engine with dynamic expert cache; reuses `Qwen4-35B-A3B-ISTA-GSQ-RCO` shard 1 + PLE |
-| `qwen4-strata-q3kxxs` | Strata 0.2.37 (engine 0.1.89) | ISTA GSQ-RCO Q3_K_XXS GGUF (14.5 GB, 3.0 bpw, KL 0.098) + shared Q8_0 PLE + embedded MTP (opt-in DFlash-2) | **16 GB AMD RX 9070 / 9070 XT (>= 48–64 GB RAM)** — K-quant experts enabling Strata's MMQ K-quant prefill on RDNA 4 |
-| `qwen4-strata-q3k` | Strata 0.2.37 (engine 0.1.89) | ISTA GSQ-RCO Q3_K GGUF (16.6 GB, 3.5 bpw) + shared Q8_0 PLE + embedded MTP (opt-in DFlash-2) | **16–24 GB AMD RX 9070 / XT / RX 7900 XTX (>= 48–64 GB RAM)** — higher-precision 3.5-bit K-quant with MMQ K-quant prefill |
-| `qwen4-ista-iq3xxs` | llama.cpp b13588 (CUDA / Vulkan / ROCm 10.0) | ISTA GSQ-RCO 3.25-bit (14.0 GB GPU) + Q8_0 PLE (RAM when host RAM fits, else lazy SSD) + `ngram-mod,draft-mtp` (16–32 GB CUDA) / `ngram-mod` (12 GB CUDA) / DFlash-2 (Vulkan) | **8–24 GB NVIDIA (RTX 5070 Ti / 4090 / 4070 Ti / 3080 Ti / 3060), AMD Radeon Vulkan/ROCm, & 100% VRAM-resident 1M on RTX 5090 (< 64 GB RAM) / R9700** — matches BF16 5-benchmark avg at 14 GB GPU |
-| `qwen4-ista-iq2s` | llama.cpp b13588 (CUDA / Vulkan / ROCm 10.0) | ISTA GSQ-RCO 2.75-bit (11.9 GB GPU) + shared Q8_0 PLE + calibrated CUDA `ngram-mod` (12 GB) / DFlash-2 (Vulkan) | **8–12 GB GPUs (RTX 4070 Ti / 3080 Ti / 4070 / 4060) & tight 16 GB desktop-VRAM setups (RX 6800 XT)** — 95.3% BF16 recovery, ~60–72% GPU on 12 GB CUDA / 100% GPU resident on 16 GB |
-| `qwen4-ista-cyber-sergiogmn` | llama.cpp b13588 (CUDA / Vulkan / ROCm 10.0) | Official `sergiogmn` ISTA GSQ-RCO 3.25-bit (14.0 GB GPU) + shared Q8_0 PLE + `ngram-mod,draft-mtp` | **Cybersecurity · Non-Blackwell CUDA & AMD Vulkan/ROCm** — runs sergiogmn Cyber ISTA IQ3_XXS with zero-copy shared Q8_0 PLE |
-| `qwen4-nvfp4` | llama.cpp b13588-nvfp4kv | NVFP4 + PLE GGUF | llama.cpp 4-profile tuning (`coding`, `coding-ram`, `coding-agents`, `throughput`) |
-| `qwen4-q4` | llama.cpp b13588-nvfp4kv | Q4_K_M + MTP | 1M context Qwen4 on 24–32 GB NVIDIA GPUs with dynamic `--n-cpu-moe` |
-| `qwen4-q6` | llama.cpp b13588-nvfp4kv | Q6_K + Q8 MTP | High-precision 6-bit Qwen4 on 32 GB GPU + 64+ GB RAM |
-| `qwen4-q8` | llama.cpp b13588-nvfp4kv | Q8_0 + Q8 MTP | Reference 8-bit Qwen4 on 32 GB GPU + 96+ GB RAM |
+| `qwen4-strata-compact` | Strata 0.2.49 (engine 0.1.101) | Compact pack (11.5 GB) + PLE Q8_0 (0 VRAM) + MTP (opt-in DFlash-2) | **12–16 GB AMD Radeon (RX 6800 XT / 9070 / 9070 XT)** — main `strata` engine, also with several slots and with Loop T=2 (RDNA4 `--ple-io mmap` in RAM page cache when RAM permits + 1280 MiB Windows / 1024 MiB Linux reserve) |
+| `qwen4-strata-balanced` | Strata 0.2.49 (engine 0.1.101) | Balanced pack (22.6 GB) + PLE Q8_0 (0 VRAM) + MTP (opt-in DFlash-2) | **24 GB GPUs (RX 7900 XTX / RTX 4090) & 16 GB hybrid (>= 32–48 GB RAM)** — 96.8% BF16 top-1 match |
+| `qwen4-strata-ultra` | Strata 0.2.49 (engine 0.1.101) | Ultra pack (28.1 GB) + PLE Q8_0 (0 VRAM) + MTP (opt-in DFlash-2) | **32 GB AMD (R9700) & non-Blackwell CUDA** — 97.6% BF16 top-1 match (KL 0.013) |
+| `qwen4-strata-iq2s` | Strata 0.2.49 (engine 0.1.101) | ISTA GSQ-RCO IQ2_S GGUF (13.4 GB, 2.75 bpw, 95.3% BF16 recovery) + shared Q8_0 PLE + embedded MTP (opt-in DFlash-2) | **16 GB AMD RX 9070 / 9070 XT Allrounder** — native HIP/CUDA main engine with `STRATA_SPEC_COST=1`; reuses `Qwen4-35B-A3B-ISTA-GSQ-RCO` shard 1 + PLE (one-time local pack prep, 0 GB extra download) |
+| `qwen4-strata-iq3xxs` | Strata 0.2.49 (engine 0.1.101) | ISTA GSQ-RCO IQ3_XXS GGUF (15.5 GB, 3.25 bpw, near-BF16 avg) + shared Q8_0 PLE + embedded MTP (opt-in DFlash-2) | **16–32 GB AMD RX 9070 / 9070 XT Max Precision** — native HIP/CUDA main engine with dynamic expert cache; reuses `Qwen4-35B-A3B-ISTA-GSQ-RCO` shard 1 + PLE |
+| `qwen4-strata-q3kxxs` | Strata 0.2.49 (engine 0.1.101) | ISTA GSQ-RCO Q3_K_XXS GGUF (14.5 GB, 3.0 bpw, KL 0.098) + shared Q8_0 PLE + embedded MTP (opt-in DFlash-2) | **16 GB AMD RX 9070 / 9070 XT (>= 48–64 GB RAM)** — K-quant experts enabling Strata's MMQ K-quant prefill on RDNA 4 |
+| `qwen4-strata-q3k` | Strata 0.2.49 (engine 0.1.101) | ISTA GSQ-RCO Q3_K GGUF (16.6 GB, 3.5 bpw) + shared Q8_0 PLE + embedded MTP (opt-in DFlash-2) | **16–24 GB AMD RX 9070 / XT / RX 7900 XTX (>= 48–64 GB RAM)** — higher-precision 3.5-bit K-quant with MMQ K-quant prefill |
+| `qwen4-ista-iq3xxs` | llama.cpp b13895 (CUDA / Vulkan / ROCm 10.0) | ISTA GSQ-RCO 3.25-bit (14.0 GB GPU) + Q8_0 PLE (RAM when host RAM fits, else lazy SSD) + `ngram-mod,draft-mtp` (16–32 GB CUDA) / `ngram-mod` (12 GB CUDA) / DFlash-2 (Vulkan) | **8–24 GB NVIDIA (RTX 5070 Ti / 4090 / 4070 Ti / 3080 Ti / 3060), AMD Radeon Vulkan/ROCm, & 100% VRAM-resident 1M on RTX 5090 (< 64 GB RAM) / R9700** — matches BF16 5-benchmark avg at 14 GB GPU |
+| `qwen4-ista-iq2s` | llama.cpp b13895 (CUDA / Vulkan / ROCm 10.0) | ISTA GSQ-RCO 2.75-bit (11.9 GB GPU) + shared Q8_0 PLE + calibrated CUDA `ngram-mod` (12 GB) / DFlash-2 (Vulkan) | **8–12 GB GPUs (RTX 4070 Ti / 3080 Ti / 4070 / 4060) & tight 16 GB desktop-VRAM setups (RX 6800 XT)** — 95.3% BF16 recovery, ~60–72% GPU on 12 GB CUDA / 100% GPU resident on 16 GB |
+| `qwen4-ista-cyber-sergiogmn` | llama.cpp b13895 (CUDA / Vulkan / ROCm 10.0) | Official `sergiogmn` ISTA GSQ-RCO 3.25-bit (14.0 GB GPU) + shared Q8_0 PLE + `ngram-mod,draft-mtp` | **Cybersecurity · Non-Blackwell CUDA & AMD Vulkan/ROCm** — runs sergiogmn Cyber ISTA IQ3_XXS with zero-copy shared Q8_0 PLE |
+| `qwen4-nvfp4` | llama.cpp b13895-nvfp4kv | NVFP4 + PLE GGUF | llama.cpp 4-profile tuning (`coding`, `coding-ram`, `coding-agents`, `throughput`) |
+| `qwen4-q4` | llama.cpp b13895-nvfp4kv | Q4_K_M + MTP | 1M context Qwen4 on 24–32 GB NVIDIA GPUs with dynamic `--n-cpu-moe` |
+| `qwen4-q6` | llama.cpp b13895-nvfp4kv | Q6_K + Q8 MTP | High-precision 6-bit Qwen4 on 32 GB GPU + 64+ GB RAM |
+| `qwen4-q8` | llama.cpp b13895-nvfp4kv | Q8_0 + Q8 MTP | Reference 8-bit Qwen4 on 32 GB GPU + 96+ GB RAM |
 
 On single-GPU `qwen4-basalt`, Max Speed waits up to 30 seconds for enough free VRAM to fit all 10,240 experts before launch. If memory stays busy, Basalt starts with adaptive GPU/RAM placement. Check **Expert Cache (GPU)** after startup. If the count is low after another workload exits, restart the model when idle to resize the cache.
 
-## 2. Mistral 5 Nano (14 curated models · Basalt 0.10.0 MXFP4 & llama.cpp b13525+ · 1M Context · Vision)
+## 2. Mistral 5 Nano (14 curated models · Basalt MXFP4 & llama.cpp b13525+ · 1M Context · Vision)
 
 Mistral AI & NVIDIA Nemotron Coalition's 95.2B total / 6.7B active hybrid MoE architecture (`NemoChonk-Nano-95B-A7B-Preview`, 72 sublayers across 40 blocks: 32 DeltaProduct linear-attention + 8 sparse attention + 28 MoE layers of 512 experts top-10 + 4 dense MLPs, 1M context in 6.4 GiB FP8/INT8 KV, native Pixtral Vision & depth-3 MTP). Includes 4 hardware-adapted 1-click presets (**Speed**, **Official · 1M**, **Uncensored**, **Cybersecurity**).
 
@@ -42,8 +42,8 @@ Mistral AI & NVIDIA Nemotron Coalition's 95.2B total / 6.7B active hybrid MoE ar
 | :--- | :--- | :--- | :--- | :--- |
 | `mistral5-nano-basalt` | Basalt 0.10.0+ (`mistral5`) | Official | Official `jesdga` bit-exact MXFP4 experts + MXFP8 dense + built-in MTP + Pixtral Vision (59.2 GB) | **12–32 GB Blackwell (>=64 GB RAM)** — ~283 conv / 447 struct tok/s & 11.6K pp16k on RTX 5090, 1M ctx in 6.4 GiB FP8/INT8 KV, dynamic Pixtral Vision (0 GiB idle), up to 6-GPU `--gpu-mode peer` |
 | `mistral5-nano-basalt-uncensored` | Basalt 0.10.0+ (`mistral5`) | Uncensored | OpenUncensored directional ablation MXFP4 + MTP + Vision (59.2 GB, `samurai-hps`) | **12–32 GB Blackwell (>=64 GB RAM) · Uncensored** — instant 1-file Basalt pack removing default refusals at full Blackwell speed |
-| `mistral5-nano-basalt-heretic` | Basalt 0.10.0+ (`mistral5`) | Uncensored | `synthetic0x` Heretic abliterated MXFP4 + MTP + Vision (59.2 GB, `L3Digital`, GPQA Diamond 90.4%) | **12–32 GB Blackwell (>=64 GB RAM) · Heretic Uncensored** — tested on Basalt 0.10.0 with 90.4% GPQA Diamond & built-in MTP |
-| `mistral5-nano-basalt-derisked` | Basalt 0.10.0+ (`mistral5`) | Cybersecurity | Blackfrost Research DWM Cyber Derisked MXFP4 (68 weights edited, 1-click converted via Basalt 0.10.0) | **12–32 GB Blackwell (>=64 GB RAM) · Cybersecurity** — **Cyber-10 10/10 (0 refusals)**, **SecEval-150 94.67%**, **STEM-922 93.30% (+1.08 pp)** with byte-identical MXFP4 experts, MTP & Vision |
+| `mistral5-nano-basalt-heretic` | Basalt 0.10.0+ (`mistral5`) | Uncensored | `synthetic0x` Heretic abliterated MXFP4 + MTP + Vision (59.2 GB, `L3Digital`, GPQA Diamond 90.4%) | **12–32 GB Blackwell (>=64 GB RAM) · Heretic Uncensored** — tested on Basalt with 90.4% GPQA Diamond & built-in MTP |
+| `mistral5-nano-basalt-derisked` | Basalt 0.10.0+ (`mistral5`) | Cybersecurity | Blackfrost Research DWM Cyber Derisked MXFP4 (68 weights edited, 1-click converted via Basalt) | **12–32 GB Blackwell (>=64 GB RAM) · Cybersecurity** — **Cyber-10 10/10 (0 refusals)**, **SecEval-150 94.67%**, **STEM-922 93.30% (+1.08 pp)** with byte-identical MXFP4 experts, MTP & Vision |
 | `mistral5-nano-official-mxfp4` | llama.cpp b13525+ (CUDA / Vulkan / ROCm) | Official | Official `ggml-org` native MXFP4 experts + Q8_0 trunk (53.4 GB) + L40 MTP + Q8_0 Pixtral Vision | **16–96 GB Non-Blackwell NVIDIA & AMD GPUs (>=64 GB RAM)** — zero expert re-quantization loss with dynamic 28-layer MoE CPU offload |
 | `mistral5-nano-fast-gsq-iq3` | llama.cpp b13525+ (CUDA / Vulkan / ROCm) | Standard | Xylolabs GSQ-RCO mixed-precision `IQ3_XXS` (40.6 GB, 3.41 bpw, 92.06% Top-1 / KL 0.054) | **24–32 GB Non-Blackwell GPUs (>=48 GB RAM)** — best GGUF speed-vs-accuracy balance |
 | `mistral5-nano-gsq-iq2xs` | llama.cpp b13525+ (CUDA / Vulkan / ROCm) | Standard | Xylolabs GSQ-RCO mixed-precision `IQ2_XS` (32.4 GB, 2.73 bpw, KL 0.118) | **16–32 GB GPUs (>=32–48 GB RAM)** — crisp precision-allocated 2.73-bit compression |
@@ -55,7 +55,7 @@ Mistral AI & NVIDIA Nemotron Coalition's 95.2B total / 6.7B active hybrid MoE ar
 | `mistral5-nano-cyber-derisked-iq3` | llama.cpp b13525+ (CUDA / Vulkan / ROCm) | Cybersecurity | Zapdev / Blackfrost Cyber Derisked `UD-IQ3_XXS` (40.0 GB, 68/68 DWM trunk pinned Q8_0) + L40 MTP + Vision | **24–32 GB Non-Blackwell · Cybersecurity** — **Cyber-10 0 refusals**, SecEval-150 94.67%, Pareto-verified DWM protection |
 | `mistral5-nano-cyber-derisked-iq2` | llama.cpp b13525+ (CUDA / Vulkan / ROCm) | Cybersecurity | Zapdev / Blackfrost Cyber Derisked `UD-IQ2_XXS` (28.3 GB, 68/68 DWM trunk pinned Q8_0) + L40 MTP + Vision | **12–32 GB GPUs · Fast Cybersecurity GGUF** — **Cyber-10 0 refusals** verified, fits **100% in 32 GB VRAM** |
 
-## 3. Muse Glimmer 1.5 (33 curated models · Basalt 0.10.0 NVFP4, Strata & llama.cpp · 1M Context · Vision + Video)
+## 3. Muse Glimmer 1.5 (33 curated models · Basalt NVFP4, Strata & llama.cpp · 1M Context · Vision + Video)
 
 Meta Superintelligence Labs' 30B dense hybrid-attention architecture (52 layers: 39 SWA w=2048 + 13 global layers, 2 KV heads, 1M context, native vision + video, Meta DFlash-2 speculative drafter). Includes 4 hardware-adapted 1-click presets (**Speed**, **Official · 1M**, **Uncensored**, **Security / Red-Team**).
 
@@ -86,8 +86,8 @@ Meta Superintelligence Labs' 30B dense hybrid-attention architecture (52 layers:
 
 ### Strata Glimmer
 
-AI Station pairs [Strata Control 0.1.96](https://github.com/Niko1221/Strata/releases/tag/v0.2.44) with
-[the Glimmer 0.1.94 engine](https://github.com/Niko1221/Strata/releases/tag/v0.2.42) for CUDA and HIP.
+AI Station pairs [Strata Control 0.1.101](https://github.com/Niko1221/Strata/releases/tag/v0.2.49) with
+the Glimmer engine of the same release for CUDA and HIP.
 It reads the original GGUF on one GPU and exports its tokenizer into station storage.
 Existing matching files in the model and scan directories are reused. The Basalt NVFP4 pack is separate.
 The default context is 131,072 tokens per slot. The engine can move KV cache and dense layers to RAM.
@@ -127,7 +127,7 @@ The 12 GB NVIDIA Uncensored preset selects IQ3_S_RCO. After the longer request i
 compared with 362 MiB for IQ3_XXS. Forcing DFlash-2 on IQ3_S_RCO at 32K yielded only 6.2 tok/s in a short
 test. IQ3_S reached 9.3 tok/s with `--cpu-ffn 0 --prefill-chunk 128` at 32K, still well below both smaller files.
 
-> **Basalt 0.10.0 Prerequisite:** Native Basalt `museglimmer` support is introduced in upstream `jesdga95/basalt` PR #3307 (`release/muse-glimmer`, Basalt 0.10.0) + PR #3363 (16 GB Blackwell offload). Place a Basalt 0.10.0+ build in `engine/basalt-0.10.0` (or update via Settings once released upstream); all llama.cpp GGUF variants work immediately on CUDA, Vulkan, and ROCm.
+> **Basalt version:** Muse Glimmer needs Basalt 0.10.0 or newer. AI Station installs 0.12.0. All llama.cpp GGUF variants work on CUDA, Vulkan, and ROCm without it.
 
 ## 4. GLM-5.3 Flash / Steam 320B (4 models · Basalt 0.10.0-loop2 `glm5next` · RTX 5090 + 96–256 GB RAM)
 
@@ -138,7 +138,7 @@ test. IQ3_S reached 9.3 tok/s with `--cpu-ffn 0 --prefill-chunk 128` at 32K, sti
 | `glm-steam-320b-exl3` | Basalt 0.10.0-loop2 (`glm5next`) | EXL3 3.14bpw routed experts (107.6 GiB in RAM — fits under Windows WDDM 50% pin cap on 256 GB RAM; AVX2 CPU path) + Q5_K/Q6_K dense (~6.6 GiB) + blk.45 MTP (`--spec 3`) | **RTX 5090 + 128–256 GB RAM (solo or peer on 0.9.0-loop2+)** — MikeRoz `3.14bpw-h6-sc-exl3` spliced onto the NVFP4 base pack (`TheDrummer/GLM-Steam-320B-A18B-v2-EXL3-3.14bpw.basalt`); ~33% smaller experts for faster RAM-bound decode |
 | `glm-steam-320b-exl3-hybrid` | Basalt 0.10.0-loop2 (`glm5next`) | EXL3 v8 per-expert hybrid (top 84/288 hottest experts/layer at 3–4 bpw, cold at 2.0 bpw; 81.9 GiB experts, 92.3 GiB total, avg 2.299 bpw; AVX2 CPU path) + Q5_K/Q6_K dense + blk.45 MTP (`--spec 3`) | **RTX 5090 + 96–256 GB RAM (Hybrid Speed / Dual-GPU Peer)** — locally spliced via `tools/convert/splice_glm5_exl3_v8.py` (`TheDrummer/GLM-Steam-320B-A18B-v2-EXL3-hybrid-3.14-2.0.basalt`); 25.7 GiB smaller than 3.14bpw with CUDA graphs, 512 MiB reserve & Ampere/Ada peer offload |
 
-## 5. Qwen3.8 27B (6 models · 500+ tok/s · q27 0.13.1)
+## 5. Qwen3.8 27B (6 models · 500+ tok/s · q27 0.18.1)
 
 | Model ID | Category | Quant | Notes |
 | :--- | :--- | :--- | :--- |
@@ -149,7 +149,7 @@ test. IQ3_S reached 9.3 tok/s with `--cpu-ffn 0 --prefill-chunk 128` at 32K, sti
 | `qwen38-fleetml` | Uncensored | NVFP4 | OrcaRouter direct uncensored build |
 | `qwen38-aeon` | Uncensored | NVFP4 + FP8 Mixed | Highest-precision uncensored Qwen3.8 |
 
-## 6. Gemma 4 (16 curated models · llama.cpp b13588 CUDA / Vulkan / ROCm)
+## 6. Gemma 4 (16 curated models · llama.cpp b13895 CUDA / Vulkan / ROCm)
 
 - **Official 31B Dense:** `gemma4-31b-q4xl-32g` (**32 GB non-Blackwell Ideal Default**), `gemma4-31b-q5xl-32g`, `gemma4-31b-qat-24g` (Google QAT + QAT MTP)
 - **Official 26B-A4B MoE:** `gemma4-26b-a4b-q6k-32g`, `gemma4-26b-a4b-q4xl-24g` (**24 GB Ideal Default**), `gemma4-26b-a4b-iq3-16g`
@@ -157,7 +157,7 @@ test. IQ3_S reached 9.3 tok/s with `--cpu-ffn 0 --prefill-chunk 128` at 32K, sti
 - **Featured Fine-Tunes:** `artemis-v1.2-q5ks-32g`, `artemis-v1.2-q4km-24g`, `sprinkle-vanilla-q6k-32g`, `sprinkle-vanilla-iq4xs-24g`
 - **Uncensored (Heretic):** `heretic-31b-q5km-32g`, `heretic-31b-q4km-24g`, `heretic-26b-a4b-q6k-32g`
 
-## 7. Inkling 2 Mini (21 curated models · llama.cpp b13588 CUDA / Vulkan / ROCm)
+## 7. Inkling 2 Mini (21 curated models · llama.cpp b13895 CUDA / Vulkan / ROCm)
 
 - **32 GB / 24 GB Standard:** `nvfp4-dflash2-32g`, `q8xl-dflash2-32g`, `q4xl-dflash2-32g`, `q4xl-dspark-32g`, `iq4xs-dflash2-24g`, `iq4nl-dflash2-24g`
 - **16 GB / 12 GB Standard:** `iq3-dflash2` (**16 GB Ideal Default** · **12 GB Max Precision via Prelude/Coda offload, 100% Loop Core GPU**), `iq3-dflash2-q8`, `iq3-dspark`, `q3xl-ngram`, `q2xl-dflash2-12g` (**12 GB Allrounder**), `iq2-128k-dflash2` (**12 GB Speed / 256K Long Context**)

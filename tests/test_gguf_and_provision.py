@@ -181,30 +181,33 @@ class GgufAndProvisionTests(unittest.TestCase):
                                 ti.size = len(data)
                                 tf.addfile(ti, io.BytesIO(data))
 
-                # Installing unified Basalt 0.7.3-loop1 reuses old_rt's Python/vendor sidecar and satisfies BOTH T=1 and Loop!
+                # Upstream Basalt reuses old_rt's Python/vendor sidecar and runs everything except Looped-Qwen4.
                 with mock.patch.object(basalt_engine, "download_verified", side_effect=fake_download):
-                    installed_073 = basalt_engine.install(own, None, lambda: False, lambda _m: None, need_loop=False)
-                self.assertEqual(installed_073, own / "engine" / basalt_engine.BUILD)
-                self.assertEqual(len(downloaded_urls), 1)
-                self.assertIn(basalt_engine.BUILD, downloaded_urls[0])
-                self.assertEqual(basalt_engine.find_runtime(own, need_loop=False), installed_073)
-                self.assertEqual(basalt_engine.find_runtime(own, need_loop=True), installed_073)
+                    installed = basalt_engine.install(own, None, lambda: False, lambda _m: None, need_loop=False)
+                plat = "windows" if os.name == "nt" else "linux"
+                self.assertEqual(installed, own / "engine" / basalt_engine.BUILD)
+                self.assertEqual(downloaded_urls, [f"{basalt_engine.RELEASE}/{basalt_engine.ARCHIVE_NAMES[plat]}"])
+                self.assertEqual(basalt_engine.find_runtime(own, need_loop=False), installed)
+                self.assertIsNone(basalt_engine.find_runtime(own, need_loop=True))
 
-                # Solo, multi-slot, MXFP8, ISTA, AND Looped-Qwen4 are all satisfied by the unified 0.7.3-loop1 runtime!
                 cfg_multi = Config(storage_dir=str(own), basalt_loop="off", slots=4, scan_dirs=[])
                 items_multi = provision.build_catalog(cfg_multi, card, host_ram_gib=64.0, avail_ram_gib=50.0)
                 self.assertTrue(next(i for i in items_multi if i["id"] == "qwen4-basalt")["engine_ready"])
                 self.assertTrue(next(i for i in items_multi if i["id"] == "qwen4-basalt-mxfp8")["engine_ready"])
+                items_loop = provision.build_catalog(cfg_loop, card, host_ram_gib=64.0, avail_ram_gib=50.0)
+                self.assertFalse(next(i for i in items_loop if i["id"] == "qwen4-basalt")["engine_ready"])
+
+                # Loop adds our patched build beside it. Everything else stays on the newer upstream release.
+                with mock.patch.object(basalt_engine, "download_verified", side_effect=fake_download):
+                    installed_loop = basalt_engine.install(own, None, lambda: False, lambda _m: None, need_loop=True)
+                self.assertEqual(installed_loop, own / "engine" / basalt_engine.LOOP_BUILD)
+                self.assertEqual(downloaded_urls[1:], [f"{basalt_engine.LOOP_RELEASE}/{basalt_engine.LOOP_ARCHIVE_NAMES[plat]}"])
+                self.assertEqual(basalt_engine.find_runtime(own, need_loop=True), installed_loop)
+                self.assertEqual(basalt_engine.find_runtime(own, need_loop=False), installed)
                 items_loop2 = provision.build_catalog(cfg_loop, card, host_ram_gib=64.0, avail_ram_gib=50.0)
                 self.assertTrue(next(i for i in items_loop2 if i["id"] == "qwen4-basalt")["engine_ready"])
                 self.assertTrue(next(i for i in items_loop2 if i["id"] == "qwen4-basalt-ista-iq3xxs")["engine_ready"])
                 self.assertTrue(next(i for i in items_loop2 if i["id"] == "qwen4-basalt-mxfp8")["engine_ready"])
-
-                # Installing with need_loop=True is now a zero-download no-op because BUILD already supports loop
-                with mock.patch.object(basalt_engine, "download_verified", side_effect=fake_download):
-                    installed_loop = basalt_engine.install(own, None, lambda: False, lambda _m: None, need_loop=True)
-                self.assertEqual(installed_loop, own / "engine" / basalt_engine.BUILD)
-                self.assertEqual(len(downloaded_urls), 1)
 
     def test_basalt_gets_cublas_unless_the_system_has_it(self) -> None:
         prefix = Path("prefix")

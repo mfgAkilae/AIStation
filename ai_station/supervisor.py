@@ -1,5 +1,5 @@
 """Unified process supervisor across Basalt, Strata (AMD HIP / CUDA Qwen4),
-llama.cpp b13588-nvfp4kv (Qwen4), q27 0.13.1 (Qwen3.8), and llama.cpp b13588 (Gemma 4, Inkling 2 Mini, and local GGUFs).
+llama.cpp b13895-nvfp4kv (Qwen4), q27 0.18.1 (Qwen3.8), and llama.cpp b13895 (Gemma 4, Inkling 2 Mini, and local GGUFs).
 
 Uses single-owner start cancellation (_start_cancel) so overlapping start/stop/switch actions never race.
 """
@@ -226,12 +226,12 @@ def _build_launch_spec(
         elif basalt_engine.is_museglimmer(mid) and not inst.get("engine_ready"):
             err_msg = (
                 "Basalt 0.10.0+ (museglimmer engine) is required for Muse Glimmer 1.5 Basalt packs. "
-                "Click Setup/Load to install Basalt 0.10.0 automatically, or select a llama.cpp GGUF variant."
+                "Click Setup/Load to install Basalt automatically, or select a llama.cpp GGUF variant."
             )
         elif basalt_engine.is_mistral5(mid) and not inst.get("engine_ready"):
             err_msg = (
                 "Basalt 0.10.0+ (mistral5 engine) is required for Mistral 5 Nano Basalt packs. "
-                "Click Setup/Load to install Basalt 0.10.0 automatically, or select a llama.cpp GGUF variant."
+                "Click Setup/Load to install Basalt automatically, or select a llama.cpp GGUF variant."
             )
         elif spec.get("engine") == "llama_mistral5" and not inst.get("engine_ready"):
             err_msg = (
@@ -284,7 +284,7 @@ def _build_launch_spec(
                 "needs_setup": True,
                 "error": (
                     "Basalt 0.10.0+ (museglimmer engine) is required for Muse Glimmer 1.5 Basalt packs. "
-                    "Click Setup/Load to install Basalt 0.10.0 automatically, or select a llama.cpp GGUF variant."
+                    "Click Setup/Load to install Basalt automatically, or select a llama.cpp GGUF variant."
                 ),
                 "plan": plan,
                 "install": inst,

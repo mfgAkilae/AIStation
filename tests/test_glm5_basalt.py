@@ -80,12 +80,18 @@ class Glm5BasaltTest(unittest.TestCase):
             with mock.patch.object(basalt_engine, "_has_core", side_effect=Path.is_dir), \
                     mock.patch.object(basalt_engine, "find_py_env", return_value=prefix), \
                     mock.patch.object(basalt_engine, "discover_sibling_assets", return_value={"qwen_prefixes": []}):
-                self.assertEqual(find("glm-5.3-flash-nvfp4").name, "basalt-0.10.0-loop1")
+                self.assertEqual(find("glm-5.3-flash-nvfp4").name, "basalt-0.9.0-loop2")
                 self.assertEqual(find("glm-steam-320b-exl3").name, "basalt-0.9.0-loop2")
+                # A newer upstream release has no route flags for GLM-5, so our build stays in charge.
                 (prefix / "engine" / basalt_engine.BUILD).mkdir()
+                (prefix / "engine" / basalt_engine.LOOP_BUILD).mkdir()
                 for mid in basalt_engine.GLM5_KEYS:
-                    self.assertEqual(find(mid).name, basalt_engine.BUILD)
+                    self.assertEqual(find(mid).name, basalt_engine.LOOP_BUILD)
+                self.assertEqual(find("qwen4-basalt").name, basalt_engine.BUILD)
+                self.assertEqual(basalt_engine.find_runtime(prefix, need_loop=True).name, basalt_engine.LOOP_BUILD)
                 (prefix / "engine" / "basalt-0.9.0-loop2").rmdir()
+                (prefix / "engine" / basalt_engine.LOOP_BUILD).rmdir()
+                self.assertEqual(find("glm-5.3-flash-nvfp4").name, basalt_engine.BUILD)
                 (prefix / "engine" / basalt_engine.BUILD).rmdir()
                 self.assertIsNone(find("glm-steam-320b-exl3-hybrid"))
                 for name in ("basalt-0.9.0-loop2", "basalt-0.10.0", "basalt-0.10.0-loop1"):
@@ -118,7 +124,7 @@ class Glm5BasaltTest(unittest.TestCase):
             self.assertEqual(drafter(mid), "mtp")
         mid = "glm-5.3-flash-nvfp4"
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp) / basalt_engine.BUILD
+            root = Path(tmp) / basalt_engine.LOOP_BUILD
             for context, reserve in ((65_536, "512"), (131_072, "1920")):
                 cmd, _ = basalt_engine.build_command(
                     config=cfg_mod.Config(model=mid, context_size=context), runtime_root=root, model_folder=Path(tmp),

@@ -194,7 +194,7 @@ def compute_autotune(
                 patch["vision"] = False
                 patch["slots"] = 1
                 reasons.append(
-                    "Max Speed on Basalt 0.10.0 Mistral 5 Nano MXFP4: 64K FP8 KV (maximizes VRAM hot experts), "
+                    "Max Speed on Basalt Mistral 5 Nano MXFP4: 64K FP8 KV (maximizes VRAM hot experts), "
                     "built-in MTP (--spec 4), 1 slot & Vision off (~283 conv / 447 struct tok/s on RTX 5090)."
                 )
             elif eff_mode == "max_context":
@@ -203,7 +203,7 @@ def compute_autotune(
                 patch["vision"] = False
                 patch["slots"] = 1
                 reasons.append(
-                    "Max Context on Basalt 0.10.0 Mistral 5 Nano MXFP4: full 1M context in 6.4 GiB FP8 KV "
+                    "Max Context on Basalt Mistral 5 Nano MXFP4: full 1M context in 6.4 GiB FP8 KV "
                     "(32 DeltaProduct layers hold fixed state) + built-in MTP (--spec 4)."
                 )
             else:
@@ -211,7 +211,7 @@ def compute_autotune(
                 patch["vision"] = True
                 patch["slots"] = 2 if total_gib >= 27.5 else 1
                 reasons.append(
-                    "Balanced on Basalt 0.10.0 Mistral 5 Nano MXFP4: INT8 KV (6.4 KiB/pos), built-in MTP (--spec 4), "
+                    "Balanced on Basalt Mistral 5 Nano MXFP4: INT8 KV (6.4 KiB/pos), built-in MTP (--spec 4), "
                     "host-staged dynamic Pixtral Vision (0 GiB VRAM idle) & up to 1M context."
                 )
         elif is_muse_b:
@@ -221,7 +221,7 @@ def compute_autotune(
                 patch["vision"] = False
                 patch["slots"] = 1
                 reasons.append(
-                    "Max Speed on Basalt 0.10.0 Muse Glimmer 1.5 NVFP4: FP8 KV (6.5 KiB/pos), DFlash-2 (--spec 16), "
+                    "Max Speed on Basalt Muse Glimmer 1.5 NVFP4: FP8 KV (6.5 KiB/pos), DFlash-2 (--spec 16), "
                     "1 slot & Vision off for peak decode throughput (~267 conv / 918 struct tok/s on RTX 5090)."
                 )
             elif eff_mode == "max_context":
@@ -230,7 +230,7 @@ def compute_autotune(
                 patch["vision"] = False
                 patch["slots"] = 1
                 reasons.append(
-                    "Max Context on Basalt 0.10.0 Muse Glimmer 1.5 NVFP4: full 1M context with Meta's hybrid NVFP4 KV "
+                    "Max Context on Basalt Muse Glimmer 1.5 NVFP4: full 1M context with Meta's hybrid NVFP4 KV "
                     "(~3.9 GiB at 1M, 3.7 KiB/pos) + DFlash-2 (--spec 16)."
                 )
             else:
@@ -238,7 +238,7 @@ def compute_autotune(
                 patch["vision"] = True
                 patch["slots"] = 2 if total_gib >= 27.5 else 1
                 reasons.append(
-                    "Balanced on Basalt 0.10.0 Muse Glimmer 1.5 NVFP4: near-lossless INT8 KV (6.9 KiB/pos, KLD 0.0098), "
+                    "Balanced on Basalt Muse Glimmer 1.5 NVFP4: near-lossless INT8 KV (6.9 KiB/pos, KLD 0.0098), "
                     "DFlash-2 (--spec 16), host-staged dynamic Vision + Video (0 GiB VRAM idle) & up to 1M context."
                 )
         elif is_glm5_b:
@@ -431,7 +431,7 @@ def compute_autotune(
         )
 
     else:
-        # Gemma 4, Inkling 2 Mini, and Local GGUFs (llama.cpp b13588)
+        # Gemma 4, Inkling 2 Mini, and Local GGUFs (llama.cpp b13895)
         patch["backend"] = "auto"
         patch["context_size"] = 0
         patch["fit_context"] = True
@@ -607,9 +607,9 @@ def _profile_engine_short(engine: str, plan: dict, card: dict | None = None) -> 
     if engine == "basalt":
         mid = plan.get("model_id")
         if basalt_engine.is_mistral5(mid):
-            return "Basalt 0.10.0 Mistral 5"
+            return "Basalt Mistral 5"
         if basalt_engine.is_museglimmer(mid):
-            return "Basalt 0.10.0 Muse"
+            return "Basalt Muse"
         if basalt_engine.is_glm5_exl3_hybrid(mid):
             return "Basalt 0.9.0-loop2+ GLM5"
         if basalt_engine.is_glm5_exl3(mid):
@@ -1955,7 +1955,7 @@ def build_muse_profiles(
                 "badge": "Basalt · FP8 KV",
                 "model_id": basalt_engine.KEY_MUSE_OFFICIAL,
                 "detail": (
-                    f"Peak Muse Glimmer 1.5 NVFP4 speed on Basalt 0.10.0{offload_note}: "
+                    f"Peak Muse Glimmer 1.5 NVFP4 speed on Basalt{offload_note}: "
                     "FP8 KV (6.5 KiB/pos), DFlash-2 (--spec 16), 1 slot & Vision off (~267 conv / 918 struct tok/s on RTX 5090)."
                 ),
                 "patch": _basalt_patch("max_speed", kv="fp8", vision=False, slots=1),
@@ -1966,7 +1966,7 @@ def build_muse_profiles(
                 "badge": "Basalt · INT8 KV",
                 "model_id": basalt_engine.KEY_MUSE_OFFICIAL,
                 "detail": (
-                    f"Meta Official Muse Glimmer 1.5 30B NVFP4 on Basalt 0.10.0{offload_note}: "
+                    f"Meta Official Muse Glimmer 1.5 30B NVFP4 on Basalt{offload_note}: "
                     "near-lossless INT8 KV (6.9 KiB/pos, KLD 0.0098), DFlash-2 (--spec 16), dynamic Vision + Video (0 GiB VRAM idle) & up to 1M context."
                 ),
                 "patch": _basalt_patch("balanced", kv="int8", vision=True, slots=2 if total_gib >= 27.5 else 1),
@@ -1977,7 +1977,7 @@ def build_muse_profiles(
                 "badge": "Surgical NVFP4",
                 "model_id": basalt_engine.KEY_MUSE_UNCENSORED,
                 "detail": (
-                    "Bzzimmy Surgical Uncensored NVFP4 on Basalt 0.10.0 + DFlash-2: minimal refusal-direction edit "
+                    "Bzzimmy Surgical Uncensored NVFP4 on Basalt + DFlash-2: minimal refusal-direction edit "
                     "(shares shard 5 & tokenizer zero-copy with Official NVFP4), INT8 KV & dynamic Vision + Video."
                 ),
                 "patch": _basalt_patch("balanced", kv="int8", vision=True, slots=1),
@@ -1988,7 +1988,7 @@ def build_muse_profiles(
                 "badge": "OpenUncensored",
                 "model_id": basalt_engine.KEY_MUSE_OPENUNCENSORED,
                 "detail": (
-                    "Muse Glimmer 1.5 OpenUncensored NVFP4 on Basalt 0.10.0 + DFlash-2 (INT8 KV): removes false-positive security/red-team refusals "
+                    "Muse Glimmer 1.5 OpenUncensored NVFP4 on Basalt + DFlash-2 (INT8 KV): removes false-positive security/red-team refusals "
                     "while keeping full 1.5 coding & Terminal-Bench strength. No dedicated 1.5 Cyber SFT exists on HF yet — "
                     "pick muse-glimmer-cyberdefend-q4 for the 1.0 CyberDefend GGUF."
                 ),
@@ -2257,7 +2257,7 @@ def build_mistral5_profiles(
                 "badge": "Basalt · FP8 KV",
                 "model_id": basalt_engine.KEY_MISTRAL5_OFFICIAL,
                 "detail": (
-                    f"Peak Mistral 5 Nano MXFP4 speed on Basalt 0.10.0 ({vram_note}): "
+                    f"Peak Mistral 5 Nano MXFP4 speed on Basalt ({vram_note}): "
                     "64K FP8 KV (maximizes VRAM experts), built-in MTP (--spec 4), 1 slot & Vision off (~283 conv / 447 struct tok/s on RTX 5090)."
                 ),
                 "patch": _basalt_patch("max_speed", kv="fp8", vision=False, slots=1, ctx=65_536),
@@ -2268,7 +2268,7 @@ def build_mistral5_profiles(
                 "badge": "Basalt · INT8 KV",
                 "model_id": basalt_engine.KEY_MISTRAL5_OFFICIAL,
                 "detail": (
-                    f"Official Mistral 5 Nano 95B-A7B MXFP4 on Basalt 0.10.0 ({vram_note}): "
+                    f"Official Mistral 5 Nano 95B-A7B MXFP4 on Basalt ({vram_note}): "
                     "INT8 KV (6.4 KiB/pos), built-in MTP (--spec 4), dynamic Pixtral Vision (0 GiB VRAM idle) & up to 1M context."
                 ),
                 "patch": _basalt_patch("balanced", kv="int8", vision=True, slots=2 if total_gib >= 27.5 else 1, ctx=0),
@@ -2279,7 +2279,7 @@ def build_mistral5_profiles(
                 "badge": "Heretic · GPQA 90.4%",
                 "model_id": basalt_engine.KEY_MISTRAL5_HERETIC,
                 "detail": (
-                    "synthetic0x / L3Digital Heretic MXFP4 pre-built Basalt 0.10.0 pack (90.4% GPQA Diamond): "
+                    "synthetic0x / L3Digital Heretic MXFP4 pre-built Basalt pack (90.4% GPQA Diamond): "
                     "refusal-ablated Mistral 5 Nano with built-in MTP (--spec 4), INT8 KV & dynamic Pixtral Vision."
                 ),
                 "patch": _basalt_patch("balanced", kv="int8", vision=True, slots=1, ctx=0),
@@ -2290,7 +2290,7 @@ def build_mistral5_profiles(
                 "badge": "Cyber-10 10/10",
                 "model_id": basalt_engine.KEY_MISTRAL5_DERISKED,
                 "detail": (
-                    "Blackfrost DWM Cyber Derisked on Basalt 0.10.0 (Cyber-10 10/10, 0 refusals, SecEval-150 94.67%, STEM-922 93.30%): "
+                    "Blackfrost DWM Cyber Derisked on Basalt (Cyber-10 10/10, 0 refusals, SecEval-150 94.67%, STEM-922 93.30%): "
                     "edits only 68 weights, keeps all MXFP4 experts + MTP + Vision intact. Converts locally (~4 min) or pick Cyber IQ3/IQ2 GGUF."
                 ),
                 "patch": _basalt_patch("balanced", kv="int8", vision=False, slots=1, ctx=0),

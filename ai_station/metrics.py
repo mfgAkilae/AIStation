@@ -1,4 +1,4 @@
-"""Unified zero-spike live telemetry tracker for Basalt, Strata, q27 0.13.1, and llama.cpp b13588.
+"""Unified zero-spike live telemetry tracker for Basalt, Strata, q27 0.18.1, and llama.cpp b13895.
 
 Design principles:
 - NEVER derive live tok/s from completion-only Prometheus counter deltas (which dump thousands of tokens
@@ -8,7 +8,7 @@ Design principles:
   histograms, per-request table, VRAM breakdown, PCIe/clocks, host CPU/RAM/disk).
 - llama.cpp: ingests `/metrics` (real `spec_decode_*`, `prompt_tokens_cached_total`, `*_seconds_total`)
   + live `/slots` 3-second sliding windows (`n_decoded`, `n_prompt_tokens_processed`) + `slot print_timing` logs.
-- q27 0.13.1: ingests real `q27:*` Prometheus metrics + `/ui/state` (`tick.cache`, `tick.seqs`, `log` done records).
+- q27 0.18.1: ingests real `q27:*` Prometheus metrics + `/ui/state` (`tick.cache`, `tick.seqs`, `log` done records).
 """
 
 from __future__ import annotations
@@ -1708,7 +1708,7 @@ class Tracker:
             )
             self._engine_info = {
                 "engine": "Strata",
-                "version": str(eng_meta.get("version") or "0.1.89"),
+                "version": str(eng_meta.get("version") or "0.1.101"),
                 "backend": str(eng_meta.get("backend") or ""),
                 "kv_dtype": kv_label,
                 # `spec` names the drafting mode on some engines ("mtp"); only a number is a draft depth.
@@ -1730,7 +1730,7 @@ class Tracker:
             )
 
     # =========================================================================
-    # LLAMA.CPP (b13588) INGESTION
+    # LLAMA.CPP (b13895) INGESTION
     # =========================================================================
 
     def ingest_llamacpp(

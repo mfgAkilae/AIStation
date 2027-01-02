@@ -258,7 +258,7 @@ class UpdateTests(unittest.TestCase):
         name = "0.1.85-0.1.85-" + "a" * 12
         update = store.directory(self.root, key) / name
         pinned = strata.engine_install_dir(self.root, pkg)
-        control = self.root / "engine" / f"strata-control-{strata.HIP_CONTROL_VERSION}"
+        control = self.root / "engine" / f"strata-control-{strata.CONTROL_VERSION}"
 
         def files(folder, *names):
             for item in names:
@@ -281,7 +281,7 @@ class UpdateTests(unittest.TestCase):
             self.assertIsNone(strata.resolve_runtime(self.root, pkg)[1], "strata-q4-lite alone is not enough")
             engine(pinned, pkg["version"], strata.main_engine_exe_name())
             self.assertEqual(strata.resolve_runtime(self.root, pkg)[:2], (control, pinned))
-            for version, expected in (("0.1.100", update / "shape"), ("broken", pinned), (None, pinned)):
+            for version, expected in (("0.1.89", update / "shape"), ("0.1.100", update / "shape"), ("broken", pinned), (None, pinned)):
                 with self.subTest(version):
                     engine(update / "shape", version, strata.main_engine_exe_name())
                     self.assertEqual(strata.resolve_runtime(self.root, pkg)[1], expected)

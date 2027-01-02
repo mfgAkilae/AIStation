@@ -8,20 +8,19 @@ import shlex
 
 from . import strata
 
-# Strata v0.2.44 feed ships Control 0.1.96 and the v0.2.42 Glimmer components.
-VERSION = "0.1.94"
-CONTROL = "0.1.96"
-RELEASE = "https://github.com/Niko1221/Strata/releases/download/v0.2.42"
+VERSION = "0.1.101"
+CONTROL = strata.CONTROL_VERSION
+RELEASE = "https://github.com/Niko1221/Strata/releases/download/v0.2.49"
 _PACKAGES = {
-    "windows-x86_64-cuda-cuda13": (581_056_851, "7bb2a564c2ba1fd1b2973d1aca43bb03900064c67617abf02049cd5e2d24eee8"),
-    "windows-x86_64-cuda-cuda12": (865_263_628, "31316cba35ed0306d9c26973ff0fc4bd1b0f90db1446fd1f77cd113a937e1064"),
-    "windows-x86_64-hip": (64_627_815, "70edc1e603be8eede268ea4cdde8146020715fd44a65885fb50d0e560ab3c734"),
-    "linux-x86_64-cuda-cuda13": (602_076_391, "41023c4b2d3c42754aca0045a655e713c31c0c87e67986784aae734c0d41f5d7"),
-    "linux-x86_64-cuda-cuda12": (891_926_777, "a4577134a884df8b040ed27551c4c41796b5ee134f753e821339914281977834"),
-    "linux-x86_64-hip-halo": (94_997_856, "aa3e3240d42325e0e4cbbc35544315f7f30b22144c56408e15b948466e01de6e"),
-    "linux-x86_64-hip-rx6000": (95_713_618, "ae7a13551869f1f0f8dcd7aee94f9f47f962fe3b96cda4c1a0ee2d48f9164df8"),
-    "linux-x86_64-hip-rx7900": (85_072_205, "d31c04f693f222f96bb8ffd1c9c93442fcb4e81884a1b28445029aafa100dcbf"),
-    "linux-x86_64-hip-rx9070": (83_511_624, "7856fff700c8604ba2a95369643527e32c5a47b3e78fce163362b80089918ddd"),
+    "windows-x86_64-cuda-cuda13": (648_273_109, "dc920db05803e8511ba0e936731b478694a0149286489c371d462bdc8c1a635a"),
+    "windows-x86_64-cuda-cuda12": (853_245_014, "6829a9acbbbc211a2af62501447bfea7511d8f81cc9699a2e266d281c8931128"),
+    "windows-x86_64-hip": (76_677_318, "ac68a158cf0f683012b8bc58b855b7cf7cfcf78f3dd474660e7a9e9748bf9896"),
+    "linux-x86_64-cuda-cuda13": (670_010_458, "c0adc73a61fcff44122205486459819dc7151f10af0e4d66a8f89b093689b3aa"),
+    "linux-x86_64-cuda-cuda12": (879_731_288, "d6e47c47588494709a41b99213b773cc242e06546ef4f04bb084cc15390d05d9"),
+    "linux-x86_64-hip-halo": (98_716_349, "5aae72428d9300dc14b898ace56ea7b27be653acf146f3a1a1d77616825c5daf"),
+    "linux-x86_64-hip-rx6000": (100_735_086, "0daa367695e6a4e16e237f183e2793495b987748194b3e834b886beee9b5b85f"),
+    "linux-x86_64-hip-rx7900": (111_185_140, "0158939e28d04698816b0aadcb954ec1f1ed6762a84e4b679293968f1237a195"),
+    "linux-x86_64-hip-rx9070": (101_813_530, "97af9cc2f42a0c65cfca61c9ba9679bbb1ba49634c80d7d19fefacae87b39b41"),
 }
 
 

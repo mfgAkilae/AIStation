@@ -621,20 +621,21 @@ class MuseGlimmerTests(unittest.TestCase):
             )
             self.assertEqual(out_m5.read_text(encoding="utf-8"), "M5Test|VENDOR_OK|MODEL_FILE_OK|False")
 
-            # install_v0100 must NOT treat an existing Basalt 0.9.0 runtime as satisfying 0.10.0 (Muse Glimmer)
+            # An existing Basalt 0.9.0 runtime does not know Muse Glimmer, so the current one is installed
             work09 = tmp / "work09"
             _make_fake_basalt_runtime(work09 / "engine" / "basalt-0.9.0-loop2", with_muse=False)
             dl_calls: list[str] = []
 
-            def fake_v0100_dl(url, archive, sha, progress, cancelled):
+            def fake_dl(url, archive, sha, progress, cancelled):
                 dl_calls.append(url)
-                raise RuntimeError("triggered-v0100-download")
+                raise RuntimeError("triggered-download")
 
-            with mock.patch("ai_station.engines.basalt.download_verified", side_effect=fake_v0100_dl):
-                with self.assertRaisesRegex(RuntimeError, "triggered-v0100-download"):
-                    basalt_engine.install_v0100(work09, None, lambda: False, lambda _m: None)
+            with mock.patch("ai_station.engines.basalt.download_verified", side_effect=fake_dl):
+                with self.assertRaisesRegex(RuntimeError, "triggered-download"):
+                    basalt_engine.install(work09, None, lambda: False, lambda _m: None, model_id=basalt_engine.KEY_MUSE_OFFICIAL)
             self.assertEqual(len(dl_calls), 1)
-            self.assertIn("v0.10.0", dl_calls[0])
+            plat = "windows" if os.name == "nt" else "linux"
+            self.assertEqual(dl_calls[0], f"{basalt_engine.RELEASE}/{basalt_engine.ARCHIVE_NAMES[plat]}")
 
     def test_llamacpp_muse_command_builder(self) -> None:
         cfg = cfg_mod.Config(
